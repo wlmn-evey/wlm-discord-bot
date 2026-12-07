@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowPathIcon,
@@ -22,7 +22,9 @@ import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useDossier } from '../context/DossierContext';
 import { useToast } from '../context/ToastContext';
 import { formatNumber, safeHttpsUrl } from '../utils/format';
+import { handleRovingKeyDown } from '../utils/a11y';
 import PageGuideLayout from '../components/PageGuideLayout';
+import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import ConfirmDialog from '../components/ConfirmDialog';
 import TimeDisplay from '../components/TimeDisplay';
 import { useModalEscape } from '../components/modalStack';
@@ -30,40 +32,40 @@ import { useModalEscape } from '../components/modalStack';
 const PAGE_SIZE = 20;
 
 const LINK_STATUS_BADGES = {
-  verified: { label: '✓ Verified', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' },
-  pending: { label: '⏳ Pending', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/40' },
-  revoked: { label: '✕ Revoked', cls: 'bg-rose-500/15 text-rose-300 border-rose-500/40' },
-  expired: { label: '• Expired', cls: 'bg-gray-600/30 text-gray-300 border-gray-500/40' },
+  verified: { label: 'Verified', cls: 'bg-sage-bg text-sage-ink border-sage-border' },
+  pending: { label: 'Pending', cls: 'bg-ochre-bg text-ochre-ink border-ochre-border' },
+  revoked: { label: 'Revoked', cls: 'bg-clay-bg text-clay-ink border-clay-border' },
+  expired: { label: 'Expired', cls: 'bg-inset text-ink-muted border-line' },
 };
 
 const WEBHOOK_STATUS_BADGES = {
-  processed: { label: 'Processed', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' },
-  duplicate: { label: 'Duplicate', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/40' },
-  ignored: { label: 'Ignored', cls: 'bg-gray-600/30 text-gray-300 border-gray-500/40' },
-  invalid_signature: { label: 'Invalid Signature', cls: 'bg-rose-500/15 text-rose-300 border-rose-500/40' },
-  failed: { label: 'Failed', cls: 'bg-red-500/20 text-red-300 border-red-500/50' },
+  processed: { label: 'Processed', cls: 'bg-sage-bg text-sage-ink border-sage-border' },
+  duplicate: { label: 'Duplicate', cls: 'bg-sky-bg text-sky-ink border-sky-border' },
+  ignored: { label: 'Ignored', cls: 'bg-inset text-ink-muted border-line' },
+  invalid_signature: { label: 'Invalid Signature', cls: 'bg-clay-bg text-clay-ink border-clay-border' },
+  failed: { label: 'Failed', cls: 'bg-clay-bg text-clay-ink border-clay-border' },
 };
 
 const RUN_STATUS_BADGES = {
-  ok: { label: 'OK', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' },
-  drift_detected: { label: 'Drift Detected', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/40' },
-  skipped_unconfigured: { label: 'Skipped (Unconfigured)', cls: 'bg-gray-600/30 text-gray-300 border-gray-500/40' },
-  failed: { label: 'Failed', cls: 'bg-red-500/20 text-red-300 border-red-500/50' },
+  ok: { label: 'OK', cls: 'bg-sage-bg text-sage-ink border-sage-border' },
+  drift_detected: { label: 'Drift Detected', cls: 'bg-ochre-bg text-ochre-ink border-ochre-border' },
+  skipped_unconfigured: { label: 'Skipped (Unconfigured)', cls: 'bg-inset text-ink-muted border-line' },
+  failed: { label: 'Failed', cls: 'bg-clay-bg text-clay-ink border-clay-border' },
 };
 
 function formatHumanLabel(value) {
-  if (!value) return '—';
+  if (!value) return '--';
   return String(value)
     .replace(/_/g, ' ')
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
 function formatWebhookDetail(raw) {
-  if (raw == null || raw === '') return '—';
+  if (raw == null || raw === '') return '--';
   let parsed = raw;
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
-    if (!trimmed || trimmed === '{}') return '—';
+    if (!trimmed || trimmed === '{}') return '--';
     try {
       parsed = JSON.parse(trimmed);
     } catch {
@@ -74,10 +76,10 @@ function formatWebhookDetail(raw) {
     return String(parsed);
   }
   if (Array.isArray(parsed)) {
-    return parsed.length > 0 ? parsed.map(String).join(', ') : '—';
+    return parsed.length > 0 ? parsed.map(String).join(', ') : '--';
   }
   const entries = Object.entries(parsed).filter(([, v]) => v !== null && v !== undefined && v !== '');
-  if (entries.length === 0) return '—';
+  if (entries.length === 0) return '--';
   if (entries.length === 1 && ['message', 'reason', 'error', 'detail'].includes(entries[0][0])) {
     return String(entries[0][1]);
   }
@@ -105,10 +107,10 @@ function formatCurrency(cents, currency = 'USD') {
 function StatusPill({ ok, okLabel, warnLabel }) {
   return (
     <span
-      className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
+      className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${
         ok
-          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
-          : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+          ? 'bg-sage-bg text-sage-ink border-sage-border'
+          : 'bg-ochre-bg text-ochre-ink border-ochre-border'
       }`}
     >
       {ok ? `✓ ${okLabel}` : `! ${warnLabel}`}
@@ -130,6 +132,8 @@ export default function DonationsAdmin() {
   const [overview, setOverview] = useState(null);
   const [loadingOverview, setLoadingOverview] = useState(true);
   const [settingsError, setSettingsError] = useState(null);
+  const tabPrefix = useId();
+  const tabRefs = useRef([]);
 
   // Links tab state
   const [statusFilter, setStatusFilter] = useState('all');
@@ -507,260 +511,506 @@ export default function DonationsAdmin() {
   const totalWebhookPages = Math.max(1, Math.ceil((webhooksData.total || 0) / 15));
   const totalRecordPages = Math.max(1, Math.ceil((reconcileData.total_records || 0) / 15));
 
+  const setupIncomplete = Boolean(
+    overview &&
+      (!overview.hash_secret_configured ||
+        !overview.givebutter_api_configured ||
+        !overview.webhook_secret_configured ||
+        !overview.supporter_role_id)
+  );
+
+  const ribbonMetrics = useMemo(() => {
+    if (ledgerRestricted) {
+      return [
+        {
+          id: 'perks',
+          label: 'Perks',
+          value: settingsForm.enabled ? 'Enabled' : 'Paused',
+          tone: settingsForm.enabled ? 'success' : 'warning',
+        },
+        {
+          id: 'role',
+          label: 'Supporter Role',
+          value: settingsForm.supporter_role_id ? 'Configured' : 'Unset',
+          tone: settingsForm.supporter_role_id ? 'success' : 'warning',
+        },
+      ];
+    }
+    return [
+      {
+        id: 'verified',
+        label: 'Verified',
+        value: loadingOverview ? '--' : formatNumber(stats?.verified_links ?? 0),
+        tone: 'success',
+      },
+      {
+        id: 'pending',
+        label: 'Pending',
+        value: loadingOverview ? '--' : formatNumber(stats?.pending_links ?? 0),
+        tone: (stats?.pending_links ?? 0) > 0 ? 'warning' : 'neutral',
+      },
+      {
+        id: 'net',
+        label: 'Net Total',
+        value: loadingOverview ? '--' : formatCurrency(stats?.total_net_cents ?? 0),
+        tone: 'accent',
+      },
+      {
+        id: 'webhooks',
+        label: 'Failed 24h',
+        value: loadingOverview ? '--' : formatNumber(stats?.failed_webhooks_24h ?? 0),
+        tone: (stats?.failed_webhooks_24h ?? 0) > 0 ? 'danger' : 'neutral',
+      },
+    ];
+  }, [
+    ledgerRestricted,
+    settingsForm.enabled,
+    settingsForm.supporter_role_id,
+    loadingOverview,
+    stats?.verified_links,
+    stats?.pending_links,
+    stats?.total_net_cents,
+    stats?.failed_webhooks_24h,
+  ]);
+
+  const navTabs = useMemo(
+    () => [
+      {
+        id: 'links',
+        label: 'Donor Links',
+        icon: LinkIcon,
+        count: stats
+          ? (stats.verified_links ?? 0) + (stats.pending_links ?? 0)
+          : linksData.total || null,
+        urgent: (stats?.pending_links ?? 0) > 0,
+      },
+      {
+        id: 'sync',
+        label: 'Sync, Ledger & Webhooks',
+        icon: ShieldCheckIcon,
+        count: (stats?.failed_webhooks_24h ?? 0) > 0 ? stats.failed_webhooks_24h : null,
+        urgent: (stats?.failed_webhooks_24h ?? 0) > 0,
+      },
+      {
+        id: 'settings',
+        label: 'Settings & Setup',
+        icon: Cog6ToothIcon,
+        count: null,
+        urgent: false,
+      },
+    ],
+    [stats, linksData.total]
+  );
+
   return (
     <PageGuideLayout
       pageKey="donations"
-      title="Supporters & Donations"
-      subtitle={
-        ledgerRestricted
-          ? 'Configure local Discord Supporter role syncing and alerts for this Community Network server.'
-          : 'Privacy-first Givebutter donor linking, Supporter role automation, webhooks, and hourly ledger sync.'
-      }
-      actions={
-        <div className="flex flex-wrap items-center gap-2">
-          <Link
-            to={withGuildQuery('/donate', guildId)}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 border border-gray-700 px-3 py-2 text-xs font-semibold text-gray-200 transition"
-          >
-            Member Claim Page
-            <ArrowTopRightOnSquareIcon className="h-4 w-4" />
-          </Link>
-          {!ledgerRestricted && (
-            <>
-              <button
-                type="button"
-                onClick={handleRunSyncNow}
-                disabled={runningSync}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 border border-gray-700 disabled:opacity-60 px-3 py-2 text-xs font-semibold text-gray-100 transition"
+      topSlot={({ guideButton }) => (
+        <TelescopingRibbon
+          title="Supporters & Donations"
+          metrics={ribbonMetrics}
+          scrollContainerId="main-content"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              <Link
+                to={withGuildQuery('/donate', guildId)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg bg-canvas hover:bg-hover border border-line px-3 py-1.5 text-xs font-semibold text-ink-secondary hover:text-ink"
               >
-                <ArrowPathIcon className={`h-4 w-4 ${runningSync ? 'animate-spin' : ''}`} />
-                {runningSync ? 'Syncing...' : 'Run Givebutter Sync'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setCreateOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 text-xs font-semibold text-white transition"
-              >
-                <PlusIcon className="h-4 w-4" />
-                Link Donor
-              </button>
-            </>
-          )}
-        </div>
-      }
+                Member Claim Page
+                <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" aria-hidden="true" />
+              </Link>
+              {!ledgerRestricted && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleRunSyncNow}
+                    disabled={runningSync}
+                    className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg bg-canvas hover:bg-hover border border-line disabled:opacity-60 px-3 py-1.5 text-xs font-semibold text-ink-secondary hover:text-ink"
+                  >
+                    <ArrowPathIcon
+                      className={`h-3.5 w-3.5 ${runningSync ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    {runningSync ? 'Syncing...' : 'Run Givebutter Sync'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCreateOpen(true)}
+                    className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3 py-1.5 text-xs font-semibold text-on-accent"
+                  >
+                    <PlusIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                    Link Donor
+                  </button>
+                </>
+              )}
+              {guideButton}
+            </div>
+          }
+        />
+      )}
     >
-      <div className="space-y-6">
+      <div className="space-y-5">
         {settingsError && (
           <div
             role="alert"
-            className="rounded-xl bg-red-950/60 border border-red-700 p-4 text-sm text-red-200 flex flex-wrap items-center justify-between gap-3"
+            className="rounded-xl bg-clay-bg border border-clay-border p-4 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3"
           >
             <span>{settingsError}</span>
             <button
               type="button"
               onClick={loadOverview}
-              className="px-3 py-1 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
+              className="wlm-pressable px-3 py-1 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
             >
               Retry
             </button>
           </div>
         )}
 
-        {ledgerRestricted ? (
-          <div className="rounded-xl bg-indigo-950/40 border border-indigo-600/50 p-4 flex flex-wrap items-start justify-between gap-4 text-xs text-indigo-100">
-            <div className="flex items-start gap-3 max-w-2xl">
-              <GlobeAltIcon className="h-5 w-5 text-indigo-300 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <p className="text-sm font-semibold text-white">
-                  Secondary Server · Local Supporter Settings Only
+        {/* Asymmetric Synthesis Dispatch Header */}
+        <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+          <section
+            aria-label="Supporters and donations summary"
+            className="grid grid-cols-1 xl:grid-cols-12 divide-y xl:divide-y-0 xl:divide-x divide-line bg-card"
+          >
+            <div className="xl:col-span-4 p-5 sm:p-6 flex flex-col justify-between gap-2">
+              <div>
+                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
+                  {ledgerRestricted
+                    ? 'STAFF OPERATIONS / LOCAL SUPPORTER PERKS'
+                    : 'STAFF OPERATIONS / SUPPORTER LEDGER'}
                 </p>
-                <p className="text-indigo-200/90 leading-relaxed">
-                  Donor records, verification policies, Givebutter webhooks, and ledger sync are
-                  managed centrally on your Community Network&apos;s Primary Server. Use this page
-                  to enable or pause Supporter perks on this server and choose your local Discord
-                  Supporter role, alert channel, and DM preference.
-                </p>
-              </div>
-            </div>
-            {primaryAdminGuild && (
-              <Link
-                to={`/g/${primaryAdminGuild.guild_id}/donations`}
-                className="shrink-0 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 text-xs font-semibold text-white transition"
-              >
-                Manage Ledger on {primaryAdminGuild.name}
-              </Link>
-            )}
-          </div>
-        ) : (
-          <>
-            {/* KPI Strip */}
-            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-              <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
-                <p className="text-xs text-gray-400">Verified Supporters</p>
-                <p className="text-2xl font-bold text-emerald-300 mt-1">
-                  {loadingOverview ? '—' : formatNumber(stats?.verified_links ?? 0)}
-                </p>
-              </div>
-              <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
-                <p className="text-xs text-gray-400">Pending Links</p>
-                <p className="text-2xl font-bold text-amber-300 mt-1">
-                  {loadingOverview ? '—' : formatNumber(stats?.pending_links ?? 0)}
-                </p>
-              </div>
-              <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
-                <p className="text-xs text-gray-400">Qualifying Donations</p>
-                <p className="text-2xl font-bold text-white mt-1">
-                  {loadingOverview ? '—' : formatNumber(stats?.qualifying_donations ?? 0)}
-                </p>
-              </div>
-              <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
-                <p className="text-xs text-gray-400">Recorded Net Total</p>
-                <p className="text-2xl font-bold text-amber-200 mt-1">
-                  {loadingOverview ? '—' : formatCurrency(stats?.total_net_cents ?? 0)}
-                </p>
-              </div>
-              <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
-                <p className="text-xs text-gray-400">Failed Webhooks (24h)</p>
-                <p
-                  className={`text-2xl font-bold mt-1 ${
-                    (stats?.failed_webhooks_24h ?? 0) > 0 ? 'text-rose-400' : 'text-gray-200'
-                  }`}
-                >
-                  {loadingOverview ? '—' : formatNumber(stats?.failed_webhooks_24h ?? 0)}
+                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                  Supporters &amp; Donations
+                </h1>
+                <p className="text-sm text-ink-secondary mt-1 leading-relaxed">
+                  {ledgerRestricted
+                    ? 'Configure local Discord Supporter role syncing and alerts for this Community Network server.'
+                    : 'Privacy-first Givebutter donor linking, Supporter role automation, webhooks, and hourly ledger sync.'}
                 </p>
               </div>
             </div>
 
-            {/* Readiness Banner when any core secret/role is missing */}
-            {overview &&
-              (!overview.hash_secret_configured ||
-                !overview.givebutter_api_configured ||
-                !overview.webhook_secret_configured ||
-                !overview.supporter_role_id) && (
-                <div className="rounded-xl bg-amber-950/35 border border-amber-500/40 p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100">
-                  <div className="space-y-1">
-                    <p className="font-semibold text-amber-200">Finish Givebutter setup to unlock full automation</p>
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      <StatusPill
-                        ok={overview.hash_secret_configured}
-                        okLabel="Hash Secret"
-                        warnLabel="Missing DONATION_CLAIM_HASH_SECRET"
-                      />
-                      <StatusPill
-                        ok={overview.givebutter_api_configured}
-                        okLabel="Givebutter API"
-                        warnLabel="Missing GIVEBUTTER_API_KEY"
-                      />
-                      <StatusPill
-                        ok={overview.webhook_secret_configured}
-                        okLabel="Webhook Secret"
-                        warnLabel="Missing GIVEBUTTER_WEBHOOK_SECRET"
-                      />
-                      <StatusPill
-                        ok={overview.email_provider !== 'unconfigured'}
-                        okLabel={`Email (${overview.email_provider})`}
-                        warnLabel="Email Delivery Unconfigured"
-                      />
-                      <StatusPill
-                        ok={Boolean(overview.supporter_role_id)}
-                        okLabel="Supporter Role"
-                        warnLabel="Pick Supporter Role"
-                      />
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setTab('settings')}
-                    className="rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 px-3 py-1.5 font-semibold text-amber-200"
-                  >
-                    Open Setup & Settings
-                  </button>
-                </div>
-              )}
-
-            {/* Tabs */}
-            <div className="flex flex-wrap gap-2 border-b border-gray-800 pb-3" role="tablist">
-              {[
-                { id: 'links', label: 'Donor Links', icon: LinkIcon },
-                { id: 'sync', label: 'Sync, Ledger & Webhooks', icon: ShieldCheckIcon },
-                { id: 'settings', label: 'Settings & Setup', icon: Cog6ToothIcon },
-              ].map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === t.id}
-                  onClick={() => setTab(t.id)}
-                  className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition ${
-                    tab === t.id
-                      ? 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/50'
-                      : 'bg-gray-800 text-gray-400 hover:text-white border border-gray-700'
-                  }`}
-                >
-                  <t.icon className="h-4 w-4" />
-                  {t.label}
-                </button>
-              ))}
-            </div>
-          </>
-        )}
-
-        {/* TAB 1: Donor Links */}
-        {!ledgerRestricted && tab === 'links' && (
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap gap-1.5">
-                {['all', 'verified', 'pending', 'revoked', 'expired'].map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => {
-                      setStatusFilter(st);
-                      setLinksPage(1);
-                    }}
-                    className={`rounded-full px-3 py-1 text-xs font-semibold capitalize border transition ${
-                      statusFilter === st
-                        ? 'bg-indigo-600 text-white border-indigo-500'
-                        : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'
+            {ledgerRestricted ? (
+              <div className="xl:col-span-8 grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-line bg-inset/25">
+                <div className="px-4 py-4 flex flex-col justify-between gap-1.5">
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    Server Perks
+                  </span>
+                  <span className="font-mono text-2xl font-bold text-ink">
+                    {settingsForm.enabled ? 'Enabled' : 'Paused'}
+                  </span>
+                  <span
+                    className={`text-xs font-medium ${
+                      settingsForm.enabled ? 'text-sage-ink' : 'text-ochre-ink'
                     }`}
                   >
-                    {st}
+                    {settingsForm.enabled ? 'Syncing role grants' : 'Local sync paused'}
+                  </span>
+                </div>
+                <div className="px-4 py-4 flex flex-col justify-between gap-1.5">
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    Supporter Role
+                  </span>
+                  <span className="font-mono text-2xl font-bold text-ink">
+                    {settingsForm.supporter_role_id ? 'Assigned' : 'Unset'}
+                  </span>
+                  <span
+                    className={`text-xs font-medium ${
+                      settingsForm.supporter_role_id ? 'text-sage-ink' : 'text-ochre-ink'
+                    }`}
+                  >
+                    {settingsForm.supporter_role_id ? 'Local Discord role ready' : 'Pick role below'}
+                  </span>
+                </div>
+                <div className="px-4 py-4 flex flex-col justify-between gap-1.5">
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    Confirmation DMs
+                  </span>
+                  <span className="font-mono text-2xl font-bold text-ink">
+                    {settingsForm.send_confirmation_dm ? 'Active' : 'Off'}
+                  </span>
+                  <span className="text-xs font-medium text-ink-muted">
+                    Best-effort member notices
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div className="xl:col-span-8 grid grid-cols-2 sm:grid-cols-5 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+                {[
+                  {
+                    key: 'verified',
+                    label: 'Verified Supporters',
+                    value: loadingOverview ? '--' : formatNumber(stats?.verified_links ?? 0),
+                    hint: 'Active role links',
+                    toneClass: 'text-sage-ink',
+                    active: tab === 'links' && statusFilter === 'verified',
+                    onClick: () => {
+                      setTab('links');
+                      setStatusFilter('verified');
+                      setLinksPage(1);
+                    },
+                  },
+                  {
+                    key: 'pending',
+                    label: 'Pending Links',
+                    value: loadingOverview ? '--' : formatNumber(stats?.pending_links ?? 0),
+                    hint: (stats?.pending_links ?? 0) > 0 ? 'Awaiting verify' : 'None pending',
+                    toneClass: (stats?.pending_links ?? 0) > 0 ? 'text-ochre-ink' : 'text-ink-muted',
+                    active: tab === 'links' && statusFilter === 'pending',
+                    onClick: () => {
+                      setTab('links');
+                      setStatusFilter('pending');
+                      setLinksPage(1);
+                    },
+                  },
+                  {
+                    key: 'qualifying',
+                    label: 'Qualifying Donations',
+                    value: loadingOverview ? '--' : formatNumber(stats?.qualifying_donations ?? 0),
+                    hint: 'Hashed ledger',
+                    toneClass: 'text-ink-muted',
+                    active: tab === 'sync',
+                    onClick: () => setTab('sync'),
+                  },
+                  {
+                    key: 'net',
+                    label: 'Recorded Net Total',
+                    value: loadingOverview ? '--' : formatCurrency(stats?.total_net_cents ?? 0),
+                    hint: 'After refunds',
+                    toneClass: 'text-accent-ink',
+                    active: false,
+                    onClick: () => setTab('sync'),
+                  },
+                  {
+                    key: 'failed',
+                    label: 'Failed Webhooks (24h)',
+                    value: loadingOverview ? '--' : formatNumber(stats?.failed_webhooks_24h ?? 0),
+                    hint: (stats?.failed_webhooks_24h ?? 0) > 0 ? 'Inspect log' : 'All healthy',
+                    toneClass: (stats?.failed_webhooks_24h ?? 0) > 0 ? 'text-clay-ink' : 'text-sage-ink',
+                    active: false,
+                    onClick: () => setTab('sync'),
+                  },
+                ].map((cell) => (
+                  <button
+                    key={cell.key}
+                    type="button"
+                    onClick={cell.onClick}
+                    className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
+                      cell.active ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
+                    }`}
+                  >
+                    <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                      {cell.label}
+                    </span>
+                    <span className="font-mono text-xl sm:text-2xl font-bold text-ink tabular-nums">
+                      {cell.value}
+                    </span>
+                    <span className={`text-xs font-medium ${cell.toneClass}`}>{cell.hint}</span>
                   </button>
                 ))}
               </div>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  setLinksPage(1);
-                  setSearchApplied(searchInput);
-                }}
-                className="flex items-center gap-2"
-              >
-                <div className="relative">
-                  <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={searchInput}
-                    onChange={(e) => setSearchInput(e.target.value)}
-                    placeholder="Search member name, ID, or masked email..."
-                    className="rounded-lg bg-gray-800 border border-gray-700 pl-9 pr-3 py-1.5 text-xs text-white placeholder-gray-500 w-64"
+            )}
+          </section>
+
+          {ledgerRestricted && (
+            <div className="bg-accent-soft/65 px-5 py-4 flex flex-wrap items-start justify-between gap-4 text-xs text-ink">
+              <div className="flex items-start gap-3 max-w-2xl">
+                <GlobeAltIcon
+                  className="h-5 w-5 text-accent-ink shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <div className="space-y-1">
+                  <p className="text-sm font-semibold text-ink">
+                    Secondary Server · Local Supporter Settings Only
+                  </p>
+                  <p className="text-ink-secondary leading-relaxed">
+                    Donor records, verification policies, Givebutter webhooks, and ledger sync are
+                    managed centrally on your Community Network&apos;s Primary Server. Use this page
+                    to enable or pause Supporter perks on this server and choose your local Discord
+                    Supporter role, alert channel, and DM preference.
+                  </p>
+                </div>
+              </div>
+              {primaryAdminGuild && (
+                <Link
+                  to={`/g/${primaryAdminGuild.guild_id}/donations`}
+                  className="wlm-pressable shrink-0 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3.5 py-2 text-xs font-semibold text-on-accent"
+                >
+                  Manage Ledger on {primaryAdminGuild.name}
+                </Link>
+              )}
+            </div>
+          )}
+
+          {!ledgerRestricted && setupIncomplete && (
+            <div className="bg-ochre-bg px-5 py-4 flex flex-wrap items-center justify-between gap-3 text-xs text-ochre-ink">
+              <div className="space-y-1.5">
+                <p className="font-semibold text-ochre-ink">
+                  Finish Givebutter setup to unlock full automation
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <StatusPill
+                    ok={overview.hash_secret_configured}
+                    okLabel="Hash Secret"
+                    warnLabel="Missing DONATION_CLAIM_HASH_SECRET"
+                  />
+                  <StatusPill
+                    ok={overview.givebutter_api_configured}
+                    okLabel="Givebutter API"
+                    warnLabel="Missing GIVEBUTTER_API_KEY"
+                  />
+                  <StatusPill
+                    ok={overview.webhook_secret_configured}
+                    okLabel="Webhook Secret"
+                    warnLabel="Missing GIVEBUTTER_WEBHOOK_SECRET"
+                  />
+                  <StatusPill
+                    ok={overview.email_provider !== 'unconfigured'}
+                    okLabel={`Email (${overview.email_provider})`}
+                    warnLabel="Email Delivery Unconfigured"
+                  />
+                  <StatusPill
+                    ok={Boolean(overview.supporter_role_id)}
+                    okLabel="Supporter Role"
+                    warnLabel="Pick Supporter Role"
                   />
                 </div>
-                <button
-                  type="submit"
-                  className="rounded-lg bg-gray-700 hover:bg-gray-600 px-3 py-1.5 text-xs font-semibold text-white"
-                >
-                  Filter
-                </button>
-              </form>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTab('settings')}
+                className="wlm-pressable rounded-lg bg-card hover:bg-hover border border-ochre-border px-3 py-1.5 font-semibold text-ink"
+              >
+                Open Setup &amp; Settings
+              </button>
             </div>
+          )}
+        </div>
 
-            <div className="bg-gray-800 border border-gray-700 rounded-xl overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="min-w-full divide-y divide-gray-700 text-sm">
-                  <thead className="bg-gray-900/70 text-xs uppercase text-gray-400">
+        {/* Architectural Hairline Tab Strip */}
+        {!ledgerRestricted && (
+          <div
+            className="flex items-center gap-1 border-b border-line overflow-x-auto wlm-no-scrollbar"
+            role="tablist"
+            aria-label="Donations administration sections"
+          >
+            {navTabs.map((t, idx) => {
+              const Icon = t.icon;
+              const selected = tab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  id={`${tabPrefix}-tab-${t.id}`}
+                  ref={(el) => {
+                    tabRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  aria-controls={`${tabPrefix}-panel-${t.id}`}
+                  tabIndex={selected ? 0 : -1}
+                  onKeyDown={(e) =>
+                    handleRovingKeyDown(
+                      e,
+                      navTabs,
+                      idx,
+                      (next) => setTab(next.id),
+                      tabRefs
+                    )
+                  }
+                  onClick={() => setTab(t.id)}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
+                    selected
+                      ? 'border-accent text-accent-ink'
+                      : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" aria-hidden="true" />
+                  <span>{t.label}</span>
+                  {t.count !== null && (
+                    <span
+                      className={`font-mono text-[11px] px-1.5 py-0.5 rounded tabular-nums ${
+                        t.urgent
+                          ? 'bg-ochre-bg text-ochre-ink border border-ochre-border'
+                          : selected
+                            ? 'bg-accent-soft text-accent-ink'
+                            : 'bg-inset text-ink-muted'
+                      }`}
+                    >
+                      {formatNumber(t.count)}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <div
+          id={ledgerRestricted ? undefined : `${tabPrefix}-panel-${tab}`}
+          role={ledgerRestricted ? undefined : 'tabpanel'}
+          aria-labelledby={ledgerRestricted ? undefined : `${tabPrefix}-tab-${tab}`}
+        >
+          {/* TAB 1: Donor Links */}
+          {!ledgerRestricted && tab === 'links' && (
+            <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+              <div className="bg-inset/40 px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap gap-1.5">
+                  {['all', 'verified', 'pending', 'revoked', 'expired'].map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      aria-pressed={statusFilter === st}
+                      onClick={() => {
+                        setStatusFilter(st);
+                        setLinksPage(1);
+                      }}
+                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold capitalize border transition-colors ${
+                        statusFilter === st
+                          ? 'bg-accent-soft text-accent-ink border-accent'
+                          : 'bg-card text-ink-secondary border-line hover:bg-hover hover:text-ink'
+                      }`}
+                    >
+                      {st}
+                    </button>
+                  ))}
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setLinksPage(1);
+                    setSearchApplied(searchInput);
+                  }}
+                  className="flex items-center gap-2"
+                >
+                  <div className="relative">
+                    <MagnifyingGlassIcon
+                      className="h-4 w-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="text"
+                      aria-label="Search member name, ID, or masked email"
+                      value={searchInput}
+                      onChange={(e) => setSearchInput(e.target.value)}
+                      placeholder="Search member name, ID, or masked email..."
+                      className="rounded-lg bg-card border border-line pl-9 pr-3 py-1.5 text-xs text-ink placeholder:text-ink-muted w-64"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="wlm-pressable rounded-lg bg-canvas hover:bg-hover border border-line px-3 py-1.5 text-xs font-semibold text-ink"
+                  >
+                    Filter
+                  </button>
+                </form>
+              </div>
+
+              <div className="bg-card overflow-x-auto">
+                <table className="min-w-full divide-y divide-line text-sm">
+                  <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
                     <tr>
                       <th className="px-4 py-3 text-left">Member</th>
                       <th className="px-4 py-3 text-left">Email (Masked)</th>
@@ -770,16 +1020,16 @@ export default function DonationsAdmin() {
                       <th className="px-4 py-3 text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-gray-700/70">
+                  <tbody className="divide-y divide-line">
                     {loadingLinks ? (
                       <tr>
-                        <td colSpan={6} className="px-4 py-8 text-center text-gray-400">
+                        <td colSpan={6} className="px-4 py-8 text-center text-ink-muted">
                           Loading donor links...
                         </td>
                       </tr>
                     ) : linksData.links.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="px-4 py-10 text-center text-gray-400">
+                        <td colSpan={6} className="px-4 py-10 text-center text-ink-muted">
                           No donor links match the current filter.
                         </td>
                       </tr>
@@ -787,7 +1037,7 @@ export default function DonationsAdmin() {
                       linksData.links.map((link) => {
                         const badge = LINK_STATUS_BADGES[link.status] || LINK_STATUS_BADGES.expired;
                         return (
-                          <tr key={link.id} className="hover:bg-gray-700/40">
+                          <tr key={link.id} className="hover:bg-hover/60 transition-colors">
                             <td className="px-4 py-3">
                               <button
                                 type="button"
@@ -798,42 +1048,50 @@ export default function DonationsAdmin() {
                                   <img
                                     src={link.member_avatar_url}
                                     alt=""
-                                    className="h-7 w-7 rounded-full object-cover bg-gray-700"
+                                    className="h-7 w-7 rounded-full object-cover border border-line bg-inset shrink-0"
                                   />
                                 ) : (
-                                  <div className="h-7 w-7 rounded-full bg-indigo-500/20 text-indigo-300 flex items-center justify-center text-xs font-bold">
+                                  <div className="h-7 w-7 rounded-full bg-accent-soft border border-accent-border text-accent-ink flex items-center justify-center text-xs font-bold shrink-0">
                                     {(link.member_name || '?')[0]?.toUpperCase()}
                                   </div>
                                 )}
                                 <div>
-                                  <p className="font-medium text-white group-hover:text-indigo-300 transition">
+                                  <p className="font-semibold text-ink group-hover:text-accent-ink transition-colors">
                                     {link.member_name}
                                   </p>
-                                  <p className="text-[11px] font-mono text-gray-400">{link.member_id}</p>
+                                  <p className="text-[11px] font-mono text-ink-muted">{link.member_id}</p>
                                 </div>
                               </button>
                             </td>
-                            <td className="px-4 py-3 font-mono text-xs text-gray-200">{link.masked_email}</td>
+                            <td className="px-4 py-3 font-mono text-xs text-ink">{link.masked_email}</td>
                             <td className="px-4 py-3">
-                              <span className={`inline-flex rounded-full border px-2.5 py-0.5 text-xs font-semibold ${badge.cls}`}>
+                              <span
+                                className={`inline-flex rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold uppercase tracking-wide ${badge.cls}`}
+                              >
                                 {badge.label}
                               </span>
                               {link.revocation_reason && link.status === 'revoked' && (
-                                <p className="text-[11px] text-rose-300/80 mt-1 max-w-xs truncate" title={link.revocation_reason}>
+                                <p
+                                  className="text-[11px] text-clay-ink mt-1 max-w-xs truncate"
+                                  title={link.revocation_reason}
+                                >
                                   {link.revocation_reason}
                                 </p>
                               )}
                             </td>
-                            <td className="px-4 py-3 text-xs text-gray-300">
-                              {link.verification_method === 'self_service_email' ? 'Self-Service Email' : 'Admin Manual'}
+                            <td className="px-4 py-3 text-xs text-ink-secondary">
+                              {link.verification_method === 'self_service_email'
+                                ? 'Self-Service Email'
+                                : 'Admin Manual'}
                             </td>
-                            <td className="px-4 py-3 text-xs text-gray-300 space-y-0.5">
+                            <td className="px-4 py-3 text-xs text-ink-secondary space-y-0.5">
                               <div>
-                                <span className="text-gray-500">Linked:</span> <TimeDisplay value={link.linked_at} />
+                                <span className="text-ink-muted">Linked:</span>{' '}
+                                <TimeDisplay value={link.linked_at} />
                               </div>
                               {link.verified_at && (
                                 <div>
-                                  <span className="text-gray-500">Verified:</span>{' '}
+                                  <span className="text-ink-muted">Verified:</span>{' '}
                                   <TimeDisplay value={link.verified_at} />
                                 </div>
                               )}
@@ -844,9 +1102,9 @@ export default function DonationsAdmin() {
                                   <button
                                     type="button"
                                     onClick={() => setVerifyTarget(link)}
-                                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 px-2.5 py-1 text-xs font-semibold text-emerald-200"
+                                    className="wlm-pressable inline-flex items-center gap-1 rounded-lg bg-sage-bg hover:bg-sage-fill border border-sage-border px-2.5 py-1 text-xs font-semibold text-sage-ink hover:text-on-accent transition-colors"
                                   >
-                                    <CheckBadgeIcon className="h-3.5 w-3.5" />
+                                    <CheckBadgeIcon className="h-3.5 w-3.5" aria-hidden="true" />
                                     Verify
                                   </button>
                                 )}
@@ -857,9 +1115,9 @@ export default function DonationsAdmin() {
                                       setRevokeTarget(link);
                                       setRevokeReason('');
                                     }}
-                                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 px-2.5 py-1 text-xs font-semibold text-rose-200"
+                                    className="wlm-pressable inline-flex items-center gap-1 rounded-lg bg-clay-bg hover:bg-clay-fill border border-clay-border px-2.5 py-1 text-xs font-semibold text-clay-ink hover:text-on-accent transition-colors"
                                   >
-                                    <XCircleIcon className="h-3.5 w-3.5" />
+                                    <XCircleIcon className="h-3.5 w-3.5" aria-hidden="true" />
                                     Revoke
                                   </button>
                                 )}
@@ -872,9 +1130,10 @@ export default function DonationsAdmin() {
                   </tbody>
                 </table>
               </div>
+
               {totalLinkPages > 1 && (
-                <div className="flex items-center justify-between px-4 py-3 bg-gray-900/50 border-t border-gray-700 text-xs text-gray-400">
-                  <span>
+                <div className="flex items-center justify-between px-4 sm:px-5 py-3 bg-inset/35 text-xs text-ink-muted">
+                  <span className="font-mono tabular-nums">
                     Page {linksPage} of {totalLinkPages} ({formatNumber(linksData.total)} total)
                   </span>
                   <div className="flex gap-2">
@@ -882,7 +1141,7 @@ export default function DonationsAdmin() {
                       type="button"
                       disabled={linksPage <= 1}
                       onClick={() => setLinksPage((p) => Math.max(1, p - 1))}
-                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-3 py-1 text-gray-200"
+                      className="wlm-pressable rounded-lg bg-card hover:bg-hover border border-line disabled:opacity-40 px-3 py-1 text-ink font-semibold"
                     >
                       Previous
                     </button>
@@ -890,7 +1149,7 @@ export default function DonationsAdmin() {
                       type="button"
                       disabled={linksPage >= totalLinkPages}
                       onClick={() => setLinksPage((p) => Math.min(totalLinkPages, p + 1))}
-                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-3 py-1 text-gray-200"
+                      className="wlm-pressable rounded-lg bg-card hover:bg-hover border border-line disabled:opacity-40 px-3 py-1 text-ink font-semibold"
                     >
                       Next
                     </button>
@@ -898,682 +1157,742 @@ export default function DonationsAdmin() {
                 </div>
               )}
             </div>
-          </div>
-        )}
+          )}
 
-        {/* TAB 2: Sync, Ledger & Webhooks */}
-        {!ledgerRestricted && tab === 'sync' && (
-          <div className="space-y-6">
-            {/* Reconciliation History */}
-            <section className="bg-gray-800 border border-gray-700 rounded-xl overflow-hidden">
-              <div className="px-5 py-4 border-b border-gray-700 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-base font-semibold text-white">Reconciliation Runs (Hourly + Manual)</h3>
-                  <p className="text-xs text-gray-400">
-                    Syncs Givebutter transactions into the hashed ledger and auto-revokes roles on full refunds.
-                  </p>
+          {/* TAB 2: Sync, Ledger & Webhooks */}
+          {!ledgerRestricted && tab === 'sync' && (
+            <div className="space-y-5">
+              {/* Reconciliation History */}
+              <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+                <div className="bg-card px-5 py-4 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-base font-bold text-ink">
+                      Reconciliation Runs (Hourly + Manual)
+                    </h2>
+                    <p className="text-xs text-ink-muted mt-0.5">
+                      Syncs Givebutter transactions into the hashed ledger and auto-revokes roles on full refunds.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleRunSyncNow}
+                    disabled={runningSync}
+                    className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-60 px-3 py-1.5 text-xs font-semibold text-on-accent"
+                  >
+                    <ArrowPathIcon
+                      className={`h-3.5 w-3.5 ${runningSync ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    {runningSync ? 'Running...' : 'Run Sync Now'}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleRunSyncNow}
-                  disabled={runningSync}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 px-3 py-1.5 text-xs font-semibold text-white"
-                >
-                  <ArrowPathIcon className={`h-3.5 w-3.5 ${runningSync ? 'animate-spin' : ''}`} />
-                  {runningSync ? 'Running...' : 'Run Sync Now'}
-                </button>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="min-w-full divide-y divide-gray-700 text-xs">
-                  <thead className="bg-gray-900/70 uppercase text-gray-400">
-                    <tr>
-                      <th className="px-4 py-2.5 text-left">Started</th>
-                      <th className="px-4 py-2.5 text-left">Trigger</th>
-                      <th className="px-4 py-2.5 text-left">Status</th>
-                      <th className="px-4 py-2.5 text-right">Fetched / Ledger</th>
-                      <th className="px-4 py-2.5 text-right">Updated</th>
-                      <th className="px-4 py-2.5 text-right">Refunds / Revoked</th>
-                      <th className="px-4 py-2.5 text-left">Notes</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-700/70">
-                    {loadingSync ? (
+                <div className="bg-card overflow-x-auto">
+                  <table className="min-w-full divide-y divide-line text-xs">
+                    <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
                       <tr>
-                        <td colSpan={7} className="px-4 py-6 text-center text-gray-400">
-                          Loading sync history...
-                        </td>
+                        <th className="px-4 py-2.5 text-left">Started</th>
+                        <th className="px-4 py-2.5 text-left">Trigger</th>
+                        <th className="px-4 py-2.5 text-left">Status</th>
+                        <th className="px-4 py-2.5 text-right">Fetched / Ledger</th>
+                        <th className="px-4 py-2.5 text-right">Updated</th>
+                        <th className="px-4 py-2.5 text-right">Refunds / Revoked</th>
+                        <th className="px-4 py-2.5 text-left">Notes</th>
                       </tr>
-                    ) : reconcileData.runs.length === 0 ? (
-                      <tr>
-                        <td colSpan={7} className="px-4 py-6 text-center text-gray-400">
-                          No reconciliation runs recorded yet.
-                        </td>
-                      </tr>
-                    ) : (
-                      reconcileData.runs.map((run) => {
-                        const runBadge = RUN_STATUS_BADGES[run.status] || {
-                          label: formatHumanLabel(run.status),
-                          cls: RUN_STATUS_BADGES.skipped_unconfigured.cls,
-                        };
-                        return (
-                          <tr key={run.id}>
-                            <td className="px-4 py-2.5 text-gray-300">
-                              <TimeDisplay value={run.started_at} />
-                            </td>
-                            <td className="px-4 py-2.5 capitalize text-gray-300">
-                              {formatHumanLabel(run.trigger)}
-                            </td>
-                            <td className="px-4 py-2.5">
-                              <span
-                                className={`rounded-full border px-2 py-0.5 font-semibold ${runBadge.cls}`}
-                              >
-                                {runBadge.label}
-                              </span>
-                            </td>
-                            <td className="px-4 py-2.5 text-right font-mono text-gray-200">
-                              {run.provider_count} / {run.ledger_count}
-                            </td>
-                            <td className="px-4 py-2.5 text-right font-mono text-gray-200">{run.drift_count}</td>
-                            <td className="px-4 py-2.5 text-right font-mono text-gray-200">
-                              {run.refunds_processed} / {run.roles_revoked}
-                            </td>
-                            <td className="px-4 py-2.5 text-gray-400 max-w-xs truncate" title={run.error_message || ''}>
-                              {run.error_message || '—'}
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-
-            {/* Recorded Donations Ledger (Masked) */}
-            <section className="bg-gray-800 border border-gray-700 rounded-xl overflow-hidden">
-              <div className="px-5 py-4 border-b border-gray-700">
-                <h3 className="text-base font-semibold text-white">Recorded Givebutter Ledger (Privacy-Masked)</h3>
-                <p className="text-xs text-gray-400">
-                  Every donor email is stored strictly as an HMAC-SHA256 hash plus the masked preview shown below.
-                </p>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="min-w-full divide-y divide-gray-700 text-xs">
-                  <thead className="bg-gray-900/70 uppercase text-gray-400">
-                    <tr>
-                      <th className="px-4 py-2.5 text-left">Transaction ID</th>
-                      <th className="px-4 py-2.5 text-left">Masked Email</th>
-                      <th className="px-4 py-2.5 text-right">Amount</th>
-                      <th className="px-4 py-2.5 text-left">Status</th>
-                      <th className="px-4 py-2.5 text-left">Source</th>
-                      <th className="px-4 py-2.5 text-left">Donated</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-700/70">
-                    {reconcileData.records.length === 0 ? (
-                      <tr>
-                        <td colSpan={6} className="px-4 py-6 text-center text-gray-400">
-                          No Givebutter transactions recorded yet.
-                        </td>
-                      </tr>
-                    ) : (
-                      reconcileData.records.map((rec) => (
-                        <tr key={rec.id}>
-                          <td className="px-4 py-2.5 font-mono text-gray-200">
-                            {rec.external_transaction_id}
-                            {rec.is_recurring && (
-                              <span className="ml-2 rounded bg-indigo-500/20 text-indigo-300 px-1.5 py-0.5 text-[10px]">
-                                Recurring
-                              </span>
-                            )}
-                          </td>
-                          <td className="px-4 py-2.5 font-mono text-gray-300">
-                            {rec.masked_email || <span className="text-gray-500">Anonymous</span>}
-                          </td>
-                          <td className="px-4 py-2.5 text-right font-mono text-white">
-                            {formatCurrency(rec.amount_cents, rec.currency)}
-                            {rec.refunded_cents > 0 && (
-                              <span className="block text-[11px] text-rose-300">
-                                -{formatCurrency(rec.refunded_cents, rec.currency)} refunded
-                              </span>
-                            )}
-                          </td>
-                          <td className="px-4 py-2.5 capitalize text-gray-200">
-                            {formatHumanLabel(rec.status)}
-                          </td>
-                          <td className="px-4 py-2.5 capitalize text-gray-400">
-                            {formatHumanLabel(rec.source)}
-                          </td>
-                          <td className="px-4 py-2.5 text-gray-300">
-                            <TimeDisplay value={rec.donated_at} />
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {loadingSync ? (
+                        <tr>
+                          <td colSpan={7} className="px-4 py-6 text-center text-ink-muted">
+                            Loading sync history...
                           </td>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-              {totalRecordPages > 1 && (
-                <div className="flex items-center justify-between px-4 py-2.5 bg-gray-900/50 border-t border-gray-700 text-xs text-gray-400">
-                  <span>
-                    Page {recordsPage} of {totalRecordPages}
-                  </span>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      disabled={recordsPage <= 1}
-                      onClick={() => setRecordsPage((p) => Math.max(1, p - 1))}
-                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-2.5 py-1 text-gray-200"
-                    >
-                      Previous
-                    </button>
-                    <button
-                      type="button"
-                      disabled={recordsPage >= totalRecordPages}
-                      onClick={() => setRecordsPage((p) => Math.min(totalRecordPages, p + 1))}
-                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-2.5 py-1 text-gray-200"
-                    >
-                      Next
-                    </button>
-                  </div>
-                </div>
-              )}
-            </section>
-
-            {/* Recent Webhook Deliveries */}
-            <section className="bg-gray-800 border border-gray-700 rounded-xl overflow-hidden">
-              <div className="px-5 py-4 border-b border-gray-700">
-                <h3 className="text-base font-semibold text-white">Recent Givebutter Webhook Deliveries</h3>
-                <p className="text-xs text-gray-400">
-                  Idempotent audit log of incoming signed webhook events (zero raw PII stored).
-                </p>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="min-w-full divide-y divide-gray-700 text-xs">
-                  <thead className="bg-gray-900/70 uppercase text-gray-400">
-                    <tr>
-                      <th className="px-4 py-2.5 text-left">Received</th>
-                      <th className="px-4 py-2.5 text-left">Event Type</th>
-                      <th className="px-4 py-2.5 text-left">Transaction</th>
-                      <th className="px-4 py-2.5 text-left">Status</th>
-                      <th className="px-4 py-2.5 text-left">Detail</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-700/70">
-                    {webhooksData.events.length === 0 ? (
-                      <tr>
-                        <td colSpan={5} className="px-4 py-6 text-center text-gray-400">
-                          No webhook events received yet.
-                        </td>
-                      </tr>
-                    ) : (
-                      webhooksData.events.map((ev) => {
-                        const whBadge = WEBHOOK_STATUS_BADGES[ev.status] || {
-                          label: formatHumanLabel(ev.status),
-                          cls: WEBHOOK_STATUS_BADGES.ignored.cls,
-                        };
-                        const formattedDetail = formatWebhookDetail(ev.detail_json);
-                        return (
-                          <tr key={ev.id}>
-                            <td className="px-4 py-2.5 text-gray-300">
-                              <TimeDisplay value={ev.received_at} />
-                            </td>
-                            <td className="px-4 py-2.5 font-mono text-gray-200">{ev.event_type}</td>
-                            <td className="px-4 py-2.5 font-mono text-gray-300">{ev.external_transaction_id || '—'}</td>
-                            <td className="px-4 py-2.5">
-                              <span
-                                className={`rounded-full border px-2 py-0.5 font-semibold ${whBadge.cls}`}
+                      ) : reconcileData.runs.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="px-4 py-6 text-center text-ink-muted">
+                            No reconciliation runs recorded yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        reconcileData.runs.map((run) => {
+                          const runBadge = RUN_STATUS_BADGES[run.status] || {
+                            label: formatHumanLabel(run.status),
+                            cls: RUN_STATUS_BADGES.skipped_unconfigured.cls,
+                          };
+                          return (
+                            <tr key={run.id} className="hover:bg-hover/50 transition-colors">
+                              <td className="px-4 py-2.5 text-ink-secondary">
+                                <TimeDisplay value={run.started_at} />
+                              </td>
+                              <td className="px-4 py-2.5 capitalize text-ink-secondary">
+                                {formatHumanLabel(run.trigger)}
+                              </td>
+                              <td className="px-4 py-2.5">
+                                <span
+                                  className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${runBadge.cls}`}
+                                >
+                                  {runBadge.label}
+                                </span>
+                              </td>
+                              <td className="px-4 py-2.5 text-right font-mono text-ink tabular-nums">
+                                {run.provider_count} / {run.ledger_count}
+                              </td>
+                              <td className="px-4 py-2.5 text-right font-mono text-ink tabular-nums">
+                                {run.drift_count}
+                              </td>
+                              <td className="px-4 py-2.5 text-right font-mono text-ink tabular-nums">
+                                {run.refunds_processed} / {run.roles_revoked}
+                              </td>
+                              <td
+                                className="px-4 py-2.5 text-ink-muted max-w-xs truncate"
+                                title={run.error_message || ''}
                               >
-                                {whBadge.label}
-                              </span>
+                                {run.error_message || '--'}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              {/* Recorded Donations Ledger (Masked) */}
+              <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+                <div className="bg-card px-5 py-4">
+                  <h2 className="font-display text-base font-bold text-ink">
+                    Recorded Givebutter Ledger (Privacy-Masked)
+                  </h2>
+                  <p className="text-xs text-ink-muted mt-0.5">
+                    Every donor email is stored strictly as an HMAC-SHA256 hash plus the masked preview shown below.
+                  </p>
+                </div>
+                <div className="bg-card overflow-x-auto">
+                  <table className="min-w-full divide-y divide-line text-xs">
+                    <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
+                      <tr>
+                        <th className="px-4 py-2.5 text-left">Transaction ID</th>
+                        <th className="px-4 py-2.5 text-left">Masked Email</th>
+                        <th className="px-4 py-2.5 text-right">Amount</th>
+                        <th className="px-4 py-2.5 text-left">Status</th>
+                        <th className="px-4 py-2.5 text-left">Source</th>
+                        <th className="px-4 py-2.5 text-left">Donated</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {reconcileData.records.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="px-4 py-6 text-center text-ink-muted">
+                            No Givebutter transactions recorded yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        reconcileData.records.map((rec) => (
+                          <tr key={rec.id} className="hover:bg-hover/50 transition-colors">
+                            <td className="px-4 py-2.5 font-mono text-ink">
+                              {rec.external_transaction_id}
+                              {rec.is_recurring && (
+                                <span className="ml-2 rounded-md bg-accent-soft text-accent-ink border border-accent-border px-1.5 py-0.5 text-[10px] font-semibold">
+                                  Recurring
+                                </span>
+                              )}
                             </td>
-                            <td
-                              className="px-4 py-2.5 text-gray-300 max-w-xs truncate"
-                              title={formattedDetail !== '—' ? formattedDetail : undefined}
-                            >
-                              {formattedDetail}
+                            <td className="px-4 py-2.5 font-mono text-ink-secondary">
+                              {rec.masked_email || <span className="text-ink-muted">Anonymous</span>}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono font-semibold text-ink tabular-nums">
+                              {formatCurrency(rec.amount_cents, rec.currency)}
+                              {rec.refunded_cents > 0 && (
+                                <span className="block text-[11px] text-clay-ink">
+                                  -{formatCurrency(rec.refunded_cents, rec.currency)} refunded
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-4 py-2.5 capitalize text-ink">
+                              {formatHumanLabel(rec.status)}
+                            </td>
+                            <td className="px-4 py-2.5 capitalize text-ink-muted">
+                              {formatHumanLabel(rec.source)}
+                            </td>
+                            <td className="px-4 py-2.5 text-ink-secondary">
+                              <TimeDisplay value={rec.donated_at} />
                             </td>
                           </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-              {totalWebhookPages > 1 && (
-                <div className="flex items-center justify-between px-4 py-2.5 bg-gray-900/50 border-t border-gray-700 text-xs text-gray-400">
-                  <span>
-                    Page {webhooksPage} of {totalWebhookPages}
-                  </span>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      disabled={webhooksPage <= 1}
-                      onClick={() => setWebhooksPage((p) => Math.max(1, p - 1))}
-                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-2.5 py-1 text-gray-200"
-                    >
-                      Previous
-                    </button>
-                    <button
-                      type="button"
-                      disabled={webhooksPage >= totalWebhookPages}
-                      onClick={() => setWebhooksPage((p) => Math.min(totalWebhookPages, p + 1))}
-                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-2.5 py-1 text-gray-200"
-                    >
-                      Next
-                    </button>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                {totalRecordPages > 1 && (
+                  <div className="flex items-center justify-between px-4 sm:px-5 py-2.5 bg-inset/35 text-xs text-ink-muted">
+                    <span className="font-mono tabular-nums">
+                      Page {recordsPage} of {totalRecordPages}
+                    </span>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={recordsPage <= 1}
+                        onClick={() => setRecordsPage((p) => Math.max(1, p - 1))}
+                        className="wlm-pressable rounded-lg bg-card hover:bg-hover border border-line disabled:opacity-40 px-2.5 py-1 text-ink font-semibold"
+                      >
+                        Previous
+                      </button>
+                      <button
+                        type="button"
+                        disabled={recordsPage >= totalRecordPages}
+                        onClick={() => setRecordsPage((p) => Math.min(totalRecordPages, p + 1))}
+                        className="wlm-pressable rounded-lg bg-card hover:bg-hover border border-line disabled:opacity-40 px-2.5 py-1 text-ink font-semibold"
+                      >
+                        Next
+                      </button>
+                    </div>
                   </div>
-                </div>
-              )}
-            </section>
-          </div>
-        )}
-
-        {/* TAB 3: Settings & Setup (also default local-only view for secondary network servers) */}
-        {(ledgerRestricted || tab === 'settings') && (
-          <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-            <form
-              onSubmit={handleSaveSettings}
-              className="lg:col-span-3 bg-gray-800 border border-gray-700 rounded-xl p-6 space-y-5"
-            >
-              <div>
-                <h3 className="text-base font-semibold text-white">
-                  {ledgerRestricted
-                    ? 'Local Server Supporter Settings'
-                    : 'Guild Donation & Supporter Settings'}
-                </h3>
-                {ledgerRestricted && (
-                  <p className="text-xs text-gray-400 mt-1">
-                    Verified supporters from the shared Community Network automatically sync to the
-                    Discord role you pick below.
-                  </p>
                 )}
-              </div>
+              </section>
 
-              <label className="flex items-start gap-3 rounded-xl bg-gray-900/70 border border-gray-700 p-4 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(settingsForm.enabled)}
-                  onChange={(e) => setSettingsForm((s) => ({ ...s, enabled: e.target.checked }))}
-                  className="mt-1 rounded bg-gray-900 border-gray-600 text-indigo-600"
-                />
-                <div>
-                  <p className="text-sm font-medium text-white">
-                    Enable Givebutter Supporter Perks on This Server
-                  </p>
-                  <p className="text-xs text-gray-400">
-                    Turns Supporter role grants and revocations on or off specifically for this
-                    Discord server.
+              {/* Recent Webhook Deliveries */}
+              <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+                <div className="bg-card px-5 py-4">
+                  <h2 className="font-display text-base font-bold text-ink">
+                    Recent Givebutter Webhook Deliveries
+                  </h2>
+                  <p className="text-xs text-ink-muted mt-0.5">
+                    Idempotent audit log of incoming signed webhook events (zero raw PII stored).
                   </p>
                 </div>
-              </label>
-
-              {!ledgerRestricted && (
-                <div>
-                  <label className="block text-xs font-semibold text-gray-300 mb-1.5" htmlFor="gb-donation-url">
-                    Givebutter Campaign URL
-                  </label>
-                  <input
-                    id="gb-donation-url"
-                    type="url"
-                    required
-                    value={settingsForm.donation_url}
-                    onChange={(e) => setSettingsForm((s) => ({ ...s, donation_url: e.target.value }))}
-                    placeholder="https://givebutter.com/wlmn"
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
-                  />
-                  <p className="text-xs text-gray-400 mt-1">
-                    Linked from the <code className="text-indigo-300">/donate</code> Discord command and the self-service claim page.
-                  </p>
+                <div className="bg-card overflow-x-auto">
+                  <table className="min-w-full divide-y divide-line text-xs">
+                    <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
+                      <tr>
+                        <th className="px-4 py-2.5 text-left">Received</th>
+                        <th className="px-4 py-2.5 text-left">Event Type</th>
+                        <th className="px-4 py-2.5 text-left">Transaction</th>
+                        <th className="px-4 py-2.5 text-left">Status</th>
+                        <th className="px-4 py-2.5 text-left">Detail</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {webhooksData.events.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="px-4 py-6 text-center text-ink-muted">
+                            No webhook events received yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        webhooksData.events.map((ev) => {
+                          const whBadge = WEBHOOK_STATUS_BADGES[ev.status] || {
+                            label: formatHumanLabel(ev.status),
+                            cls: WEBHOOK_STATUS_BADGES.ignored.cls,
+                          };
+                          const formattedDetail = formatWebhookDetail(ev.detail_json);
+                          return (
+                            <tr key={ev.id} className="hover:bg-hover/50 transition-colors">
+                              <td className="px-4 py-2.5 text-ink-secondary">
+                                <TimeDisplay value={ev.received_at} />
+                              </td>
+                              <td className="px-4 py-2.5 font-mono text-ink">{ev.event_type}</td>
+                              <td className="px-4 py-2.5 font-mono text-ink-secondary">
+                                {ev.external_transaction_id || '--'}
+                              </td>
+                              <td className="px-4 py-2.5">
+                                <span
+                                  className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${whBadge.cls}`}
+                                >
+                                  {whBadge.label}
+                                </span>
+                              </td>
+                              <td
+                                className="px-4 py-2.5 text-ink-secondary max-w-xs truncate"
+                                title={formattedDetail !== '--' ? formattedDetail : undefined}
+                              >
+                                {formattedDetail}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
                 </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-semibold text-gray-300 mb-1.5" htmlFor="gb-supporter-role">
-                    Discord Supporter Role
-                  </label>
-                  <select
-                    id="gb-supporter-role"
-                    value={settingsForm.supporter_role_id}
-                    onChange={(e) => setSettingsForm((s) => ({ ...s, supporter_role_id: e.target.value }))}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
-                  >
-                    <option value="">Not selected</option>
-                    {supporterRoleMissing && (
-                      <option value={settingsForm.supporter_role_id}>
-                        {botConnected
-                          ? `Missing role (${settingsForm.supporter_role_id})`
-                          : `Role ${settingsForm.supporter_role_id}`}
-                      </option>
-                    )}
-                    {assignableRoles.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        @{r.name}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-gray-400 mt-1">
-                    Make sure this role sits below the bot&apos;s highest role in Discord.
-                  </p>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-gray-300 mb-1.5" htmlFor="gb-alert-channel">
-                    Sync & Refund Alert Channel (Optional)
-                  </label>
-                  <select
-                    id="gb-alert-channel"
-                    value={settingsForm.alert_channel_id}
-                    onChange={(e) => setSettingsForm((s) => ({ ...s, alert_channel_id: e.target.value }))}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
-                  >
-                    <option value="">None (dashboard only)</option>
-                    {alertChannelMissing && (
-                      <option value={settingsForm.alert_channel_id}>
-                        {botConnected
-                          ? `Missing channel (${settingsForm.alert_channel_id})`
-                          : `Channel ${settingsForm.alert_channel_id}`}
-                      </option>
-                    )}
-                    {textChannels.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        #{c.name}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-gray-400 mt-1">
-                    Posts a staff notice if Givebutter reconciliation fails or auto-revokes roles on refund.
-                  </p>
-                </div>
-              </div>
-
-              <div className="space-y-3 pt-2 border-t border-gray-700">
-                {!ledgerRestricted && (
-                  <>
-                    <label className="flex items-start gap-3 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={settingsForm.self_service_claim_enabled}
-                        onChange={(e) =>
-                          setSettingsForm((s) => ({ ...s, self_service_claim_enabled: e.target.checked }))
-                        }
-                        className="mt-1 rounded bg-gray-900 border-gray-600 text-indigo-600"
-                      />
-                      <div>
-                        <p className="text-sm font-medium text-white">Enable Self-Service Supporter Claiming</p>
-                        <p className="text-xs text-gray-400">
-                          Allows Discord members to sign in at <code>/donate</code> and verify their donation email with a 6-digit code.
-                        </p>
-                      </div>
-                    </label>
-
-                    <label className="flex items-start gap-3 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={settingsForm.auto_revoke_on_refund}
-                        onChange={(e) =>
-                          setSettingsForm((s) => ({ ...s, auto_revoke_on_refund: e.target.checked }))
-                        }
-                        className="mt-1 rounded bg-gray-900 border-gray-600 text-indigo-600"
-                      />
-                      <div>
-                        <p className="text-sm font-medium text-white">Auto-Revoke Supporter Role on Full Refund / Chargeback</p>
-                        <p className="text-xs text-gray-400">
-                          Automatically revokes links and removes the Supporter role when Givebutter reports a full refund
-                          and the donor has no other active qualifying donations.
-                        </p>
-                      </div>
-                    </label>
-                  </>
+                {totalWebhookPages > 1 && (
+                  <div className="flex items-center justify-between px-4 sm:px-5 py-2.5 bg-inset/35 text-xs text-ink-muted">
+                    <span className="font-mono tabular-nums">
+                      Page {webhooksPage} of {totalWebhookPages}
+                    </span>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={webhooksPage <= 1}
+                        onClick={() => setWebhooksPage((p) => Math.max(1, p - 1))}
+                        className="wlm-pressable rounded-lg bg-card hover:bg-hover border border-line disabled:opacity-40 px-2.5 py-1 text-ink font-semibold"
+                      >
+                        Previous
+                      </button>
+                      <button
+                        type="button"
+                        disabled={webhooksPage >= totalWebhookPages}
+                        onClick={() => setWebhooksPage((p) => Math.min(totalWebhookPages, p + 1))}
+                        className="wlm-pressable rounded-lg bg-card hover:bg-hover border border-line disabled:opacity-40 px-2.5 py-1 text-ink font-semibold"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
                 )}
+              </section>
+            </div>
+          )}
 
-                <label className="flex items-start gap-3 cursor-pointer">
+          {/* TAB 3: Settings & Setup (also default local-only view for secondary network servers) */}
+          {(ledgerRestricted || tab === 'settings') && (
+            <div className="grid grid-cols-1 lg:grid-cols-5 gap-5 items-start">
+              <form
+                onSubmit={handleSaveSettings}
+                className="lg:col-span-3 wlm-ledger rounded-xl overflow-hidden divide-y divide-line bg-card"
+              >
+                <div className="px-5 py-4">
+                  <h2 className="font-display text-base font-bold text-ink">
+                    {ledgerRestricted
+                      ? 'Local Server Supporter Settings'
+                      : 'Guild Donation & Supporter Settings'}
+                  </h2>
+                  {ledgerRestricted && (
+                    <p className="text-xs text-ink-muted mt-1">
+                      Verified supporters from the shared Community Network automatically sync to the
+                      Discord role you pick below.
+                    </p>
+                  )}
+                </div>
+
+                <label className="flex items-start gap-3 bg-inset/25 px-5 py-4 cursor-pointer hover:bg-hover/40 transition-colors">
                   <input
                     type="checkbox"
-                    checked={settingsForm.send_confirmation_dm}
-                    onChange={(e) =>
-                      setSettingsForm((s) => ({ ...s, send_confirmation_dm: e.target.checked }))
-                    }
-                    className="mt-1 rounded bg-gray-900 border-gray-600 text-indigo-600"
+                    checked={Boolean(settingsForm.enabled)}
+                    onChange={(e) => setSettingsForm((s) => ({ ...s, enabled: e.target.checked }))}
+                    className="mt-1 h-4 w-4 rounded border-line bg-card accent-accent"
                   />
                   <div>
-                    <p className="text-sm font-medium text-white">Send Best-Effort Discord Confirmation DMs</p>
-                    <p className="text-xs text-gray-400">
-                      Sends a thank-you DM when a member&apos;s Supporter role is activated (and a polite update if auto-revoked on refund).
+                    <p className="text-sm font-semibold text-ink">
+                      Enable Givebutter Supporter Perks on This Server
+                    </p>
+                    <p className="text-xs text-ink-muted mt-0.5">
+                      Turns Supporter role grants and revocations on or off specifically for this
+                      Discord server.
                     </p>
                   </div>
                 </label>
-              </div>
 
-              {!ledgerRestricted && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-gray-700">
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-300 mb-1.5" htmlFor="gb-code-ttl">
-                      Verification Code TTL (Minutes, 5–60)
-                    </label>
-                    <input
-                      id="gb-code-ttl"
-                      type="number"
-                      required
-                      step="1"
-                      min={5}
-                      max={60}
-                      value={settingsForm.code_ttl_minutes}
-                      onChange={(e) => setSettingsForm((s) => ({ ...s, code_ttl_minutes: e.target.value }))}
-                      className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
-                    />
+                <div className="p-5 space-y-5">
+                  {!ledgerRestricted && (
+                    <div>
+                      <label
+                        className="block text-xs font-semibold text-ink-secondary mb-1.5"
+                        htmlFor="gb-donation-url"
+                      >
+                        Givebutter Campaign URL
+                      </label>
+                      <input
+                        id="gb-donation-url"
+                        type="url"
+                        required
+                        value={settingsForm.donation_url}
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({ ...s, donation_url: e.target.value }))
+                        }
+                        placeholder="https://givebutter.com/wlmn"
+                        className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
+                      />
+                      <p className="text-xs text-ink-muted mt-1">
+                        Linked from the <code className="font-mono text-accent-ink">/donate</code> Discord command and the self-service claim page.
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label
+                        className="block text-xs font-semibold text-ink-secondary mb-1.5"
+                        htmlFor="gb-supporter-role"
+                      >
+                        Discord Supporter Role
+                      </label>
+                      <select
+                        id="gb-supporter-role"
+                        value={settingsForm.supporter_role_id}
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({ ...s, supporter_role_id: e.target.value }))
+                        }
+                        className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
+                      >
+                        <option value="">Not selected</option>
+                        {supporterRoleMissing && (
+                          <option value={settingsForm.supporter_role_id}>
+                            {botConnected
+                              ? `Missing role (${settingsForm.supporter_role_id})`
+                              : `Role ${settingsForm.supporter_role_id}`}
+                          </option>
+                        )}
+                        {assignableRoles.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            @{r.name}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="text-xs text-ink-muted mt-1">
+                        Make sure this role sits below the bot&apos;s highest role in Discord.
+                      </p>
+                    </div>
+
+                    <div>
+                      <label
+                        className="block text-xs font-semibold text-ink-secondary mb-1.5"
+                        htmlFor="gb-alert-channel"
+                      >
+                        Sync &amp; Refund Alert Channel (Optional)
+                      </label>
+                      <select
+                        id="gb-alert-channel"
+                        value={settingsForm.alert_channel_id}
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({ ...s, alert_channel_id: e.target.value }))
+                        }
+                        className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
+                      >
+                        <option value="">None (dashboard only)</option>
+                        {alertChannelMissing && (
+                          <option value={settingsForm.alert_channel_id}>
+                            {botConnected
+                              ? `Missing channel (${settingsForm.alert_channel_id})`
+                              : `Channel ${settingsForm.alert_channel_id}`}
+                          </option>
+                        )}
+                        {textChannels.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            #{c.name}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="text-xs text-ink-muted mt-1">
+                        Posts a staff notice if Givebutter reconciliation fails or auto-revokes roles on refund.
+                      </p>
+                    </div>
                   </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-300 mb-1.5" htmlFor="gb-max-attempts">
-                      Max Verification Attempts (1–10)
-                    </label>
+                </div>
+
+                <div className="p-5 space-y-3.5">
+                  {!ledgerRestricted && (
+                    <>
+                      <label className="flex items-start gap-3 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={settingsForm.self_service_claim_enabled}
+                          onChange={(e) =>
+                            setSettingsForm((s) => ({
+                              ...s,
+                              self_service_claim_enabled: e.target.checked,
+                            }))
+                          }
+                          className="mt-1 h-4 w-4 rounded border-line bg-card accent-accent"
+                        />
+                        <div>
+                          <p className="text-sm font-semibold text-ink">
+                            Enable Self-Service Supporter Claiming
+                          </p>
+                          <p className="text-xs text-ink-muted mt-0.5">
+                            Allows Discord members to sign in at <code className="font-mono text-accent-ink">/donate</code> and verify their donation email with a 6-digit code.
+                          </p>
+                        </div>
+                      </label>
+
+                      <label className="flex items-start gap-3 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={settingsForm.auto_revoke_on_refund}
+                          onChange={(e) =>
+                            setSettingsForm((s) => ({
+                              ...s,
+                              auto_revoke_on_refund: e.target.checked,
+                            }))
+                          }
+                          className="mt-1 h-4 w-4 rounded border-line bg-card accent-accent"
+                        />
+                        <div>
+                          <p className="text-sm font-semibold text-ink">
+                            Auto-Revoke Supporter Role on Full Refund / Chargeback
+                          </p>
+                          <p className="text-xs text-ink-muted mt-0.5">
+                            Automatically revokes links and removes the Supporter role when Givebutter reports a full refund
+                            and the donor has no other active qualifying donations.
+                          </p>
+                        </div>
+                      </label>
+                    </>
+                  )}
+
+                  <label className="flex items-start gap-3 cursor-pointer">
                     <input
-                      id="gb-max-attempts"
-                      type="number"
-                      required
-                      step="1"
-                      min={1}
-                      max={10}
-                      value={settingsForm.max_verify_attempts}
-                      onChange={(e) => setSettingsForm((s) => ({ ...s, max_verify_attempts: e.target.value }))}
-                      className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
+                      type="checkbox"
+                      checked={settingsForm.send_confirmation_dm}
+                      onChange={(e) =>
+                        setSettingsForm((s) => ({
+                          ...s,
+                          send_confirmation_dm: e.target.checked,
+                        }))
+                      }
+                      className="mt-1 h-4 w-4 rounded border-line bg-card accent-accent"
                     />
+                    <div>
+                      <p className="text-sm font-semibold text-ink">
+                        Send Best-Effort Discord Confirmation DMs
+                      </p>
+                      <p className="text-xs text-ink-muted mt-0.5">
+                        Sends a thank-you DM when a member&apos;s Supporter role is activated (and a polite update if auto-revoked on refund).
+                      </p>
+                    </div>
+                  </label>
+                </div>
+
+                {!ledgerRestricted && (
+                  <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label
+                        className="block text-xs font-semibold text-ink-secondary mb-1.5"
+                        htmlFor="gb-code-ttl"
+                      >
+                        Verification Code TTL (Minutes, 5-60)
+                      </label>
+                      <input
+                        id="gb-code-ttl"
+                        type="number"
+                        required
+                        step="1"
+                        min={5}
+                        max={60}
+                        value={settingsForm.code_ttl_minutes}
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({ ...s, code_ttl_minutes: e.target.value }))
+                        }
+                        className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink font-mono tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        className="block text-xs font-semibold text-ink-secondary mb-1.5"
+                        htmlFor="gb-max-attempts"
+                      >
+                        Max Verification Attempts (1-10)
+                      </label>
+                      <input
+                        id="gb-max-attempts"
+                        type="number"
+                        required
+                        step="1"
+                        min={1}
+                        max={10}
+                        value={settingsForm.max_verify_attempts}
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({ ...s, max_verify_attempts: e.target.value }))
+                        }
+                        className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink font-mono tabular-nums"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="bg-inset/35 px-5 py-3.5 flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={savingSettings || loadingOverview}
+                    className="wlm-pressable rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-60 px-5 py-2 text-sm font-semibold text-on-accent"
+                  >
+                    {savingSettings
+                      ? 'Saving...'
+                      : ledgerRestricted
+                        ? 'Save Local Supporter Settings'
+                        : 'Save Donation Settings'}
+                  </button>
+                </div>
+              </form>
+
+              {/* Right column: Connection health & Webhook setup (Primary) OR Local Status & Inherited Policy (Secondary) */}
+              {ledgerRestricted ? (
+                <div className="lg:col-span-2 wlm-ledger rounded-xl overflow-hidden divide-y divide-line bg-card">
+                  <div className="p-5 space-y-3">
+                    <h3 className="font-display text-sm font-bold text-ink flex items-center gap-2">
+                      <HeartIcon className="h-4 w-4 text-ochre-ink" aria-hidden="true" />
+                      Local Server Readiness
+                    </h3>
+                    <div className="space-y-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-ink-secondary">Server Perks Status</span>
+                        <StatusPill
+                          ok={Boolean(settingsForm.enabled)}
+                          okLabel="Enabled"
+                          warnLabel="Paused"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-ink-secondary">Local Supporter Role</span>
+                        <StatusPill
+                          ok={Boolean(settingsForm.supporter_role_id)}
+                          okLabel="Configured"
+                          warnLabel="Select Role"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-ink-secondary">Confirmation DMs</span>
+                        <StatusPill
+                          ok={Boolean(settingsForm.send_confirmation_dm)}
+                          okLabel="On"
+                          warnLabel="Off"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-5 space-y-3 text-xs bg-inset/20">
+                    <h3 className="font-display text-sm font-bold text-ink">
+                      Inherited Network Policy (Primary Server)
+                    </h3>
+                    <p className="text-ink-muted leading-relaxed">
+                      These shared campaign and claim rules are configured on the Primary Server and
+                      apply across all participating Community Network servers.
+                    </p>
+                    <dl className="divide-y divide-line border-t border-line pt-1">
+                      <div className="py-2 flex items-center justify-between gap-2">
+                        <dt className="text-ink-muted">Campaign URL</dt>
+                        <dd className="text-accent-ink font-mono truncate max-w-[200px]">
+                          {safeCampaignUrl ? (
+                            <a
+                              href={safeCampaignUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="hover:underline"
+                            >
+                              {settingsForm.donation_url}
+                            </a>
+                          ) : (
+                            settingsForm.donation_url || '--'
+                          )}
+                        </dd>
+                      </div>
+                      <div className="py-2 flex items-center justify-between gap-2">
+                        <dt className="text-ink-muted">Self-Service Claiming</dt>
+                        <dd className="font-semibold text-ink">
+                          {settingsForm.self_service_claim_enabled ? 'Enabled' : 'Paused'}
+                        </dd>
+                      </div>
+                      <div className="py-2 flex items-center justify-between gap-2">
+                        <dt className="text-ink-muted">Auto-Revoke on Refund</dt>
+                        <dd className="font-semibold text-ink">
+                          {settingsForm.auto_revoke_on_refund ? 'Enabled' : 'Manual only'}
+                        </dd>
+                      </div>
+                      <div className="py-2 flex items-center justify-between gap-2">
+                        <dt className="text-ink-muted">Verification Code TTL</dt>
+                        <dd className="font-semibold font-mono text-ink tabular-nums">
+                          {settingsForm.code_ttl_minutes} min (max {settingsForm.max_verify_attempts}{' '}
+                          attempts)
+                        </dd>
+                      </div>
+                    </dl>
+                  </div>
+                </div>
+              ) : (
+                <div className="lg:col-span-2 wlm-ledger rounded-xl overflow-hidden divide-y divide-line bg-card">
+                  <div className="p-5 space-y-3">
+                    <h3 className="font-display text-sm font-bold text-ink flex items-center gap-2">
+                      <HeartIcon className="h-4 w-4 text-ochre-ink" aria-hidden="true" />
+                      Integration Health
+                    </h3>
+                    <div className="space-y-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-ink-secondary">HMAC Hash Secret</span>
+                        <StatusPill
+                          ok={Boolean(overview?.hash_secret_configured)}
+                          okLabel="Configured"
+                          warnLabel="Required (32+ chars)"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-ink-secondary">Givebutter API Key</span>
+                        <StatusPill
+                          ok={Boolean(overview?.givebutter_api_configured)}
+                          okLabel="Configured"
+                          warnLabel="Not Set"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-ink-secondary">Webhook Signing Secret</span>
+                        <StatusPill
+                          ok={Boolean(overview?.webhook_secret_configured)}
+                          okLabel="Configured"
+                          warnLabel="Not Set"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-ink-secondary">Verification Email</span>
+                        <StatusPill
+                          ok={overview?.email_provider && overview.email_provider !== 'unconfigured'}
+                          okLabel={overview?.email_provider === 'resend' ? 'Resend API' : 'Webhook'}
+                          warnLabel="Not Set"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-ink-secondary">Supporter Role</span>
+                        <StatusPill
+                          ok={Boolean(overview?.supporter_role_id)}
+                          okLabel="Configured"
+                          warnLabel="Select Role"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-5 space-y-3 text-xs bg-inset/20">
+                    <h3 className="font-display text-sm font-bold text-ink">
+                      Givebutter Webhook Setup
+                    </h3>
+                    <p className="text-ink-muted leading-relaxed">
+                      In Givebutter (<strong>Settings → Developers → Webhooks</strong>), add this endpoint URL and subscribe
+                      to <code className="font-mono text-ochre-ink">transaction.succeeded</code> and{' '}
+                      <code className="font-mono text-ochre-ink">refund.created</code>:
+                    </p>
+                    <div className="wlm-inset flex items-center gap-2 px-3 py-2">
+                      <code className="font-mono text-accent-ink break-all flex-1">
+                        {overview?.webhook_endpoint_url || 'https://bot.wlmn.org/api/webhooks/givebutter'}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copyText(
+                            overview?.webhook_endpoint_url || 'https://bot.wlmn.org/api/webhooks/givebutter',
+                            'webhook URL'
+                          )
+                        }
+                        className="wlm-pressable text-ink-muted hover:text-ink hover:bg-hover p-1 rounded-lg"
+                        title="Copy webhook URL"
+                        aria-label="Copy webhook URL"
+                      >
+                        <ClipboardDocumentIcon className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <p className="text-ink-muted pt-1">
+                      Required server <code className="font-mono text-ink">.env</code> variables:
+                    </p>
+                    <ul className="wlm-inset space-y-1 font-mono text-[11px] text-ink-secondary p-3">
+                      <li>GIVEBUTTER_API_KEY</li>
+                      <li>GIVEBUTTER_WEBHOOK_SECRET</li>
+                      <li>DONATION_CLAIM_HASH_SECRET</li>
+                      <li>RESEND_API_KEY</li>
+                      <li>DONATION_EMAIL_FROM</li>
+                    </ul>
                   </div>
                 </div>
               )}
-
-              <div className="pt-2">
-                <button
-                  type="submit"
-                  disabled={savingSettings || loadingOverview}
-                  className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 px-5 py-2.5 text-sm font-semibold text-white transition"
-                >
-                  {savingSettings
-                    ? 'Saving...'
-                    : ledgerRestricted
-                      ? 'Save Local Supporter Settings'
-                      : 'Save Donation Settings'}
-                </button>
-              </div>
-            </form>
-
-            {/* Right column: Connection health & Webhook setup (Primary) OR Local Status & Inherited Policy (Secondary) */}
-            {ledgerRestricted ? (
-              <div className="lg:col-span-2 space-y-4">
-                <div className="bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3">
-                  <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                    <HeartIcon className="h-4 w-4 text-amber-400" />
-                    Local Server Readiness
-                  </h3>
-                  <div className="space-y-2 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="text-gray-300">Server Perks Status</span>
-                      <StatusPill
-                        ok={Boolean(settingsForm.enabled)}
-                        okLabel="Enabled"
-                        warnLabel="Paused"
-                      />
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-gray-300">Local Supporter Role</span>
-                      <StatusPill
-                        ok={Boolean(settingsForm.supporter_role_id)}
-                        okLabel="Configured"
-                        warnLabel="Select Role"
-                      />
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-gray-300">Confirmation DMs</span>
-                      <StatusPill
-                        ok={Boolean(settingsForm.send_confirmation_dm)}
-                        okLabel="On"
-                        warnLabel="Off"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3 text-xs">
-                  <h3 className="text-sm font-semibold text-white">
-                    Inherited Network Policy (Primary Server)
-                  </h3>
-                  <p className="text-gray-400">
-                    These shared campaign and claim rules are configured on the Primary Server and
-                    apply across all participating Community Network servers.
-                  </p>
-                  <dl className="space-y-2 pt-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <dt className="text-gray-400">Campaign URL</dt>
-                      <dd className="text-indigo-300 truncate max-w-[200px]">
-                        {safeCampaignUrl ? (
-                          <a
-                            href={safeCampaignUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="hover:underline"
-                          >
-                            {settingsForm.donation_url}
-                          </a>
-                        ) : (
-                          settingsForm.donation_url || '—'
-                        )}
-                      </dd>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <dt className="text-gray-400">Self-Service Claiming</dt>
-                      <dd className="font-medium text-gray-200">
-                        {settingsForm.self_service_claim_enabled ? 'Enabled' : 'Paused'}
-                      </dd>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <dt className="text-gray-400">Auto-Revoke on Refund</dt>
-                      <dd className="font-medium text-gray-200">
-                        {settingsForm.auto_revoke_on_refund ? 'Enabled' : 'Manual only'}
-                      </dd>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <dt className="text-gray-400">Verification Code TTL</dt>
-                      <dd className="font-medium text-gray-200">
-                        {settingsForm.code_ttl_minutes} min (max {settingsForm.max_verify_attempts}{' '}
-                        attempts)
-                      </dd>
-                    </div>
-                  </dl>
-                </div>
-              </div>
-            ) : (
-              <div className="lg:col-span-2 space-y-4">
-                <div className="bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3">
-                  <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                    <HeartIcon className="h-4 w-4 text-amber-400" />
-                    Integration Health
-                  </h3>
-                  <div className="space-y-2 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="text-gray-300">HMAC Hash Secret</span>
-                      <StatusPill
-                        ok={Boolean(overview?.hash_secret_configured)}
-                        okLabel="Configured"
-                        warnLabel="Required (32+ chars)"
-                      />
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-gray-300">Givebutter API Key</span>
-                      <StatusPill
-                        ok={Boolean(overview?.givebutter_api_configured)}
-                        okLabel="Configured"
-                        warnLabel="Not Set"
-                      />
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-gray-300">Webhook Signing Secret</span>
-                      <StatusPill
-                        ok={Boolean(overview?.webhook_secret_configured)}
-                        okLabel="Configured"
-                        warnLabel="Not Set"
-                      />
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-gray-300">Verification Email</span>
-                      <StatusPill
-                        ok={overview?.email_provider && overview.email_provider !== 'unconfigured'}
-                        okLabel={overview?.email_provider === 'resend' ? 'Resend API' : 'Webhook'}
-                        warnLabel="Not Set"
-                      />
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-gray-300">Supporter Role</span>
-                      <StatusPill
-                        ok={Boolean(overview?.supporter_role_id)}
-                        okLabel="Configured"
-                        warnLabel="Select Role"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3 text-xs">
-                  <h3 className="text-sm font-semibold text-white">Givebutter Webhook Setup</h3>
-                  <p className="text-gray-400">
-                    In Givebutter (<strong>Settings → Developers → Webhooks</strong>), add this endpoint URL and subscribe
-                    to <code className="text-amber-200">transaction.succeeded</code> and{' '}
-                    <code className="text-amber-200">refund.created</code>:
-                  </p>
-                  <div className="flex items-center gap-2 bg-gray-900 border border-gray-700 rounded-lg px-3 py-2">
-                    <code className="text-indigo-300 break-all flex-1">
-                      {overview?.webhook_endpoint_url || 'https://bot.wlmn.org/api/webhooks/givebutter'}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        copyText(
-                          overview?.webhook_endpoint_url || 'https://bot.wlmn.org/api/webhooks/givebutter',
-                          'webhook URL'
-                        )
-                      }
-                      className="text-gray-400 hover:text-white p-1"
-                      title="Copy webhook URL"
-                      aria-label="Copy webhook URL"
-                    >
-                      <ClipboardDocumentIcon className="h-4 w-4" />
-                    </button>
-                  </div>
-                  <p className="text-gray-400 pt-1">
-                    Required server <code className="text-gray-200">.env</code> variables:
-                  </p>
-                  <ul className="space-y-1 font-mono text-[11px] text-gray-300 bg-gray-900/80 border border-gray-700 rounded-lg p-3">
-                    <li>GIVEBUTTER_API_KEY</li>
-                    <li>GIVEBUTTER_WEBHOOK_SECRET</li>
-                    <li>DONATION_CLAIM_HASH_SECRET</li>
-                    <li>RESEND_API_KEY</li>
-                    <li>DONATION_EMAIL_FROM</li>
-                  </ul>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Create Manual Donor Link Modal */}
@@ -1585,43 +1904,50 @@ export default function DonationsAdmin() {
           aria-label="Create Donor Link"
         >
           <div
-            className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+            className="fixed inset-0 backdrop-blur-[2px]"
+            style={{ backgroundColor: 'var(--scrim)' }}
             onClick={() => !creatingLink && setCreateOpen(false)}
             aria-hidden="true"
           />
           <form
             onSubmit={handleCreateLink}
-            className="relative z-10 w-full max-w-lg rounded-2xl bg-gray-800 border border-gray-700 shadow-2xl p-6 space-y-4"
+            className="wlm-popover relative z-10 w-full max-w-lg rounded-2xl p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-lg font-bold text-white">Link Donor to Discord Member</h3>
+              <h3 className="font-display text-lg font-bold text-ink">
+                Link Donor to Discord Member
+              </h3>
               <button
                 type="button"
                 disabled={creatingLink}
                 onClick={() => !creatingLink && setCreateOpen(false)}
-                className="text-gray-400 hover:text-white p-1 disabled:opacity-40"
+                className="wlm-pressable text-ink-muted hover:text-ink hover:bg-hover p-1 rounded-lg disabled:opacity-40"
                 aria-label="Close modal"
               >
                 <XMarkIcon className="h-5 w-5" />
               </button>
             </div>
-            <p className="text-xs text-gray-400">
-              The donor email is immediately normalized, HMAC-SHA256 hashed, and masked — plaintext is never persisted.
+            <p className="text-xs text-ink-muted">
+              The donor email is immediately normalized, HMAC-SHA256 hashed, and masked; plaintext is never persisted.
             </p>
 
             <div>
-              <label className="block text-xs font-semibold text-gray-300 mb-1">
+              <label
+                htmlFor="create-donor-member-search"
+                className="block text-xs font-semibold text-ink-secondary mb-1"
+              >
                 Search Discord Member (or paste User ID below)
               </label>
               <input
+                id="create-donor-member-search"
                 type="text"
                 value={memberQuery}
                 onChange={(e) => setMemberQuery(e.target.value)}
                 placeholder="Type a display name or @username..."
-                className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
+                className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
               />
               {memberMatches.length > 0 && (
-                <div className="mt-1.5 max-h-36 overflow-y-auto rounded-lg bg-gray-900 border border-gray-700 divide-y divide-gray-800">
+                <div className="mt-1.5 max-h-36 overflow-y-auto rounded-lg bg-card border border-line divide-y divide-line">
                   {memberMatches.map((m) => (
                     <button
                       key={m.id}
@@ -1632,10 +1958,10 @@ export default function DonationsAdmin() {
                         setMemberQuery(`${m.display_name} (@${m.username})`);
                         setMemberMatches([]);
                       }}
-                      className="w-full px-3 py-2 text-left text-xs hover:bg-gray-800 flex items-center justify-between"
+                      className="w-full px-3 py-2 text-left text-xs hover:bg-hover flex items-center justify-between transition-colors"
                     >
-                      <span className="text-white font-medium">{m.display_name}</span>
-                      <span className="font-mono text-gray-400">{m.id}</span>
+                      <span className="text-ink font-semibold">{m.display_name}</span>
+                      <span className="font-mono text-ink-muted">{m.id}</span>
                     </button>
                   ))}
                 </div>
@@ -1643,7 +1969,10 @@ export default function DonationsAdmin() {
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-gray-300 mb-1" htmlFor="create-donor-member-id">
+              <label
+                className="block text-xs font-semibold text-ink-secondary mb-1"
+                htmlFor="create-donor-member-id"
+              >
                 Discord User ID
               </label>
               <input
@@ -1653,12 +1982,15 @@ export default function DonationsAdmin() {
                 value={createMemberId}
                 onChange={(e) => setCreateMemberId(e.target.value)}
                 placeholder="123456789012345678"
-                className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm font-mono text-white"
+                className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm font-mono text-ink placeholder:text-ink-muted"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-gray-300 mb-1" htmlFor="create-donor-email">
+              <label
+                className="block text-xs font-semibold text-ink-secondary mb-1"
+                htmlFor="create-donor-email"
+              >
                 Givebutter Donor Email
               </label>
               <input
@@ -1668,7 +2000,7 @@ export default function DonationsAdmin() {
                 value={createEmail}
                 onChange={(e) => setCreateEmail(e.target.value)}
                 placeholder="donor@example.com"
-                className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
+                className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
               />
             </div>
 
@@ -1677,9 +2009,9 @@ export default function DonationsAdmin() {
                 type="checkbox"
                 checked={createAutoVerify}
                 onChange={(e) => setCreateAutoVerify(e.target.checked)}
-                className="mt-0.5 rounded bg-gray-900 border-gray-600 text-indigo-600"
+                className="mt-0.5 h-4 w-4 rounded border-line bg-card accent-accent"
               />
-              <span className="text-xs text-gray-300">
+              <span className="text-xs text-ink-secondary">
                 Verify immediately and apply the Discord Supporter role now
               </span>
             </label>
@@ -1689,14 +2021,14 @@ export default function DonationsAdmin() {
                 type="button"
                 disabled={creatingLink}
                 onClick={() => setCreateOpen(false)}
-                className="rounded-lg bg-gray-700 hover:bg-gray-600 px-4 py-2 text-xs font-semibold text-gray-100"
+                className="wlm-pressable rounded-lg bg-inset hover:bg-hover border border-line px-4 py-2 text-xs font-semibold text-ink disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={creatingLink}
-                className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white"
+                className="wlm-pressable rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-60 px-4 py-2 text-xs font-semibold text-on-accent"
               >
                 {creatingLink ? 'Saving...' : createAutoVerify ? 'Link & Verify' : 'Create Pending Link'}
               </button>
@@ -1737,7 +2069,10 @@ export default function DonationsAdmin() {
         onCancel={() => setRevokeTarget(null)}
       >
         <div className="mt-3">
-          <label className="block text-xs font-semibold text-gray-300 mb-1" htmlFor="revoke-donor-reason">
+          <label
+            className="block text-xs font-semibold text-ink-secondary mb-1"
+            htmlFor="revoke-donor-reason"
+          >
             Reason (optional, saved to audit trail)
           </label>
           <input
@@ -1747,7 +2082,7 @@ export default function DonationsAdmin() {
             value={revokeReason}
             onChange={(e) => setRevokeReason(e.target.value)}
             placeholder="e.g. Refunded donation or linked to wrong Discord account"
-            className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+            className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted"
           />
         </div>
       </ConfirmDialog>
