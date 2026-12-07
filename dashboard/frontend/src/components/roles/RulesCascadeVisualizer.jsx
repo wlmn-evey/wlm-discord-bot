@@ -19,37 +19,48 @@ const DESIRED_GOALS = [
   { id: 'read_write', label: 'Should Chat / Speak' },
 ];
 
+const ROLE_KIND_BADGE = {
+  staff: 'bg-accent-soft text-accent-ink border-accent-border',
+  bot: 'bg-sky-bg text-sky-ink border-sky-border',
+  splatted: 'bg-clay-bg text-clay-ink border-clay-border',
+  onboarding: 'bg-sky-bg text-sky-ink border-sky-border',
+  reward: 'bg-ochre-bg text-ochre-ink border-ochre-border',
+  booster: 'bg-sunbeam-bg text-sunbeam-ink border-ochre-border',
+  cosmetic: 'bg-sage-bg text-sage-ink border-sage-border',
+  everyone: 'bg-inset text-ink-muted border-line',
+};
+
 function StageBadge({ active, overridden, blocked, adminBypass }) {
   if (adminBypass) {
     return (
-      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-purple-500/20 text-purple-200 border border-purple-500/40">
+      <span className="inline-flex items-center px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-accent-soft text-accent-ink border border-accent-border">
         Admin
       </span>
     );
   }
   if (blocked) {
     return (
-      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-200 border border-amber-500/40 line-through">
+      <span className="inline-flex items-center px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border line-through">
         Blocked
       </span>
     );
   }
   if (overridden) {
     return (
-      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-red-500/20 text-red-200 border border-red-500/40">
+      <span className="inline-flex items-center px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-clay-bg text-clay-ink border border-clay-border">
         ⚡ Allow Won
       </span>
     );
   }
   if (active) {
     return (
-      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/15 text-emerald-200 border border-emerald-500/35">
+      <span className="inline-flex items-center px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-sage-bg text-sage-ink border border-sage-border">
         ✓ ON
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-gray-900 text-gray-500 border border-gray-800">
+    <span className="inline-flex items-center px-1.5 py-0.5 rounded font-mono text-[10px] font-medium bg-inset text-ink-muted border border-line">
       ✕ OFF
     </span>
   );
@@ -59,13 +70,13 @@ function RoleChip({ role, compact = false }) {
   const hex = roleColorHex(role.color);
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-full bg-gray-900 border border-gray-700 text-gray-100 font-medium ${
+      className={`inline-flex items-center gap-1 rounded-full bg-card border border-line text-ink font-medium ${
         compact ? 'px-2 py-0.5 text-[11px]' : 'px-2.5 py-1 text-xs'
       }`}
     >
       <span
-        className="w-2 h-2 rounded-full shrink-0 border border-white/15"
-        style={{ backgroundColor: hex || '#6b7280' }}
+        className="w-2 h-2 rounded-full shrink-0 border border-line-strong"
+        style={{ backgroundColor: hex || 'var(--ink-muted)' }}
       />
       <span className="truncate max-w-[140px]">
         {role.is_everyone ? '@everyone' : `@${role.name}`}
@@ -119,7 +130,9 @@ export default function RulesCascadeVisualizer({
 
   useEffect(() => {
     if (initialRoleIds && initialRoleIds.length > 0) {
-      setSelectedRoleIds(initialRoleIds.filter((id) => roleById.has(id) && !roleById.get(id)?.is_everyone));
+      setSelectedRoleIds(
+        initialRoleIds.filter((id) => roleById.has(id) && !roleById.get(id)?.is_everyone)
+      );
     }
   }, [initialRoleIds, roleById]);
 
@@ -182,7 +195,7 @@ export default function RulesCascadeVisualizer({
 
   if (!activeChannel || !cascade) {
     return (
-      <div className="bg-gray-800/70 border border-gray-700 rounded-xl p-10 text-center text-sm text-gray-400">
+      <div className="wlm-ledger rounded-xl p-10 text-center text-sm text-ink-muted">
         No visible channels available to simulate yet.
       </div>
     );
@@ -192,55 +205,58 @@ export default function RulesCascadeVisualizer({
     cascade.summary.level === 'admin'
       ? {
           label: 'Administrator Bypass (Full Access)',
-          cls: 'bg-purple-500/20 text-purple-100 border-purple-500/45',
+          cls: 'bg-accent-soft text-accent-ink border-accent-border',
         }
       : cascade.summary.level === 'read_write'
-      ? {
-          label: cascade.isVoiceLike
-            ? '✓ Full Voice (View, Connect & Speak)'
-            : '✓ Full Chat (View & Send Messages)',
-          cls: 'bg-emerald-500/15 text-emerald-100 border-emerald-500/40',
-        }
-      : cascade.summary.level === 'read_only'
-      ? {
-          label: cascade.isVoiceLike
-            ? cascade.summary.canConnect
-              ? '🎧 Listen-Only (Can Connect, Cannot Speak)'
-              : '👁 View-Only (Cannot Connect)'
-            : '👁 Read-Only (Can View, Cannot Send Messages)',
-          cls: 'bg-amber-500/15 text-amber-100 border-amber-500/40',
-        }
-      : {
-          label: '✕ Hidden (No Access — View Channel is OFF)',
-          cls: 'bg-red-500/15 text-red-200 border-red-500/40',
-        };
+        ? {
+            label: cascade.isVoiceLike
+              ? '✓ Full Voice (View, Connect & Speak)'
+              : '✓ Full Chat (View & Send Messages)',
+            cls: 'bg-sage-bg text-sage-ink border-sage-border',
+          }
+        : cascade.summary.level === 'read_only'
+          ? {
+              label: cascade.isVoiceLike
+                ? cascade.summary.canConnect
+                  ? '🎧 Listen-Only (Can Connect, Cannot Speak)'
+                  : '👁 View-Only (Cannot Connect)'
+                : '👁 Read-Only (Can View, Cannot Send Messages)',
+              cls: 'bg-ochre-bg text-ochre-ink border-ochre-border',
+            }
+          : {
+              label: '✕ Hidden (No Access: View Channel is OFF)',
+              cls: 'bg-clay-bg text-clay-ink border-clay-border',
+            };
 
   return (
     <div className="space-y-5">
-      {/* Controls Card: Channel + Role Mix + Desired Goal */}
-      <div className="bg-gray-800/80 border border-gray-700 rounded-xl p-4 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-              <ArrowsRightLeftIcon className="h-4 w-4 text-indigo-400" />
+      {/* Controls Ledger: Channel + Role Mix + Desired Goal */}
+      <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+        <div className="bg-card px-4 sm:px-5 py-4 flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-0.5">
+            <h2 className="font-display text-base font-bold text-ink flex items-center gap-2">
+              <ArrowsRightLeftIcon className="h-4 w-4 text-accent-ink" aria-hidden="true" />
               Rules Cascade Simulator
             </h2>
-            <p className="text-xs text-gray-400">
+            <p className="text-xs text-ink-secondary">
               Combine any roles below to trace how Discord evaluates base permissions,{' '}
-              <code>@everyone</code> overwrites, role denies, role allows, and prerequisites step
-              by step.
+              <code className="font-mono text-ink">@everyone</code> overwrites, role denies, role
+              allows, and prerequisites step by step.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <label className="text-xs text-gray-400 font-medium" htmlFor="cascade-channel-select">
-              Channel:
+            <label
+              className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted font-semibold"
+              htmlFor="cascade-channel-select"
+            >
+              Channel
             </label>
             <select
               id="cascade-channel-select"
               value={activeChannel.id}
               onChange={(e) => setSelectedChannelId(e.target.value)}
-              className="rounded-lg bg-gray-900 border border-gray-700 text-sm text-white px-3 py-1.5 focus:border-indigo-500 focus-visible:ring-2 focus-visible:ring-accent min-w-[210px]"
+              className="rounded-lg bg-card border border-line-strong text-sm text-ink px-3 py-1.5 focus:border-accent focus-visible:ring-2 focus-visible:ring-accent min-w-[210px]"
             >
               {channelGroups.map(([groupName, items]) => (
                 <optgroup key={groupName} label={groupName}>
@@ -257,9 +273,9 @@ export default function RulesCascadeVisualizer({
 
         {/* Real Server Member Mix Presets */}
         {roleCombos.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-gray-700/70">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">
-              Real Member Mixes:
+          <div className="bg-inset/40 px-4 sm:px-5 py-3 flex flex-wrap items-center gap-2">
+            <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+              Real Member Mixes
             </span>
             {roleCombos.slice(0, 6).map((combo, idx) => {
               const names = combo.role_ids
@@ -274,14 +290,16 @@ export default function RulesCascadeVisualizer({
                   key={`${combo.role_ids.join('-')}-${idx}`}
                   type="button"
                   onClick={() => setSelectedRoleIds(combo.role_ids)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition ${
+                  className={`wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition-colors ${
                     isSelected
-                      ? 'bg-indigo-600/30 border-indigo-400/60 text-indigo-100'
-                      : 'bg-gray-900/90 border-gray-700 text-gray-300 hover:border-gray-500 hover:text-white'
+                      ? 'bg-accent-soft border-accent-border text-accent-ink font-semibold'
+                      : 'bg-card border-line text-ink-secondary hover:bg-hover hover:text-ink'
                   }`}
                 >
                   <span className="truncate max-w-[200px]">{names.join(' + ')}</span>
-                  <span className="text-[10px] text-gray-400 font-mono">({combo.member_count})</span>
+                  <span className="text-[10px] text-ink-muted font-mono tabular-nums">
+                    ({combo.member_count})
+                  </span>
                 </button>
               );
             })}
@@ -289,19 +307,21 @@ export default function RulesCascadeVisualizer({
         )}
 
         {/* Role Mix Multi-Selector */}
-        <div className="space-y-2 pt-2 border-t border-gray-700/70">
+        <div className="bg-card px-4 sm:px-5 py-3.5 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-gray-300">
+            <span className="text-xs font-semibold text-ink">
               Simulated Member&apos;s Roles{' '}
-              <span className="text-gray-400 font-normal">
-                (@everyone is always included · {selectedRoleIds.length} additional selected)
+              <span className="text-ink-muted font-normal">
+                (@everyone is always included ·{' '}
+                <span className="font-mono tabular-nums">{selectedRoleIds.length}</span> additional
+                selected)
               </span>
             </span>
             {selectedRoleIds.length > 0 && (
               <button
                 type="button"
                 onClick={() => setSelectedRoleIds([])}
-                className="text-xs text-indigo-300 hover:text-indigo-200 underline"
+                className="text-xs font-semibold text-accent-ink hover:underline"
               >
                 Clear roles (@everyone only)
               </button>
@@ -321,20 +341,20 @@ export default function RulesCascadeVisualizer({
                   title={`Position #${role.position} · ${role.member_count} members${
                     hasOw ? ' · Has explicit overwrite in this channel' : ''
                   }`}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition ${
+                  className={`wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
                     active
-                      ? 'bg-indigo-600/30 border-indigo-400 text-white shadow-sm'
-                      : 'bg-gray-900/80 border-gray-700/80 text-gray-300 hover:border-gray-500 hover:text-white'
+                      ? 'bg-accent-soft border-accent-border text-accent-ink font-semibold'
+                      : 'bg-canvas border-line text-ink-secondary hover:bg-hover hover:text-ink'
                   }`}
                 >
                   <span
-                    className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/20"
-                    style={{ backgroundColor: hex || '#6b7280' }}
+                    className="w-2.5 h-2.5 rounded-full shrink-0 border border-line-strong"
+                    style={{ backgroundColor: hex || 'var(--ink-muted)' }}
                   />
                   <span className="truncate max-w-[150px]">@{role.name}</span>
                   {hasOw && (
                     <span
-                      className="w-1.5 h-1.5 rounded-full bg-indigo-400 shrink-0"
+                      className="w-1.5 h-1.5 rounded-full bg-accent shrink-0"
                       title="Has explicit overwrite on this channel"
                     />
                   )}
@@ -345,18 +365,18 @@ export default function RulesCascadeVisualizer({
         </div>
 
         {/* Desired Outcome Verifier */}
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-gray-700/70">
+        <div className="bg-inset/40 px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-xs text-gray-400 mr-1">Verify against desired result:</span>
+            <span className="text-xs text-ink-muted mr-1">Verify against desired result:</span>
             {DESIRED_GOALS.map((g) => (
               <button
                 key={g.id}
                 type="button"
                 onClick={() => setDesiredGoal(g.id)}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition ${
+                className={`wlm-pressable px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
                   desiredGoal === g.id
-                    ? 'bg-indigo-600/25 text-indigo-100 border-indigo-500/60'
-                    : 'bg-gray-900 text-gray-400 border-gray-700 hover:text-white'
+                    ? 'bg-accent-soft text-accent-ink border-accent-border'
+                    : 'bg-card text-ink-secondary border-line hover:bg-hover hover:text-ink'
                 }`}
               >
                 {g.label}
@@ -374,19 +394,19 @@ export default function RulesCascadeVisualizer({
         <div
           className={`rounded-xl border p-4 space-y-2.5 ${
             goalResult.matches
-              ? 'bg-emerald-950/35 border-emerald-600/50 text-emerald-100'
-              : 'bg-red-950/45 border-red-600/60 text-red-100'
+              ? 'bg-sage-bg border-sage-border text-sage-ink'
+              : 'bg-clay-bg border-clay-border text-clay-ink'
           }`}
         >
           <div className="flex items-start gap-2.5">
             {goalResult.matches ? (
-              <CheckCircleIcon className="h-5 w-5 text-emerald-400 shrink-0 mt-0.5" />
+              <CheckCircleIcon className="h-5 w-5 text-sage-ink shrink-0 mt-0.5" aria-hidden="true" />
             ) : (
-              <XCircleIcon className="h-5 w-5 text-red-400 shrink-0 mt-0.5" />
+              <XCircleIcon className="h-5 w-5 text-clay-ink shrink-0 mt-0.5" aria-hidden="true" />
             )}
             <div className="space-y-1 flex-1 min-w-0">
-              <p className="text-sm font-semibold">{goalResult.headline}</p>
-              <p className="text-xs opacity-90">{goalResult.diagnosis}</p>
+              <p className="font-display text-sm font-bold">{goalResult.headline}</p>
+              <p className="text-xs text-ink-secondary">{goalResult.diagnosis}</p>
             </div>
           </div>
           {goalResult.fixes.length > 0 && (
@@ -398,9 +418,12 @@ export default function RulesCascadeVisualizer({
                   disabled={fix.action_kind === 'discord_manual'}
                   onClick={() => onApplyFixAction?.(fix)}
                   title={fix.detail}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-900/90 border border-red-400/50 text-white hover:bg-gray-800 disabled:opacity-60 disabled:cursor-default"
+                  className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-card border border-clay-border text-ink hover:bg-hover disabled:opacity-60 disabled:cursor-default"
                 >
-                  <WrenchScrewdriverIcon className="h-3.5 w-3.5 text-amber-300" />
+                  <WrenchScrewdriverIcon
+                    className="h-3.5 w-3.5 text-ochre-ink"
+                    aria-hidden="true"
+                  />
                   {fix.label}
                 </button>
               ))}
@@ -411,25 +434,24 @@ export default function RulesCascadeVisualizer({
 
       {/* Mix-Specific Conflict Alerts */}
       {cascade.mixIssues.length > 0 && (
-        <div className="space-y-2.5">
+        <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
           {cascade.mixIssues.map((issue) => (
             <div
               key={issue.id}
-              className={`rounded-xl border p-3.5 flex flex-wrap items-start justify-between gap-3 ${
-                issue.severity === 'error'
-                  ? 'bg-red-950/35 border-red-600/50 text-red-100'
-                  : 'bg-amber-950/35 border-amber-600/50 text-amber-100'
+              className={`px-4 py-3.5 flex flex-wrap items-start justify-between gap-3 ${
+                issue.severity === 'error' ? 'bg-clay-bg/40' : 'bg-ochre-bg/40'
               }`}
             >
               <div className="flex items-start gap-2.5 flex-1 min-w-[240px]">
                 <ExclamationTriangleIcon
                   className={`h-5 w-5 shrink-0 mt-0.5 ${
-                    issue.severity === 'error' ? 'text-red-400' : 'text-amber-400'
+                    issue.severity === 'error' ? 'text-clay-ink' : 'text-ochre-ink'
                   }`}
+                  aria-hidden="true"
                 />
                 <div className="space-y-1">
-                  <p className="text-xs font-semibold">{issue.title}</p>
-                  <p className="text-xs opacity-85">{issue.summary}</p>
+                  <p className="text-xs font-bold text-ink">{issue.title}</p>
+                  <p className="text-xs text-ink-secondary">{issue.summary}</p>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -437,7 +459,7 @@ export default function RulesCascadeVisualizer({
                   <button
                     type="button"
                     onClick={() => setFocusedPermKey(issue.permKey)}
-                    className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-gray-900/80 border border-gray-600 text-gray-200 hover:text-white"
+                    className="wlm-pressable px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-card border border-line-strong text-ink hover:bg-hover"
                   >
                     Highlight in Cascade
                   </button>
@@ -448,9 +470,9 @@ export default function RulesCascadeVisualizer({
                       key={idx}
                       type="button"
                       onClick={() => onApplyFixAction?.(fix)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white"
+                      className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
                     >
-                      <WrenchScrewdriverIcon className="h-3.5 w-3.5" />
+                      <WrenchScrewdriverIcon className="h-3.5 w-3.5" aria-hidden="true" />
                       {fix.label}
                     </button>
                   ) : null
@@ -464,33 +486,34 @@ export default function RulesCascadeVisualizer({
       {/* Main Split: 5-Stage Visual Cascade Pipeline + Hierarchy & Single-Permission Spotlight */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         {/* Left 7 cols: 5-Stage Vertical Cascade Flow */}
-        <div className="xl:col-span-7 space-y-2">
-          <div className="flex items-center justify-between px-1">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+        <div className="xl:col-span-7 wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+          <div className="px-4 py-3 bg-inset/55 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
               Discord Channel Permission Evaluation Order (Top → Bottom)
             </h3>
             {focusedTrace && (
-              <span className="text-xs text-indigo-300 font-medium">
+              <span className="text-xs text-accent-ink font-semibold">
                 Tracing: <strong>{focusedTrace.label}</strong>
               </span>
             )}
           </div>
 
           {/* Stage 1: Base Server Permissions */}
-          <div className="rounded-xl bg-gray-900 border border-gray-700 p-4 space-y-2.5">
+          <div className="bg-card p-4 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="w-6 h-6 rounded-full bg-indigo-600/30 border border-indigo-500/50 text-indigo-200 text-xs font-bold flex items-center justify-center">
+              <div className="flex items-center gap-2.5">
+                <span className="w-6 h-6 rounded-full bg-accent-soft border border-accent-border text-accent-ink font-mono text-xs font-bold tabular-nums flex items-center justify-center shrink-0">
                   1
                 </span>
                 <div>
-                  <div className="text-sm font-semibold text-white">
+                  <div className="text-sm font-semibold text-ink">
                     Base Server Permissions (Union / OR)
                   </div>
-                  <div className="text-[11px] text-gray-400">
-                    Combines <code>@everyone</code> + all {cascade.selectedRoles.length} selected{' '}
-                    {cascade.selectedRoles.length === 1 ? 'role' : 'roles'}. Role order does not
-                    matter here.
+                  <div className="text-[11px] text-ink-muted">
+                    Combines <code className="font-mono text-ink">@everyone</code> + all{' '}
+                    <span className="font-mono tabular-nums">{cascade.selectedRoles.length}</span>{' '}
+                    selected {cascade.selectedRoles.length === 1 ? 'role' : 'roles'}. Role order
+                    does not matter here.
                   </div>
                 </div>
               </div>
@@ -500,54 +523,52 @@ export default function RulesCascadeVisualizer({
             </div>
 
             {cascade.adminBypass ? (
-              <div className="rounded-lg bg-purple-950/60 border border-purple-500/50 p-3 text-xs text-purple-100 flex items-start gap-2">
-                <ShieldExclamationIcon className="h-4 w-4 text-purple-300 shrink-0 mt-0.5" />
+              <div className="rounded-lg bg-accent-soft border border-accent-border p-3 text-xs text-ink flex items-start gap-2">
+                <ShieldExclamationIcon
+                  className="h-4 w-4 text-accent-ink shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
                 <div>
-                  <strong>Administrator Short-Circuit:</strong>{' '}
+                  <strong className="text-accent-ink">Administrator Short-Circuit:</strong>{' '}
                   {cascade.adminRoles.map((r) => `@${r.name}`).join(', ')} grants server-wide{' '}
-                  <strong>Administrator</strong>. Discord skips Stages 2–5 completely and allows
+                  <strong>Administrator</strong>. Discord skips Stages 2 to 5 completely and allows
                   everything.
                 </div>
               </div>
             ) : (
               focusedTrace && (
-                <div className="text-xs text-gray-300 bg-gray-950/70 rounded-lg px-3 py-2 border border-gray-800 flex flex-wrap items-center gap-1.5">
-                  <span className="text-gray-400">{focusedTrace.label} granted by:</span>
+                <div className="text-xs text-ink-secondary bg-canvas rounded-lg px-3 py-2 border border-line flex flex-wrap items-center gap-1.5">
+                  <span className="text-ink-muted">{focusedTrace.label} granted by:</span>
                   {focusedTrace.baseSources.length > 0 ? (
                     focusedTrace.baseSources.map((r) => <RoleChip key={r.id} role={r} compact />)
                   ) : (
-                    <span className="text-gray-500 italic">No role grants this globally</span>
+                    <span className="text-ink-muted italic">No role grants this globally</span>
                   )}
                 </div>
               )
             )}
           </div>
 
-          <div className="flex justify-center">
-            <ArrowDownIcon className="h-4 w-4 text-gray-500" />
+          <div className="bg-inset/35 py-1 flex justify-center">
+            <ArrowDownIcon className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
           </div>
 
           {/* Stage 2: @everyone Channel Overwrite */}
-          <div
-            className={`rounded-xl bg-gray-900 border p-4 space-y-2.5 ${
-              cascade.adminBypass
-                ? 'border-gray-800 opacity-55'
-                : 'border-gray-700'
-            }`}
-          >
+          <div className={`bg-card p-4 space-y-2.5 ${cascade.adminBypass ? 'opacity-55' : ''}`}>
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="w-6 h-6 rounded-full bg-indigo-600/30 border border-indigo-500/50 text-indigo-200 text-xs font-bold flex items-center justify-center">
+              <div className="flex items-center gap-2.5">
+                <span className="w-6 h-6 rounded-full bg-accent-soft border border-accent-border text-accent-ink font-mono text-xs font-bold tabular-nums flex items-center justify-center shrink-0">
                   2
                 </span>
                 <div>
-                  <div className="text-sm font-semibold text-white">
-                    <code>@everyone</code> Overwrite on #{activeChannel.name}
+                  <div className="text-sm font-semibold text-ink">
+                    <code className="font-mono">@everyone</code> Overwrite on #{activeChannel.name}
                   </div>
-                  <div className="text-[11px] text-gray-400">
-                    Applies <code>@everyone</code> channel Denies first, then Allows.
+                  <div className="text-[11px] text-ink-muted">
+                    Applies <code className="font-mono text-ink">@everyone</code> channel Denies
+                    first, then Allows.
                     {activeChannel.synced_with_parent === false && (
-                      <span className="text-amber-300 ml-1">
+                      <span className="text-ochre-ink font-medium ml-1">
                         · Custom (unsynced from 📁 {activeChannel.parent_name}; category rules are
                         NOT inherited at runtime)
                       </span>
@@ -561,18 +582,18 @@ export default function RulesCascadeVisualizer({
             </div>
 
             {!cascade.stages.everyoneOverwrite.hasOverwrite ? (
-              <div className="text-xs text-gray-500 italic bg-gray-950/50 rounded-lg px-3 py-2 border border-gray-800">
-                No explicit @everyone overwrite on this channel — base permissions pass straight
+              <div className="text-xs text-ink-muted italic bg-canvas rounded-lg px-3 py-2 border border-line">
+                No explicit @everyone overwrite on this channel; base permissions pass straight
                 through.
               </div>
             ) : (
-              <div className="flex flex-wrap gap-1.5 bg-gray-950/70 rounded-lg px-3 py-2 border border-gray-800 text-xs">
+              <div className="flex flex-wrap gap-1.5 bg-canvas rounded-lg px-3 py-2 border border-line text-xs">
                 {cascade.perPermTrace
                   .filter((t) => t.evDeny)
                   .map((t) => (
                     <span
                       key={`ev-d-${t.key}`}
-                      className="px-2 py-0.5 rounded bg-red-500/15 text-red-200 border border-red-500/35"
+                      className="px-2 py-0.5 rounded bg-clay-bg text-clay-ink border border-clay-border font-medium"
                     >
                       ✕ Deny {t.label}
                     </span>
@@ -582,7 +603,7 @@ export default function RulesCascadeVisualizer({
                   .map((t) => (
                     <span
                       key={`ev-a-${t.key}`}
-                      className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-200 border border-emerald-500/35"
+                      className="px-2 py-0.5 rounded bg-sage-bg text-sage-ink border border-sage-border font-medium"
                     >
                       ✓ Allow {t.label}
                     </span>
@@ -591,26 +612,22 @@ export default function RulesCascadeVisualizer({
             )}
           </div>
 
-          <div className="flex justify-center">
-            <ArrowDownIcon className="h-4 w-4 text-gray-500" />
+          <div className="bg-inset/35 py-1 flex justify-center">
+            <ArrowDownIcon className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
           </div>
 
           {/* Stage 3: Combined Role Denies */}
-          <div
-            className={`rounded-xl bg-gray-900 border p-4 space-y-2.5 ${
-              cascade.adminBypass ? 'border-gray-800 opacity-55' : 'border-gray-700'
-            }`}
-          >
+          <div className={`bg-card p-4 space-y-2.5 ${cascade.adminBypass ? 'opacity-55' : ''}`}>
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="w-6 h-6 rounded-full bg-red-600/30 border border-red-500/50 text-red-200 text-xs font-bold flex items-center justify-center">
+              <div className="flex items-center gap-2.5">
+                <span className="w-6 h-6 rounded-full bg-clay-bg border border-clay-border text-clay-ink font-mono text-xs font-bold tabular-nums flex items-center justify-center shrink-0">
                   3
                 </span>
                 <div>
-                  <div className="text-sm font-semibold text-white">
+                  <div className="text-sm font-semibold text-ink">
                     Combined Role Channel Denies (All Selected Roles)
                   </div>
-                  <div className="text-[11px] text-gray-400">
+                  <div className="text-[11px] text-ink-muted">
                     Discord pools every explicit Deny across all selected roles and applies them
                     BEFORE any role Allows.
                   </div>
@@ -622,17 +639,17 @@ export default function RulesCascadeVisualizer({
             </div>
 
             {cascade.stages.roleDenies.deniedItems.length === 0 ? (
-              <div className="text-xs text-gray-500 italic bg-gray-950/50 rounded-lg px-3 py-2 border border-gray-800">
+              <div className="text-xs text-ink-muted italic bg-canvas rounded-lg px-3 py-2 border border-line">
                 None of the selected roles explicitly Deny permissions in #{activeChannel.name}.
               </div>
             ) : (
-              <div className="space-y-1.5 bg-gray-950/70 rounded-lg px-3 py-2 border border-gray-800 text-xs">
+              <div className="space-y-1.5 bg-canvas rounded-lg px-3 py-2 border border-line text-xs">
                 {cascade.stages.roleDenies.deniedItems.map((item) => (
                   <div
                     key={`rd-${item.key}`}
                     className="flex flex-wrap items-center justify-between gap-2"
                   >
-                    <span className="text-red-200 font-medium">✕ Deny {item.label}</span>
+                    <span className="text-clay-ink font-semibold">✕ Deny {item.label}</span>
                     <div className="flex flex-wrap gap-1">
                       {item.denyRoles.map((r) => (
                         <RoleChip key={r.id} role={r} compact />
@@ -644,32 +661,34 @@ export default function RulesCascadeVisualizer({
             )}
           </div>
 
-          <div className="flex justify-center">
-            <ArrowDownIcon className="h-4 w-4 text-gray-500" />
+          <div className="bg-inset/35 py-1 flex justify-center">
+            <ArrowDownIcon className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
           </div>
 
           {/* Stage 4: Combined Role Allows (Beats Stage 3!) */}
           <div
-            className={`rounded-xl bg-gray-900 border p-4 space-y-2.5 ${
+            className={`p-4 space-y-2.5 ${
               cascade.adminBypass
-                ? 'border-gray-800 opacity-55'
+                ? 'bg-card opacity-55'
                 : cascade.stages.roleAllows.overriddenCount > 0
-                ? 'border-red-500/60 bg-red-950/15'
-                : 'border-gray-700'
+                  ? 'bg-clay-bg/25'
+                  : 'bg-card'
             }`}
           >
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="w-6 h-6 rounded-full bg-emerald-600/30 border border-emerald-500/50 text-emerald-200 text-xs font-bold flex items-center justify-center">
+              <div className="flex items-center gap-2.5">
+                <span className="w-6 h-6 rounded-full bg-sage-bg border border-sage-border text-sage-ink font-mono text-xs font-bold tabular-nums flex items-center justify-center shrink-0">
                   4
                 </span>
                 <div>
-                  <div className="text-sm font-semibold text-white">
+                  <div className="text-sm font-semibold text-ink">
                     Combined Role Channel Allows{' '}
-                    <span className="text-xs font-normal text-amber-300">(Wins over Stage 3!)</span>
+                    <span className="text-xs font-semibold text-ochre-ink">
+                      (Wins over Stage 3!)
+                    </span>
                   </div>
-                  <div className="text-[11px] text-gray-400">
-                    Applied AFTER Stage 3 — any explicit Allow on a peer role overrides any Deny on
+                  <div className="text-[11px] text-ink-muted">
+                    Applied AFTER Stage 3: any explicit Allow on a peer role overrides any Deny on
                     another role, regardless of role hierarchy position.
                   </div>
                 </div>
@@ -684,22 +703,22 @@ export default function RulesCascadeVisualizer({
             </div>
 
             {cascade.stages.roleAllows.allowedItems.length === 0 ? (
-              <div className="text-xs text-gray-500 italic bg-gray-950/50 rounded-lg px-3 py-2 border border-gray-800">
+              <div className="text-xs text-ink-muted italic bg-canvas rounded-lg px-3 py-2 border border-line">
                 None of the selected roles explicitly Allow permissions in #{activeChannel.name}.
               </div>
             ) : (
-              <div className="space-y-1.5 bg-gray-950/70 rounded-lg px-3 py-2 border border-gray-800 text-xs">
+              <div className="space-y-1.5 bg-canvas rounded-lg px-3 py-2 border border-line text-xs">
                 {cascade.stages.roleAllows.allowedItems.map((item) => (
                   <div
                     key={`ra-${item.key}`}
                     className={`flex flex-wrap items-center justify-between gap-2 rounded px-1.5 py-1 ${
-                      item.overriddenDeny ? 'bg-red-500/15 border border-red-500/35' : ''
+                      item.overriddenDeny ? 'bg-clay-bg border border-clay-border' : ''
                     }`}
                   >
-                    <div className="flex items-center gap-2">
-                      <span className="text-emerald-200 font-medium">✓ Allow {item.label}</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sage-ink font-semibold">✓ Allow {item.label}</span>
                       {item.overriddenDeny && (
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-red-600/40 text-red-100">
+                        <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-clay-fill text-on-accent">
                           Overrides Deny from {item.denyRoles.map((r) => `@${r.name}`).join(', ')}!
                         </span>
                       )}
@@ -715,25 +734,28 @@ export default function RulesCascadeVisualizer({
             )}
           </div>
 
-          <div className="flex justify-center">
-            <ArrowDownIcon className="h-4 w-4 text-gray-500" />
+          <div className="bg-inset/35 py-1 flex justify-center">
+            <ArrowDownIcon className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
           </div>
 
           {/* Stage 5: Prerequisites & Final Result */}
-          <div className="rounded-xl bg-gray-900 border border-indigo-500/45 p-4 space-y-2.5">
+          <div className="bg-accent-soft/25 p-4 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="w-6 h-6 rounded-full bg-indigo-500/40 border border-indigo-400 text-white text-xs font-bold flex items-center justify-center">
+              <div className="flex items-center gap-2.5">
+                <span className="w-6 h-6 rounded-full bg-accent text-on-accent font-mono text-xs font-bold tabular-nums flex items-center justify-center shrink-0">
                   5
                 </span>
                 <div>
-                  <div className="text-sm font-semibold text-white">
+                  <div className="text-sm font-semibold text-ink">
                     Implicit Prerequisites &amp; Final Effective Access
                   </div>
-                  <div className="text-[11px] text-gray-400">
-                    Missing <strong>View Channel</strong> blocks all channel actions; missing{' '}
-                    <strong>{cascade.isVoiceLike ? 'Connect' : 'Send Messages'}</strong> blocks
-                    dependent actions.
+                  <div className="text-[11px] text-ink-muted">
+                    Missing <strong className="text-ink">View Channel</strong> blocks all channel
+                    actions; missing{' '}
+                    <strong className="text-ink">
+                      {cascade.isVoiceLike ? 'Connect' : 'Send Messages'}
+                    </strong>{' '}
+                    blocks dependent actions.
                   </div>
                 </div>
               </div>
@@ -747,13 +769,13 @@ export default function RulesCascadeVisualizer({
             </div>
 
             {cascade.stages.prerequisites.blockedItems.length > 0 && (
-              <div className="rounded-lg bg-amber-950/40 border border-amber-600/40 px-3 py-2 text-xs text-amber-200 space-y-1">
+              <div className="rounded-lg bg-ochre-bg border border-ochre-border px-3 py-2 text-xs text-ochre-ink space-y-1">
                 <div className="font-semibold">Nullified by missing prerequisites:</div>
                 <div className="flex flex-wrap gap-1.5">
                   {cascade.stages.prerequisites.blockedItems.map((item) => (
                     <span
                       key={`blk-${item.key}`}
-                      className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35"
+                      className="px-2 py-0.5 rounded bg-card border border-ochre-border text-ink"
                     >
                       {item.label} ({item.prereqBlock.reason})
                     </span>
@@ -763,9 +785,12 @@ export default function RulesCascadeVisualizer({
             )}
 
             {cascade.stages.prerequisites.memberOverwriteCount > 0 && (
-              <div className="text-[11px] text-indigo-200/90 bg-indigo-950/40 border border-indigo-500/35 rounded-lg px-3 py-2">
+              <div className="text-[11px] text-accent-ink bg-accent-soft border border-accent-border rounded-lg px-3 py-2">
                 Note: #{activeChannel.name} also has{' '}
-                <strong>{cascade.stages.prerequisites.memberOverwriteCount}</strong> per-member{' '}
+                <strong className="font-mono tabular-nums">
+                  {cascade.stages.prerequisites.memberOverwriteCount}
+                </strong>{' '}
+                per-member{' '}
                 {cascade.stages.prerequisites.memberOverwriteCount === 1
                   ? 'overwrite'
                   : 'overwrites'}
@@ -774,9 +799,9 @@ export default function RulesCascadeVisualizer({
             )}
 
             {focusedTrace && (
-              <div className="text-xs text-gray-200 bg-gray-950/70 rounded-lg px-3 py-2 border border-gray-800">
-                <span className="text-gray-400">Deciding rule for {focusedTrace.label}:</span>{' '}
-                <strong className="text-white">{focusedTrace.decidingFactor}</strong>
+              <div className="text-xs text-ink-secondary bg-card rounded-lg px-3 py-2 border border-line">
+                <span className="text-ink-muted">Deciding rule for {focusedTrace.label}:</span>{' '}
+                <strong className="text-ink">{focusedTrace.decidingFactor}</strong>
               </div>
             )}
           </div>
@@ -785,17 +810,17 @@ export default function RulesCascadeVisualizer({
         {/* Right 5 cols: Permission Trace Table + Role Hierarchy/Color Cascade */}
         <div className="xl:col-span-5 space-y-5">
           {/* Per-Permission Stage Matrix */}
-          <div className="bg-gray-900 border border-gray-700 rounded-xl overflow-hidden">
-            <div className="px-4 py-3 bg-gray-800/90 border-b border-gray-700 flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-300">
+          <div className="wlm-ledger rounded-xl overflow-hidden">
+            <div className="px-4 py-3 bg-inset/55 border-b border-line flex items-center justify-between gap-2">
+              <h3 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
                 Permission-by-Permission Trace
               </h3>
-              <span className="text-[11px] text-gray-400">Click a row to spotlight</span>
+              <span className="text-[11px] text-ink-muted">Click a row to spotlight</span>
             </div>
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto bg-card">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-gray-800/60 border-b border-gray-800 text-[10px] uppercase tracking-wider text-gray-400">
+                  <tr className="bg-canvas/80 border-b border-line font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
                     <th className="px-3 py-2">Permission</th>
                     <th className="px-2 py-2 text-center" title="Stage 1: Base server permissions">
                       1.Base
@@ -814,7 +839,7 @@ export default function RulesCascadeVisualizer({
                     </th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-gray-800/80">
+                <tbody className="divide-y divide-line">
                   {cascade.perPermTrace.map((t) => {
                     const isFocused = focusedTrace?.key === t.key;
                     return (
@@ -828,21 +853,21 @@ export default function RulesCascadeVisualizer({
                             setFocusedPermKey(t.key);
                           }
                         }}
-                        className={`cursor-pointer transition focus:outline-none focus:ring-2 focus:ring-inset focus:ring-indigo-400 ${
+                        className={`cursor-pointer transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent ${
                           isFocused
-                            ? 'bg-indigo-600/20'
+                            ? 'bg-accent-soft/65'
                             : t.overriddenDeny
-                            ? 'bg-red-950/25 hover:bg-red-950/35'
-                            : 'hover:bg-gray-800/50'
+                              ? 'bg-clay-bg/35 hover:bg-clay-bg/50'
+                              : 'hover:bg-hover/55'
                         }`}
                       >
-                        <td className="px-3 py-2 font-medium text-gray-100">
+                        <td className="px-3 py-2 font-medium text-ink">
                           <div className="flex items-center gap-1.5">
                             <span>{t.label}</span>
                             {t.overriddenDeny && (
                               <span
                                 title="Role Allow overrode Role Deny!"
-                                className="text-[10px] text-red-300 font-bold"
+                                className="text-[10px] text-clay-ink font-bold"
                               >
                                 ⚡
                               </span>
@@ -850,47 +875,47 @@ export default function RulesCascadeVisualizer({
                             {t.prereqBlock && (
                               <span
                                 title={t.prereqBlock.reason}
-                                className="text-[10px] text-amber-300 font-bold"
+                                className="text-[10px] text-ochre-ink font-bold"
                               >
                                 ⚠
                               </span>
                             )}
                           </div>
                         </td>
-                        <td className="px-2 py-2 text-center">
-                          <span className={t.baseOn ? 'text-emerald-400' : 'text-gray-600'}>
+                        <td className="px-2 py-2 text-center font-mono">
+                          <span className={t.baseOn ? 'text-sage-ink font-bold' : 'text-ink-muted'}>
                             {t.baseOn ? '✓' : '·'}
                           </span>
                         </td>
-                        <td className="px-2 py-2 text-center">
+                        <td className="px-2 py-2 text-center font-mono">
                           {t.evAllow ? (
-                            <span className="text-emerald-400 font-bold">+✓</span>
+                            <span className="text-sage-ink font-bold">+✓</span>
                           ) : t.evDeny ? (
-                            <span className="text-red-400 font-bold">-✕</span>
+                            <span className="text-clay-ink font-bold">-✕</span>
                           ) : (
-                            <span className="text-gray-600">/</span>
+                            <span className="text-ink-muted">/</span>
                           )}
                         </td>
-                        <td className="px-2 py-2 text-center">
+                        <td className="px-2 py-2 text-center font-mono">
                           {t.denyRoles.length > 0 ? (
-                            <span className="text-red-400 font-bold">-✕</span>
+                            <span className="text-clay-ink font-bold">-✕</span>
                           ) : (
-                            <span className="text-gray-600">/</span>
+                            <span className="text-ink-muted">/</span>
                           )}
                         </td>
-                        <td className="px-2 py-2 text-center">
+                        <td className="px-2 py-2 text-center font-mono">
                           {t.allowRoles.length > 0 ? (
                             <span
                               className={
                                 t.overriddenDeny
-                                  ? 'text-amber-300 font-bold'
-                                  : 'text-emerald-400 font-bold'
+                                  ? 'text-ochre-ink font-bold'
+                                  : 'text-sage-ink font-bold'
                               }
                             >
                               +✓
                             </span>
                           ) : (
-                            <span className="text-gray-600">/</span>
+                            <span className="text-ink-muted">/</span>
                           )}
                         </td>
                         <td className="px-2 py-2 text-center">
@@ -908,24 +933,25 @@ export default function RulesCascadeVisualizer({
             </div>
           </div>
 
-          {/* Parallel Card: Role Position / Color / Moderation Hierarchy Cascade */}
-          <div className="bg-gray-900 border border-gray-700 rounded-xl p-4 space-y-3">
-            <div className="flex items-start justify-between gap-2">
+          {/* Parallel Ledger: Role Position / Color / Moderation Hierarchy Cascade */}
+          <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+            <div className="px-4 py-3 bg-inset/55 flex items-start justify-between gap-2">
               <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-300 flex items-center gap-1.5">
-                  <SparklesIcon className="h-4 w-4 text-amber-400" />
+                <h3 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted flex items-center gap-1.5">
+                  <SparklesIcon className="h-4 w-4 text-ochre-ink" aria-hidden="true" />
                   Hierarchy, Color &amp; Moderation Cascade
                 </h3>
-                <p className="text-[11px] text-gray-400 mt-0.5">
-                  Role order controls <strong>username color, hoisting, &amp; moderation</strong> —
-                  it does <em>not</em> change channel permission priority.
+                <p className="text-[11px] text-ink-secondary mt-0.5">
+                  Role order controls{' '}
+                  <strong className="text-ink">username color, hoisting, and moderation</strong>. It
+                  does <em>not</em> change channel permission priority.
                 </p>
               </div>
               {onOpenPriorities && (
                 <button
                   type="button"
                   onClick={onOpenPriorities}
-                  className="text-[11px] px-2 py-1 rounded-lg bg-gray-800 border border-gray-700 text-indigo-300 hover:text-white shrink-0"
+                  className="wlm-pressable text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-card border border-line-strong text-accent-ink hover:bg-accent-soft shrink-0"
                 >
                   Edit Order
                 </button>
@@ -933,14 +959,13 @@ export default function RulesCascadeVisualizer({
             </div>
 
             {cascade.hierarchyCascade.orderedRoles.length === 0 ? (
-              <div className="text-xs text-gray-500 italic">
+              <div className="bg-card px-4 py-5 text-xs text-ink-muted italic">
                 Select one or more roles above to see which role wins color, hoisting, and
                 moderation rank.
               </div>
             ) : (
-              <div className="space-y-2.5">
-                {/* Ordered stack */}
-                <div className="space-y-1">
+              <>
+                <div className="divide-y divide-line bg-card">
                   {cascade.hierarchyCascade.orderedRoles.map((role, idx) => {
                     const hex = roleColorHex(role.color);
                     const isColorWinner = cascade.hierarchyCascade.colorWinner?.id === role.id;
@@ -952,54 +977,51 @@ export default function RulesCascadeVisualizer({
                       (r) => r.id === role.id
                     );
                     const kindMeta = ROLE_KIND_META[role.role_kind] || ROLE_KIND_META.cosmetic;
+                    const kindBadge =
+                      ROLE_KIND_BADGE[role.role_kind] || ROLE_KIND_BADGE.cosmetic;
                     return (
                       <div
                         key={role.id}
-                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-gray-950/70 border border-gray-800 text-xs"
+                        className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs hover:bg-hover/40 transition-colors"
                       >
                         <div className="flex items-center gap-2 min-w-0">
-                          <span className="font-mono text-[10px] text-gray-500 w-9 shrink-0">
+                          <span className="font-mono tabular-nums text-[10px] text-ink-muted w-10 shrink-0">
                             pos {role.position}
                           </span>
                           <span
-                            className="w-3 h-3 rounded-full shrink-0 border border-white/20"
+                            className="w-3 h-3 rounded-full shrink-0 border border-line-strong"
                             style={{ backgroundColor: hex || 'transparent' }}
                           />
+                          <span className="font-semibold text-ink truncate">@{role.name}</span>
                           <span
-                            className="font-semibold truncate"
-                            style={{ color: hex || '#e5e7eb' }}
-                          >
-                            @{role.name}
-                          </span>
-                          <span
-                            className={`text-[9px] px-1.5 py-0.2 rounded border ${kindMeta.badgeClass}`}
+                            className={`font-mono text-[9px] px-1.5 py-0.5 rounded border font-semibold leading-none ${kindBadge}`}
                           >
                             {kindMeta.label}
                           </span>
                         </div>
                         <div className="flex flex-wrap items-center gap-1">
                           {idx === 0 && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-200 border border-indigo-500/40">
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-accent-soft text-accent-ink border border-accent-border font-semibold">
                               Top Rank
                             </span>
                           )}
                           {isColorWinner && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-200 border border-emerald-500/35">
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-sage-bg text-sage-ink border border-sage-border font-semibold">
                               🎨 Wins Color
                             </span>
                           )}
                           {isShadowed && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-500/35">
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-ochre-bg text-ochre-ink border border-ochre-border font-semibold">
                               Color Shadowed
                             </span>
                           )}
                           {isHoistWinner && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-200 border border-sky-500/35">
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-sky-bg text-sky-ink border border-sky-border font-semibold">
                               Hoist Group
                             </span>
                           )}
                           {isBotBlocked && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-500/20 text-red-200 border border-red-500/40">
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-clay-bg text-clay-ink border border-clay-border font-semibold">
                               Above Bot Ceiling
                             </span>
                           )}
@@ -1010,9 +1032,9 @@ export default function RulesCascadeVisualizer({
                 </div>
 
                 {cascade.hierarchyCascade.shadowedColoredRoles.length > 0 && (
-                  <div className="rounded-lg bg-amber-950/35 border border-amber-600/40 px-3 py-2 text-[11px] text-amber-200">
-                    <strong>Display color only:</strong>{' '}
-                    @{cascade.hierarchyCascade.colorWinner.name} overrides the username color of{' '}
+                  <div className="bg-ochre-bg/55 px-4 py-2.5 text-[11px] text-ochre-ink">
+                    <strong>Display color only:</strong> @
+                    {cascade.hierarchyCascade.colorWinner.name} overrides the username color of{' '}
                     {cascade.hierarchyCascade.shadowedColoredRoles
                       .map((r) => `@${r.name}`)
                       .join(', ')}{' '}
@@ -1023,7 +1045,7 @@ export default function RulesCascadeVisualizer({
                 )}
 
                 {cascade.hierarchyCascade.unmanageableRoles.length > 0 && (
-                  <div className="rounded-lg bg-red-950/35 border border-red-600/40 px-3 py-2 text-[11px] text-red-200">
+                  <div className="bg-clay-bg/55 px-4 py-2.5 text-[11px] text-clay-ink">
                     <strong>Bot ceiling:</strong> The bot cannot assign or remove{' '}
                     {cascade.hierarchyCascade.unmanageableRoles
                       .map((r) => `@${r.name}`)
@@ -1031,7 +1053,7 @@ export default function RulesCascadeVisualizer({
                     because it sits at or above the bot&apos;s top role.
                   </div>
                 )}
-              </div>
+              </>
             )}
           </div>
         </div>
