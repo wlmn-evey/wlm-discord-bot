@@ -1,27 +1,22 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { motion } from 'motion/react';
 import {
   ArrowPathIcon,
   ArrowRightIcon,
   ArrowRightOnRectangleIcon,
-  ChatBubbleLeftRightIcon,
-  FireIcon,
+  ChevronDownIcon,
   GlobeAltIcon,
   HeartIcon,
-  IdentificationIcon,
-  LockClosedIcon,
-  ScaleIcon,
-  ShieldCheckIcon,
-  SparklesIcon,
   TrophyIcon,
 } from '@heroicons/react/24/outline';
 import { apiFetch, apiUrl, withGuildQuery } from '../api';
 import { useToast } from '../context/ToastContext';
+import { useScrollSpy } from '../hooks/useScrollSpy';
 import MemberPortalHeader from '../components/MemberPortalHeader';
 import MemberServerPicker from '../components/MemberServerPicker';
 import AnimatedNumber from '../components/AnimatedNumber';
-import SpotlightSurface from '../components/SpotlightSurface';
+import ChapterSpine from '../components/synthesis/ChapterSpine';
+import BotanicalItemIcon from '../components/synthesis/BotanicalPouchIcons';
 import { formatNumber, formatRelativeTime, humanizeAction, parseTimestamp } from '../utils/format';
 
 const AUTH_ERROR_MESSAGES = {
@@ -33,12 +28,18 @@ const AUTH_ERROR_MESSAGES = {
 };
 
 const GOOSE_AMMO_META = {
-  splat_grenade: { label: 'Splat Grenade', emoji: '💣' },
-  golden_tomato: { label: 'Golden Goose Tomato', emoji: '✨' },
-  boomerang_tomato: { label: 'Boomerang Tomato', emoji: '🪃' },
-  stealth_tomato: { label: 'Stealth Tomato', emoji: '🥷' },
-  honkinator: { label: 'The Honkinator', emoji: '🎺' },
+  splat_grenade: { label: 'Splat Grenade' },
+  golden_tomato: { label: 'Golden Goose Tomato' },
+  boomerang_tomato: { label: 'Boomerang Tomato' },
+  stealth_tomato: { label: 'Stealth Tomato' },
+  honkinator: { label: 'The Honkinator' },
 };
+
+const XP_WINDOWS = [
+  { id: '7d', label: '7D' },
+  { id: '30d', label: '30D' },
+  { id: 'all', label: 'ALL TIME' },
+];
 
 function humanizeAmmo(ammoType) {
   const key = String(ammoType || '').toLowerCase();
@@ -48,7 +49,29 @@ function humanizeAmmo(ammoType) {
     .filter(Boolean)
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
     .join(' ');
-  return { label: label || 'Special Ammo', emoji: '🪿' };
+  return { label: label || 'Special Ammo' };
+}
+
+function shortItemLabel(name) {
+  const raw = String(name || '');
+  if (raw === 'Regular Tomato') return 'Regular';
+  if (raw === 'Rotten Tomato') return 'Rotten';
+  if (raw === 'Spicy Tomato') return 'Spicy';
+  if (raw === 'Mystery Tomato') return 'Mystery';
+  if (raw === 'Golden Tomato') return 'Golden';
+  if (raw === 'Fresh Basil') return 'Basil';
+  if (raw === 'Tomato Umbrella') return 'Umbrella';
+  return raw;
+}
+
+function formatDayShort(isoDate, isLast) {
+  if (!isoDate) return '';
+  if (isLast) return 'Today';
+  const parts = String(isoDate).split('-');
+  if (parts.length !== 3) return isoDate;
+  const d = new Date(Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
+  if (Number.isNaN(d.getTime())) return isoDate;
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
 }
 
 function qaStatusClasses(status) {
@@ -69,20 +92,39 @@ function playModePill(mode) {
   if (mode === 'opted_out') {
     return {
       label: 'Opted Out',
-      classes: 'bg-inset border-line text-ink-muted',
+      classes: 'border-band-apricot-line text-band-apricot-muted bg-band-apricot-surface',
     };
   }
   if (mode === 'basil_only') {
     return {
       label: 'Basil-Only Mode',
-      classes: 'bg-sage-bg border-sage-border text-sage-ink',
+      classes: 'border-sage-border bg-sage-bg text-sage-ink',
     };
   }
   return {
     label: 'Full Game',
-    classes: 'bg-accent-soft border-accent-border text-accent-ink',
+    classes: 'border-band-apricot-line bg-band-apricot-surface text-band-apricot-ink',
   };
 }
+
+function buildFallbackBuckets() {
+  const out = [];
+  const today = new Date();
+  for (let i = 13; i >= 0; i -= 1) {
+    const d = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - i));
+    out.push({
+      date: d.toISOString().slice(0, 10),
+      total_xp: 0,
+      message_xp: 0,
+      voice_xp: 0,
+      reaction_xp: 0,
+      bonus_xp: 0,
+    });
+  }
+  return out;
+}
+
+const PORTAL_ACT_IDS = ['act-standing', 'act-tomato', 'act-qa', 'act-privacy'];
 
 export default function MemberPortal() {
   const toast = useToast();
@@ -97,8 +139,16 @@ export default function MemberPortal() {
   const [signingOut, setSigningOut] = useState(false);
   const [authErrorParam] = useState(() => searchParams.get('auth_error'));
 
+  const [xpWindow, setXpWindow] = useState('all');
+  const [selectedDayIdx, setSelectedDayIdx] = useState(13);
+  const [combatOpen, setCombatOpen] = useState(false);
+
   const requestSeqRef = useRef(0);
   const abortRef = useRef(null);
+
+  const { activeId: activeAct, jumpTo: jumpToAct } = useScrollSpy(PORTAL_ACT_IDS, {
+    offsetPx: 140,
+  });
 
   useEffect(() => {
     if (!searchParams.has('auth_error')) return;
@@ -156,6 +206,10 @@ export default function MemberPortal() {
         if (seq !== requestSeqRef.current) return;
         setPortal(data);
         setError(null);
+        const buckets = data?.xp?.daily_xp_14d;
+        if (Array.isArray(buckets) && buckets.length > 0) {
+          setSelectedDayIdx(buckets.length - 1);
+        }
       } catch (err) {
         if (err?.name === 'AbortError' || seq !== requestSeqRef.current) return;
         if (err.status === 401 || (!meResolved && err.status === 403)) {
@@ -226,15 +280,88 @@ export default function MemberPortal() {
   const isCurrentlySplatted = Boolean(splattedDate && splattedDate.getTime() > Date.now());
   const modePill = playModePill(portal?.tomato?.play_mode);
 
+  const dailyBuckets = useMemo(() => {
+    const raw = portal?.xp?.daily_xp_14d;
+    if (Array.isArray(raw) && raw.length > 0) return raw;
+    return buildFallbackBuckets();
+  }, [portal?.xp?.daily_xp_14d]);
+
+  const maxDailyXp = useMemo(
+    () => Math.max(1, ...dailyBuckets.map((b) => Math.max(0, Number(b.total_xp) || 0))),
+    [dailyBuckets]
+  );
+
+  const safeDayIdx = Math.max(0, Math.min(dailyBuckets.length - 1, selectedDayIdx));
+  const selectedDay = dailyBuckets[safeDayIdx] || dailyBuckets[dailyBuckets.length - 1];
+
+  const windowStats = useMemo(() => {
+    if (!portal?.xp) {
+      return { xp: 0, rank: null, label: 'All-Time XP' };
+    }
+    if (xpWindow === '7d') {
+      return { xp: portal.xp.xp_7d, rank: portal.xp.rank_7d, label: 'Last 7 Days XP' };
+    }
+    if (xpWindow === '30d') {
+      return { xp: portal.xp.xp_30d, rank: portal.xp.rank_30d, label: 'Last 30 Days XP' };
+    }
+    return { xp: portal.xp.total_xp, rank: portal.xp.all_time_rank, label: 'All-Time XP' };
+  }, [portal?.xp, xpWindow]);
+
+  const accuracyPct = useMemo(() => {
+    const thrown = portal?.tomato?.tomatoes_thrown || 0;
+    const landed = portal?.tomato?.tomatoes_landed || 0;
+    if (thrown <= 0) return null;
+    return Math.round((landed / thrown) * 100);
+  }, [portal?.tomato?.tomatoes_thrown, portal?.tomato?.tomatoes_landed]);
+
+  const chapters = useMemo(() => {
+    if (!portal) return [];
+    return [
+      {
+        id: 'act-standing',
+        numeral: 'I',
+        label: 'Standing & XP',
+        shortLabel: 'Standing',
+        meta: portal.xp.xp_opted_out ? 'Tracking paused' : `Lv ${portal.xp.level}`,
+      },
+      {
+        id: 'act-tomato',
+        numeral: 'II',
+        label: 'Tomato & Goose',
+        shortLabel: 'Tomato',
+        meta: portal.tomato.game_opted_out
+          ? 'Paused'
+          : `${formatNumber(portal.tomato.coins)} coins`,
+      },
+      {
+        id: 'act-qa',
+        numeral: 'III',
+        label: 'Community Q&A',
+        shortLabel: 'Q&A',
+        meta: `${formatNumber(portal.qa.total_questions)}Q · ${formatNumber(portal.qa.total_answers)}A`,
+      },
+      {
+        id: 'act-privacy',
+        numeral: 'IV',
+        label: 'Privacy & Trust',
+        shortLabel: 'Privacy',
+        meta:
+          portal.appeals.active_appeals_count > 0
+            ? `${portal.appeals.active_appeals_count} active appeal`
+            : 'Controls & exports',
+      },
+    ];
+  }, [portal]);
+
   return (
-    <div className="min-h-screen wlm-atelier-bg text-ink">
-      <div className="max-w-5xl mx-auto px-4 py-6 sm:py-8 space-y-6">
+    <div className="min-h-screen bg-canvas text-ink">
+      <div className="max-w-[1320px] mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-5">
         <MemberPortalHeader activePortal="portal" selectedGuildId={effectiveGuildId} />
 
         {authErrorParam && (
           <div
             role="alert"
-            className="rounded-xl bg-ochre-bg border border-ochre-border px-4 py-3 text-sm text-ochre-ink"
+            className="border border-ochre-border bg-ochre-bg px-4 py-3 text-sm text-ochre-ink rounded-xl"
           >
             {AUTH_ERROR_MESSAGES[authErrorParam] ||
               'Discord sign-in could not be completed. Please try again.'}
@@ -249,92 +376,100 @@ export default function MemberPortal() {
         />
 
         {loading || isSwitchingGuild ? (
-          <div className="wlm-surface p-8 text-center space-y-3">
-            <div className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-accent-soft border border-accent-border text-accent-ink">
-              <ArrowPathIcon className="h-5 w-5 animate-spin" aria-hidden="true" />
+          <div
+            role="status"
+            aria-label="Loading Member Hub"
+            className="border border-line rounded-2xl overflow-hidden divide-y divide-line"
+          >
+            <div className="wlm-band-lagoon p-6 sm:p-8 space-y-4">
+              <div className="h-5 w-48 rounded bg-band-lagoon-surface" />
+              <div className="h-9 w-80 max-w-full rounded bg-band-lagoon-surface" />
+              <div className="h-24 w-full rounded bg-band-lagoon-surface" />
             </div>
-            <p className="text-sm text-ink-secondary">Loading your Member Hub...</p>
+            <div className="wlm-band-apricot p-6 sm:p-8 space-y-4">
+              <div className="h-6 w-64 rounded bg-band-apricot-surface" />
+              <div className="h-20 w-full rounded bg-band-apricot-surface" />
+            </div>
+            <div className="wlm-band-sage p-6 sm:p-8 space-y-3">
+              <div className="h-6 w-52 rounded bg-band-sage-surface" />
+              <div className="h-12 w-full rounded bg-band-sage-surface" />
+            </div>
           </div>
         ) : !member ? (
-          <motion.section
-            initial={{ opacity: 0, y: 12 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.34, ease: [0.16, 1, 0.3, 1] }}
-            className="wlm-surface p-6 sm:p-8 space-y-6"
-          >
-            <div className="max-w-2xl space-y-2.5">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-accent-soft border border-accent-border text-accent-ink">
-                <SparklesIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                Unified Member Self-Service
-              </span>
-              <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-ink">
-                Welcome to your Member Hub
-              </h1>
-              <p className="text-sm text-ink-secondary leading-relaxed">
-                Sign in with Discord to see your live XP level progress, Tomato Game 2.0 stats &amp;
-                Goose arsenal, Community Q&amp;A activity, profile card, supporter perks, appeals,
-                and privacy controls in one calm home.
-              </p>
+          /* Signed-out Printshop Atlas Welcome Surface */
+          <section className="border border-line rounded-2xl overflow-hidden divide-y divide-line">
+            <div className="wlm-band-lagoon p-6 sm:p-9 space-y-5">
+              <div className="max-w-2xl space-y-3">
+                <p className="font-mono text-xs uppercase tracking-[0.12em] text-band-lagoon-muted">
+                  WLMN / Member Self-Service Atlas
+                </p>
+                <h1 className="font-atlas text-3xl sm:text-4xl font-extrabold tracking-tight text-band-lagoon-ink leading-tight">
+                  Your community standing, games, and privacy in one calm sheet.
+                </h1>
+                <p className="text-base text-band-lagoon-muted leading-relaxed max-w-[60ch]">
+                  Sign in with Discord to scrub your 14-day XP history, inspect your Tomato Game 2.0
+                  pouch and active Goose drops, track Community Q&amp;A, and manage your data
+                  controls.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <a
+                  href={loginUrl}
+                  className="wlm-pressable inline-flex items-center gap-2 rounded-xl bg-band-lagoon-ink text-band-lagoon font-semibold text-sm px-5 py-3 hover:opacity-95 transition-opacity"
+                >
+                  <span>Sign in with Discord</span>
+                  <ArrowRightIcon className="h-4 w-4" aria-hidden="true" />
+                </a>
+                <Link
+                  to={withGuildQuery('/leaderboard', selectedGuildId)}
+                  className="wlm-pressable inline-flex items-center gap-2 rounded-xl border border-band-lagoon-line bg-band-lagoon-surface hover:opacity-95 text-band-lagoon-ink font-semibold text-sm px-4 py-3"
+                >
+                  <TrophyIcon className="h-4 w-4 text-band-lagoon-accent" aria-hidden="true" />
+                  <span>Browse Public Leaderboards</span>
+                </Link>
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-line bg-card text-sm">
               {[
                 {
-                  icon: SparklesIcon,
-                  title: 'XP & Level Progress',
-                  desc: 'Track all-time, 7-day, and 30-day standing plus your next role reward.',
+                  num: 'I',
+                  title: 'Standing & 14-Day XP',
+                  desc: 'Compare 7-day, 30-day, and all-time standing alongside your next role reward.',
                 },
                 {
-                  icon: FireIcon,
-                  title: 'Tomato & Goose Stats',
-                  desc: 'View coins, daily streak, 7-item pouch, Basil/Caprese counts & active ammo.',
+                  num: 'II',
+                  title: 'Tomato & Goose Arsenal',
+                  desc: 'Inspect your 7-item botanical pouch, daily streak, Basil buffs, and 72h drops.',
                 },
                 {
-                  icon: ChatBubbleLeftRightIcon,
+                  num: 'III',
                   title: 'Community Q&A',
-                  desc: 'See your submitted questions, review status, and answers shared.',
+                  desc: 'Track submitted questions, review status, and helpful answers shared.',
                 },
                 {
-                  icon: ShieldCheckIcon,
-                  title: 'Profile, Appeals & Privacy',
-                  desc: 'Jump straight into your bio, supporter badge, appeals, or data exports.',
+                  num: 'IV',
+                  title: 'Privacy & Appeals',
+                  desc: 'Adjust opt-outs, export your data archive, or check appeal status anytime.',
                 },
-              ].map((feat) => {
-                const Icon = feat.icon;
-                return (
-                  <div key={feat.title} className="wlm-inset p-3.5 space-y-1.5">
-                    <Icon className="h-4 w-4 text-accent-ink" aria-hidden="true" />
-                    <p className="font-semibold text-ink">{feat.title}</p>
-                    <p className="text-ink-muted leading-snug">{feat.desc}</p>
-                  </div>
-                );
-              })}
+              ].map((feat) => (
+                <div key={feat.num} className="p-5 space-y-1.5">
+                  <span className="font-mono text-xs font-bold text-accent-ink">{feat.num}.</span>
+                  <p className="font-atlas font-bold text-ink">{feat.title}</p>
+                  <p className="text-xs text-ink-muted leading-relaxed">{feat.desc}</p>
+                </div>
+              ))}
             </div>
-
-            <div className="flex flex-wrap items-center gap-3 pt-1">
-              <a
-                href={loginUrl}
-                className="wlm-pressable inline-flex items-center gap-2 rounded-xl bg-accent hover:bg-accent-hover text-on-accent font-semibold text-sm px-5 py-3 shadow-sm transition-colors"
-              >
-                <span>Sign in with Discord</span>
-                <ArrowRightIcon className="h-4 w-4" aria-hidden="true" />
-              </a>
-              <Link
-                to={withGuildQuery('/leaderboard', selectedGuildId)}
-                className="wlm-pressable inline-flex items-center gap-2 rounded-xl border border-line bg-card hover:bg-hover text-ink font-semibold text-sm px-4 py-3 transition-colors"
-              >
-                <TrophyIcon className="h-4 w-4 text-accent-ink" aria-hidden="true" />
-                <span>Browse Public Leaderboards</span>
-              </Link>
-            </div>
-          </motion.section>
+          </section>
         ) : error ? (
           <div
             role="alert"
-            className="wlm-surface p-6 border-clay-border bg-clay-bg/40 flex flex-wrap items-center justify-between gap-4"
+            className="rounded-2xl border border-clay-border bg-clay-bg p-5 flex flex-wrap items-center justify-between gap-4"
           >
             <div className="space-y-1">
-              <p className="text-sm font-semibold text-clay-ink">Couldn&apos;t load your Member Hub</p>
+              <p className="text-sm font-bold text-clay-ink">
+                Could not load your Member Hub right now
+              </p>
               <p className="text-xs text-ink-secondary">{error}</p>
             </div>
             <button
@@ -346,710 +481,918 @@ export default function MemberPortal() {
             </button>
           </div>
         ) : portalMatchesGuild && portal ? (
-          <motion.div
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.32, ease: [0.16, 1, 0.3, 1] }}
-            className="space-y-6"
-          >
-            {/* Identity Hero Strip */}
-            <section className="wlm-surface p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-center gap-4 min-w-0">
-                {portal.avatar_url ? (
-                  <img
-                    src={portal.avatar_url}
-                    alt={portal.display_name}
-                    className="h-14 w-14 rounded-2xl object-cover border border-line shadow-xs shrink-0"
-                  />
-                ) : (
-                  <div className="h-14 w-14 rounded-2xl bg-accent-soft border border-accent-border text-accent-ink font-display font-bold text-xl flex items-center justify-center shrink-0">
-                    {(portal.display_name || '?').slice(0, 1).toUpperCase()}
-                  </div>
-                )}
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-ink truncate">
-                      {portal.display_name}
-                    </h1>
-                    {portal.supporter_privacy?.has_supporter_link && (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-sage-bg border border-sage-border text-sage-ink">
-                        <HeartIcon className="h-3 w-3" aria-hidden="true" />
-                        Verified Supporter
-                      </span>
+          <div className="flex flex-col lg:flex-row gap-6 items-start">
+            <ChapterSpine
+              brandEyebrow="WLMN"
+              brandTitle="ATLAS"
+              chapters={chapters}
+              activeId={activeAct}
+              onSelect={jumpToAct}
+              footer={<span>Jump straight to any act without waiting on scroll reveals.</span>}
+            />
+
+            <div className="flex-1 min-w-0 w-full border border-line rounded-2xl overflow-hidden divide-y divide-line">
+              {!portal.is_guild_member && (
+                <div
+                  role="status"
+                  className="bg-ochre-bg px-5 py-3.5 text-sm text-ochre-ink leading-relaxed"
+                >
+                  You are not currently a member of <strong>{portal.guild_name}</strong>. You can
+                  still review your moderation history, submit or track appeals, and manage your
+                  privacy and data requests below.
+                </div>
+              )}
+
+              {/* ============================================================
+                  ACT I: DEEP LAGOON STANDING & 14-DAY LINKED SCRUBBER
+                 ============================================================ */}
+              <section id="act-standing" className="wlm-band-lagoon p-5 sm:p-7 space-y-6">
+                {/* Identity & Window Strip */}
+                <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-band-lagoon-line/70">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    {portal.avatar_url ? (
+                      <img
+                        src={portal.avatar_url}
+                        alt={portal.display_name}
+                        className="h-12 w-12 rounded-xl object-cover border border-band-lagoon-line shrink-0"
+                      />
+                    ) : (
+                      <div className="h-12 w-12 rounded-xl bg-band-lagoon-surface border border-band-lagoon-line text-band-lagoon-ink font-atlas font-bold text-lg flex items-center justify-center shrink-0">
+                        {(portal.display_name || '?').slice(0, 1).toUpperCase()}
+                      </div>
                     )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-ink-muted">
-                    <span>@{portal.username}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-medium text-ink-secondary">{portal.guild_name}</span>
-                    {portal.network_name && (
-                      <>
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h1 className="font-atlas text-xl sm:text-2xl font-extrabold tracking-tight text-band-lagoon-ink truncate">
+                          {portal.display_name}
+                        </h1>
+                        {portal.supporter_privacy?.has_supporter_link && (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-band-lagoon-surface border border-band-lagoon-accent/60 text-band-lagoon-accent">
+                            <HeartIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                            Verified Supporter
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-band-lagoon-muted">
+                        <span className="font-mono">@{portal.username}</span>
                         <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-1 text-accent-ink font-medium">
-                          <GlobeAltIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                          {portal.network_name}
+                        <span className="font-semibold text-band-lagoon-ink/90">
+                          {portal.guild_name}
                         </span>
-                      </>
+                        {portal.network_name && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="inline-flex items-center gap-1 text-band-lagoon-accent">
+                              <GlobeAltIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                              {portal.network_name}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!portal.xp.xp_opted_out && (
+                      <div
+                        role="group"
+                        aria-label="XP timeframe window"
+                        className="inline-flex items-center rounded-full border border-band-lagoon-line bg-band-lagoon-surface p-0.5 text-xs"
+                      >
+                        {XP_WINDOWS.map((win) => {
+                          const active = xpWindow === win.id;
+                          return (
+                            <button
+                              key={win.id}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => setXpWindow(win.id)}
+                              className={`px-3 py-1 rounded-full font-mono text-xs font-semibold transition-colors ${
+                                active
+                                  ? 'bg-band-lagoon-ink text-band-lagoon'
+                                  : 'text-band-lagoon-muted hover:text-band-lagoon-ink'
+                              }`}
+                            >
+                              {win.label}
+                            </button>
+                          );
+                        })}
+                      </div>
                     )}
+                    <button
+                      type="button"
+                      disabled={refreshing}
+                      onClick={() => loadPortal(true, selectedGuildId)}
+                      className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg border border-band-lagoon-line bg-band-lagoon-surface hover:opacity-95 text-band-lagoon-ink text-xs font-semibold px-3 py-1.5"
+                    >
+                      <ArrowPathIcon
+                        className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      Refresh
+                    </button>
+                    <button
+                      type="button"
+                      disabled={signingOut}
+                      onClick={handleSignOut}
+                      className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg border border-band-lagoon-line hover:bg-band-lagoon-surface text-band-lagoon-muted hover:text-band-lagoon-ink text-xs font-semibold px-3 py-1.5"
+                    >
+                      <ArrowRightOnRectangleIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                      {signingOut ? 'Signing out...' : 'Sign Out'}
+                    </button>
                   </div>
                 </div>
-              </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={refreshing}
-                  onClick={() => loadPortal(true, selectedGuildId)}
-                  className="wlm-pressable inline-flex items-center gap-1.5 rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink text-xs font-semibold px-3 py-2"
-                >
-                  <ArrowPathIcon
-                    className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
-                    aria-hidden="true"
-                  />
-                  Refresh
-                </button>
-                <button
-                  type="button"
-                  disabled={signingOut}
-                  onClick={handleSignOut}
-                  className="wlm-pressable inline-flex items-center gap-1.5 rounded-xl border border-line bg-inset hover:bg-hover text-ink-secondary hover:text-ink text-xs font-semibold px-3 py-2"
-                >
-                  <ArrowRightOnRectangleIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                  {signingOut ? 'Signing out...' : 'Sign Out'}
-                </button>
-              </div>
-            </section>
-
-            {!portal.is_guild_member && (
-              <div
-                role="status"
-                className="rounded-xl bg-ochre-bg border border-ochre-border px-4 py-3 text-sm text-ochre-ink leading-relaxed"
-              >
-                You are not currently a member of <strong>{portal.guild_name}</strong>. You can
-                still review your moderation history, submit or track appeals, and manage your
-                privacy &amp; data requests below.
-              </div>
-            )}
-
-            {/* Main 2-Column Activity Grid */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* XP & Level Progress Card */}
-              <section className="wlm-surface p-5 sm:p-6 flex flex-col justify-between gap-5">
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                      <div className="h-9 w-9 rounded-xl bg-accent-soft border border-accent-border text-accent-ink flex items-center justify-center">
-                        <SparklesIcon className="h-5 w-5" aria-hidden="true" />
-                      </div>
-                      <div>
-                        <h2 className="font-display text-base font-bold text-ink">
-                          XP &amp; Level Progress
-                        </h2>
-                        <p className="text-xs text-ink-muted">Per-server activity standing</p>
-                      </div>
-                    </div>
-                    {portal.xp.effective_multiplier > 1.0 && (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-sage-bg border border-sage-border text-sage-ink tabular-nums">
-                        {portal.xp.effective_multiplier.toFixed(2).replace(/\.00$/, '')}x XP Boost
-                      </span>
-                    )}
+                {portal.xp.xp_opted_out ? (
+                  <div className="rounded-xl border border-band-lagoon-line bg-band-lagoon-surface p-5 space-y-2 max-w-2xl">
+                    <p className="font-atlas text-base font-bold text-band-lagoon-ink">
+                      XP tracking is currently paused
+                    </p>
+                    <p className="text-sm text-band-lagoon-muted leading-relaxed">
+                      You have an active XP tracking restriction, so messages do not earn XP and
+                      your account is excluded from public leaderboards.
+                    </p>
+                    <Link
+                      to={withGuildQuery('/privacy', effectiveGuildId)}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-band-lagoon-accent hover:underline pt-1"
+                    >
+                      Manage in Privacy Settings
+                      <ArrowRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                    </Link>
                   </div>
-
-                  {portal.xp.xp_opted_out ? (
-                    <div className="wlm-inset p-4 space-y-2 text-sm text-ink-secondary">
-                      <p className="font-semibold text-ink">XP tracking is currently paused</p>
-                      <p className="text-xs leading-relaxed">
-                        You have an active XP tracking restriction, so your messages do not earn XP
-                        and your account is excluded from public leaderboards.
-                      </p>
-                      <Link
-                        to={withGuildQuery('/privacy', effectiveGuildId)}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-accent-ink hover:underline"
-                      >
-                        Manage in Privacy Settings
-                        <ArrowRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                      </Link>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="grid grid-cols-3 gap-3">
-                        <div className="wlm-inset p-3.5">
-                          <p className="text-[11px] text-ink-muted font-medium">Current Level</p>
-                          <p className="font-display text-2xl font-extrabold text-ink mt-0.5">
-                            Lv <AnimatedNumber value={portal.xp.level} />
-                          </p>
-                        </div>
-                        <div className="wlm-inset p-3.5">
-                          <p className="text-[11px] text-ink-muted font-medium">Total XP</p>
-                          <p className="font-display text-2xl font-extrabold text-accent-ink mt-0.5">
-                            <AnimatedNumber value={portal.xp.total_xp} />
-                          </p>
-                        </div>
-                        <div className="wlm-inset p-3.5">
-                          <p className="text-[11px] text-ink-muted font-medium">All-Time Rank</p>
-                          <p className="font-display text-2xl font-extrabold text-ink mt-0.5 tabular-nums">
-                            {portal.xp.all_time_rank ? `#${formatNumber(portal.xp.all_time_rank)}` : '—'}
-                          </p>
-                        </div>
+                ) : (
+                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-end">
+                    {/* Left: Big Tabular Standing & Level Bar */}
+                    <div className="xl:col-span-6 space-y-4">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs uppercase tracking-[0.12em] text-band-lagoon-muted">
+                          Act I · Standing &amp; XP
+                        </span>
+                        {portal.xp.effective_multiplier > 1.0 && (
+                          <span className="font-mono text-xs font-semibold px-2 py-0.5 rounded-full bg-band-lagoon-surface border border-band-lagoon-accent/60 text-band-lagoon-accent tabular-nums">
+                            {portal.xp.effective_multiplier.toFixed(2).replace(/\.00$/, '')}x XP
+                            Boost
+                          </span>
+                        )}
                       </div>
 
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-medium text-ink-secondary">
-                            Progress to Level {portal.xp.level + 1}
-                          </span>
-                          <span className="tabular-nums text-ink-muted">
-                            {formatNumber(portal.xp.xp_into_level)} /{' '}
-                            {formatNumber(portal.xp.xp_for_next_level)} XP ({xpPct}%)
-                          </span>
-                        </div>
-                        <div className="h-2.5 w-full rounded-full bg-inset border border-line overflow-hidden">
+                      <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 font-atlas text-2xl sm:text-3xl font-extrabold tracking-tight text-band-lagoon-ink tabular-nums">
+                        <span>
+                          LV <AnimatedNumber value={portal.xp.level} />
+                        </span>
+                        <span aria-hidden="true" className="text-band-lagoon-line">
+                          ·
+                        </span>
+                        <span className="text-band-lagoon-accent">
+                          <AnimatedNumber value={windowStats.xp} /> XP
+                        </span>
+                        <span aria-hidden="true" className="text-band-lagoon-line">
+                          ·
+                        </span>
+                        <span>
+                          {windowStats.rank ? `RANK #${formatNumber(windowStats.rank)}` : 'UNRANKED'}
+                        </span>
+                      </div>
+
+                      <div className="space-y-2">
+                        <div className="h-2.5 w-full rounded-full bg-band-lagoon-surface border border-band-lagoon-line overflow-hidden">
                           <div
-                            className="h-full rounded-full bg-accent transition-all duration-500"
+                            className="h-full rounded-full bg-band-lagoon-ink transition-[width] duration-300"
                             style={{ width: `${xpPct}%` }}
                           />
                         </div>
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-2.5 text-xs">
-                        <div className="rounded-xl border border-line bg-card/60 px-3 py-2.5 flex items-center justify-between gap-2">
-                          <span className="text-ink-muted">Last 7 Days</span>
-                          <span className="font-semibold text-ink tabular-nums">
-                            {formatNumber(portal.xp.xp_7d)} XP
-                            {portal.xp.rank_7d ? ` · #${formatNumber(portal.xp.rank_7d)}` : ''}
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-band-lagoon-muted tabular-nums">
+                          <span>
+                            {xpPct}% to Level {portal.xp.level + 1}
+                            {portal.xp.next_role_reward && (
+                              <>
+                                {' '}
+                                (Next role at Lv {portal.xp.next_role_reward.level}:{' '}
+                                <strong className="text-band-lagoon-ink">
+                                  {portal.xp.next_role_reward.role_name}
+                                </strong>
+                                )
+                              </>
+                            )}
+                          </span>
+                          <span className="font-mono">
+                            {formatNumber(portal.xp.xp_into_level)} /{' '}
+                            {formatNumber(portal.xp.xp_for_next_level)} XP
                           </span>
                         </div>
-                        <div className="rounded-xl border border-line bg-card/60 px-3 py-2.5 flex items-center justify-between gap-2">
-                          <span className="text-ink-muted">Last 30 Days</span>
-                          <span className="font-semibold text-ink tabular-nums">
-                            {formatNumber(portal.xp.xp_30d)} XP
-                            {portal.xp.rank_30d ? ` · #${formatNumber(portal.xp.rank_30d)}` : ''}
-                          </span>
-                        </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-band-lagoon-muted pt-1">
+                        <span className="font-mono">{windowStats.label}</span>
                         {portal.xp.xp_to_next_rank != null && (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-ochre-bg border border-ochre-border text-ochre-ink font-medium tabular-nums">
-                            {formatNumber(portal.xp.xp_to_next_rank)} XP to climb one rank
+                          <span>
+                            <strong className="font-mono text-band-lagoon-warm">
+                              {formatNumber(portal.xp.xp_to_next_rank)} XP
+                            </strong>{' '}
+                            to climb one rank
                           </span>
                         )}
-                        {portal.xp.next_role_reward && (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-accent-soft border border-accent-border text-accent-ink font-medium">
-                            Next role at Lv {portal.xp.next_role_reward.level}:{' '}
-                            <strong>{portal.xp.next_role_reward.role_name}</strong>
-                          </span>
+                        {portal.public_leaderboard_enabled && (
+                          <Link
+                            to={withGuildQuery('/leaderboard', effectiveGuildId)}
+                            className="inline-flex items-center gap-1 font-semibold text-band-lagoon-accent hover:underline"
+                          >
+                            <TrophyIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                            XP Leaderboard
+                          </Link>
                         )}
                       </div>
-                    </>
-                  )}
-                </div>
+                    </div>
 
-                {portal.public_leaderboard_enabled && (
-                  <div className="pt-3 border-t border-line flex items-center justify-between">
-                    <span className="text-xs text-ink-muted">See how the community stacks up</span>
-                    <Link
-                      to={withGuildQuery('/leaderboard', effectiveGuildId)}
-                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent-ink hover:underline"
-                    >
-                      <TrophyIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                      Open XP Leaderboard
-                    </Link>
+                    {/* Right: Interactive 14-Day Linked Activity Scrubber */}
+                    <div className="xl:col-span-6 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label
+                          htmlFor="portal-xp-scrubber"
+                          className="font-mono text-xs uppercase tracking-[0.08em] text-band-lagoon-muted"
+                        >
+                          14-Day XP Ledger
+                        </label>
+                        <div className="inline-flex flex-wrap items-center gap-2 rounded-lg bg-band-lagoon-ink text-band-lagoon px-2.5 py-1 text-xs font-semibold tabular-nums">
+                          <span>
+                            {formatDayShort(
+                              selectedDay?.date,
+                              safeDayIdx === dailyBuckets.length - 1
+                            )}
+                            :
+                          </span>
+                          <span className="font-mono">
+                            {selectedDay?.total_xp > 0 ? `+${formatNumber(selectedDay.total_xp)}` : formatNumber(selectedDay?.total_xp || 0)}{' '}
+                            XP
+                          </span>
+                          {(selectedDay?.message_xp > 0 ||
+                            selectedDay?.voice_xp > 0 ||
+                            selectedDay?.reaction_xp > 0 ||
+                            selectedDay?.bonus_xp > 0) && (
+                            <span className="font-normal opacity-80">
+                              {[
+                                selectedDay.message_xp > 0
+                                  ? `${formatNumber(selectedDay.message_xp)} msg`
+                                  : null,
+                                selectedDay.voice_xp > 0
+                                  ? `${formatNumber(selectedDay.voice_xp)} voice`
+                                  : null,
+                                selectedDay.reaction_xp > 0
+                                  ? `${formatNumber(selectedDay.reaction_xp)} react`
+                                  : null,
+                                selectedDay.bonus_xp > 0
+                                  ? `${formatNumber(selectedDay.bonus_xp)} bonus`
+                                  : null,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div
+                        className="grid items-end gap-1.5 h-20 pt-2 border-b border-band-lagoon-line"
+                        style={{
+                          gridTemplateColumns: `repeat(${dailyBuckets.length}, minmax(0, 1fr))`,
+                        }}
+                      >
+                        {dailyBuckets.map((bucket, idx) => {
+                          const total = Math.max(0, Number(bucket.total_xp) || 0);
+                          const msg = Math.max(0, Number(bucket.message_xp) || 0);
+                          const other = Math.max(0, total - msg);
+                          const totalPct = total > 0 ? Math.max(12, Math.round((total / maxDailyXp) * 100)) : 5;
+                          const otherPct = other > 0 ? Math.max(10, Math.round((other / maxDailyXp) * 100)) : 0;
+                          const isSelected = idx === safeDayIdx;
+                          return (
+                            <button
+                              key={bucket.date}
+                              type="button"
+                              onClick={() => setSelectedDayIdx(idx)}
+                              aria-label={`${formatDayShort(bucket.date, idx === dailyBuckets.length - 1)}: ${formatNumber(bucket.total_xp)} XP`}
+                              aria-pressed={isSelected}
+                              className={`h-full flex items-end justify-center gap-0.5 pb-0.5 rounded-t transition-opacity ${
+                                isSelected ? 'opacity-100' : 'opacity-65 hover:opacity-95'
+                              }`}
+                            >
+                              <span
+                                className="w-full max-w-[10px] rounded-t-xs transition-[height] duration-200"
+                                style={{
+                                  height: `${totalPct}%`,
+                                  backgroundColor: isSelected
+                                    ? 'var(--band-lagoon-ink)'
+                                    : 'var(--band-lagoon-accent)',
+                                }}
+                              />
+                              {otherPct > 0 && (
+                                <span
+                                  className="w-full max-w-[8px] rounded-t-xs transition-[height] duration-200"
+                                  style={{
+                                    height: `${otherPct}%`,
+                                    backgroundColor: 'var(--band-lagoon-warm)',
+                                  }}
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <input
+                        id="portal-xp-scrubber"
+                        type="range"
+                        min={0}
+                        max={Math.max(0, dailyBuckets.length - 1)}
+                        value={safeDayIdx}
+                        onChange={(e) => setSelectedDayIdx(Number(e.target.value))}
+                        className="wlm-scrubber"
+                      />
+
+                      <div className="flex items-center justify-between font-mono text-[11px] text-band-lagoon-muted">
+                        <span>{formatDayShort(dailyBuckets[0]?.date, false)}</span>
+                        <span>
+                          {formatDayShort(
+                            dailyBuckets[Math.floor(dailyBuckets.length / 2)]?.date,
+                            false
+                          )}
+                        </span>
+                        <span>Today</span>
+                      </div>
+                    </div>
                   </div>
                 )}
               </section>
 
-              {/* Tomato Game 2.0 & Goose Arsenal Card */}
-              <section className="wlm-surface p-5 sm:p-6 flex flex-col justify-between gap-5">
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                      <div className="h-9 w-9 rounded-xl bg-clay-bg border border-clay-border text-clay-ink flex items-center justify-center text-lg">
-                        <span aria-hidden="true">🍅</span>
-                      </div>
-                      <div>
-                        <h2 className="font-display text-base font-bold text-ink">
-                          Tomato Game 2.0 &amp; Goose Arsenal
-                        </h2>
-                        <p className="text-xs text-ink-muted">{portal.tomato.player_title}</p>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5">
+              {/* ============================================================
+                  ACT II: SUNLIT APRICOT TOMATO GAME 2.0 & GOOSE ARSENAL
+                 ============================================================ */}
+              <section id="act-tomato" className="wlm-band-apricot p-5 sm:p-7 space-y-5">
+                <div className="flex flex-wrap items-baseline justify-between gap-4 pb-4 border-b border-band-apricot-line">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <h2 className="font-atlas text-2xl font-extrabold tracking-tight text-band-apricot-ink">
+                        Tomato Game 2.0 &amp; Goose Arsenal
+                      </h2>
                       <span
-                        className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${modePill.classes}`}
+                        className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border ${modePill.classes}`}
                       >
                         {modePill.label}
                       </span>
                       {portal.tomato.shared_across_network && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-accent-soft border border-accent-border text-accent-ink">
-                          <GlobeAltIcon className="h-3 w-3" aria-hidden="true" />
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border border-band-apricot-line bg-band-apricot-surface text-band-apricot-ink">
+                          <GlobeAltIcon className="h-3.5 w-3.5" aria-hidden="true" />
                           Shared
                         </span>
                       )}
                     </div>
+                    <p className="text-xs text-band-apricot-muted">{portal.tomato.player_title}</p>
                   </div>
 
-                  {isCurrentlySplatted && (
-                    <div className="rounded-xl bg-clay-bg border border-clay-border px-3.5 py-2 text-xs text-clay-ink font-medium">
-                      Currently splatted — clears {formatRelativeTime(portal.tomato.splatted_until)}.
-                    </div>
-                  )}
-
-                  {portal.tomato.game_opted_out ? (
-                    <div className="wlm-inset p-4 space-y-2 text-sm text-ink-secondary">
-                      <p className="font-semibold text-ink">Tomato Game participation is paused</p>
-                      <p className="text-xs leading-relaxed">
-                        You are opted out of Tomato Game throwing and public game leaderboards. Use{' '}
-                        <code className="text-xs">/tomato</code> in Discord or adjust your{' '}
-                        <Link
-                          to={withGuildQuery('/privacy', effectiveGuildId)}
-                          className="text-accent-ink font-semibold hover:underline"
-                        >
-                          Privacy Settings
-                        </Link>{' '}
-                        anytime.
-                      </p>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="grid grid-cols-3 gap-3">
-                        <div className="wlm-inset p-3.5">
-                          <p className="text-[11px] text-ink-muted font-medium">Tomato Coins</p>
-                          <p className="font-display text-2xl font-extrabold text-ochre-ink mt-0.5">
-                            <AnimatedNumber value={portal.tomato.coins} />
-                          </p>
-                        </div>
-                        <div className="wlm-inset p-3.5">
-                          <p className="text-[11px] text-ink-muted font-medium">Daily Streak</p>
-                          <p className="font-display text-2xl font-extrabold text-ink mt-0.5">
-                            <AnimatedNumber value={portal.tomato.daily_streak} />
-                            <span className="text-xs font-medium text-ink-muted ml-1">d</span>
-                          </p>
-                          <p className="text-[10px] text-ink-muted tabular-nums">
-                            Best: {formatNumber(portal.tomato.best_daily_streak)}d
-                          </p>
-                        </div>
-                        <div className="wlm-inset p-3.5">
-                          <p className="text-[11px] text-ink-muted font-medium">Duels</p>
-                          <p className="font-display text-2xl font-extrabold text-ink mt-0.5 tabular-nums">
-                            {formatNumber(portal.tomato.duels_won)}W
-                            <span className="text-sm font-semibold text-ink-muted">
-                              /{formatNumber(portal.tomato.duels_lost)}L
-                            </span>
-                          </p>
-                        </div>
+                  {/* Single Inline Hairline Metric Bar */}
+                  {!portal.tomato.game_opted_out && (
+                    <dl className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm tabular-nums">
+                      <div className="flex items-baseline gap-1.5">
+                        <dd className="font-mono font-bold text-band-apricot-accent">
+                          <AnimatedNumber value={portal.tomato.coins} />
+                        </dd>
+                        <dt className="text-xs text-band-apricot-muted">Coins</dt>
                       </div>
-
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                        {[
-                          { label: 'Thrown', value: formatNumber(portal.tomato.tomatoes_thrown) },
-                          { label: 'Landed', value: formatNumber(portal.tomato.tomatoes_landed) },
-                          { label: 'Dodged', value: formatNumber(portal.tomato.tomatoes_dodged) },
-                          {
-                            label: 'Best Reflex',
-                            value: portal.tomato.fastest_dodge_ms
-                              ? `${formatNumber(portal.tomato.fastest_dodge_ms)} ms`
-                              : '—',
-                          },
-                          {
-                            label: 'Perfect Catches',
-                            value: formatNumber(portal.tomato.perfect_catches),
-                          },
-                          {
-                            label: 'Best Hit Streak',
-                            value: formatNumber(portal.tomato.best_hit_streak),
-                          },
-                          {
-                            label: 'Basil Gifted',
-                            value: `${formatNumber(portal.tomato.basil_given)} 🌿`,
-                          },
-                          {
-                            label: 'Caprese Plated',
-                            value: `${formatNumber(portal.tomato.caprese_plated)} 🥗`,
-                          },
-                        ].map((stat) => (
-                          <div
-                            key={stat.label}
-                            className="rounded-xl border border-line bg-card/60 px-2.5 py-2"
-                          >
-                            <p className="text-[10px] text-ink-muted truncate">{stat.label}</p>
-                            <p className="font-semibold text-ink tabular-nums mt-0.5">
-                              {stat.value}
-                            </p>
-                          </div>
-                        ))}
+                      <span aria-hidden="true" className="text-band-apricot-line">
+                        |
+                      </span>
+                      <div className="flex items-baseline gap-1.5">
+                        <dd className="font-mono font-bold text-band-apricot-ink">
+                          {formatNumber(portal.tomato.tomatoes_thrown)}
+                        </dd>
+                        <dt className="text-xs text-band-apricot-muted">Thrown</dt>
                       </div>
-
-                      {/* 7-Item Inventory Pouch */}
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between">
-                          <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
-                            Tomato Pouch
-                          </p>
-                          {portal.tomato.basil_buff_charges > 0 && (
-                            <span className="text-[11px] font-medium text-sage-ink tabular-nums">
-                              🌿 {formatNumber(portal.tomato.basil_buff_charges)} Basil Buff{' '}
-                              {portal.tomato.basil_buff_charges === 1 ? 'charge' : 'charges'}
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {(portal.tomato.inventory || []).map((item) => (
-                            <span
-                              key={item.name}
-                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs tabular-nums ${
-                                item.quantity > 0
-                                  ? 'bg-card border-line text-ink font-medium'
-                                  : 'bg-inset/60 border-line/60 text-ink-muted opacity-70'
-                              }`}
-                            >
-                              <span aria-hidden="true">{item.emoji}</span>
-                              <span>{item.name}</span>
-                              <span className="font-bold">×{formatNumber(item.quantity)}</span>
-                            </span>
-                          ))}
-                        </div>
+                      <span aria-hidden="true" className="text-band-apricot-line">
+                        |
+                      </span>
+                      <div className="flex items-baseline gap-1.5">
+                        <dd className="font-mono font-bold text-band-apricot-ink">
+                          {accuracyPct !== null ? `${accuracyPct}%` : 'N/A'}
+                        </dd>
+                        <dt className="text-xs text-band-apricot-muted">Accuracy</dt>
                       </div>
-
-                      {/* Active 72h Goose Arsenal */}
-                      <div className="space-y-2">
-                        <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
-                          Active Goose Arsenal (72h)
-                        </p>
-                        {(portal.tomato.goose_arsenal || []).length === 0 ? (
-                          <p className="text-xs text-ink-muted">
-                            No special Goose ammo active right now — feed the Goose during a rampage
-                            to earn rare drops.
-                          </p>
-                        ) : (
-                          <div className="flex flex-wrap gap-2">
-                            {portal.tomato.goose_arsenal.map((ammo, idx) => {
-                              const meta = humanizeAmmo(ammo.ammo_type);
-                              return (
-                                <div
-                                  key={`${ammo.ammo_type}-${idx}`}
-                                  className="inline-flex items-center gap-2 rounded-xl bg-ochre-bg/70 border border-ochre-border px-3 py-1.5 text-xs text-ochre-ink"
-                                >
-                                  <span aria-hidden="true">{meta.emoji}</span>
-                                  <span className="font-semibold">
-                                    {meta.label} ×{formatNumber(ammo.quantity)}
-                                  </span>
-                                  {ammo.remaining_uses != null && (
-                                    <span className="tabular-nums opacity-85">
-                                      ({formatNumber(ammo.remaining_uses)} uses)
-                                    </span>
-                                  )}
-                                  <span className="text-[11px] opacity-75">
-                                    · expires {formatRelativeTime(ammo.expires_at)}
-                                  </span>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
+                      <span aria-hidden="true" className="text-band-apricot-line">
+                        |
+                      </span>
+                      <div className="flex items-baseline gap-1.5">
+                        <dd className="font-mono font-bold text-band-apricot-ink">
+                          {portal.tomato.fastest_dodge_ms
+                            ? `${formatNumber(portal.tomato.fastest_dodge_ms)} ms`
+                            : 'N/A'}
+                        </dd>
+                        <dt className="text-xs text-band-apricot-muted">Best Reflex</dt>
                       </div>
-                    </>
+                      <span aria-hidden="true" className="text-band-apricot-line">
+                        |
+                      </span>
+                      <div className="flex items-baseline gap-1.5">
+                        <dd className="font-mono font-bold text-band-apricot-ink">
+                          {formatNumber(portal.tomato.basil_given)} /{' '}
+                          {formatNumber(portal.tomato.caprese_plated)}
+                        </dd>
+                        <dt className="text-xs text-band-apricot-muted">Basil / Caprese</dt>
+                      </div>
+                    </dl>
                   )}
                 </div>
 
-                {portal.public_leaderboard_enabled && (
-                  <div className="pt-3 border-t border-line flex items-center justify-between">
-                    <span className="text-xs text-ink-muted">Compare across all 11 categories</span>
-                    <Link
-                      to={withGuildQuery('/leaderboard?tab=tomato', effectiveGuildId)}
-                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent-ink hover:underline"
+                {isCurrentlySplatted && (
+                  <div className="rounded-xl bg-clay-bg border border-clay-border px-4 py-2.5 text-sm text-clay-ink font-medium">
+                    Currently splatted: clears {formatRelativeTime(portal.tomato.splatted_until)}.
+                  </div>
+                )}
+
+                {portal.tomato.game_opted_out ? (
+                  <div className="rounded-xl border border-band-apricot-line bg-band-apricot-surface p-5 space-y-2 max-w-2xl">
+                    <p className="font-atlas text-base font-bold text-band-apricot-ink">
+                      Tomato Game participation is paused
+                    </p>
+                    <p className="text-sm text-band-apricot-muted leading-relaxed">
+                      You are opted out of Tomato Game throwing and public game leaderboards. Use{' '}
+                      <code className="font-mono text-xs">/tomato</code> in Discord or update your{' '}
+                      <Link
+                        to={withGuildQuery('/privacy', effectiveGuildId)}
+                        className="font-semibold text-band-apricot-accent hover:underline"
+                      >
+                        Privacy Settings
+                      </Link>{' '}
+                      anytime.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-5">
+                    {/* Active 72h Goose Arsenal + Basil Buff Strip */}
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                      <span className="font-mono text-xs font-bold uppercase tracking-[0.08em] text-band-apricot-muted sm:w-40 shrink-0">
+                        Active 72h Goose Arsenal
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {(portal.tomato.goose_arsenal || []).map((ammo, idx) => {
+                          const meta = humanizeAmmo(ammo.ammo_type);
+                          return (
+                            <span
+                              key={`${ammo.ammo_type}-${idx}`}
+                              className="inline-flex items-center gap-1.5 rounded-full bg-band-apricot-fill text-on-accent px-3.5 py-1 text-xs font-semibold tabular-nums"
+                            >
+                              <span>
+                                {meta.label} ×{formatNumber(ammo.quantity)}
+                              </span>
+                              {ammo.remaining_uses != null && (
+                                <span className="opacity-85">
+                                  ({formatNumber(ammo.remaining_uses)} uses)
+                                </span>
+                              )}
+                              <span className="opacity-80">
+                                · {formatRelativeTime(ammo.expires_at)}
+                              </span>
+                            </span>
+                          );
+                        })}
+                        {portal.tomato.basil_buff_charges > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-band-apricot-ink/40 bg-band-apricot-surface px-3.5 py-1 text-xs font-semibold text-band-apricot-ink tabular-nums">
+                            {formatNumber(portal.tomato.basil_buff_charges)} Basil Buff{' '}
+                            {portal.tomato.basil_buff_charges === 1 ? 'charge' : 'charges'}
+                          </span>
+                        )}
+                        {(portal.tomato.goose_arsenal || []).length === 0 &&
+                          portal.tomato.basil_buff_charges === 0 && (
+                            <span className="text-xs text-band-apricot-muted">
+                              No special Goose drops active right now. Feed the Goose during a
+                              rampage to earn 72-hour drops.
+                            </span>
+                          )}
+                      </div>
+                    </div>
+
+                    {/* 7-Item Botanical Specimen Pouch */}
+                    <div className="flex flex-col sm:flex-row sm:items-stretch gap-3">
+                      <div className="sm:w-40 shrink-0 pt-1">
+                        <span className="font-mono text-xs font-bold uppercase tracking-[0.08em] text-band-apricot-muted block">
+                          Member Pouch ({(portal.tomato.inventory || []).length})
+                        </span>
+                        <span className="text-xs text-band-apricot-muted mt-1 block tabular-nums">
+                          Streak {formatNumber(portal.tomato.daily_streak)}d (best{' '}
+                          {formatNumber(portal.tomato.best_daily_streak)}d)
+                        </span>
+                      </div>
+                      <div className="flex-1 min-w-0 rounded-xl border border-band-apricot-ink/35 bg-band-apricot-surface overflow-x-auto">
+                        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-7 divide-x divide-y md:divide-y-0 divide-band-apricot-line">
+                          {(portal.tomato.inventory || []).map((item) => {
+                            const hasQty = item.quantity > 0;
+                            return (
+                              <div
+                                key={item.name}
+                                title={`${item.name}: ${formatNumber(item.quantity)}`}
+                                className={`px-2.5 py-3.5 flex flex-col items-center justify-center text-center gap-1.5 ${
+                                  hasQty ? 'text-band-apricot-ink' : 'text-band-apricot-muted opacity-55'
+                                }`}
+                              >
+                                <BotanicalItemIcon name={item.name} className="h-9 w-9" />
+                                <span className="text-xs font-semibold leading-tight">
+                                  {shortItemLabel(item.name)}
+                                </span>
+                                <span className="font-mono text-xs font-bold tabular-nums">
+                                  ×{formatNumber(item.quantity)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Inline Expanding Combat & Duels Lens + Leaderboard Footer */}
+                    <div className="pt-2 border-t border-band-apricot-line flex flex-wrap items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        aria-expanded={combatOpen}
+                        onClick={() => setCombatOpen((v) => !v)}
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-band-apricot-ink hover:text-band-apricot-accent"
+                      >
+                        <span>
+                          {combatOpen ? 'Hide combat & duel details' : 'Expand combat & duel details'}
+                        </span>
+                        <ChevronDownIcon
+                          className={`h-4 w-4 transition-transform duration-200 ${
+                            combatOpen ? 'rotate-180' : ''
+                          }`}
+                          aria-hidden="true"
+                        />
+                      </button>
+
+                      {portal.public_leaderboard_enabled && (
+                        <Link
+                          to={withGuildQuery('/leaderboard?tab=tomato', effectiveGuildId)}
+                          className="inline-flex items-center gap-1.5 text-xs font-semibold text-band-apricot-accent hover:underline"
+                        >
+                          <TrophyIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                          Compare across 11 Tomato categories
+                        </Link>
+                      )}
+                    </div>
+
+                    <div
+                      className="wlm-accordion"
+                      data-open={combatOpen ? 'true' : 'false'}
+                      aria-hidden={!combatOpen}
+                      inert={!combatOpen}
                     >
-                      <TrophyIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                      Open Tomato Leaderboard
-                    </Link>
+                      <div>
+                        <dl className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 pt-3 border-t border-band-apricot-line/70 text-xs tabular-nums">
+                          {[
+                            {
+                              label: 'Duels Record',
+                              value: `${formatNumber(portal.tomato.duels_won)}W / ${formatNumber(portal.tomato.duels_lost)}L`,
+                            },
+                            {
+                              label: 'Tomatoes Landed',
+                              value: formatNumber(portal.tomato.tomatoes_landed),
+                            },
+                            {
+                              label: 'Tomatoes Dodged',
+                              value: formatNumber(portal.tomato.tomatoes_dodged),
+                            },
+                            {
+                              label: 'Perfect Catches',
+                              value: formatNumber(portal.tomato.perfect_catches),
+                            },
+                            {
+                              label: 'Best Hit Streak',
+                              value: formatNumber(portal.tomato.best_hit_streak),
+                            },
+                            {
+                              label: 'Basil Received',
+                              value: formatNumber(portal.tomato.basil_received),
+                            },
+                          ].map((stat) => (
+                            <div key={stat.label} className="space-y-0.5">
+                              <dt className="text-band-apricot-muted">{stat.label}</dt>
+                              <dd className="font-mono text-sm font-bold text-band-apricot-ink">
+                                {stat.value}
+                              </dd>
+                            </div>
+                          ))}
+                        </dl>
+                      </div>
+                    </div>
                   </div>
                 )}
               </section>
-            </div>
 
-            {/* Community Q&A Activity Card */}
-            <section className="wlm-surface p-5 sm:p-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <div className="h-9 w-9 rounded-xl bg-sage-bg border border-sage-border text-sage-ink flex items-center justify-center">
-                    <ChatBubbleLeftRightIcon className="h-5 w-5" aria-hidden="true" />
-                  </div>
-                  <div>
-                    <h2 className="font-display text-base font-bold text-ink">
-                      My Community Q&amp;A Activity
+              {/* ============================================================
+                  ACT III: BOTANICAL SAGE COMMUNITY Q&A FOOTPRINT
+                 ============================================================ */}
+              <section id="act-qa" className="wlm-band-sage p-5 sm:p-7 space-y-4">
+                <div className="flex flex-wrap items-baseline justify-between gap-4 pb-3 border-b border-band-sage-line">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h2 className="font-atlas text-2xl font-extrabold tracking-tight text-band-sage-ink">
+                      Community Q&amp;A
                     </h2>
-                    <p className="text-xs text-ink-muted">
-                      Your submitted questions and answers in {portal.guild_name}
-                    </p>
+                    {portal.qa.qa_opted_out && (
+                      <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold border border-band-sage-line bg-band-sage-surface text-band-sage-muted">
+                        Q&amp;A Paused
+                      </span>
+                    )}
                   </div>
-                </div>
-                {portal.qa.qa_opted_out && (
-                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-inset border border-line text-ink-muted">
-                    Q&amp;A Paused
-                  </span>
-                )}
-              </div>
 
-              {!portal.qa.qa_enabled && portal.qa.total_questions === 0 && portal.qa.total_answers === 0 ? (
-                <p className="text-xs text-ink-muted">
-                  Community Q&amp;A is not currently active on this server.
-                </p>
-              ) : (
-                <>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                    {[
-                      { label: 'Questions Asked', value: portal.qa.total_questions },
-                      { label: 'Approved', value: portal.qa.approved_questions },
-                      { label: 'Pending Review', value: portal.qa.pending_questions },
-                      { label: 'Answers Shared', value: portal.qa.total_answers },
-                    ].map((metric) => (
-                      <div key={metric.label} className="wlm-inset p-3">
-                        <p className="text-[11px] text-ink-muted">{metric.label}</p>
-                        <p className="font-display text-xl font-bold text-ink mt-0.5 tabular-nums">
-                          {formatNumber(metric.value)}
-                        </p>
+                  {(!portal.qa.qa_enabled &&
+                    portal.qa.total_questions === 0 &&
+                    portal.qa.total_answers === 0) ? (
+                    <span className="text-xs text-band-sage-muted">
+                      Not currently active on this server
+                    </span>
+                  ) : (
+                    <dl className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-sm tabular-nums">
+                      <div className="flex items-baseline gap-1.5">
+                        <dd className="font-mono font-bold text-band-sage-ink">
+                          {formatNumber(portal.qa.total_questions)}
+                        </dd>
+                        <dt className="text-xs text-band-sage-muted">Questions</dt>
                       </div>
-                    ))}
-                  </div>
-
-                  {(portal.qa.recent_questions || []).length > 0 && (
-                    <div className="divide-y divide-line border border-line rounded-xl overflow-hidden bg-card/60">
-                      {portal.qa.recent_questions.map((q) => (
-                        <div
-                          key={q.id}
-                          className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <p className="font-semibold text-ink truncate">{q.title}</p>
-                            <p className="text-ink-muted mt-0.5">
-                              {formatNumber(q.answer_count)}{' '}
-                              {q.answer_count === 1 ? 'answer' : 'answers'} ·{' '}
-                              {formatRelativeTime(q.created_at)}
-                            </p>
-                          </div>
-                          <span
-                            className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold border capitalize ${qaStatusClasses(
-                              q.status
-                            )}`}
-                          >
-                            {q.status}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
+                      <span aria-hidden="true" className="text-band-sage-line">
+                        |
+                      </span>
+                      <div className="flex items-baseline gap-1.5">
+                        <dd className="font-mono font-bold text-band-sage-accent">
+                          {formatNumber(portal.qa.approved_questions)}
+                        </dd>
+                        <dt className="text-xs text-band-sage-muted">Approved</dt>
+                      </div>
+                      <span aria-hidden="true" className="text-band-sage-line">
+                        |
+                      </span>
+                      <div className="flex items-baseline gap-1.5">
+                        <dd className="font-mono font-bold text-band-sage-ink">
+                          {formatNumber(portal.qa.pending_questions)}
+                        </dd>
+                        <dt className="text-xs text-band-sage-muted">Pending</dt>
+                      </div>
+                      <span aria-hidden="true" className="text-band-sage-line">
+                        |
+                      </span>
+                      <div className="flex items-baseline gap-1.5">
+                        <dd className="font-mono font-bold text-band-sage-ink">
+                          {formatNumber(portal.qa.total_answers)}
+                        </dd>
+                        <dt className="text-xs text-band-sage-muted">Answers Shared</dt>
+                      </div>
+                    </dl>
                   )}
-                </>
-              )}
-            </section>
+                </div>
 
-            {/* Self-Service Shortcut Cards */}
-            <section className="space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="font-display text-sm font-bold uppercase tracking-wider text-ink-muted">
-                  Self-Service Portals &amp; Account Controls
-                </h2>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* Community Profile & Birthday */}
-                <SpotlightSurface
-                  as={Link}
-                  to={withGuildQuery('/profile', effectiveGuildId)}
-                  className="group wlm-surface wlm-pressable p-5 flex flex-col justify-between gap-3 hover:border-line-strong transition-colors"
-                >
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-2 font-display font-bold text-sm text-ink">
-                        <IdentificationIcon className="h-4 w-4 text-accent-ink" aria-hidden="true" />
-                        Community Profile &amp; Birthday
-                      </span>
-                      <ArrowRightIcon
-                        className="h-4 w-4 text-ink-muted group-hover:text-accent-ink transition-transform group-hover:translate-x-0.5"
-                        aria-hidden="true"
-                      />
-                    </div>
-                    {portal.profile.has_profile ? (
-                      <div className="space-y-1.5 text-xs text-ink-secondary">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-semibold text-ink">
-                            {portal.profile.display_name || portal.display_name}
-                          </span>
-                          {portal.profile.pronouns && (
-                            <span className="px-2 py-0.5 rounded-full bg-inset border border-line text-ink-muted">
-                              {portal.profile.pronouns}
-                            </span>
-                          )}
-                          {portal.profile.timezone && (
-                            <span className="text-ink-muted">{portal.profile.timezone}</span>
-                          )}
-                        </div>
-                        {portal.profile.bio_preview && (
-                          <p className="text-ink-muted line-clamp-2 leading-relaxed">
-                            {portal.profile.bio_preview}
+                {(portal.qa.recent_questions || []).length > 0 ? (
+                  <ul className="divide-y divide-band-sage-line">
+                    {portal.qa.recent_questions.map((q) => (
+                      <li
+                        key={q.id}
+                        className="py-3 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-3 text-sm"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="font-semibold text-band-sage-ink truncate">{q.title}</p>
+                          <p className="text-xs text-band-sage-muted mt-0.5 tabular-nums">
+                            {formatNumber(q.answer_count)}{' '}
+                            {q.answer_count === 1 ? 'answer' : 'answers'} ·{' '}
+                            {formatRelativeTime(q.created_at)}
                           </p>
-                        )}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-ink-muted leading-relaxed">
-                        You haven&apos;t set up a community profile card yet. Add your pronouns,
-                        bio, timezone, or optional birthday shout-out.
-                      </p>
-                    )}
-                  </div>
-                  <div className="flex items-center justify-between pt-2 border-t border-line text-[11px] text-ink-muted">
-                    <span>
-                      Birthday:{' '}
-                      <strong className="text-ink-secondary">
-                        {portal.profile.birthday_opted_out
-                          ? 'Shout-outs paused'
-                          : portal.profile.birthday_set
-                            ? 'Set'
-                            : 'Not set'}
-                      </strong>
-                    </span>
-                    <span className="font-semibold text-accent-ink">Edit Profile</span>
-                  </div>
-                </SpotlightSurface>
+                        </div>
+                        <span
+                          className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border capitalize ${qaStatusClasses(
+                            q.status
+                          )}`}
+                        >
+                          {q.status}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-sm text-band-sage-muted">
+                    No submitted questions recorded on {portal.guild_name} yet.
+                  </p>
+                )}
+              </section>
 
-                {/* Moderation History & Appeals */}
-                <SpotlightSurface
-                  as={Link}
-                  to={withGuildQuery('/appeals', effectiveGuildId)}
-                  className="group wlm-surface wlm-pressable p-5 flex flex-col justify-between gap-3 hover:border-line-strong transition-colors"
-                >
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-2 font-display font-bold text-sm text-ink">
-                        <ScaleIcon className="h-4 w-4 text-accent-ink" aria-hidden="true" />
-                        Moderation History &amp; Appeals
-                      </span>
-                      <ArrowRightIcon
-                        className="h-4 w-4 text-ink-muted group-hover:text-accent-ink transition-transform group-hover:translate-x-0.5"
-                        aria-hidden="true"
-                      />
-                    </div>
-                    {portal.appeals.total_appealable_cases === 0 ? (
-                      <p className="text-xs text-ink-muted leading-relaxed">
-                        All clear — you have no appealable moderation cases on {portal.guild_name}.
-                      </p>
-                    ) : (
-                      <div className="space-y-1.5 text-xs">
-                        {(portal.appeals.recent_cases || []).slice(0, 2).map((c) => (
-                          <div
-                            key={c.id}
-                            className="rounded-lg bg-inset/80 border border-line px-2.5 py-1.5 flex items-center justify-between gap-2"
-                          >
-                            <span className="truncate text-ink">
-                              <strong>{humanizeAction(c.action)}</strong> — {c.reason || 'No reason'}
-                            </span>
-                            <span className="shrink-0 text-[10px] font-semibold uppercase text-ink-muted">
-                              {c.appeal_status || 'Unappealed'}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex items-center justify-between pt-2 border-t border-line text-[11px] text-ink-muted">
-                    <span className="tabular-nums">
-                      {formatNumber(portal.appeals.total_appealable_cases)}{' '}
-                      {portal.appeals.total_appealable_cases === 1 ? 'case' : 'cases'} ·{' '}
-                      {formatNumber(portal.appeals.active_appeals_count)} pending
-                    </span>
-                    <span className="font-semibold text-accent-ink">View Appeals</span>
-                  </div>
-                </SpotlightSurface>
-
-                {/* Supporter Perks */}
-                <SpotlightSurface
-                  as={Link}
-                  to={withGuildQuery('/donate', effectiveGuildId)}
-                  className="group wlm-surface wlm-pressable p-5 flex flex-col justify-between gap-3 hover:border-line-strong transition-colors"
-                >
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-2 font-display font-bold text-sm text-ink">
-                        <HeartIcon className="h-4 w-4 text-accent-ink" aria-hidden="true" />
-                        Supporter Role &amp; Givebutter
-                      </span>
-                      <ArrowRightIcon
-                        className="h-4 w-4 text-ink-muted group-hover:text-accent-ink transition-transform group-hover:translate-x-0.5"
-                        aria-hidden="true"
-                      />
-                    </div>
-                    <p className="text-xs text-ink-muted leading-relaxed">
-                      {!portal.supporter_privacy.donations_enabled
-                        ? 'Givebutter supporter linking is managed on eligible primary & network servers.'
-                        : portal.supporter_privacy.has_supporter_link
-                          ? 'Thank you for supporting the community! Your verified supporter link is active.'
-                          : 'Link your Givebutter contribution email with a one-time verification code to claim your Supporter role.'}
+              {/* ============================================================
+                  ACT IV: PRIVACY, APPEALS, PROFILE & SUPPORTER HAIRLINE GRID
+                 ============================================================ */}
+              <section id="act-privacy" className="bg-card">
+                <div className="px-5 sm:px-7 py-4 border-b border-line flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-atlas text-xl font-extrabold tracking-tight text-ink">
+                      Privacy, Trust &amp; Account Controls
+                    </h2>
+                    <p className="text-xs text-ink-muted mt-0.5">
+                      Plain-language self-service across profile, moderation appeals, supporter
+                      status, and GDPR exports.
                     </p>
                   </div>
-                  <div className="flex items-center justify-between pt-2 border-t border-line text-[11px] text-ink-muted">
-                    <span>
-                      Status:{' '}
-                      <strong className="text-ink-secondary">
-                        {portal.supporter_privacy.has_supporter_link
-                          ? 'Active Supporter'
-                          : portal.supporter_privacy.donations_enabled
-                            ? 'Available'
-                            : 'Unavailable on this server'}
-                      </strong>
-                    </span>
-                    <span className="font-semibold text-accent-ink">Open Supporter Portal</span>
-                  </div>
-                </SpotlightSurface>
+                  <Link
+                    to={withGuildQuery('/privacy', effectiveGuildId)}
+                    className="wlm-pressable inline-flex items-center gap-1.5 rounded-full border border-ink/30 bg-canvas hover:bg-hover text-ink text-xs font-semibold px-3.5 py-1.5"
+                  >
+                    Privacy &amp; Data Export
+                    <ArrowRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Link>
+                </div>
 
-                {/* Privacy & Data Controls */}
-                <SpotlightSurface
-                  as={Link}
-                  to={withGuildQuery('/privacy', effectiveGuildId)}
-                  className="group wlm-surface wlm-pressable p-5 flex flex-col justify-between gap-3 hover:border-line-strong transition-colors"
-                >
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-2 font-display font-bold text-sm text-ink">
-                        <LockClosedIcon className="h-4 w-4 text-accent-ink" aria-hidden="true" />
-                        Privacy &amp; Data Controls
-                      </span>
-                      <ArrowRightIcon
-                        className="h-4 w-4 text-ink-muted group-hover:text-accent-ink transition-transform group-hover:translate-x-0.5"
-                        aria-hidden="true"
-                      />
-                    </div>
-                    {(portal.supporter_privacy.active_restriction_labels || []).length > 0 ? (
-                      <div className="flex flex-wrap gap-1.5">
-                        {portal.supporter_privacy.active_restriction_labels.map((label) => (
-                          <span
-                            key={label}
-                            className="px-2 py-0.5 rounded-full bg-ochre-bg border border-ochre-border text-ochre-ink text-[11px] font-medium"
-                          >
-                            {label} paused
-                          </span>
-                        ))}
+                <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 divide-line">
+                  {/* Profile */}
+                  <Link
+                    to={withGuildQuery('/profile', effectiveGuildId)}
+                    className="group p-5 sm:p-6 md:border-r md:border-b border-line hover:bg-hover/50 transition-colors flex flex-col justify-between gap-4"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-atlas text-base font-bold text-ink group-hover:text-accent-ink">
+                          Community Profile &amp; Birthday
+                        </span>
+                        <ArrowRightIcon
+                          className="h-4 w-4 text-ink-muted group-hover:text-accent-ink transition-transform group-hover:translate-x-0.5"
+                          aria-hidden="true"
+                        />
                       </div>
-                    ) : (
+                      {portal.profile.has_profile ? (
+                        <div className="space-y-1 text-sm text-ink-secondary">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-ink">
+                              {portal.profile.display_name || portal.display_name}
+                            </span>
+                            {portal.profile.pronouns && (
+                              <span className="px-2 py-0.5 rounded-full border border-line bg-canvas text-xs text-ink-muted">
+                                {portal.profile.pronouns}
+                              </span>
+                            )}
+                            {portal.profile.timezone && (
+                              <span className="text-xs text-ink-muted">
+                                {portal.profile.timezone}
+                              </span>
+                            )}
+                          </div>
+                          {portal.profile.bio_preview && (
+                            <p className="text-xs text-ink-muted line-clamp-2 leading-relaxed">
+                              {portal.profile.bio_preview}
+                            </p>
+                          )}
+                        </div>
+                      ) : (
+                        <p className="text-xs text-ink-muted leading-relaxed">
+                          Add your pronouns, short bio, timezone, or optional birthday shout-out.
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between text-xs text-ink-muted">
+                      <span>
+                        Birthday:{' '}
+                        <strong className="text-ink-secondary">
+                          {portal.profile.birthday_opted_out
+                            ? 'Shout-outs paused'
+                            : portal.profile.birthday_set
+                              ? 'Set'
+                              : 'Not set'}
+                        </strong>
+                      </span>
+                      <span className="font-semibold text-accent-ink">Edit Profile</span>
+                    </div>
+                  </Link>
+
+                  {/* Appeals */}
+                  <Link
+                    to={withGuildQuery('/appeals', effectiveGuildId)}
+                    className="group p-5 sm:p-6 md:border-b border-line hover:bg-hover/50 transition-colors flex flex-col justify-between gap-4"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-atlas text-base font-bold text-ink group-hover:text-accent-ink">
+                          Moderation History &amp; Appeals
+                        </span>
+                        <ArrowRightIcon
+                          className="h-4 w-4 text-ink-muted group-hover:text-accent-ink transition-transform group-hover:translate-x-0.5"
+                          aria-hidden="true"
+                        />
+                      </div>
+                      {portal.appeals.total_appealable_cases === 0 ? (
+                        <p className="text-xs text-ink-muted leading-relaxed">
+                          All clear: you have no appealable moderation cases on {portal.guild_name}.
+                        </p>
+                      ) : (
+                        <div className="space-y-1.5 text-xs">
+                          {(portal.appeals.recent_cases || []).slice(0, 2).map((c) => (
+                            <div
+                              key={c.id}
+                              className="flex items-center justify-between gap-2 py-1 border-b border-line/70 last:border-b-0"
+                            >
+                              <span className="truncate text-ink">
+                                <strong>{humanizeAction(c.action)}</strong>:{' '}
+                                {c.reason || 'No reason'}
+                              </span>
+                              <span className="shrink-0 font-mono text-[11px] uppercase text-ink-muted">
+                                {c.appeal_status || 'Unappealed'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between text-xs text-ink-muted tabular-nums">
+                      <span>
+                        {formatNumber(portal.appeals.total_appealable_cases)}{' '}
+                        {portal.appeals.total_appealable_cases === 1 ? 'case' : 'cases'} ·{' '}
+                        {formatNumber(portal.appeals.active_appeals_count)} pending
+                      </span>
+                      <span className="font-semibold text-accent-ink">View Appeals</span>
+                    </div>
+                  </Link>
+
+                  {/* Supporter */}
+                  <Link
+                    to={withGuildQuery('/donate', effectiveGuildId)}
+                    className="group p-5 sm:p-6 md:border-r border-line hover:bg-hover/50 transition-colors flex flex-col justify-between gap-4"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-atlas text-base font-bold text-ink group-hover:text-accent-ink">
+                          Supporter Role &amp; Givebutter
+                        </span>
+                        <ArrowRightIcon
+                          className="h-4 w-4 text-ink-muted group-hover:text-accent-ink transition-transform group-hover:translate-x-0.5"
+                          aria-hidden="true"
+                        />
+                      </div>
                       <p className="text-xs text-ink-muted leading-relaxed">
-                        Export your data, manage active consents, or pause XP tracking, Tomato Game,
-                        birthday announcements, or check-in DMs anytime.
+                        {!portal.supporter_privacy.donations_enabled
+                          ? 'Givebutter supporter linking is managed on eligible primary and network servers.'
+                          : portal.supporter_privacy.has_supporter_link
+                            ? 'Thank you for supporting the community. Your verified supporter link is active.'
+                            : 'Link your Givebutter contribution email with a one-time code to claim your Supporter role.'}
                       </p>
-                    )}
-                  </div>
-                  <div className="flex items-center justify-between pt-2 border-t border-line text-[11px] text-ink-muted">
-                    <span className="tabular-nums">
-                      {formatNumber(portal.supporter_privacy.active_restrictions_count)} paused ·{' '}
-                      {formatNumber(portal.supporter_privacy.active_consents_count)} active{' '}
-                      {portal.supporter_privacy.active_consents_count === 1
-                        ? 'consent'
-                        : 'consents'}
-                    </span>
-                    <span className="font-semibold text-accent-ink">Manage Privacy</span>
-                  </div>
-                </SpotlightSurface>
-              </div>
-            </section>
-          </motion.div>
+                    </div>
+                    <div className="flex items-center justify-between text-xs text-ink-muted">
+                      <span>
+                        Status:{' '}
+                        <strong className="text-ink-secondary">
+                          {portal.supporter_privacy.has_supporter_link
+                            ? 'Active Supporter'
+                            : portal.supporter_privacy.donations_enabled
+                              ? 'Available'
+                              : 'Unavailable on this server'}
+                        </strong>
+                      </span>
+                      <span className="font-semibold text-accent-ink">Open Supporter Portal</span>
+                    </div>
+                  </Link>
+
+                  {/* Privacy */}
+                  <Link
+                    to={withGuildQuery('/privacy', effectiveGuildId)}
+                    className="group p-5 sm:p-6 hover:bg-hover/50 transition-colors flex flex-col justify-between gap-4"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-atlas text-base font-bold text-ink group-hover:text-accent-ink">
+                          Privacy &amp; Data Controls
+                        </span>
+                        <ArrowRightIcon
+                          className="h-4 w-4 text-ink-muted group-hover:text-accent-ink transition-transform group-hover:translate-x-0.5"
+                          aria-hidden="true"
+                        />
+                      </div>
+                      {(portal.supporter_privacy.active_restriction_labels || []).length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {portal.supporter_privacy.active_restriction_labels.map((label) => (
+                            <span
+                              key={label}
+                              className="px-2 py-0.5 rounded-full bg-ochre-bg border border-ochre-border text-ochre-ink text-xs font-medium"
+                            >
+                              {label} paused
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-xs text-ink-muted leading-relaxed">
+                          Export your data archive, review active consents, or pause XP, Tomato
+                          Game, birthdays, or check-in DMs anytime.
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between text-xs text-ink-muted tabular-nums">
+                      <span>
+                        {formatNumber(portal.supporter_privacy.active_restrictions_count)} paused ·{' '}
+                        {formatNumber(portal.supporter_privacy.active_consents_count)} active{' '}
+                        {portal.supporter_privacy.active_consents_count === 1
+                          ? 'consent'
+                          : 'consents'}
+                      </span>
+                      <span className="font-semibold text-accent-ink">Manage Privacy</span>
+                    </div>
+                  </Link>
+                </div>
+              </section>
+            </div>
+          </div>
         ) : null}
       </div>
     </div>

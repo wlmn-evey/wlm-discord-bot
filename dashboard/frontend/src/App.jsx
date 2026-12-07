@@ -21,17 +21,10 @@ import {
 import { motion } from 'motion/react';
 import {
   ArrowRightIcon,
-  HeartIcon,
-  HomeIcon,
-  ScaleIcon,
-  ShieldCheckIcon,
-  TrophyIcon,
-  UserCircleIcon,
 } from '@heroicons/react/24/outline';
 import BrandLogo from './components/BrandLogo';
 import ComfortControls from './components/ComfortControls';
 import MolecularField from './components/MolecularField';
-import SpotlightSurface from './components/SpotlightSurface';
 import ConfigError from './components/ConfigError';
 import ConfirmDialog from './components/ConfirmDialog';
 import ErrorBoundary from './components/ErrorBoundary';
@@ -944,145 +937,210 @@ function AppInner() {
 
   if (status && status.auth_required && !user) {
     const portalLinks = [
-      { to: '/portal', label: 'Member Hub', desc: 'Your XP, Tomato stats & activity', icon: HomeIcon },
-      { to: '/leaderboard', label: 'Leaderboards', desc: 'Public XP & Tomato rankings', icon: TrophyIcon },
-      { to: '/profile', label: 'Community Profile', desc: 'Your bio, pronouns & birthday', icon: UserCircleIcon },
-      { to: '/privacy', label: 'Privacy Settings', desc: 'Exports, opt-outs & visibility', icon: ShieldCheckIcon },
-      { to: '/appeals', label: 'Moderation Appeals', desc: 'Check or submit an appeal', icon: ScaleIcon },
-      { to: '/donate', label: 'Supporter Role', desc: 'Link your contribution', icon: HeartIcon },
+      { num: '01', to: '/portal', label: 'Member Hub', desc: '14-day XP ledger, Tomato pouch & activity' },
+      { num: '02', to: '/leaderboard', label: 'Leaderboards', desc: 'Public XP & 11-category Tomato rankings' },
+      { num: '03', to: '/profile', label: 'Community Profile', desc: 'Bio, pronouns, timezone & birthday' },
+      { num: '04', to: '/privacy', label: 'Privacy Settings', desc: 'Data exports, consents & granular opt-outs' },
+      { num: '05', to: '/appeals', label: 'Moderation Appeals', desc: 'Check case history or submit an appeal' },
+      { num: '06', to: '/donate', label: 'Supporter Role', desc: 'Link a Givebutter contribution' },
     ];
 
     return (
-      <div className="min-h-screen wlm-atelier-bg text-ink flex flex-col items-center justify-center p-4 sm:p-6 relative overflow-hidden">
-        <MolecularField density={26} />
-        <div className="fixed top-4 right-4 z-30">
-          <ComfortControls />
-        </div>
-        <motion.div
-          initial={{ opacity: 0, y: 16, scale: 0.98 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          transition={{ duration: 0.44, ease: [0.16, 1, 0.3, 1] }}
-          className="relative z-10 wlm-surface bg-card/95 backdrop-blur-md p-7 sm:p-9 max-w-md w-full space-y-6"
-        >
-          <div className="text-center space-y-3.5">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.92 }}
-              animate={{ opacity: 1, scale: 1 }}
-              transition={{ duration: 0.4, delay: 0.06, ease: [0.16, 1, 0.3, 1] }}
-              className="inline-flex flex-col items-center gap-2.5"
-            >
-              <BrandLogo className="h-20 w-auto mx-auto" />
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold tracking-wide bg-accent-soft text-accent-ink border border-accent-border">
-                <span className="wlm-status-dot h-1.5 w-1.5 rounded-full bg-sage-fill" aria-hidden="true" />
-                Community Operations
+      <div className="min-h-screen bg-canvas text-ink flex flex-col">
+        {/* Top Utility Strip */}
+        <header className="border-b border-line bg-card px-4 sm:px-6 py-3">
+          <div className="max-w-[1160px] mx-auto flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <BrandLogo className="h-9 w-auto" />
+              <div className="hidden sm:block leading-tight">
+                <span className="font-atlas text-sm font-extrabold tracking-tight text-ink block">
+                  Wanna Learn More Network
+                </span>
+                <span className="font-mono text-[11px] text-ink-muted block">
+                  Staff Console &amp; Member Atlas
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${
+                  status.logged_in
+                    ? 'bg-sage-bg text-sage-ink border-sage-border'
+                    : 'bg-ochre-bg text-ochre-ink border-ochre-border'
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    status.logged_in ? 'wlm-status-dot bg-sage-fill' : 'bg-ochre-fill'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>{status.logged_in ? status.bot_tag || 'Bot Online' : 'Reconnecting'}</span>
               </span>
-            </motion.div>
-            <div>
-              <h1 className="font-display text-2xl sm:text-[1.7rem] font-bold text-ink tracking-tight">
-                WLM Staff Console
-              </h1>
-              <p className="text-sm text-ink-muted mt-1.5 leading-relaxed text-balance">
-                Sign in with Discord to review flags, welcome newcomers, check channel health, and
-                manage your community servers.
-              </p>
+              <ComfortControls />
             </div>
           </div>
+        </header>
 
-          {staffAccessDenied && (
-            <div className="p-3.5 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm leading-relaxed">
-              Your signed-in Discord account does not have staff or server-management permissions on
-              an eligible server. Member portals are linked below.
-            </div>
-          )}
-          {!staffAccessDenied && sessionExpired && (
-            <div className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm">
-              Your session expired. Sign in again to continue.
-            </div>
-          )}
-          {authErrorParam === 'unauthorized' && (
-            <div className="p-3.5 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm">
-              Your Discord account does not have staff or server-management permissions on an
-              eligible server.
-            </div>
-          )}
-          {authErrorParam === 'cancelled' && (
-            <div className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm">
-              Discord sign-in was cancelled.
-            </div>
-          )}
-          {authErrorParam === 'oauth_failed' && (
-            <div className="p-3.5 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm">
-              Discord sign-in failed or timed out. Please try again.
-            </div>
-          )}
-          {authErrorParam === 'discord_unavailable' && (
-            <div className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm">
-              Discord was temporarily unavailable while checking your roles. Please try again.
-            </div>
-          )}
+        {/* Main Asymmetric Printshop Atlas Entry */}
+        <main className="flex-1 flex items-center justify-center px-4 sm:px-6 py-8 sm:py-12">
+          <div className="w-full max-w-[1160px] border border-line rounded-2xl overflow-hidden grid grid-cols-1 lg:grid-cols-12">
+            {/* Left 7 Cols: Drenched Deep Lagoon Staff & Community Entry */}
+            <section className="lg:col-span-7 wlm-band-lagoon relative overflow-hidden p-7 sm:p-10 flex flex-col justify-between gap-8">
+              <MolecularField density={18} />
+              <div className="relative z-10 space-y-5">
+                <p className="font-mono text-xs font-semibold uppercase tracking-[0.12em] text-band-lagoon-muted">
+                  WLMN / Community Operations
+                </p>
+                <h1 className="font-atlas text-3xl sm:text-4xl font-extrabold tracking-tight text-band-lagoon-ink leading-[1.12]">
+                  A calm command center for a busy learning network.
+                </h1>
+                <p className="text-base text-band-lagoon-muted leading-relaxed max-w-[54ch]">
+                  Sign in with Discord to triage member flags, welcome newcomers, inspect channel
+                  health in the SAM Observatory, and manage connected sister servers.
+                </p>
 
-          {status.oauth_configured ? (
-            <a
-              href={apiUrl('/api/auth/login')}
-              className="group wlm-pressable inline-flex items-center justify-center gap-2 w-full bg-accent hover:bg-accent-hover text-on-accent font-semibold py-3.5 px-5 rounded-xl text-sm shadow-sm transition-colors"
-            >
-              <span>Sign in with Discord</span>
-              <ArrowRightIcon
-                className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5"
-                aria-hidden="true"
-              />
-            </a>
-          ) : (
-            <div className="text-left wlm-inset p-4 text-sm text-ink-secondary space-y-2">
-              <p className="font-semibold text-ochre-ink">Discord sign-in is not set up yet</p>
-              <p className="leading-relaxed">
-                Add <code className="text-ochre-ink">DISCORD_CLIENT_ID</code>,{' '}
-                <code className="text-ochre-ink">DISCORD_CLIENT_SECRET</code>, and{' '}
-                <code className="text-ochre-ink">DISCORD_REDIRECT_URI</code> to <code>.env</code>, or
-                enable local dev mode on <code>127.0.0.1</code>.
-              </p>
-            </div>
-          )}
+                <div className="space-y-2.5">
+                  {staffAccessDenied && (
+                    <div className="p-3.5 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm leading-relaxed">
+                      Your signed-in Discord account does not have staff or server-management
+                      permissions on an eligible server. Member self-service portals are linked on
+                      the right.
+                    </div>
+                  )}
+                  {!staffAccessDenied && sessionExpired && (
+                    <div className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm">
+                      Your session expired. Sign in again to continue.
+                    </div>
+                  )}
+                  {authErrorParam === 'unauthorized' && (
+                    <div className="p-3.5 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm">
+                      Your Discord account does not have staff or server-management permissions on
+                      an eligible server.
+                    </div>
+                  )}
+                  {authErrorParam === 'cancelled' && (
+                    <div className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm">
+                      Discord sign-in was cancelled.
+                    </div>
+                  )}
+                  {authErrorParam === 'oauth_failed' && (
+                    <div className="p-3.5 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm">
+                      Discord sign-in failed or timed out. Please try again.
+                    </div>
+                  )}
+                  {authErrorParam === 'discord_unavailable' && (
+                    <div className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm">
+                      Discord was temporarily unavailable while checking your roles. Please try
+                      again.
+                    </div>
+                  )}
+                </div>
 
-          <div className="pt-5 border-t border-line space-y-3">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted text-center">
-              Member Self-Service Portals
-            </p>
-            <div className="grid grid-cols-2 gap-2.5 text-xs">
-              {portalLinks.map((portal) => {
-                const PortalIcon = portal.icon;
-                return (
-                  <SpotlightSurface
-                    key={portal.to}
-                    as={Link}
-                    to={portal.to}
-                    className="group wlm-pressable rounded-xl border border-line bg-inset/80 hover:bg-card hover:border-line-strong px-3 py-2.5 text-left transition-colors"
-                  >
-                    <div className="flex items-center gap-2">
-                      <PortalIcon
-                        className="h-4 w-4 text-accent-ink shrink-0 transition-transform duration-200 group-hover:scale-105"
+                {status.oauth_configured ? (
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <a
+                      href={apiUrl('/api/auth/login')}
+                      className="group wlm-pressable inline-flex items-center justify-center gap-2 rounded-xl bg-band-lagoon-ink text-band-lagoon font-semibold py-3.5 px-6 text-sm hover:opacity-95 transition-opacity"
+                    >
+                      <span>Sign in with Discord</span>
+                      <ArrowRightIcon
+                        className="h-4 w-4 transition-transform duration-150 group-hover:translate-x-0.5"
                         aria-hidden="true"
                       />
-                      <span className="font-semibold text-ink truncate">{portal.label}</span>
-                    </div>
-                    <p className="text-[11px] text-ink-muted mt-1 leading-snug truncate">
-                      {portal.desc}
+                    </a>
+                    <Link
+                      to="/portal"
+                      className="wlm-pressable inline-flex items-center justify-center gap-2 rounded-xl border border-band-lagoon-line bg-band-lagoon-surface hover:opacity-95 text-band-lagoon-ink font-semibold py-3.5 px-5 text-sm"
+                    >
+                      <span>Open Member Hub</span>
+                    </Link>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-band-lagoon-line bg-band-lagoon-surface p-4 text-sm text-band-lagoon-ink space-y-2">
+                    <p className="font-semibold text-band-lagoon-warm">
+                      Discord sign-in is not set up yet
                     </p>
-                  </SpotlightSurface>
-                );
-              })}
-            </div>
-            <div className="flex items-center justify-center gap-4 pt-1 text-xs text-ink-muted">
-              <Link to="/legal/privacy" className="hover:text-accent-ink transition-colors">
-                Privacy Policy
-              </Link>
-              <span aria-hidden="true">·</span>
-              <Link to="/privacy/request" className="hover:text-accent-ink transition-colors">
-                Data Request Form
-              </Link>
-            </div>
+                    <p className="leading-relaxed text-band-lagoon-muted">
+                      Add <code className="font-mono text-band-lagoon-ink">DISCORD_CLIENT_ID</code>,{' '}
+                      <code className="font-mono text-band-lagoon-ink">DISCORD_CLIENT_SECRET</code>,
+                      and{' '}
+                      <code className="font-mono text-band-lagoon-ink">DISCORD_REDIRECT_URI</code> to{' '}
+                      <code className="font-mono">.env</code>, or enable local dev mode on{' '}
+                      <code className="font-mono">127.0.0.1</code>.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="relative z-10 pt-5 border-t border-band-lagoon-line/70 flex flex-wrap items-center gap-x-5 gap-y-2 font-mono text-xs text-band-lagoon-muted">
+                <span>Built-in Calm Motion</span>
+                <span aria-hidden="true">·</span>
+                <span>Daylight &amp; Twilight Themes</span>
+                <span aria-hidden="true">·</span>
+                <span>Atkinson Hyperlegible Type</span>
+              </div>
+            </section>
+
+            {/* Right 5 Cols: Hairline Member Self-Service Index */}
+            <aside className="lg:col-span-5 bg-card flex flex-col justify-between border-t lg:border-t-0 lg:border-l border-line">
+              <div>
+                <div className="px-6 py-4 border-b border-line bg-canvas/70">
+                  <h2 className="font-display text-xs font-extrabold uppercase tracking-[0.1em] text-ink">
+                    Member Self-Service Portals
+                  </h2>
+                  <p className="text-xs text-ink-muted mt-0.5">
+                    Everyday tools for community members, no staff role needed.
+                  </p>
+                </div>
+
+                <ul className="divide-y divide-line">
+                  {portalLinks.map((portal) => (
+                    <li key={portal.to}>
+                      <Link
+                        to={portal.to}
+                        className="group px-6 py-3.5 flex items-center justify-between gap-3 hover:bg-hover/65 transition-colors"
+                      >
+                        <div className="flex items-baseline gap-3 min-w-0">
+                          <span className="font-mono text-xs font-bold text-ink-muted shrink-0">
+                            {portal.num}
+                          </span>
+                          <div className="min-w-0">
+                            <span className="font-atlas text-sm font-bold text-ink group-hover:text-accent-ink block truncate">
+                              {portal.label}
+                            </span>
+                            <span className="text-xs text-ink-muted block truncate mt-0.5">
+                              {portal.desc}
+                            </span>
+                          </div>
+                        </div>
+                        <ArrowRightIcon
+                          className="h-4 w-4 text-ink-muted group-hover:text-accent-ink shrink-0 transition-transform duration-150 group-hover:translate-x-0.5"
+                          aria-hidden="true"
+                        />
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="wlm-band-sage px-6 py-3.5 border-t border-band-sage-line flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-band-sage-ink">Public Privacy &amp; Data</span>
+                <div className="flex items-center gap-3 text-band-sage-accent font-semibold">
+                  <Link to="/legal/privacy" className="hover:underline">
+                    Privacy Policy
+                  </Link>
+                  <span aria-hidden="true" className="text-band-sage-muted">
+                    ·
+                  </span>
+                  <Link to="/privacy/request" className="hover:underline">
+                    Data Request Form
+                  </Link>
+                </div>
+              </div>
+            </aside>
           </div>
-        </motion.div>
+        </main>
       </div>
     );
   }

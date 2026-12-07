@@ -2,18 +2,48 @@ import React from 'react';
 import { motion } from 'motion/react';
 import AnimatedNumber from './AnimatedNumber';
 
-function healthLabel(score) {
-  if (score === null || score === undefined) return { text: 'Not run yet', color: 'var(--ink-muted)' };
-  if (score >= 85) return { text: 'Thriving', color: 'var(--accent)' };
-  if (score >= 65) return { text: 'Steady', color: 'var(--success-fill)' };
-  if (score >= 45) return { text: 'Needs review', color: 'var(--warning-fill)' };
-  return { text: 'Needs care', color: 'var(--danger-fill)' };
+function healthLabel(score, variant = 'default') {
+  const isLagoon = variant === 'lagoon';
+  if (score === null || score === undefined) {
+    return {
+      text: 'Not run yet',
+      color: isLagoon ? 'var(--band-lagoon-muted)' : 'var(--ink-muted)',
+    };
+  }
+  if (score >= 85) {
+    return {
+      text: 'Thriving',
+      color: isLagoon ? 'var(--band-lagoon-accent)' : 'var(--accent)',
+    };
+  }
+  if (score >= 65) {
+    return {
+      text: 'Steady',
+      color: isLagoon ? 'var(--band-lagoon-accent)' : 'var(--success-fill)',
+    };
+  }
+  if (score >= 45) {
+    return {
+      text: 'Needs review',
+      color: isLagoon ? 'var(--band-lagoon-warm)' : 'var(--warning-fill)',
+    };
+  }
+  return {
+    text: 'Needs care',
+    color: isLagoon ? 'var(--band-lagoon-warm)' : 'var(--danger-fill)',
+  };
 }
 
 /**
  * Animated radial SVG progress ring for Channel Health (SAM) scores.
+ * Supports `variant="lagoon"` for high-contrast rendering inside Deep Lagoon Observatory bands.
  */
-export default function RadialHealthGauge({ score, size = 104, strokeWidth = 8 }) {
+export default function RadialHealthGauge({
+  score,
+  size = 104,
+  strokeWidth = 8,
+  variant = 'default',
+}) {
   const clamped =
     score !== null && score !== undefined
       ? Math.max(0, Math.min(100, Number(score)))
@@ -22,7 +52,8 @@ export default function RadialHealthGauge({ score, size = 104, strokeWidth = 8 }
   const radius = (size - strokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
   const offset = clamped !== null ? circumference * (1 - clamped / 100) : circumference;
-  const meta = healthLabel(clamped);
+  const meta = healthLabel(clamped, variant);
+  const isLagoon = variant === 'lagoon';
 
   return (
     <div
@@ -44,7 +75,7 @@ export default function RadialHealthGauge({ score, size = 104, strokeWidth = 8 }
           cy={size / 2}
           r={radius}
           fill="none"
-          stroke="var(--surface-inset)"
+          stroke={isLagoon ? 'var(--band-lagoon-surface)' : 'var(--surface-inset)'}
           strokeWidth={strokeWidth}
         />
         {clamped !== null && (
@@ -65,10 +96,18 @@ export default function RadialHealthGauge({ score, size = 104, strokeWidth = 8 }
       </svg>
 
       <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-        <span className="font-display text-2xl font-extrabold text-ink leading-none tracking-tight">
-          {clamped !== null ? <AnimatedNumber value={clamped} duration={650} /> : 'N/A'}
+        <span
+          className={`font-display ${size >= 120 ? 'text-3xl' : 'text-2xl'} font-extrabold leading-none tracking-tight ${
+            isLagoon ? 'text-band-lagoon-ink' : 'text-ink'
+          }`}
+        >
+          {clamped !== null ? <AnimatedNumber value={clamped} duration={550} /> : 'N/A'}
         </span>
-        <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-muted mt-1">
+        <span
+          className={`text-[11px] font-semibold uppercase tracking-wider mt-1 ${
+            isLagoon ? 'text-band-lagoon-muted' : 'text-ink-muted'
+          }`}
+        >
           {meta.text}
         </span>
       </div>

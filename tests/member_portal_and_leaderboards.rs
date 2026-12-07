@@ -84,13 +84,30 @@ async fn member_portal_aggregates_stats_and_supports_non_members() {
     let now = Utc::now();
     let scope_key = guild_scope_key(TEST_GUILD_ID);
 
-    // XP: BOB is #1 (1200 XP), ALICE is #2 (450 XP)
+    // XP: BOB is #1 (1200 XP), ALICE is #2 (450 XP) + ledger activity for 14-day buckets
     db::levels::set_user_xp(&pool, BOB_UID, TEST_GUILD_ID, 1_200)
         .await
         .unwrap();
     db::levels::set_user_xp(&pool, ALICE_UID, TEST_GUILD_ID, 450)
         .await
         .unwrap();
+    let today_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let three_days_ago_iso = (now - chrono::Duration::days(3))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    sqlx::query(
+        "INSERT INTO xp_ledger (guild_id, user_id, amount, source, reason, created_at)
+         VALUES ($1, $2, 60, 'message', 'chat activity', $3),
+                ($1, $2, 25, 'voice', 'voice study', $3),
+                ($1, $2, 15, 'reaction', 'helpful reaction', $4)",
+    )
+    .bind(TEST_GUILD_ID as i64)
+    .bind(ALICE_UID as i64)
+    .bind(&today_iso)
+    .bind(&three_days_ago_iso)
+    .execute(&pool)
+    .await
+    .unwrap();
     db::levels::upsert_level_role_reward(&pool, TEST_GUILD_ID, 5, 777_000_000_000_000_005, 50)
         .await
         .unwrap();
@@ -236,6 +253,20 @@ async fn member_portal_aggregates_stats_and_supports_non_members() {
     assert_eq!(body["xp"]["all_time_rank"], 2);
     assert_eq!(body["xp"]["xp_to_next_rank"], 750);
     assert_eq!(body["xp"]["next_role_reward"]["level"], 5);
+    let daily_buckets = body["xp"]["daily_xp_14d"].as_array().unwrap();
+    assert_eq!(
+        daily_buckets.len(),
+        14,
+        "expected 14 consecutive UTC day buckets"
+    );
+    let today_bucket = daily_buckets.last().unwrap();
+    assert_eq!(today_bucket["message_xp"], 60);
+    assert_eq!(today_bucket["voice_xp"], 25);
+    assert_eq!(today_bucket["bonus_xp"], 450);
+    assert_eq!(today_bucket["total_xp"], 535);
+    let three_days_bucket = &daily_buckets[10];
+    assert_eq!(three_days_bucket["reaction_xp"], 15);
+    assert_eq!(three_days_bucket["total_xp"], 15);
 
     // Tomato & Goose assertions
     assert_eq!(body["tomato"]["coins"], 320);

@@ -10,7 +10,7 @@ use crate::bot::tomato_game::flavor::player_title;
 use crate::db;
 use crate::db::privacy::restriction_label;
 use crate::db::tomato::{ALL_TOMATO_ITEMS, TomatoStats};
-use crate::db::xp_ledger::XpLeaderboardWindow;
+use crate::db::xp_ledger::{UserDailyXpBucket, XpLeaderboardWindow};
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
@@ -50,6 +50,7 @@ pub struct PortalXpSummaryDto {
     pub xp_to_next_rank: Option<i64>,
     pub effective_multiplier: f64,
     pub next_role_reward: Option<PortalNextRewardDto>,
+    pub daily_xp_14d: Vec<UserDailyXpBucket>,
 }
 
 #[derive(Debug, Serialize)]
@@ -208,7 +209,7 @@ pub async fn get_member_portal(
         (lb_settings, restrictions, consents, user_xp_row, all_time_rank_opt, rank_7d_opt),
         (rank_30d_opt, xp_gap_opt, role_multipliers, rewards, stats_opt, inv_map),
         (splatted_until, goose_rows, qa_settings, qa_q_counts, qa_ans_count, recent_q_rows),
-        (profile_opt, cases_rows, appeal_rows, supporter_links),
+        (profile_opt, cases_rows, appeal_rows, supporter_links, daily_xp_14d_raw),
     ) = tokio::try_join!(
         async {
             tokio::try_join!(
@@ -387,6 +388,11 @@ pub async fn get_member_portal(
                     } else {
                         Ok(Vec::new())
                     }
+                },
+                async {
+                    db::xp_ledger::list_user_daily_xp_buckets(&state.pool, uid, gid, 14, now)
+                        .await
+                        .map_err(|err| internal_db_error("list_user_daily_xp_buckets", err))
                 },
             )
         },
@@ -600,6 +606,11 @@ pub async fn get_member_portal(
             xp_to_next_rank,
             effective_multiplier,
             next_role_reward,
+            daily_xp_14d: if xp_opted_out {
+                Vec::new()
+            } else {
+                daily_xp_14d_raw
+            },
         },
         tomato: PortalTomatoSummaryDto {
             game_opted_out: game_opted_out || tomato_stats.opted_out,

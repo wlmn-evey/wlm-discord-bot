@@ -82,6 +82,8 @@ function PageGuideLayout({
   subtitle,
   actions = null,
   renderHeader = null,
+  topSlot = null,
+  flush = false,
   customRightPane = null,
   rightPaneTitle = null,
   children,
@@ -126,45 +128,57 @@ function PageGuideLayout({
   ) : null;
 
   return (
-    <div
-      className="max-w-[1520px] mx-auto"
-      style={{ padding: 'var(--wlm-page-pad)' }}
-    >
-      {renderHeader ? (
-        <div className="mb-6">{renderHeader({ guideButton, guideOpen, toggleGuide })}</div>
-      ) : (
-        <div className="flex flex-wrap items-start justify-between gap-4 mb-6">
-          <div className="min-w-0">
-            <h1 className="font-display text-2xl font-extrabold text-ink tracking-tight">
-              {title}
-            </h1>
-            {subtitle && (
-              <p className="text-sm text-ink-muted mt-1 max-w-[68ch] leading-relaxed">
-                {subtitle}
-              </p>
-            )}
+    <div className={flush ? 'w-full' : ''}>
+      {typeof topSlot === 'function'
+        ? topSlot({ guideButton, guideOpen, toggleGuide })
+        : topSlot}
+      <div
+        className={flush ? 'w-full' : 'max-w-[1520px] mx-auto'}
+        style={flush ? undefined : { padding: 'var(--wlm-page-pad)' }}
+      >
+        {renderHeader ? (
+          <div className={flush ? '' : 'mb-6'}>
+            {renderHeader({ guideButton, guideOpen, toggleGuide })}
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {actions}
-            {guideButton}
+        ) : title ? (
+          <div
+            className={`flex flex-wrap items-start justify-between gap-4 ${
+              flush ? 'px-5 lg:px-7 py-5 border-b border-line' : 'mb-6'
+            }`}
+          >
+            <div className="min-w-0">
+              <h1 className="font-display text-2xl font-extrabold text-ink tracking-tight">
+                {title}
+              </h1>
+              {subtitle && (
+                <p className="text-sm text-ink-muted mt-1 max-w-[68ch] leading-relaxed">
+                  {subtitle}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {actions}
+              {guideButton}
+            </div>
           </div>
-        </div>
-      )}
+        ) : null}
 
-      <div className="flex flex-col xl:flex-row items-start gap-6">
-        <div className="w-full flex-1 min-w-0">{children}</div>
+        <div className={`flex flex-col xl:flex-row items-start ${flush ? '' : 'gap-6'}`}>
+          <div className="w-full flex-1 min-w-0">{children}</div>
 
-        <AnimatePresence>
-          {guideOpen && hasGuidePane && (
-            <motion.aside
-              key="page-guide-rail"
-              initial={{ opacity: 0, x: 18 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: 14 }}
-              transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
-              aria-label={rightPaneTitle || guide?.title || 'Page guide'}
-              className="w-full xl:w-[360px] 2xl:w-[390px] shrink-0 xl:sticky xl:top-6 space-y-4"
-            >
+          <AnimatePresence>
+            {guideOpen && hasGuidePane && (
+              <motion.aside
+                key="page-guide-rail"
+                initial={{ opacity: 0, x: 18 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 14 }}
+                transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                aria-label={rightPaneTitle || guide?.title || 'Page guide'}
+                className={`w-full xl:w-[360px] 2xl:w-[390px] shrink-0 xl:sticky xl:top-6 space-y-4 ${
+                  flush ? 'p-4 border-l border-line bg-canvas' : ''
+                }`}
+              >
               {customRightPane ? (
                 customRightPane
               ) : (
@@ -243,9 +257,10 @@ function PageGuideLayout({
                   </div>
                 </div>
               )}
-            </motion.aside>
-          )}
-        </AnimatePresence>
+              </motion.aside>
+            )}
+          </AnimatePresence>
+        </div>
       </div>
     </div>
   );

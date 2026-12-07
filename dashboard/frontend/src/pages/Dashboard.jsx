@@ -6,31 +6,22 @@ import {
   ArrowRightIcon,
   CheckCircleIcon,
   ChevronDownIcon,
-  ClockIcon,
-  Cog6ToothIcon,
   ExclamationTriangleIcon,
-  FlagIcon,
-  InboxStackIcon,
-  LightBulbIcon,
-  LockClosedIcon,
-  ShieldCheckIcon,
-  SparklesIcon,
-  UserGroupIcon,
-  UsersIcon,
 } from '@heroicons/react/24/outline';
 import { apiFetch, guildPath, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
+import { useScrollSpy } from '../hooks/useScrollSpy';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
-import { formatUptime, pluralize } from '../utils/format';
+import { formatNumber, formatUptime, pluralize } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TimeDisplay from '../components/TimeDisplay';
 import { OverviewSkeleton } from '../components/Skeleton';
 import MolecularField from '../components/MolecularField';
 import AnimatedNumber from '../components/AnimatedNumber';
 import RadialHealthGauge from '../components/RadialHealthGauge';
-import SpotlightSurface from '../components/SpotlightSurface';
+import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 
 function greetingForHour() {
   const hour = new Date().getHours();
@@ -50,7 +41,7 @@ function buildAttentionItems({ overview, activeGuild, caps, gid }) {
     items.push({
       id: 'setup',
       tone: 'accent',
-      icon: Cog6ToothIcon,
+      tag: 'Setup Required',
       title: 'Finish initial server setup',
       detail: 'Pick your moderation channels, onboarding roles, and optional bot modules.',
       cta: 'Open Setup',
@@ -58,28 +49,26 @@ function buildAttentionItems({ overview, activeGuild, caps, gid }) {
     });
   }
 
-  if (canModerate && (overview.open_flags_count || 0) > 0) {
-    items.push({
-      id: 'flags',
-      tone: 'warning',
-      icon: FlagIcon,
-      count: overview.open_flags_count,
-      title: `${pluralize(overview.open_flags_count, 'open flag')} to review`,
-      detail: 'Check active member warnings or channel flags that still need staff follow-up.',
-      cta: 'Review Flags',
-      to: guildPath(gid, '/moderation'),
-    });
-  }
-
   if (canModerate && (overview.active_locks_count || 0) > 0) {
     items.push({
       id: 'locks',
       tone: 'danger',
-      icon: LockClosedIcon,
-      count: overview.active_locks_count,
+      tag: `${pluralize(overview.active_locks_count, 'channel')} locked`,
       title: `${pluralize(overview.active_locks_count, 'channel')} currently locked`,
       detail: 'Unlock channels when the conversation is ready to reopen.',
       cta: 'Manage Locks',
+      to: guildPath(gid, '/moderation'),
+    });
+  }
+
+  if (canModerate && (overview.open_flags_count || 0) > 0) {
+    items.push({
+      id: 'flags',
+      tone: 'warning',
+      tag: `${overview.open_flags_count} open ${overview.open_flags_count === 1 ? 'flag' : 'flags'}`,
+      title: `${pluralize(overview.open_flags_count, 'open flag')} to review`,
+      detail: 'Check active member warnings or channel flags that still need staff follow-up.',
+      cta: 'Review Flags',
       to: guildPath(gid, '/moderation'),
     });
   }
@@ -88,8 +77,7 @@ function buildAttentionItems({ overview, activeGuild, caps, gid }) {
     items.push({
       id: 'ask-mod',
       tone: 'info',
-      icon: InboxStackIcon,
-      count: overview.active_ask_mod_count,
+      tag: 'Ask a Mod',
       title: `${pluralize(overview.active_ask_mod_count, 'active Ask a Mod thread')}`,
       detail: 'Private member questions currently open with your moderation team.',
       cta: 'Open Inbox',
@@ -101,8 +89,7 @@ function buildAttentionItems({ overview, activeGuild, caps, gid }) {
     items.push({
       id: 'suggestions',
       tone: 'accent',
-      icon: LightBulbIcon,
-      count: overview.pending_suggestions_count,
+      tag: 'Suggestions',
       title: `${pluralize(overview.pending_suggestions_count, 'suggestion')} awaiting approval`,
       detail: 'Approve or respond to community ideas before posting them for voting.',
       cta: 'Review Queue',
@@ -114,8 +101,7 @@ function buildAttentionItems({ overview, activeGuild, caps, gid }) {
     items.push({
       id: 'graduations',
       tone: 'success',
-      icon: SparklesIcon,
-      count: overview.ready_for_graduation_count,
+      tag: 'Ready to Graduate',
       title: `${pluralize(overview.ready_for_graduation_count, 'member')} ready to graduate`,
       detail: 'New In Town members who reached the activity milestone for full membership.',
       cta: 'Welcome Wagon',
@@ -126,8 +112,8 @@ function buildAttentionItems({ overview, activeGuild, caps, gid }) {
   return items;
 }
 
-const TONE_BADGES = {
-  danger: 'bg-clay-bg text-clay-ink border-clay-border',
+const TONE_PILLS = {
+  danger: 'bg-clay-fill text-on-accent border-clay-fill',
   warning: 'bg-ochre-bg text-ochre-ink border-ochre-border',
   success: 'bg-sage-bg text-sage-ink border-sage-border',
   info: 'bg-sky-bg text-sky-ink border-sky-border',
@@ -159,6 +145,23 @@ function Dashboard({ user, activeGuild = null }) {
   const canWelcome = Boolean(caps && (caps.is_admin || caps.is_welcome_wagon));
   const isAdmin = Boolean(caps && caps.is_admin);
   const overviewGuard = useAbortableRequest();
+
+  const chapterDefs = useMemo(() => {
+    const list = [
+      { id: 'dash-triage', label: 'Triage' },
+      { id: 'dash-pulse', label: 'Pulse' },
+    ];
+    if (canModerate) {
+      list.push({ id: 'dash-flags', label: 'Flags' });
+    }
+    list.push({ id: 'dash-shortcuts', label: 'Shortcuts' });
+    return list;
+  }, [canModerate]);
+
+  const { activeId: activeChapterId, jumpTo: jumpToChapter } = useScrollSpy(
+    chapterDefs.map((c) => c.id),
+    { scrollContainerId: 'main-content', offsetPx: 140 }
+  );
 
   const loadOverview = useCallback(
     async (isRefresh = false) => {
@@ -258,80 +261,90 @@ function Dashboard({ user, activeGuild = null }) {
       : null;
 
   const firstName = user?.display_name?.split(/\s+/)[0] || '';
+  const serverLabel = overview?.guild_name || activeGuild?.name || 'Server Overview';
+
+  const ribbonMetrics = useMemo(() => {
+    if (!overview) return [];
+    const list = [];
+    if (canModerate) {
+      list.push({
+        id: 'flags',
+        value: formatNumber(overview.open_flags_count || 0),
+        label: 'Open Flags',
+        tone: (overview.open_flags_count || 0) > 0 ? 'warning' : 'success',
+      });
+    }
+    if (canWelcome) {
+      list.push({
+        id: 'ready',
+        value: formatNumber(overview.ready_for_graduation_count || 0),
+        label: 'Ready',
+        tone: (overview.ready_for_graduation_count || 0) > 0 ? 'success' : 'neutral',
+      });
+    }
+    list.push({
+      id: 'sam',
+      value: healthScore !== null ? `${healthScore}/100` : 'N/A',
+      label: 'SAM',
+      tone: 'accent',
+    });
+    list.push({
+      id: 'online',
+      value: formatNumber(overview.online_members || 0),
+      label: 'Online',
+      tone: 'success',
+    });
+    return list;
+  }, [overview, canModerate, canWelcome, healthScore]);
 
   return (
     <PageGuideLayout
       pageKey="dashboard"
-      title={overview?.guild_name ? `${overview.guild_name}` : 'Server Overview'}
-      renderHeader={({ guideButton }) => (
-        <motion.section
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.36, ease: EASE_EXPO }}
-          className="wlm-surface relative overflow-hidden px-6 py-6 sm:px-7 sm:py-7"
-        >
-          <MolecularField density={16} />
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 bg-gradient-to-r from-card/85 via-card/50 to-transparent"
-          />
-          <div className="relative z-10 flex flex-wrap items-start justify-between gap-4">
-            <div className="min-w-0 space-y-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-accent-soft border border-accent-border px-2.5 py-0.5 text-[11px] font-semibold text-accent-ink">
-                  <SparklesIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                  {greetingForHour()}
-                  {firstName ? `, ${firstName}` : ''}
-                </span>
-                {overview && (
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-inset border border-line px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary tabular-nums">
-                    Uptime {formatUptime(overview.uptime_seconds)}
-                  </span>
-                )}
-              </div>
-              <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-ink tracking-tight">
-                {overview?.guild_name || activeGuild?.name || 'Server Overview'}
-              </h1>
-              <p className="text-sm text-ink-muted max-w-[62ch] leading-relaxed">
-                Start with what needs your attention now, then review community health and recent activity.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+      topSlot={({ guideButton }) => (
+        <TelescopingRibbon
+          title={serverLabel}
+          metrics={ribbonMetrics}
+          chapters={overview ? chapterDefs : []}
+          activeChapterId={activeChapterId}
+          onSelectChapter={jumpToChapter}
+          scrollContainerId="main-content"
+          actions={
+            <div className="flex items-center gap-2">
               <button
                 type="button"
                 disabled={refreshing}
                 onClick={() => loadOverview(true)}
-                className="wlm-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-medium bg-card/90 hover:bg-hover text-ink-secondary hover:text-ink border border-line shadow-2xs disabled:opacity-50"
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
               >
                 <ArrowPathIcon
-                  className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`}
+                  className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
                 {refreshing ? 'Refreshing...' : 'Refresh'}
               </button>
               {guideButton}
             </div>
-          </div>
-        </motion.section>
+          }
+        />
       )}
     >
       {loading && !overview ? (
         <OverviewSkeleton />
       ) : error && !overview ? (
-        <div className="rounded-2xl bg-clay-bg border border-clay-border p-5 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3">
+        <div className="rounded-xl bg-clay-bg border border-clay-border p-5 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3">
           <span>Could not load the overview: {error}</span>
           <button
             type="button"
             onClick={() => loadOverview(false)}
-            className="wlm-pressable px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-clay-fill text-on-accent"
+            className="wlm-pressable px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill text-on-accent"
           >
             Try Again
           </button>
         </div>
       ) : overview ? (
-        <div className="space-y-6">
+        <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
           {overview.bot_error && (
-            <div className="rounded-2xl bg-clay-bg border border-clay-border p-4 text-sm text-clay-ink flex items-start gap-2.5">
+            <div className="bg-clay-bg px-5 py-3.5 text-sm text-clay-ink flex items-start gap-2.5">
               <ExclamationTriangleIcon className="h-5 w-5 shrink-0 mt-0.5" aria-hidden="true" />
               <div>
                 <strong>Discord notice:</strong> {overview.bot_error}
@@ -339,39 +352,95 @@ function Dashboard({ user, activeGuild = null }) {
             </div>
           )}
 
-          {/* 1. TRIAGE FIRST: Needs Attention Now */}
-          <motion.section
-            aria-labelledby="triage-heading"
-            initial={{ opacity: 0, y: 12 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.36, delay: 0.05, ease: EASE_EXPO }}
-            className="wlm-surface overflow-hidden"
-          >
-            <div className="px-6 py-4 border-b border-line flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 id="triage-heading" className="font-display text-base font-bold text-ink">
-                  Needs Attention Now
-                </h3>
-                <p className="text-xs text-ink-muted mt-0.5">
+          {/* ================================================================
+              ASYMMETRIC DISPATCH HEADER (Kinetic Departure Board)
+             ================================================================ */}
+          <section className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-line">
+            <div className="lg:col-span-8 relative overflow-hidden px-5 py-6 sm:px-7 sm:py-7">
+              <MolecularField density={14} />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 bg-gradient-to-r from-card/92 via-card/72 to-transparent"
+              />
+              <div className="relative z-10 space-y-2">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-ink-muted uppercase tracking-[0.08em]">
+                  <span>
+                    {greetingForHour()}
+                    {firstName ? `, ${firstName}` : ''}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>Uptime {formatUptime(overview.uptime_seconds)}</span>
+                </div>
+                <h1 className="font-display text-3xl sm:text-4xl font-extrabold text-ink tracking-tight uppercase leading-[1.08]">
+                  {serverLabel}
+                </h1>
+                <p className="text-sm text-ink-secondary max-w-[60ch] leading-relaxed">
                   {attentionItems.length > 0
-                    ? `${pluralize(attentionItems.length, 'area')} with open items for your roles.`
-                    : 'Everything assigned to your roles is calm and up to date.'}
+                    ? `${pluralize(attentionItems.length, 'area')} currently queued for staff action. Review open items below, then scan community health.`
+                    : 'All staff queues are calm. Scan live community health and background automations below.'}
                 </p>
               </div>
-              {attentionItems.length > 0 && (
-                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border tabular-nums">
-                  {attentionItems.length} open
+            </div>
+
+            <div className="lg:col-span-4 px-5 py-6 sm:px-7 flex items-center justify-between gap-4 bg-canvas/55">
+              <div className="space-y-1">
+                <span className="font-mono text-xs font-bold uppercase tracking-[0.1em] text-ink-muted block">
+                  SAM Health Index
                 </span>
-              )}
+                <div className="flex items-baseline gap-1.5">
+                  <span className="font-display text-5xl font-extrabold text-ink tracking-tight tabular-nums leading-none">
+                    {healthScore !== null ? <AnimatedNumber value={healthScore} /> : 'N/A'}
+                  </span>
+                  {healthScore !== null && (
+                    <span className="font-mono text-sm font-semibold text-ink-muted">/100</span>
+                  )}
+                </div>
+                <p className="text-xs text-ink-muted tabular-nums pt-1">
+                  {pluralize(overview.sam_channels_count, 'channel')} tracked ·{' '}
+                  <strong className="text-ink-secondary">
+                    {formatNumber(overview.online_members)}
+                  </strong>{' '}
+                  online
+                </p>
+              </div>
+              <Link
+                to={guildPath(gid, '/sam-reports')}
+                className="wlm-pressable shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-line-strong bg-card hover:bg-hover text-xs font-semibold text-ink"
+              >
+                Observatory
+                <ArrowRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
+              </Link>
+            </div>
+          </section>
+
+          {/* ================================================================
+              1. TRIAGE DISPATCH TABLE: NEEDS ATTENTION NOW
+             ================================================================ */}
+          <section id="dash-triage" aria-labelledby="triage-heading">
+            <div className="px-5 sm:px-7 py-3 bg-canvas/70 border-b border-line flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-baseline gap-3">
+                <span className="font-mono text-xs font-bold text-ink-muted">1</span>
+                <h2
+                  id="triage-heading"
+                  className="font-display text-sm font-extrabold uppercase tracking-[0.08em] text-ink"
+                >
+                  Needs Attention Now
+                </h2>
+              </div>
+              <span className="font-mono text-xs font-semibold text-ink-muted uppercase tabular-nums">
+                {attentionItems.length > 0
+                  ? `${pluralize(attentionItems.length, 'area')} queued`
+                  : '0 queued'}
+              </span>
             </div>
 
             {attentionItems.length === 0 ? (
-              <div className="p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="flex items-start gap-3.5">
-                  <div className="p-2.5 rounded-2xl bg-sage-bg border border-sage-border text-sage-ink shrink-0">
+              <div className="px-5 sm:px-7 py-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5">
+                  <div className="h-10 w-10 rounded-lg bg-sage-bg border border-sage-border text-sage-ink flex items-center justify-center shrink-0">
                     <svg
                       viewBox="0 0 24 24"
-                      className="h-6 w-6"
+                      className="h-5 w-5"
                       fill="none"
                       stroke="currentColor"
                       strokeWidth="2.2"
@@ -383,258 +452,227 @@ function Dashboard({ user, activeGuild = null }) {
                         d="M5 13l4.5 4.5L19 7.5"
                         initial={{ pathLength: 0 }}
                         animate={{ pathLength: 1 }}
-                        transition={{ duration: 0.55, delay: 0.15, ease: EASE_EXPO }}
+                        transition={{ duration: 0.45, ease: EASE_EXPO }}
                       />
                     </svg>
                   </div>
                   <div>
                     <p className="font-display text-base font-bold text-ink">All caught up</p>
-                    <p className="text-sm text-ink-muted mt-0.5 max-w-[58ch] leading-relaxed">
-                      There are no open flags, locked channels, waiting Ask a Mod threads, or pending
-                      approvals right now.
+                    <p className="text-sm text-ink-muted mt-0.5 max-w-[60ch]">
+                      There are no open flags, locked channels, waiting Ask a Mod threads, or
+                      pending approvals right now.
                     </p>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <Link
                     to={guildPath(gid, '/members')}
-                    className="wlm-pressable px-3.5 py-2 rounded-xl text-xs font-semibold bg-inset hover:bg-hover text-ink border border-line"
+                    className="wlm-pressable px-3.5 py-2 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line"
                   >
                     Browse Members
                   </Link>
                   <Link
                     to={guildPath(gid, '/sam-reports')}
-                    className="wlm-pressable px-3.5 py-2 rounded-xl text-xs font-semibold bg-accent-soft hover:bg-accent-soft-hover text-accent-ink border border-accent-border"
+                    className="wlm-pressable px-3.5 py-2 rounded-lg text-xs font-semibold bg-accent text-on-accent hover:bg-accent-hover"
                   >
                     Channel Health
                   </Link>
                 </div>
               </div>
             ) : (
-              <ul className="divide-y divide-line">
+              <ol className="divide-y divide-line">
                 {attentionItems.map((item, idx) => {
-                  const Icon = item.icon;
-                  const badgeCls = TONE_BADGES[item.tone] || TONE_BADGES.accent;
+                  const pillCls = TONE_PILLS[item.tone] || TONE_PILLS.accent;
                   return (
-                    <motion.li
-                      key={item.id}
-                      initial={{ opacity: 0, y: 10 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{
-                        duration: 0.32,
-                        delay: 0.08 + idx * 0.045,
-                        ease: EASE_EXPO,
-                      }}
-                    >
-                      <SpotlightSurface className="transition-colors hover:bg-hover/40">
-                        <Link
-                          to={item.to}
-                          className="group relative z-10 flex flex-wrap sm:flex-nowrap items-center justify-between gap-4 px-6 py-4"
-                        >
-                          <div className="flex items-start gap-3.5 min-w-0">
-                            <span
-                              className={`p-2.5 rounded-xl border shrink-0 mt-0.5 transition-transform duration-200 group-hover:scale-105 ${badgeCls}`}
-                              aria-hidden="true"
-                            >
-                              <Icon className="h-5 w-5" />
-                            </span>
-                            <div className="min-w-0">
-                              <p className="font-display text-sm font-bold text-ink group-hover:text-accent-ink transition-colors">
-                                {item.title}
-                              </p>
-                              <p className="text-xs text-ink-muted mt-0.5 leading-relaxed max-w-[62ch]">
-                                {item.detail}
-                              </p>
-                            </div>
-                          </div>
-                          <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-inset group-hover:bg-accent group-hover:text-on-accent text-ink border border-line group-hover:border-accent shrink-0 transition-all duration-200">
-                            {item.cta}
-                            <ArrowRightIcon
-                              className="h-3.5 w-3.5 transition-transform duration-200 group-hover:translate-x-0.5"
-                              aria-hidden="true"
-                            />
+                    <li key={item.id}>
+                      <Link
+                        to={item.to}
+                        className="group flex flex-wrap md:flex-nowrap items-center justify-between gap-3 px-5 sm:px-7 py-3.5 hover:bg-hover/65 transition-colors"
+                      >
+                        <div className="flex flex-wrap sm:flex-nowrap items-center gap-3.5 min-w-0 flex-1">
+                          <span className="font-mono text-xs font-semibold text-ink-muted w-4 shrink-0">
+                            {idx + 1}
                           </span>
-                        </Link>
-                      </SpotlightSurface>
-                    </motion.li>
+                          <span
+                            className={`inline-flex items-center px-2.5 py-0.5 rounded-md border font-mono text-[11px] font-bold uppercase tracking-wide shrink-0 ${pillCls}`}
+                          >
+                            {item.tag}
+                          </span>
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-ink group-hover:text-accent-ink transition-colors">
+                              {item.title}
+                            </p>
+                            <p className="text-xs text-ink-muted leading-snug max-w-[65ch]">
+                              {item.detail}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-line-strong bg-canvas group-hover:bg-accent group-hover:text-on-accent group-hover:border-accent font-mono text-xs font-bold uppercase tracking-wide text-ink shrink-0 transition-colors">
+                          {item.cta}
+                          <ArrowRightIcon
+                            className="h-3.5 w-3.5 transition-transform duration-150 group-hover:translate-x-0.5"
+                            aria-hidden="true"
+                          />
+                        </span>
+                      </Link>
+                    </li>
                   );
                 })}
-              </ul>
+              </ol>
             )}
-          </motion.section>
+          </section>
 
-          {/* 2. LIVING COMMUNITY SNAPSHOT (3 Luminous Asymmetric Cards) */}
-          <section aria-label="Community snapshot" className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            {/* People & Onboarding */}
-            <motion.div
-              initial={{ opacity: 0, y: 14 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.38, delay: 0.12, ease: EASE_EXPO }}
-              className="h-full"
-            >
-              <SpotlightSurface className="wlm-surface p-5 h-full flex flex-col justify-between gap-4">
-                <div className="relative z-10 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
-                      People &amp; Onboarding
-                    </h3>
-                    <span className="p-1.5 rounded-lg bg-accent-soft text-accent-ink">
-                      <UsersIcon className="h-4 w-4" aria-hidden="true" />
-                    </span>
-                  </div>
-                  <div className="flex items-baseline gap-2.5">
-                    <span className="font-display text-3xl font-extrabold text-ink tracking-tight">
+          {/* ================================================================
+              2. COMMUNITY PULSE & AUTOMATIONS (Open Hairline 3-Column Grid)
+             ================================================================ */}
+          <section id="dash-pulse" aria-labelledby="pulse-heading">
+            <div className="px-5 sm:px-7 py-3 bg-canvas/70 border-b border-line flex items-baseline gap-3">
+              <span className="font-mono text-xs font-bold text-ink-muted">2</span>
+              <h2
+                id="pulse-heading"
+                className="font-display text-sm font-extrabold uppercase tracking-[0.08em] text-ink"
+              >
+                Community Pulse &amp; Automations
+              </h2>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 divide-y lg:divide-y-0 lg:divide-x divide-line">
+              {/* Column 1: People & Onboarding */}
+              <div className="p-5 sm:p-6 flex flex-col justify-between gap-4">
+                <div className="space-y-4">
+                  <h3 className="font-mono text-xs font-bold uppercase tracking-[0.08em] text-ink-muted">
+                    People &amp; Onboarding
+                  </h3>
+                  <div className="flex items-baseline gap-3">
+                    <span className="font-display text-3xl font-extrabold text-ink tracking-tight tabular-nums">
                       <AnimatedNumber value={overview.total_members} />
                     </span>
-                    <span className="inline-flex items-center gap-1.5 text-xs text-sage-ink font-medium tabular-nums">
-                      <span className="h-1.5 w-1.5 rounded-full bg-sage-fill" aria-hidden="true" />
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sage-ink tabular-nums">
+                      <span className="h-2 w-2 rounded-full bg-sage-fill" aria-hidden="true" />
                       <AnimatedNumber value={overview.online_members} /> online
                     </span>
                   </div>
-                  <dl className="grid grid-cols-2 gap-2 pt-1">
-                    <div className="wlm-inset px-3 py-2.5">
-                      <dt className="text-[11px] text-ink-muted">New In Town</dt>
-                      <dd className="font-display text-base font-bold text-ink mt-0.5">
+                  <dl className="grid grid-cols-2 divide-x divide-line border-t border-line pt-3">
+                    <div className="pr-4">
+                      <dt className="text-xs text-ink-muted">New In Town</dt>
+                      <dd className="font-mono text-lg font-bold text-ink mt-0.5 tabular-nums">
                         <AnimatedNumber value={overview.new_in_town_count} />
                       </dd>
                     </div>
-                    <div className="wlm-inset px-3 py-2.5">
-                      <dt className="text-[11px] text-ink-muted">Waiting Room</dt>
-                      <dd className="font-display text-base font-bold text-ink mt-0.5">
+                    <div className="pl-4">
+                      <dt className="text-xs text-ink-muted">Waiting Room</dt>
+                      <dd className="font-mono text-lg font-bold text-ink mt-0.5 tabular-nums">
                         <AnimatedNumber value={overview.waiting_room_count} />
                       </dd>
                     </div>
                   </dl>
                 </div>
-                <div className="relative z-10 flex flex-wrap items-center gap-x-3 gap-y-1 pt-2.5 border-t border-line text-xs font-semibold">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-3 border-t border-line text-xs font-semibold">
                   <Link
                     to={guildPath(gid, '/members')}
-                    className="text-accent-ink hover:underline whitespace-nowrap"
+                    className="text-accent-ink hover:underline"
                   >
                     View members
                   </Link>
                   {canWelcome && (
                     <>
-                      <span className="text-ink-muted" aria-hidden="true">·</span>
+                      <span className="text-ink-muted" aria-hidden="true">
+                        ·
+                      </span>
                       <Link
                         to={guildPath(gid, '/welcome-wagon')}
-                        className="text-sage-ink hover:underline whitespace-nowrap"
+                        className="text-sage-ink hover:underline"
                       >
                         Welcome Wagon
                       </Link>
                     </>
                   )}
                 </div>
-              </SpotlightSurface>
-            </motion.div>
+              </div>
 
-            {/* Channel Health (SAM Radial Gauge) */}
-            <motion.div
-              initial={{ opacity: 0, y: 14 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.38, delay: 0.17, ease: EASE_EXPO }}
-              className="h-full"
-            >
-              <SpotlightSurface className="wlm-surface p-5 h-full flex flex-col justify-between gap-4">
-                <div className="relative z-10 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
-                      Channel Health
-                    </h3>
-                    <span className="p-1.5 rounded-lg bg-sage-bg text-sage-ink">
-                      <ShieldCheckIcon className="h-4 w-4" aria-hidden="true" />
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-4 pt-1">
-                    <RadialHealthGauge score={healthScore} size={96} strokeWidth={8} />
-                    <div className="min-w-[135px] flex-1 space-y-1">
-                      <p className="text-sm font-semibold text-ink">
+              {/* Column 2: Channel Health */}
+              <div className="p-5 sm:p-6 flex flex-col justify-between gap-4">
+                <div className="space-y-4">
+                  <h3 className="font-mono text-xs font-bold uppercase tracking-[0.08em] text-ink-muted">
+                    Channel Health (SAM)
+                  </h3>
+                  <div className="flex items-center gap-4">
+                    <RadialHealthGauge score={healthScore} size={92} strokeWidth={8} />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <p className="text-sm font-bold text-ink">
                         {healthScore !== null ? 'SAM Appraisal Score' : 'Awaiting first check'}
                       </p>
                       <p className="text-xs text-ink-muted leading-relaxed">
                         Tracking{' '}
-                        <span className="font-semibold text-ink-secondary tabular-nums">
+                        <span className="font-mono font-semibold text-ink-secondary">
                           {pluralize(overview.sam_channels_count, 'text channel')}
                         </span>{' '}
-                        for topics, pins, and activity.
+                        for topics, pins, permissions, and 14-day activity.
                       </p>
                     </div>
                   </div>
                 </div>
-                <div className="relative z-10 pt-2.5 border-t border-line text-xs font-semibold">
+                <div className="pt-3 border-t border-line text-xs font-semibold">
                   <Link
                     to={guildPath(gid, '/sam-reports')}
                     className="group inline-flex items-center gap-1 text-accent-ink hover:underline"
                   >
-                    Open channel breakdown
+                    Open Channel Observatory
                     <ArrowRightIcon
-                      className="h-3.5 w-3.5 transition-transform duration-200 group-hover:translate-x-0.5"
+                      className="h-3.5 w-3.5 transition-transform duration-150 group-hover:translate-x-0.5"
                       aria-hidden="true"
                     />
                   </Link>
                 </div>
-              </SpotlightSurface>
-            </motion.div>
-
-            {/* Bot & Background Automations */}
-            <motion.div
-              initial={{ opacity: 0, y: 14 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.38, delay: 0.22, ease: EASE_EXPO }}
-              className="h-full"
-            >
-              <div className="wlm-surface p-5 h-full flex flex-col justify-between gap-3">
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
-                      Background Automations
-                    </h3>
-                    <span className="p-1.5 rounded-lg bg-inset text-ink-muted">
-                      <ClockIcon className="h-4 w-4" aria-hidden="true" />
-                    </span>
-                  </div>
-                  <ul className="space-y-2">
-                    {(overview.scheduled_jobs || []).map((job) => (
-                      <li
-                        key={job.name}
-                        className="flex items-center justify-between gap-2 text-xs wlm-inset px-3 py-2"
-                      >
-                        <div className="min-w-0">
-                          <p className="font-semibold text-ink truncate">{job.label}</p>
-                          <p className="text-[11px] text-ink-muted mt-0.5">
-                            <TimeDisplay value={job.last_run_at} fallback="Waiting for first run" />
-                          </p>
-                        </div>
-                        <CheckCircleIcon
-                          className={`h-4 w-4 shrink-0 ${
-                            job.last_run_at ? 'text-sage-ink' : 'text-ink-muted opacity-50'
-                          }`}
-                          aria-hidden="true"
-                        />
-                      </li>
-                    ))}
-                  </ul>
-                </div>
               </div>
-            </motion.div>
+
+              {/* Column 3: Background Automations */}
+              <div className="p-5 sm:p-6 space-y-3">
+                <h3 className="font-mono text-xs font-bold uppercase tracking-[0.08em] text-ink-muted">
+                  Background Automations
+                </h3>
+                <ul className="divide-y divide-line">
+                  {(overview.scheduled_jobs || []).map((job) => (
+                    <li
+                      key={job.name}
+                      className="py-2.5 first:pt-0 last:pb-0 flex items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold text-ink truncate">{job.label}</p>
+                        <p className="text-ink-muted mt-0.5">
+                          <TimeDisplay value={job.last_run_at} fallback="Waiting for first run" />
+                        </p>
+                      </div>
+                      <CheckCircleIcon
+                        className={`h-4 w-4 shrink-0 ${
+                          job.last_run_at ? 'text-sage-ink' : 'text-ink-muted opacity-50'
+                        }`}
+                        aria-hidden="true"
+                      />
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
           </section>
 
-          {/* 3. Recent Flags & Warnings */}
+          {/* ================================================================
+              3. RECENT FLAGS & WARNINGS LEDGER
+             ================================================================ */}
           {canModerate && (
-            <motion.section
-              initial={{ opacity: 0, y: 14 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.38, delay: 0.26, ease: EASE_EXPO }}
-              className="wlm-surface overflow-hidden"
-            >
-              <div className="px-6 py-4 border-b border-line flex items-center justify-between gap-3">
-                <div>
-                  <h3 className="font-display text-sm font-bold text-ink">
+            <section id="dash-flags" aria-labelledby="flags-heading">
+              <div className="px-5 sm:px-7 py-3 bg-canvas/70 border-b border-line flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-baseline gap-3">
+                  <span className="font-mono text-xs font-bold text-ink-muted">3</span>
+                  <h2
+                    id="flags-heading"
+                    className="font-display text-sm font-extrabold uppercase tracking-[0.08em] text-ink"
+                  >
                     Recent Flags &amp; Warnings
-                  </h3>
-                  <p className="text-xs text-ink-muted mt-0.5">
-                    Click any member name to open their full staff dossier.
-                  </p>
+                  </h2>
+                  <span className="hidden sm:inline text-xs text-ink-muted">
+                    Click any member to open their full staff dossier
+                  </span>
                 </div>
                 <Link
                   to={guildPath(gid, '/moderation')}
@@ -642,13 +680,14 @@ function Dashboard({ user, activeGuild = null }) {
                 >
                   Manage all
                   <ArrowRightIcon
-                    className="h-3.5 w-3.5 transition-transform duration-200 group-hover:translate-x-0.5"
+                    className="h-3.5 w-3.5 transition-transform duration-150 group-hover:translate-x-0.5"
                     aria-hidden="true"
                   />
                 </Link>
               </div>
+
               {overview.recent_flags.length === 0 ? (
-                <div className="p-6 text-center text-sm text-ink-muted">
+                <div className="px-5 sm:px-7 py-6 text-sm text-ink-muted">
                   All quiet. No recent warnings or channel flags recorded.
                 </div>
               ) : (
@@ -656,18 +695,18 @@ function Dashboard({ user, activeGuild = null }) {
                   {overview.recent_flags.map((flag) => (
                     <div
                       key={flag.id}
-                      className="px-6 py-3.5 flex flex-wrap items-start justify-between gap-3 hover:bg-hover/50 transition-colors"
+                      className="px-5 sm:px-7 py-3.5 flex flex-wrap items-start justify-between gap-3 hover:bg-hover/50 transition-colors"
                     >
-                      <div className="min-w-0 space-y-1">
+                      <div className="min-w-0 space-y-1 flex-1">
                         <div className="flex flex-wrap items-center gap-2 text-xs">
                           <span
-                            className={`px-2 py-0.5 rounded-full font-semibold border ${
+                            className={`px-2 py-0.5 rounded-md font-mono font-bold border ${
                               flag.warning_type === 'red'
                                 ? 'bg-clay-bg text-clay-ink border-clay-border'
                                 : 'bg-ochre-bg text-ochre-ink border-ochre-border'
                             }`}
                           >
-                            {flag.warning_type === 'red' ? 'Red' : 'Yellow'} #{flag.id}
+                            {flag.warning_type === 'red' ? 'RED' : 'YELLOW'} #{flag.id}
                           </span>
                           {flag.user_id ? (
                             <button
@@ -690,25 +729,32 @@ function Dashboard({ user, activeGuild = null }) {
                           {flag.reason}
                         </p>
                       </div>
-                      <TimeDisplay value={flag.created_at} className="text-xs text-ink-muted shrink-0" />
+                      <TimeDisplay
+                        value={flag.created_at}
+                        className="font-mono text-xs text-ink-muted shrink-0"
+                      />
                     </div>
                   ))}
                 </div>
               )}
-            </motion.section>
+            </section>
           )}
 
-          {/* 4. Quiet Collapsible Role Shortcuts */}
-          <section className="wlm-surface overflow-hidden">
+          {/* ================================================================
+              4. QUIET COLLAPSIBLE ROLE SHORTCUTS
+             ================================================================ */}
+          <section id="dash-shortcuts">
             <button
               type="button"
               onClick={toggleShortcuts}
               aria-expanded={shortcutsOpen}
-              className="w-full px-6 py-4 flex items-center justify-between gap-3 text-left hover:bg-hover/40 transition-colors"
+              className="w-full px-5 sm:px-7 py-3.5 bg-canvas/70 hover:bg-hover/50 flex items-center justify-between gap-3 text-left transition-colors"
             >
-              <div className="flex items-center gap-2.5">
-                <UserGroupIcon className="h-4 w-4 text-accent-ink shrink-0" aria-hidden="true" />
-                <span className="font-display text-sm font-bold text-ink">
+              <div className="flex items-baseline gap-3">
+                <span className="font-mono text-xs font-bold text-ink-muted">
+                  {canModerate ? '4' : '3'}
+                </span>
+                <span className="font-display text-sm font-extrabold uppercase tracking-[0.08em] text-ink">
                   Quick Shortcuts for Your Roles
                 </span>
               </div>
@@ -727,21 +773,23 @@ function Dashboard({ user, activeGuild = null }) {
               inert={!shortcutsOpen}
             >
               <div>
-                <div className="px-6 pb-5 pt-2.5 border-t border-line grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {roleShortcuts.map((item) => (
+                <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 divide-line border-t border-line">
+                  {roleShortcuts.map((item, idx) => (
                     <Link
                       key={item.id}
                       to={item.to}
-                      className="group wlm-card-interactive wlm-inset px-4 py-3 flex items-center justify-between gap-3 hover:bg-hover"
+                      className={`group px-5 sm:px-7 py-4 flex items-center justify-between gap-3 hover:bg-hover/60 transition-colors ${
+                        idx % 2 === 0 ? 'sm:border-r border-line' : ''
+                      } ${idx < 2 ? 'sm:border-b border-line' : ''}`}
                     >
                       <div className="min-w-0">
-                        <p className="text-sm font-semibold text-ink group-hover:text-accent-ink transition-colors">
+                        <p className="text-sm font-bold text-ink group-hover:text-accent-ink transition-colors">
                           {item.label}
                         </p>
                         <p className="text-xs text-ink-muted mt-0.5 leading-snug">{item.hint}</p>
                       </div>
                       <ArrowRightIcon
-                        className="h-4 w-4 text-accent-ink shrink-0 transition-transform duration-200 group-hover:translate-x-0.5"
+                        className="h-4 w-4 text-accent-ink shrink-0 transition-transform duration-150 group-hover:translate-x-0.5"
                         aria-hidden="true"
                       />
                     </Link>
