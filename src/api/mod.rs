@@ -394,6 +394,19 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Flags, Warnings, Member Dossier & Moderation Logs
         .route("/flags", get(routes::get_flags))
+        .route(
+            "/flags/abuse/settings",
+            get(routes::get_flag_abuse_settings).put(routes::update_flag_abuse_settings),
+        )
+        .route(
+            "/flags/abuse/restrictions",
+            get(routes::list_flag_restrictions).post(routes::create_flag_restriction),
+        )
+        .route(
+            "/flags/abuse/restrictions/{user_id}",
+            delete(routes::lift_flag_restriction),
+        )
+        .route("/flags/abuse/events", get(routes::list_flag_abuse_events))
         .route("/flags/{id}", delete(routes::delete_flag))
         .route("/flags/{id}/resolve", post(routes::resolve_flag))
         .route("/flags/{id}/reopen", post(routes::reopen_flag))

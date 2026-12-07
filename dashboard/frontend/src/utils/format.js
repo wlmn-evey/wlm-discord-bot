@@ -11,6 +11,10 @@ const ACTION_LABELS = {
   flag_resolved: 'Flag Resolved',
   flag_reopened: 'Flag Reopened',
   flag_deleted: 'Flag Deleted',
+  flag_velocity_escalated: 'Channel Velocity Escalated',
+  flag_pattern_alert: 'Flag Pattern Alert',
+  flag_restricted: 'Flag Access Restricted',
+  flag_unrestricted: 'Flag Access Restored',
   config_updated: 'Settings Updated',
   bot_nickname_updated: 'Bot Nickname Updated',
   graduate: 'Graduated',
@@ -54,10 +58,26 @@ export function humanizeAction(action) {
 
 export function actionBadgeClasses(action) {
   const key = String(action || '').toLowerCase();
-  if (key.includes('red') || key === 'ban' || key === 'tempban' || key === 'softban' || key === 'kick' || key === 'lock') {
+  if (
+    key.includes('red') ||
+    key === 'ban' ||
+    key === 'tempban' ||
+    key === 'softban' ||
+    key === 'kick' ||
+    key === 'lock' ||
+    key === 'flag_velocity_escalated' ||
+    key === 'flag_restricted'
+  ) {
     return 'bg-clay-bg text-clay-ink border border-clay-border';
   }
-  if (key.includes('yellow') || key === 'timeout' || key === 'pronoun_revert' || key === 'purge' || key === 'demote') {
+  if (
+    key.includes('yellow') ||
+    key === 'timeout' ||
+    key === 'pronoun_revert' ||
+    key === 'purge' ||
+    key === 'demote' ||
+    key === 'flag_pattern_alert'
+  ) {
     return 'bg-ochre-bg text-ochre-ink border border-ochre-border';
   }
   if (
@@ -65,6 +85,7 @@ export function actionBadgeClasses(action) {
     key === 'approve' ||
     key === 'promote' ||
     key === 'flag_resolved' ||
+    key === 'flag_unrestricted' ||
     key === 'untimeout' ||
     key === 'unlock' ||
     key === 'unban'

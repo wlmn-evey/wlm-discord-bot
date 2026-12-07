@@ -221,6 +221,15 @@ fn restore_cooldown_slot(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CooldownBlock {
+    UserCooldown(String),
+    ChannelDedup {
+        message: String,
+        prev_type: FlagType,
+    },
+}
+
 fn peek_member_flag_cooldown(
     state: &AppState,
     guild_id: u64,
@@ -228,7 +237,7 @@ fn peek_member_flag_cooldown(
     channel_id: u64,
     requested: FlagType,
     now: Instant,
-) -> Result<(), String> {
+) -> Result<(), CooldownBlock> {
     let prev_user = state
         .flag_user_cooldowns
         .get(&(guild_id, user_id))
@@ -236,7 +245,9 @@ fn peek_member_flag_cooldown(
     if let Err((secs, prev_type)) =
         check_flag_cooldown_window(prev_user, requested, MEMBER_FLAG_USER_COOLDOWN, now)
     {
-        return Err(format_user_cooldown_message(secs, prev_type));
+        return Err(CooldownBlock::UserCooldown(format_user_cooldown_message(
+            secs, prev_type,
+        )));
     }
 
     let prev_channel = state
@@ -246,7 +257,10 @@ fn peek_member_flag_cooldown(
     if let Err((_, prev_type)) =
         check_flag_cooldown_window(prev_channel, requested, MEMBER_FLAG_CHANNEL_DEDUP, now)
     {
-        return Err(format_channel_dedup_message(channel_id, prev_type));
+        return Err(CooldownBlock::ChannelDedup {
+            message: format_channel_dedup_message(channel_id, prev_type),
+            prev_type,
+        });
     }
 
     Ok(())
@@ -259,7 +273,7 @@ fn claim_member_flag_cooldown(
     channel_id: u64,
     requested: FlagType,
     now: Instant,
-) -> Result<FlagCooldownClaim, String> {
+) -> Result<FlagCooldownClaim, CooldownBlock> {
     if state.flag_user_cooldowns.len() > MAX_FLAG_COOLDOWN_ENTRIES {
         state
             .flag_user_cooldowns
@@ -278,7 +292,9 @@ fn claim_member_flag_cooldown(
             if let Err((secs, prev_type)) =
                 check_flag_cooldown_window(Some(prev), requested, MEMBER_FLAG_USER_COOLDOWN, now)
             {
-                return Err(format_user_cooldown_message(secs, prev_type));
+                return Err(CooldownBlock::UserCooldown(format_user_cooldown_message(
+                    secs, prev_type,
+                )));
             }
             *occ.get_mut() = (now, requested);
             Some(prev)
@@ -297,7 +313,10 @@ fn claim_member_flag_cooldown(
                 check_flag_cooldown_window(Some(prev), requested, MEMBER_FLAG_CHANNEL_DEDUP, now)
             {
                 restore_cooldown_slot(&state.flag_user_cooldowns, user_key, now, prev_user);
-                return Err(format_channel_dedup_message(channel_id, prev_type));
+                return Err(CooldownBlock::ChannelDedup {
+                    message: format_channel_dedup_message(channel_id, prev_type),
+                    prev_type,
+                });
             }
             *occ.get_mut() = (now, requested);
             Some(prev)
@@ -350,16 +369,23 @@ async fn check_member_daily_cap(
     guild_id: u64,
     user_id: u64,
 ) -> Result<(), String> {
+    let settings = db::flag_abuse::get_settings(&state.pool, guild_id)
+        .await
+        .map_err(|err| {
+            error!(guild_id, user_id, error = %err, "Failed to load guild safety flag settings");
+            "Could not check flag limits right now. Please try again in a moment.".to_string()
+        })?;
+    let daily_cap = settings.daily_flag_cap.max(1);
     let since = Utc::now() - chrono::Duration::hours(24);
     let count = db::warnings::count_user_channel_flags_since(&state.pool, guild_id, user_id, since)
         .await
         .map_err(|err| {
             error!(guild_id, user_id, error = %err, "Failed to check member daily flag cap");
-            "Couldn't check flag limits right now. Please try again in a moment.".to_string()
+            "Could not check flag limits right now. Please try again in a moment.".to_string()
         })?;
-    if count >= MEMBER_FLAG_DAILY_CAP {
+    if count >= daily_cap {
         return Err(format!(
-            "You've reached the daily limit of {MEMBER_FLAG_DAILY_CAP} channel flags in the past 24 hours. If something urgent needs moderator attention right now, please use `/ask-a-mod open` or message a moderator directly."
+            "You have reached the daily limit of {daily_cap} channel flags in the past 24 hours. If something urgent needs moderator attention right now, please use `/ask-a-mod open` or message a moderator directly."
         ));
     }
     Ok(())
@@ -718,7 +744,7 @@ pub(crate) fn format_red_reply(
 }
 
 enum FlagExecution {
-    Posted(String),
+    Posted { reply: String, flag_id: Option<i64> },
     SendFailed(String),
 }
 
@@ -907,12 +933,10 @@ async fn execute_yellow_flag(
             .await;
     }
 
-    Ok(FlagExecution::Posted(format_yellow_reply(
+    Ok(FlagExecution::Posted {
+        reply: format_yellow_reply(flag_id, target_channel.get(), channel_posted, is_staff),
         flag_id,
-        target_channel.get(),
-        channel_posted,
-        is_staff,
-    )))
+    })
 }
 
 async fn execute_red_flag(
@@ -1187,15 +1211,18 @@ async fn execute_red_flag(
             .await;
     }
 
-    Ok(FlagExecution::Posted(format_red_reply(
+    Ok(FlagExecution::Posted {
+        reply: format_red_reply(
+            flag_id,
+            target_channel.get(),
+            notify_ids.len(),
+            notified,
+            channel_posted,
+            role_pinged,
+            is_staff,
+        ),
         flag_id,
-        target_channel.get(),
-        notify_ids.len(),
-        notified,
-        channel_posted,
-        role_pinged,
-        is_staff,
-    )))
+    })
 }
 
 async fn execute_flag_with_safeguards(
@@ -1211,6 +1238,15 @@ async fn execute_flag_with_safeguards(
     let user_id = ctx.author().id.get();
 
     let claim = if !is_staff {
+        if let Err(msg) = crate::bot::flag_abuse::check_active_restriction_for_member(
+            &state,
+            guild_id.get(),
+            user_id,
+        )
+        .await
+        {
+            return Ok(msg);
+        }
         if let Err(msg) = check_member_daily_cap(&state, guild_id.get(), user_id).await {
             return Ok(msg);
         }
@@ -1223,7 +1259,21 @@ async fn execute_flag_with_safeguards(
             Instant::now(),
         ) {
             Ok(claim) => Some(claim),
-            Err(msg) => return Ok(msg),
+            Err(CooldownBlock::UserCooldown(msg)) => return Ok(msg),
+            Err(CooldownBlock::ChannelDedup { message, prev_type }) => {
+                if flag_type == FlagType::Yellow && prev_type == FlagType::Yellow {
+                    crate::bot::flag_abuse::on_dedup_blocked_yellow_attempt(
+                        ctx.http(),
+                        ctx.cache(),
+                        &state,
+                        guild_id,
+                        target_channel,
+                        user_id,
+                    )
+                    .await;
+                }
+                return Ok(message);
+            }
         }
     } else {
         None
@@ -1247,7 +1297,7 @@ async fn execute_flag_with_safeguards(
     };
 
     match outcome {
-        Ok(FlagExecution::Posted(reply)) => {
+        Ok(FlagExecution::Posted { reply, flag_id }) => {
             if is_staff {
                 record_staff_channel_flag(
                     &state,
@@ -1257,6 +1307,18 @@ async fn execute_flag_with_safeguards(
                     Instant::now(),
                 );
             }
+            crate::bot::flag_abuse::on_channel_flag_persisted(
+                ctx.http(),
+                ctx.cache(),
+                &state,
+                guild_id,
+                target_channel,
+                user_id,
+                flag_type,
+                flag_id,
+                is_staff,
+            )
+            .await;
             Ok(reply)
         }
         Ok(FlagExecution::SendFailed(reply)) => {
@@ -1311,17 +1373,16 @@ async fn run_flag_command(
         return Ok(());
     }
 
-    // Check member cooldowns and daily cap upfront so rate-limited members find out immediately
-    // rather than after filling out the form.
+    // Check active restriction, daily cap, and cooldowns upfront so blocked members find out
+    // immediately rather than after filling out the form.
     if !is_staff {
-        if let Err(msg) = peek_member_flag_cooldown(
+        if let Err(msg) = crate::bot::flag_abuse::check_active_restriction_for_member(
             &state,
             guild_id.get(),
             member.user.id.get(),
-            target_channel.get(),
-            flag_type,
-            Instant::now(),
-        ) {
+        )
+        .await
+        {
             ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
                 .await?;
             return Ok(());
@@ -1331,6 +1392,41 @@ async fn run_flag_command(
             ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
                 .await?;
             return Ok(());
+        }
+        match peek_member_flag_cooldown(
+            &state,
+            guild_id.get(),
+            member.user.id.get(),
+            target_channel.get(),
+            flag_type,
+            Instant::now(),
+        ) {
+            Ok(()) => {}
+            Err(CooldownBlock::UserCooldown(msg)) => {
+                ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+                    .await?;
+                return Ok(());
+            }
+            Err(CooldownBlock::ChannelDedup { message, prev_type }) => {
+                if flag_type == FlagType::Yellow && prev_type == FlagType::Yellow {
+                    crate::bot::flag_abuse::on_dedup_blocked_yellow_attempt(
+                        ctx.http(),
+                        ctx.cache(),
+                        &state,
+                        guild_id,
+                        target_channel,
+                        member.user.id.get(),
+                    )
+                    .await;
+                }
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(message)
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
         }
     }
 
@@ -1648,15 +1744,17 @@ mod tests {
             claim_member_flag_cooldown(&state, guild_a, user_1, ch_1, FlagType::Yellow, t0)
                 .expect("initial yellow succeeds");
         assert!(
-            peek_member_flag_cooldown(
-                &state,
-                guild_a,
-                user_1,
-                ch_2,
-                FlagType::Yellow,
-                t0 + Duration::from_secs(5),
-            )
-            .is_err(),
+            matches!(
+                peek_member_flag_cooldown(
+                    &state,
+                    guild_a,
+                    user_1,
+                    ch_2,
+                    FlagType::Yellow,
+                    t0 + Duration::from_secs(5),
+                ),
+                Err(CooldownBlock::UserCooldown(_))
+            ),
             "same user cannot raise another yellow in another channel during user cooldown"
         );
 
@@ -1669,7 +1767,13 @@ mod tests {
             FlagType::Yellow,
             t0 + Duration::from_secs(5),
         );
-        assert!(dup.is_err());
+        assert!(matches!(
+            dup,
+            Err(CooldownBlock::ChannelDedup {
+                prev_type: FlagType::Yellow,
+                ..
+            })
+        ));
         assert!(
             state.flag_user_cooldowns.get(&(guild_a, user_2)).is_none(),
             "rejected channel dedup must roll back user cooldown slot"

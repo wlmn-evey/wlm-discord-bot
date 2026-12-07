@@ -8,6 +8,7 @@ pub mod core;
 pub mod donations;
 mod errors;
 pub mod flag;
+pub mod flag_abuse;
 pub mod goose;
 pub mod help;
 pub mod levels;
@@ -242,6 +243,7 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         // Channel Flags & Full Moderation
         flag::yellow(),
         flag::red(),
+        flag_abuse::flag_restrict(),
         moderation::warn(),
         moderation::warnings(),
         moderation::flags(),
@@ -499,6 +501,7 @@ async fn handle_event(
                 qa::spawn_qa_forum_reply_reconcile_task(state.clone());
                 privacy::spawn_privacy_retention_task(state.clone());
                 moderation::spawn_temp_ban_expiry_task(state.clone());
+                flag_abuse::spawn_flag_restriction_expiry_task(state.clone());
                 moderation::spawn_appeal_timeout_task(state.clone());
                 automod::spawn_raid_mode_expiry_task(state.clone());
                 goose::spawn_goose_rampage_task(state.clone());
@@ -842,6 +845,8 @@ async fn handle_event(
                 // Handled by persistent Onboarding Census (/census & Welcome DM) dispatcher.
             } else if welcome_wagon::handle_checkin_interaction(ctx, interaction, state).await {
                 // Handled by persistent Check-In DM button dispatcher.
+            } else if flag_abuse::handle_flag_abuse_interaction(ctx, interaction, state).await {
+                // Handled by persistent Safety Flag Abuse Controls button/modal dispatcher.
             } else if let Interaction::Component(component) = interaction
                 && component
                     .data

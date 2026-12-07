@@ -217,6 +217,22 @@ pub async fn export_member_data_scoped(
                 FROM temp_bans WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
+        // Member-facing safety flag restrictions only — omits staff actor IDs (`moderator_id`,
+        // `lifted_by`) and internal staff heuristics (`trigger_summary`); `safety_flag_abuse_events`
+        // is intentionally excluded as internal anti-abuse telemetry.
+        (
+            "safety_flag_restrictions",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, source, reason, expires_at,
+                       lifted_at, lifted_reason, created_at
+                FROM safety_flag_restrictions WHERE user_id = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, source, reason, expires_at,
+                       lifted_at, lifted_reason, created_at
+                FROM safety_flag_restrictions WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
+            ) t",
+        ),
         (
             "tomato_splatted_states",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (

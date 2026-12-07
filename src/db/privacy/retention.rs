@@ -23,6 +23,7 @@ pub struct RetentionRunReport {
     pub xp_ledger_pruned: i64,
     pub checkin_dms_pruned: i64,
     pub welcome_queue_pruned: i64,
+    pub flag_abuse_events_pruned: i64,
 }
 
 /// Daily GDPR data-retention sweep:
@@ -444,6 +445,42 @@ pub async fn run_retention_cleanup(
     .execute(pool)
     .await?
     .rows_affected() as i64;
+
+    // 11. Prune aged safety flag abuse telemetry events older than max(retention_days, 90) days
+    //     and scrub lifted_by on lifted safety_flag_restrictions older than 365 days.
+    let flag_abuse_cutoff = (Utc::now() - Duration::days(settings.retention_days.max(90)))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    report.flag_abuse_events_pruned = sqlx::query(
+        r#"
+        DELETE FROM safety_flag_abuse_events
+        WHERE guild_id = $1
+          AND created_at < $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&flag_abuse_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+
+    let scrubbed_flag_restrictions = sqlx::query(
+        r#"
+        UPDATE safety_flag_restrictions
+        SET lifted_by = NULL,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1
+          AND lifted_at IS NOT NULL
+          AND lifted_at < $2
+          AND lifted_by IS NOT NULL
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&restriction_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+    report.lifted_restrictions_anonymized += scrubbed_flag_restrictions;
 
     Ok(report)
 }
