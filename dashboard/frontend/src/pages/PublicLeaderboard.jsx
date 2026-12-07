@@ -1,8 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { motion } from 'motion/react';
 import {
-  ArrowPathIcon,
   ArrowRightIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -10,79 +8,65 @@ import {
   HomeIcon,
   LockClosedIcon,
   ServerStackIcon,
-  SparklesIcon,
   TrophyIcon,
 } from '@heroicons/react/24/outline';
 import { apiFetch, apiUrl, withGuildQuery } from '../api';
+import { useScrollSpy } from '../hooks/useScrollSpy';
 import MemberPortalHeader from '../components/MemberPortalHeader';
 import AnimatedNumber from '../components/AnimatedNumber';
+import ChapterSpine from '../components/synthesis/ChapterSpine';
 import { formatNumber } from '../utils/format';
 
 const PAGE_SIZE = 25;
-const TAB_SPRING = { type: 'spring', stiffness: 450, damping: 35, mass: 0.7 };
 
 const XP_WINDOWS = [
-  { id: 'all_time', label: 'All Time' },
-  { id: '7d', label: 'Last 7 Days' },
-  { id: '30d', label: 'Last 30 Days' },
+  { id: 'all_time', label: 'ALL TIME' },
+  { id: '7d', label: '7D' },
+  { id: '30d', label: '30D' },
 ];
 
 const TOMATO_CATEGORIES = [
-  { id: 'thrown', label: 'Most Thrown', emoji: '🍅' },
-  { id: 'landed', label: 'Most Landed', emoji: '🎯' },
-  { id: 'dodged', label: 'Most Dodged', emoji: '💨' },
-  { id: 'coins', label: 'Richest Coins', emoji: '🪙' },
-  { id: 'perfect_catches', label: 'Perfect Catches', emoji: '🙌' },
-  { id: 'best_hit_streak', label: 'Best Hit Streak', emoji: '🔥' },
-  { id: 'duels_won', label: 'Duel Wins', emoji: '⚔️' },
-  { id: 'fastest_reflex', label: 'Fastest Reflex', emoji: '⚡' },
-  { id: 'basil_given', label: 'Most Basil Gifted', emoji: '🌿' },
-  { id: 'caprese_plated', label: 'Most Caprese Plated', emoji: '🥗' },
-  { id: 'times_hit', label: 'Most Splat Hits', emoji: '💥' },
+  { id: 'thrown', label: 'Most Thrown' },
+  { id: 'landed', label: 'Most Landed' },
+  { id: 'dodged', label: 'Most Dodged' },
+  { id: 'coins', label: 'Richest Coins' },
+  { id: 'perfect_catches', label: 'Perfect Catches' },
+  { id: 'best_hit_streak', label: 'Best Hit Streak' },
+  { id: 'duels_won', label: 'Duel Wins' },
+  { id: 'fastest_reflex', label: 'Fastest Reflex' },
+  { id: 'basil_given', label: 'Most Basil Gifted' },
+  { id: 'caprese_plated', label: 'Most Caprese Plated' },
+  { id: 'times_hit', label: 'Most Splat Hits' },
 ];
+
+const LB_SECTION_IDS = ['lb-podium', 'lb-ledger', 'lb-trust'];
 
 function formatTomatoMetric(value, unit) {
   if (unit === 'ms') return `${formatNumber(value)} ms`;
   return `${formatNumber(value)} ${unit}`;
 }
 
-function podiumAccent(rank) {
-  if (rank === 1) {
-    return {
-      ring: 'border-ochre-border bg-ochre-bg/55',
-      badge: 'bg-ochre-bg border-ochre-border text-ochre-ink',
-      medal: '🥇',
-    };
-  }
-  if (rank === 2) {
-    return {
-      ring: 'border-line-strong bg-inset/80',
-      badge: 'bg-inset border-line-strong text-ink',
-      medal: '🥈',
-    };
-  }
-  return {
-    ring: 'border-clay-border/70 bg-clay-bg/40',
-    badge: 'bg-clay-bg border-clay-border text-clay-ink',
-    medal: '🥉',
-  };
-}
-
-function AvatarBadge({ avatarUrl, displayName, size = 'md' }) {
+function AvatarBadge({ avatarUrl, displayName, size = 'md', onLagoon = false }) {
   const dim = size === 'lg' ? 'h-12 w-12 text-base' : 'h-8 w-8 text-xs';
   if (avatarUrl) {
     return (
       <img
         src={avatarUrl}
         alt={displayName}
-        className={`${dim} rounded-full object-cover border border-line shrink-0`}
+        className={`${dim} rounded-xl object-cover border shrink-0 ${
+          onLagoon ? 'border-band-lagoon-line' : 'border-line'
+        }`}
       />
     );
   }
   return (
     <div
       aria-hidden="true"
-      className={`${dim} rounded-full bg-accent-soft border border-accent-border text-accent-ink font-display font-bold flex items-center justify-center shrink-0`}
+      className={`${dim} rounded-xl font-atlas font-bold flex items-center justify-center shrink-0 border ${
+        onLagoon
+          ? 'bg-band-lagoon-surface border-band-lagoon-line text-band-lagoon-ink'
+          : 'bg-accent-soft border-accent-border text-accent-ink'
+      }`}
     >
       {(displayName || '?').slice(0, 1).toUpperCase()}
     </div>
@@ -116,6 +100,10 @@ export default function PublicLeaderboard() {
   const boardSeqRef = useRef(0);
   const boardAbortRef = useRef(null);
 
+  const { activeId: activeSection, jumpTo: jumpToSection } = useScrollSpy(LB_SECTION_IDS, {
+    offsetPx: 140,
+  });
+
   useEffect(() => {
     document.title = 'Community Leaderboards · WLM Community';
   }, []);
@@ -136,8 +124,7 @@ export default function PublicLeaderboard() {
       setGuildsLoaded(true);
 
       if (!urlGuildId && list.length > 0) {
-        const primary =
-          list.find((g) => g.guild_id === res?.primary_guild_id) || list[0];
+        const primary = list.find((g) => g.guild_id === res?.primary_guild_id) || list[0];
         if (primary) {
           const next = new URLSearchParams(searchParams);
           next.set('guild_id', primary.guild_id);
@@ -176,7 +163,7 @@ export default function PublicLeaderboard() {
     setSearchParams(next, { replace: true });
   };
 
-  // 2. Reset guild-scoped state and load server leaderboard metadata whenever activeGuildId changes
+  // 2. Load server leaderboard metadata whenever activeGuildId changes
   useEffect(() => {
     if (boardAbortRef.current) {
       boardAbortRef.current.abort();
@@ -210,7 +197,6 @@ export default function PublicLeaderboard() {
       .then((res) => {
         if (cancelled || controller.signal.aborted) return;
         setMetaState(res ? { ...res, _guildId: activeGuildId } : null);
-        // Auto-select available board if current tab is disabled by server admins
         if (res?.enabled) {
           setActiveTab((prev) => {
             if (prev === 'xp' && !res.show_xp && res.show_tomato) return 'tomato';
@@ -306,18 +292,53 @@ export default function PublicLeaderboard() {
   );
 
   const visibleTabs = [
-    ...(meta?.show_xp ? [{ id: 'xp', label: 'XP & Levels', icon: SparklesIcon }] : []),
-    ...(meta?.show_tomato ? [{ id: 'tomato', label: 'Tomato Game 2.0', icon: TrophyIcon }] : []),
+    ...(meta?.show_xp ? [{ id: 'xp', label: 'XP & Levels' }] : []),
+    ...(meta?.show_tomato ? [{ id: 'tomato', label: 'Tomato Game 2.0' }] : []),
   ];
 
-  const entries = activeBoard?.entries || [];
+  const entries = useMemo(() => activeBoard?.entries || [], [activeBoard]);
   const podiumEntries = activeOffset === 0 ? entries.slice(0, 3) : [];
   const totalRanked = activeBoard?.total_ranked || 0;
   const isPeriodWindow = xpWindow !== 'all_time';
+  const isTomato = activeTab === 'tomato';
+
+  const maxTomatoMetric = useMemo(() => {
+    if (!isTomato || entries.length === 0) return 1;
+    return Math.max(1, ...entries.map((r) => Number(r.metric_value) || 0));
+  }, [isTomato, entries]);
+
+  const chapters = useMemo(
+    () => [
+      {
+        id: 'lb-podium',
+        numeral: 'I',
+        label: isTomato ? 'Tomato Podium' : 'XP Podium',
+        shortLabel: 'Podium',
+        meta: isTomato
+          ? activeCategoryMeta.label
+          : XP_WINDOWS.find((w) => w.id === xpWindow)?.label || 'ALL TIME',
+      },
+      {
+        id: 'lb-ledger',
+        numeral: 'II',
+        label: 'Full Standings',
+        shortLabel: 'Standings',
+        meta: `${formatNumber(totalRanked)} ranked`,
+      },
+      {
+        id: 'lb-trust',
+        numeral: 'III',
+        label: 'Privacy & Hub',
+        shortLabel: 'Privacy',
+        meta: 'Opt-in controls',
+      },
+    ],
+    [isTomato, activeCategoryMeta.label, xpWindow, totalRanked]
+  );
 
   return (
-    <div className="min-h-screen wlm-atelier-bg text-ink">
-      <div className="max-w-5xl mx-auto px-4 py-6 sm:py-8 space-y-6">
+    <div className="min-h-screen bg-canvas text-ink">
+      <div className="max-w-[1320px] mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-5">
         <MemberPortalHeader activePortal="leaderboard" selectedGuildId={activeGuildId} />
 
         {/* Server selector strip */}
@@ -328,7 +349,7 @@ export default function PublicLeaderboard() {
                 <img
                   src={meta.icon_url}
                   alt=""
-                  className="h-6 w-6 rounded-full object-cover border border-line shrink-0"
+                  className="h-6 w-6 rounded-lg object-cover border border-line shrink-0"
                 />
               ) : (
                 <ServerStackIcon className="h-4 w-4 text-accent-ink shrink-0" aria-hidden="true" />
@@ -351,7 +372,7 @@ export default function PublicLeaderboard() {
                 aria-label="Select community server leaderboard"
                 value={activeGuildId || ''}
                 onChange={(e) => handleSelectGuild(e.target.value)}
-                className="rounded-xl bg-inset border border-line px-3 py-1.5 text-xs font-medium text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent max-w-xs"
+                className="rounded-lg bg-canvas border border-line px-3 py-1.5 text-xs font-medium text-ink focus:border-accent max-w-xs"
               >
                 {guilds.map((g) => (
                   <option key={g.guild_id} value={g.guild_id}>
@@ -381,19 +402,17 @@ export default function PublicLeaderboard() {
           </div>
         )}
 
-        {/* Empty state: no opted-in servers at all */}
+        {/* Empty state: no opted-in servers */}
         {guildsLoaded && !guildsError && guilds.length === 0 && !urlGuildId ? (
-          <section className="wlm-surface p-8 text-center space-y-4">
-            <div className="inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-accent-soft border border-accent-border text-accent-ink mx-auto">
-              <TrophyIcon className="h-6 w-6" aria-hidden="true" />
-            </div>
+          <section className="border border-line rounded-2xl overflow-hidden bg-card p-8 text-center space-y-4">
+            <TrophyIcon className="h-7 w-7 text-accent-ink mx-auto" aria-hidden="true" />
             <div className="max-w-md mx-auto space-y-1.5">
-              <h1 className="font-display text-xl font-bold text-ink">
-                Public Leaderboards Aren&apos;t Enabled Yet
+              <h1 className="font-atlas text-xl font-bold text-ink">
+                Public Leaderboards Are Not Enabled Yet
               </h1>
               <p className="text-sm text-ink-secondary leading-relaxed">
-                Public web leaderboards are opt-in per server. Server admins can turn them on
-                anytime from the <strong>Community &amp; Games</strong> tab in the Staff Console.
+                Public web leaderboards are opt-in per server. Admins can enable them anytime from{' '}
+                <strong>Community &amp; Games</strong> in the Staff Console.
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
@@ -406,39 +425,49 @@ export default function PublicLeaderboard() {
               </Link>
               <Link
                 to="/community"
-                className="wlm-pressable inline-flex items-center gap-1.5 rounded-xl border border-line bg-card hover:bg-hover text-ink text-xs font-semibold px-4 py-2.5"
+                className="wlm-pressable inline-flex items-center gap-1.5 rounded-xl border border-line bg-canvas hover:bg-hover text-ink text-xs font-semibold px-4 py-2.5"
               >
                 Staff Community Settings
               </Link>
             </div>
           </section>
         ) : (metaLoading || (Boolean(activeGuildId) && !meta && !metaError)) && !meta ? (
-          <div className="wlm-surface p-8 text-center space-y-3">
-            <ArrowPathIcon
-              className="h-6 w-6 text-accent-ink animate-spin mx-auto"
-              aria-hidden="true"
-            />
-            <p className="text-sm text-ink-secondary">Loading community leaderboard...</p>
+          <div
+            role="status"
+            aria-label="Loading community leaderboard"
+            className="border border-line rounded-2xl overflow-hidden divide-y divide-line"
+          >
+            <div className="wlm-band-lagoon p-6 sm:p-8 space-y-4">
+              <div className="h-7 w-64 rounded bg-band-lagoon-surface" />
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
+                <div className="h-24 rounded bg-band-lagoon-surface" />
+                <div className="h-24 rounded bg-band-lagoon-surface" />
+                <div className="h-24 rounded bg-band-lagoon-surface" />
+              </div>
+            </div>
+            <div className="bg-card p-6 space-y-3">
+              <div className="wlm-skeleton h-10 w-full" />
+              <div className="wlm-skeleton h-10 w-full" />
+              <div className="wlm-skeleton h-10 w-full" />
+            </div>
           </div>
         ) : metaError ? (
           <div
             role="alert"
-            className="wlm-surface p-6 border-clay-border bg-clay-bg/40 text-sm text-clay-ink"
+            className="rounded-2xl border border-clay-border bg-clay-bg p-5 text-sm text-clay-ink"
           >
             {metaError}
           </div>
         ) : meta && !meta.enabled ? (
-          <section className="wlm-surface p-8 text-center space-y-4">
-            <div className="inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-ochre-bg border border-ochre-border text-ochre-ink mx-auto">
-              <LockClosedIcon className="h-6 w-6" aria-hidden="true" />
-            </div>
+          <section className="border border-line rounded-2xl bg-card p-8 text-center space-y-4">
+            <LockClosedIcon className="h-7 w-7 text-ochre-ink mx-auto" aria-hidden="true" />
             <div className="max-w-md mx-auto space-y-1.5">
-              <h1 className="font-display text-xl font-bold text-ink">
+              <h1 className="font-atlas text-xl font-bold text-ink">
                 Public Leaderboards Are Off for {meta.guild_name}
               </h1>
               <p className="text-sm text-ink-secondary leading-relaxed">
-                This server has chosen to keep its web leaderboards private. Members can still view
-                their personal stats by signing in to the Member Hub.
+                This server keeps web leaderboards private. Members can still review personal stats
+                in the Member Hub.
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-3">
@@ -453,7 +482,7 @@ export default function PublicLeaderboard() {
                 <button
                   type="button"
                   onClick={() => handleSelectGuild(guilds[0].guild_id)}
-                  className="wlm-pressable inline-flex items-center gap-1.5 rounded-xl border border-line bg-card hover:bg-hover text-ink text-xs font-semibold px-4 py-2.5"
+                  className="wlm-pressable inline-flex items-center gap-1.5 rounded-xl border border-line bg-canvas hover:bg-hover text-ink text-xs font-semibold px-4 py-2.5"
                 >
                   Browse {guilds[0].name}
                 </button>
@@ -461,36 +490,59 @@ export default function PublicLeaderboard() {
             </div>
           </section>
         ) : meta && meta.enabled ? (
-          <motion.div
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
-            className="space-y-6"
-          >
-            {/* Hero & Controls Header */}
-            <section className="wlm-surface p-5 sm:p-6 space-y-5">
-              <div className="flex flex-wrap items-start justify-between gap-4">
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-ink">
-                      {meta.guild_name} Leaderboards
+          <div className="flex flex-col lg:flex-row gap-6 items-start">
+            <ChapterSpine
+              brandEyebrow="WLMN"
+              brandTitle="RANKS"
+              chapters={chapters}
+              activeId={activeSection}
+              onSelect={jumpToSection}
+              footer={<span>Opted-out members are excluded automatically.</span>}
+            />
+
+            <div className="flex-1 min-w-0 w-full border border-line rounded-2xl overflow-hidden divide-y divide-line">
+              {/* ============================================================
+                  BAND I: ART-DIRECTED HEADER, CONTROLS & TOP-3 PODIUM
+                  Deep Lagoon Slate for XP; Sunlit Apricot for Tomato Game 2.0
+                 ============================================================ */}
+              <section
+                id="lb-podium"
+                className={`${isTomato ? 'wlm-band-apricot' : 'wlm-band-lagoon'} p-5 sm:p-7 space-y-6`}
+              >
+                {/* Header & Board Switcher */}
+                <div
+                  className={`flex flex-wrap items-start justify-between gap-4 pb-5 border-b ${
+                    isTomato ? 'border-band-apricot-line' : 'border-band-lagoon-line/70'
+                  }`}
+                >
+                  <div className="space-y-1 min-w-0">
+                    <p
+                      className={`font-mono text-xs uppercase tracking-[0.12em] ${
+                        isTomato ? 'text-band-apricot-muted' : 'text-band-lagoon-muted'
+                      }`}
+                    >
+                      {meta.guild_name} · Community Standings
+                    </p>
+                    <h1
+                      className={`font-atlas text-2xl sm:text-3xl font-extrabold tracking-tight ${
+                        isTomato ? 'text-band-apricot-ink' : 'text-band-lagoon-ink'
+                      }`}
+                    >
+                      {isTomato ? `Tomato Game 2.0: ${activeCategoryMeta.label}` : 'XP & Level Leaderboards'}
                     </h1>
                   </div>
-                  <p className="text-xs sm:text-sm text-ink-secondary">
-                    Privacy-respecting public standings — members who pause tracking or opt out are
-                    automatically excluded.
-                  </p>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-2">
                   {visibleTabs.length > 0 && (
                     <div
                       role="tablist"
                       aria-label="Leaderboard category"
-                      className="inline-flex items-center gap-1 rounded-xl bg-inset border border-line p-1"
+                      className={`inline-flex items-center rounded-full border p-0.5 text-xs ${
+                        isTomato
+                          ? 'border-band-apricot-line bg-band-apricot-surface'
+                          : 'border-band-lagoon-line bg-band-lagoon-surface'
+                      }`}
                     >
                       {visibleTabs.map((tab) => {
-                        const Icon = tab.icon;
                         const active = activeTab === tab.id;
                         return (
                           <button
@@ -499,241 +551,193 @@ export default function PublicLeaderboard() {
                             role="tab"
                             aria-selected={active}
                             onClick={() => handleSelectTab(tab.id)}
-                            className={`relative inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                              active ? 'text-accent-ink' : 'text-ink-secondary hover:text-ink'
+                            className={`px-3.5 py-1.5 rounded-full font-semibold transition-colors ${
+                              active
+                                ? isTomato
+                                  ? 'bg-band-apricot-fill text-on-accent'
+                                  : 'bg-band-lagoon-ink text-band-lagoon'
+                                : isTomato
+                                  ? 'text-band-apricot-muted hover:text-band-apricot-ink'
+                                  : 'text-band-lagoon-muted hover:text-band-lagoon-ink'
                             }`}
                           >
-                            {active && (
-                              <motion.span
-                                layoutId="wlm-public-lb-tab"
-                                transition={TAB_SPRING}
-                                className="absolute inset-0 rounded-lg bg-card border border-accent-border shadow-2xs"
-                                aria-hidden="true"
-                              />
-                            )}
-                            <span className="relative z-10 inline-flex items-center gap-1.5">
-                              <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                              {tab.label}
-                            </span>
+                            {tab.label}
                           </button>
                         );
                       })}
                     </div>
                   )}
                 </div>
-              </div>
 
-              {/* Optional Sign-In Callout or Sticky Personal Standing Card */}
-              {!meta.signed_in ? (
-                <div className="wlm-inset px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-                  <p className="text-xs text-ink-secondary">
-                    Want to see your exact rank highlighted and track your personal stats?
-                  </p>
-                  <a
-                    href={loginUrl}
-                    className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover text-on-accent text-xs font-semibold px-3.5 py-1.5 transition-colors"
+                {/* Personal Standing Strip (inline, no floating box) */}
+                {!meta.signed_in ? (
+                  <div
+                    className={`flex flex-wrap items-center justify-between gap-3 py-2.5 px-4 rounded-xl border text-xs ${
+                      isTomato
+                        ? 'border-band-apricot-line bg-band-apricot-surface text-band-apricot-ink'
+                        : 'border-band-lagoon-line bg-band-lagoon-surface text-band-lagoon-ink'
+                    }`}
                   >
-                    <span>Sign in to highlight your rank</span>
-                    <ArrowRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                  </a>
-                </div>
-              ) : activeBoard?.my_opted_out ? (
-                <div className="rounded-xl bg-ochre-bg/70 border border-ochre-border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-ochre-ink">
-                  <span>
-                    You&apos;re opted out of this leaderboard, so your standing is kept private.
-                  </span>
-                  <Link
-                    to={withGuildQuery('/privacy', activeGuildId)}
-                    className="font-semibold underline hover:opacity-80"
+                    <span>
+                      Sign in with Discord to highlight your own rank and open your Member Hub.
+                    </span>
+                    <a
+                      href={loginUrl}
+                      className={`wlm-pressable inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold ${
+                        isTomato
+                          ? 'bg-band-apricot-fill text-on-accent'
+                          : 'bg-band-lagoon-ink text-band-lagoon'
+                      }`}
+                    >
+                      <span>Sign in to highlight rank</span>
+                      <ArrowRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                    </a>
+                  </div>
+                ) : activeBoard?.my_opted_out ? (
+                  <div className="rounded-xl bg-ochre-bg border border-ochre-border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-ochre-ink">
+                    <span>
+                      You are opted out of this leaderboard, so your standing stays private.
+                    </span>
+                    <Link
+                      to={withGuildQuery('/privacy', activeGuildId)}
+                      className="font-semibold underline"
+                    >
+                      Manage Privacy Settings
+                    </Link>
+                  </div>
+                ) : activeBoard?.my_standing ? (
+                  <div
+                    className={`flex flex-wrap items-center justify-between gap-4 py-3 px-4 rounded-xl border ${
+                      isTomato
+                        ? 'border-band-apricot-ink/30 bg-band-apricot-surface text-band-apricot-ink'
+                        : 'border-band-lagoon-accent/50 bg-band-lagoon-surface text-band-lagoon-ink'
+                    }`}
                   >
-                    Manage Privacy Settings
-                  </Link>
-                </div>
-              ) : activeBoard?.my_standing ? (
-                <div className="rounded-xl bg-accent-soft border border-accent-border px-4 py-3.5 flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex flex-wrap items-center gap-4">
-                    <div>
-                      <p className="text-[11px] font-semibold uppercase tracking-wider text-accent-ink">
+                    <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 tabular-nums">
+                      <span
+                        className={`font-mono text-xs font-bold uppercase tracking-wider ${
+                          isTomato ? 'text-band-apricot-muted' : 'text-band-lagoon-muted'
+                        }`}
+                      >
                         Your Standing
-                      </p>
-                      <p className="font-display text-2xl font-extrabold text-ink tabular-nums">
+                      </span>
+                      <span className="font-atlas text-2xl font-extrabold">
                         #<AnimatedNumber value={activeBoard.my_standing.rank} />
-                      </p>
-                    </div>
-                    <div className="h-8 w-px bg-accent-border hidden sm:block" aria-hidden="true" />
-                    {activeTab === 'xp' ? (
-                      <div className="flex flex-wrap items-center gap-4 text-xs">
-                        <div>
-                          <p className="text-ink-muted">Level</p>
-                          <p className="font-bold text-ink tabular-nums">
-                            Lv {formatNumber(activeBoard.my_standing.level)}
-                          </p>
-                        </div>
-                        <div>
-                          <p className="text-ink-muted">
-                            {isPeriodWindow ? 'Window XP' : 'Total XP'}
-                          </p>
-                          <p className="font-bold text-accent-ink tabular-nums">
-                            {formatNumber(activeBoard.my_standing.period_xp)} XP
-                          </p>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="text-xs">
-                        <p className="text-ink-muted">{activeCategoryMeta.label}</p>
-                        <p className="font-bold text-accent-ink tabular-nums">
+                      </span>
+                      {activeTab === 'xp' ? (
+                        <span className="font-mono text-xs text-band-lagoon-accent font-semibold">
+                          Lv {formatNumber(activeBoard.my_standing.level)} ·{' '}
+                          {formatNumber(activeBoard.my_standing.period_xp)} XP
+                        </span>
+                      ) : (
+                        <span className="font-mono text-xs text-band-apricot-accent font-semibold">
                           {formatTomatoMetric(
                             activeBoard.my_standing.metric_value,
                             activeBoard.my_standing.metric_unit
                           )}
-                        </p>
+                        </span>
+                      )}
+                    </div>
+                    <Link
+                      to={withGuildQuery('/portal', activeGuildId)}
+                      className={`inline-flex items-center gap-1 text-xs font-semibold hover:underline ${
+                        isTomato ? 'text-band-apricot-accent' : 'text-band-lagoon-accent'
+                      }`}
+                    >
+                      Open My Hub
+                      <ArrowRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                    </Link>
+                  </div>
+                ) : activeBoard ? (
+                  <p
+                    className={`text-xs ${
+                      isTomato ? 'text-band-apricot-muted' : 'text-band-lagoon-muted'
+                    }`}
+                  >
+                    You are not ranked on this view yet. Participate in Discord to appear here.
+                  </p>
+                ) : null}
+
+                {/* Sub-controls: XP timeframe OR 11 Tomato categories */}
+                {activeTab === 'xp' && meta.show_xp && (
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {XP_WINDOWS.map((win) => {
+                        const active = xpWindow === win.id;
+                        return (
+                          <button
+                            key={win.id}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => {
+                              setXpWindow(win.id);
+                              setXpOffset(0);
+                            }}
+                            className={`px-3 py-1 rounded-full font-mono text-xs font-semibold border transition-colors ${
+                              active
+                                ? 'bg-band-lagoon-ink text-band-lagoon border-band-lagoon-ink'
+                                : 'bg-band-lagoon-surface border-band-lagoon-line text-band-lagoon-muted hover:text-band-lagoon-ink'
+                            }`}
+                          >
+                            {win.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <span className="font-mono text-xs text-band-lagoon-muted tabular-nums">
+                      {formatNumber(totalRanked)} ranked {totalRanked === 1 ? 'member' : 'members'}
+                    </span>
+                  </div>
+                )}
+
+                {activeTab === 'tomato' && meta.show_tomato && (
+                  <div className="space-y-3">
+                    {(tomatoData?.tomato_scope_shared || meta.tomato_scope_shared) && (
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-band-apricot-accent font-semibold">
+                        <GlobeAltIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span>
+                          Shared across{' '}
+                          {tomatoData?.network_name || meta.network_name || 'Community Network'}
+                        </span>
                       </div>
                     )}
-                  </div>
-                  <Link
-                    to={withGuildQuery('/portal', activeGuildId)}
-                    className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg bg-card border border-accent-border text-accent-ink text-xs font-semibold px-3 py-1.5 hover:bg-hover"
-                  >
-                    <span>Open My Hub</span>
-                    <ArrowRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                  </Link>
-                </div>
-              ) : activeBoard ? (
-                <div className="wlm-inset px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted">
-                  <span>
-                    You aren&apos;t ranked on this view yet — participate in Discord to appear here.
-                  </span>
-                  <Link
-                    to={withGuildQuery('/portal', activeGuildId)}
-                    className="font-semibold text-accent-ink hover:underline"
-                  >
-                    View My Hub
-                  </Link>
-                </div>
-              ) : null}
-
-              {/* Sub-controls: XP window switcher OR Tomato 11-category selector */}
-              {activeTab === 'xp' && meta.show_xp && (
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {XP_WINDOWS.map((win) => {
-                      const active = xpWindow === win.id;
-                      return (
-                        <button
-                          key={win.id}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => {
-                            setXpWindow(win.id);
-                            setXpOffset(0);
-                          }}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
-                            active
-                              ? 'bg-accent-soft border-accent-border text-accent-ink'
-                              : 'bg-inset border-line text-ink-secondary hover:text-ink'
-                          }`}
-                        >
-                          {win.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <span className="text-xs text-ink-muted tabular-nums">
-                    {formatNumber(totalRanked)} ranked{' '}
-                    {totalRanked === 1 ? 'member' : 'members'}
-                  </span>
-                </div>
-              )}
-
-              {activeTab === 'tomato' && meta.show_tomato && (
-                <div className="space-y-3 pt-1">
-                  {(tomatoData?.tomato_scope_shared || meta.tomato_scope_shared) && (
-                    <div className="rounded-xl bg-accent-soft/80 border border-accent-border px-3.5 py-2 text-xs text-accent-ink flex flex-wrap items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 font-semibold">
-                        <GlobeAltIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                        Shared across{' '}
-                        {tomatoData?.network_name || meta.network_name || 'Community Network'}
-                      </span>
-                      <span className="text-ink-secondary">
-                        Tomato Game standings are shared across linked network servers.
-                      </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {TOMATO_CATEGORIES.map((cat) => {
+                        const active = tomatoCategory === cat.id;
+                        return (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => {
+                              setTomatoCategory(cat.id);
+                              setTomatoOffset(0);
+                            }}
+                            className={`px-3 py-1 rounded-full text-xs font-semibold border transition-colors ${
+                              active
+                                ? 'bg-band-apricot-fill text-on-accent border-band-apricot-fill'
+                                : 'bg-band-apricot-surface border-band-apricot-line text-band-apricot-ink hover:border-band-apricot-ink/50'
+                            }`}
+                          >
+                            {cat.label}
+                          </button>
+                        );
+                      })}
                     </div>
-                  )}
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {TOMATO_CATEGORIES.map((cat) => {
-                      const active = tomatoCategory === cat.id;
-                      return (
-                        <button
-                          key={cat.id}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => {
-                            setTomatoCategory(cat.id);
-                            setTomatoOffset(0);
-                          }}
-                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
-                            active
-                              ? 'bg-accent-soft border-accent-border text-accent-ink'
-                              : 'bg-inset border-line text-ink-secondary hover:text-ink'
-                          }`}
-                        >
-                          <span aria-hidden="true">{cat.emoji}</span>
-                          <span>{cat.label}</span>
-                        </button>
-                      );
-                    })}
                   </div>
-                </div>
-              )}
-            </section>
+                )}
 
-            {/* Both sub-boards hidden */}
-            {visibleTabs.length === 0 ? (
-              <div className="wlm-surface p-8 text-center text-sm text-ink-secondary">
-                Both XP and Tomato Game leaderboards are currently hidden by this server&apos;s
-                admins.
-              </div>
-            ) : boardError ? (
-              <div
-                role="alert"
-                className="wlm-surface p-5 border-clay-border bg-clay-bg/40 flex flex-wrap items-center justify-between gap-3 text-sm text-clay-ink"
-              >
-                <span>{boardError}</span>
-                <button
-                  type="button"
-                  onClick={loadBoard}
-                  className="wlm-pressable rounded-lg bg-card border border-line px-3 py-1.5 text-xs font-semibold text-ink"
-                >
-                  Retry
-                </button>
-              </div>
-            ) : boardLoading && entries.length === 0 ? (
-              <div className="wlm-surface p-10 text-center space-y-2">
-                <ArrowPathIcon
-                  className="h-6 w-6 text-accent-ink animate-spin mx-auto"
-                  aria-hidden="true"
-                />
-                <p className="text-xs text-ink-muted">Loading rankings...</p>
-              </div>
-            ) : entries.length === 0 ? (
-              <div className="wlm-surface p-10 text-center space-y-1.5">
-                <p className="font-display font-bold text-base text-ink">No standings yet</p>
-                <p className="text-xs text-ink-muted">
-                  {activeTab === 'xp'
-                    ? 'No ranked members have earned XP in this time window yet.'
-                    : `No players have placed on the ${activeCategoryMeta.label} board yet.`}
-                </p>
-              </div>
-            ) : (
-              <>
-                {/* Top-3 Podium Cards (page 1 only) */}
+                {/* Asymmetric Hairline Top-3 Podium (page 1 only) */}
                 {podiumEntries.length > 0 && (
-                  <section
+                  <div
                     aria-label="Top three standings"
-                    className="grid grid-cols-1 md:grid-cols-3 gap-4"
+                    className={`grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x border-t pt-5 ${
+                      isTomato
+                        ? 'divide-band-apricot-line border-band-apricot-line'
+                        : 'divide-band-lagoon-line/70 border-band-lagoon-line/70'
+                    }`}
                   >
-                    {podiumEntries.map((row) => {
-                      const style = podiumAccent(row.rank);
+                    {podiumEntries.map((row, idx) => {
                       const pct =
                         activeTab === 'xp' && row.xp_for_next_level > 0
                           ? Math.min(
@@ -741,20 +745,41 @@ export default function PublicLeaderboard() {
                               Math.round((row.xp_into_level / row.xp_for_next_level) * 100)
                             )
                           : 0;
+                      const isFirst = row.rank === 1;
                       return (
                         <div
                           key={`podium-${activeTab}-${row.rank}`}
-                          className={`wlm-surface p-4 sm:p-5 border ${style.ring} space-y-3`}
+                          className={`py-4 md:py-0 ${
+                            idx === 0
+                              ? 'md:pr-5'
+                              : idx === 1
+                                ? 'md:px-5'
+                                : 'md:pl-5'
+                          } space-y-3`}
                         >
-                          <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-baseline justify-between gap-2">
                             <span
-                              className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold border tabular-nums ${style.badge}`}
+                              className={`font-mono font-extrabold tabular-nums ${
+                                isFirst
+                                  ? isTomato
+                                    ? 'text-2xl text-band-apricot-accent'
+                                    : 'text-2xl text-band-lagoon-warm'
+                                  : isTomato
+                                    ? 'text-lg text-band-apricot-muted'
+                                    : 'text-lg text-band-lagoon-muted'
+                              }`}
                             >
-                              <span aria-hidden="true">{style.medal}</span>#{row.rank}
+                              #{String(row.rank).padStart(2, '0')}
                             </span>
                             {row.is_self && (
-                              <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-accent text-on-accent">
-                                You
+                              <span
+                                className={`px-2 py-0.5 rounded-full font-mono text-[11px] font-bold ${
+                                  isTomato
+                                    ? 'bg-band-apricot-fill text-on-accent'
+                                    : 'bg-band-lagoon-ink text-band-lagoon'
+                                }`}
+                              >
+                                YOU
                               </span>
                             )}
                           </div>
@@ -764,40 +789,49 @@ export default function PublicLeaderboard() {
                               avatarUrl={row.avatar_url}
                               displayName={row.display_name}
                               size="lg"
+                              onLagoon={!isTomato}
                             />
                             <div className="min-w-0">
-                              <p className="font-display font-bold text-base text-ink truncate">
+                              <p
+                                className={`font-atlas font-bold text-base truncate ${
+                                  isTomato ? 'text-band-apricot-ink' : 'text-band-lagoon-ink'
+                                }`}
+                              >
                                 {row.display_name}
                               </p>
-                              <p className="text-xs text-ink-muted truncate">
+                              <p
+                                className={`text-xs truncate ${
+                                  isTomato ? 'text-band-apricot-muted' : 'text-band-lagoon-muted'
+                                }`}
+                              >
                                 {activeTab === 'xp' ? `Level ${formatNumber(row.level)}` : row.title}
                               </p>
                             </div>
                           </div>
 
                           {activeTab === 'xp' ? (
-                            <div className="space-y-1.5 pt-1">
-                              <div className="flex items-baseline justify-between text-xs">
-                                <span className="font-bold text-accent-ink tabular-nums">
+                            <div className="space-y-1.5">
+                              <div className="flex items-baseline justify-between text-xs tabular-nums">
+                                <span className="font-mono font-bold text-band-lagoon-accent">
                                   {formatNumber(isPeriodWindow ? row.period_xp : row.total_xp)} XP
                                 </span>
-                                <span className="text-[11px] text-ink-muted tabular-nums">
+                                <span className="font-mono text-[11px] text-band-lagoon-muted">
                                   {pct}% to Lv {row.level + 1}
                                 </span>
                               </div>
-                              <div className="h-1.5 w-full rounded-full bg-inset overflow-hidden">
+                              <div className="h-1.5 w-full rounded-full bg-band-lagoon-surface overflow-hidden">
                                 <div
-                                  className="h-full rounded-full bg-accent"
+                                  className="h-full rounded-full bg-band-lagoon-ink"
                                   style={{ width: `${pct}%` }}
                                 />
                               </div>
                             </div>
                           ) : (
-                            <div className="pt-1 flex items-baseline justify-between">
-                              <span className="font-display text-lg font-extrabold text-accent-ink tabular-nums">
+                            <div className="flex items-baseline justify-between gap-2 tabular-nums">
+                              <span className="font-atlas text-lg font-extrabold text-band-apricot-accent">
                                 {formatTomatoMetric(row.metric_value, row.metric_unit)}
                               </span>
-                              <span className="text-[11px] text-ink-muted tabular-nums">
+                              <span className="font-mono text-xs text-band-apricot-muted">
                                 {formatNumber(row.coins)} coins
                               </span>
                             </div>
@@ -805,203 +839,288 @@ export default function PublicLeaderboard() {
                         </div>
                       );
                     })}
-                  </section>
+                  </div>
                 )}
+              </section>
 
-                {/* Paginated Standings Table */}
-                <section className="wlm-surface overflow-hidden">
-                  <div className="px-5 py-3.5 border-b border-line flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-semibold text-ink">
-                      {activeTab === 'xp'
-                        ? `XP Rankings · ${XP_WINDOWS.find((w) => w.id === xpWindow)?.label}`
-                        : `Tomato Game · ${activeCategoryMeta.label}`}
-                    </span>
-                    <span className="text-ink-muted tabular-nums">
-                      Showing {formatNumber(activeOffset + 1)}–
+              {/* ============================================================
+                  BAND II: WARM RAG-PAPER FULL STANDINGS HAIRLINE LEDGER
+                 ============================================================ */}
+              <section id="lb-ledger" className="bg-card">
+                <div className="px-5 sm:px-7 py-3.5 border-b border-line bg-canvas/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-display font-extrabold uppercase tracking-[0.08em] text-ink">
+                    {activeTab === 'xp'
+                      ? `XP Standings · ${XP_WINDOWS.find((w) => w.id === xpWindow)?.label}`
+                      : `Tomato Standings · ${activeCategoryMeta.label}`}
+                  </span>
+                  {totalRanked > 0 && (
+                    <span className="font-mono text-ink-muted tabular-nums">
+                      Showing {formatNumber(activeOffset + 1)} to{' '}
                       {formatNumber(Math.min(activeOffset + entries.length, totalRanked))} of{' '}
                       {formatNumber(totalRanked)}
                     </span>
-                  </div>
+                  )}
+                </div>
 
-                  <div className="overflow-x-auto">
-                    {activeTab === 'xp' ? (
-                      <table className="w-full text-left text-sm">
-                        <thead className="bg-inset/70 text-[11px] uppercase tracking-wider text-ink-muted border-b border-line">
-                          <tr>
-                            <th className="py-3 px-4 w-16">Rank</th>
-                            <th className="py-3 px-4">Member</th>
-                            <th className="py-3 px-4">Level Progress</th>
-                            {isPeriodWindow && <th className="py-3 px-4 text-right">Window XP</th>}
-                            <th className="py-3 px-4 text-right">Total XP</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-line">
-                          {entries.map((row) => {
-                            const pct =
-                              row.xp_for_next_level > 0
-                                ? Math.min(
-                                    100,
-                                    Math.round((row.xp_into_level / row.xp_for_next_level) * 100)
-                                  )
-                                : 0;
-                            return (
-                              <tr
-                                key={`xp-${activeGuildId}-${xpWindow}-${row.rank}`}
-                                className={
-                                  row.is_self
-                                    ? 'bg-accent-soft/60'
-                                    : 'hover:bg-hover/60 transition-colors'
-                                }
-                              >
-                                <td className="py-3 px-4 font-display font-bold text-ink-secondary tabular-nums">
-                                  #{row.rank}
-                                </td>
-                                <td className="py-3 px-4">
-                                  <div className="flex items-center gap-2.5 min-w-0">
-                                    <AvatarBadge
-                                      avatarUrl={row.avatar_url}
-                                      displayName={row.display_name}
-                                    />
-                                    <span className="font-semibold text-ink truncate max-w-[220px]">
-                                      {row.display_name}
-                                    </span>
-                                    {row.is_self && (
-                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-accent text-on-accent shrink-0">
-                                        You
-                                      </span>
-                                    )}
-                                  </div>
-                                </td>
-                                <td className="py-3 px-4 min-w-[160px]">
-                                  <div className="flex items-center justify-between text-xs mb-1">
-                                    <span className="font-semibold text-ink tabular-nums">
-                                      Lv {formatNumber(row.level)}
-                                    </span>
-                                    <span className="text-[11px] text-ink-muted tabular-nums">
-                                      {pct}%
-                                    </span>
-                                  </div>
-                                  <div className="h-1.5 w-full rounded-full bg-inset overflow-hidden">
-                                    <div
-                                      className="h-full rounded-full bg-accent"
-                                      style={{ width: `${pct}%` }}
-                                    />
-                                  </div>
-                                </td>
-                                {isPeriodWindow && (
-                                  <td className="py-3 px-4 text-right font-bold text-accent-ink tabular-nums whitespace-nowrap">
-                                    +{formatNumber(row.period_xp)}
+                {visibleTabs.length === 0 ? (
+                  <div className="p-8 text-center text-sm text-ink-secondary">
+                    Both XP and Tomato Game leaderboards are currently hidden by server admins.
+                  </div>
+                ) : boardError ? (
+                  <div
+                    role="alert"
+                    className="p-5 bg-clay-bg flex flex-wrap items-center justify-between gap-3 text-sm text-clay-ink"
+                  >
+                    <span>{boardError}</span>
+                    <button
+                      type="button"
+                      onClick={loadBoard}
+                      className="wlm-pressable rounded-lg bg-card border border-line px-3 py-1.5 text-xs font-semibold text-ink"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : boardLoading && entries.length === 0 ? (
+                  <div className="p-6 space-y-3">
+                    <div className="wlm-skeleton h-10 w-full" />
+                    <div className="wlm-skeleton h-10 w-full" />
+                    <div className="wlm-skeleton h-10 w-full" />
+                  </div>
+                ) : entries.length === 0 ? (
+                  <div className="p-10 text-center space-y-1.5">
+                    <p className="font-atlas font-bold text-base text-ink">No standings yet</p>
+                    <p className="text-xs text-ink-muted">
+                      {activeTab === 'xp'
+                        ? 'No ranked members have earned XP in this time window yet.'
+                        : `No players have placed on the ${activeCategoryMeta.label} board yet.`}
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="overflow-x-auto">
+                      {activeTab === 'xp' ? (
+                        <table className="w-full text-left text-sm">
+                          <thead className="bg-canvas/70 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
+                            <tr>
+                              <th className="py-3 px-5 w-20">Rank</th>
+                              <th className="py-3 px-4">Member</th>
+                              <th className="py-3 px-4">Level Progress</th>
+                              {isPeriodWindow && <th className="py-3 px-4 text-right">Window XP</th>}
+                              <th className="py-3 px-5 text-right">Total XP</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-line">
+                            {entries.map((row) => {
+                              const pct =
+                                row.xp_for_next_level > 0
+                                  ? Math.min(
+                                      100,
+                                      Math.round((row.xp_into_level / row.xp_for_next_level) * 100)
+                                    )
+                                  : 0;
+                              return (
+                                <tr
+                                  key={`xp-${activeGuildId}-${xpWindow}-${row.rank}`}
+                                  className={
+                                    row.is_self
+                                      ? 'bg-accent-soft/65'
+                                      : 'hover:bg-hover/60 transition-colors'
+                                  }
+                                >
+                                  <td className="py-3 px-5 font-mono font-bold text-ink-secondary tabular-nums">
+                                    #{String(row.rank).padStart(2, '0')}
                                   </td>
-                                )}
-                                <td className="py-3 px-4 text-right font-semibold text-ink tabular-nums whitespace-nowrap">
-                                  {formatNumber(row.total_xp)}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    ) : (
-                      <table className="w-full text-left text-sm">
-                        <thead className="bg-inset/70 text-[11px] uppercase tracking-wider text-ink-muted border-b border-line">
-                          <tr>
-                            <th className="py-3 px-4 w-16">Rank</th>
-                            <th className="py-3 px-4">Player</th>
-                            <th className="py-3 px-4">{activeCategoryMeta.label}</th>
-                            <th className="py-3 px-4 text-right hidden sm:table-cell">Coins</th>
-                            <th className="py-3 px-4 text-right hidden md:table-cell">Duels</th>
-                            <th className="py-3 px-4 text-right hidden md:table-cell">
-                              Best Reflex
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-line">
-                          {entries.map((row) => (
-                            <tr
-                              key={`tomato-${activeGuildId}-${tomatoCategory}-${row.rank}`}
-                              className={
-                                row.is_self
-                                  ? 'bg-accent-soft/60'
-                                  : 'hover:bg-hover/60 transition-colors'
-                              }
-                            >
-                              <td className="py-3 px-4 font-display font-bold text-ink-secondary tabular-nums">
-                                #{row.rank}
-                              </td>
-                              <td className="py-3 px-4">
-                                <div className="flex items-center gap-2.5 min-w-0">
-                                  <AvatarBadge
-                                    avatarUrl={row.avatar_url}
-                                    displayName={row.display_name}
-                                  />
-                                  <div className="min-w-0">
-                                    <div className="flex items-center gap-1.5">
-                                      <span className="font-semibold text-ink truncate max-w-[180px]">
+                                  <td className="py-3 px-4">
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      <AvatarBadge
+                                        avatarUrl={row.avatar_url}
+                                        displayName={row.display_name}
+                                      />
+                                      <span className="font-semibold text-ink truncate max-w-[220px]">
                                         {row.display_name}
                                       </span>
                                       {row.is_self && (
-                                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-accent text-on-accent shrink-0">
-                                          You
+                                        <span className="px-2 py-0.5 rounded-full font-mono text-[10px] font-bold bg-accent text-on-accent shrink-0">
+                                          YOU
                                         </span>
                                       )}
                                     </div>
-                                    <p className="text-[11px] text-ink-muted truncate">
-                                      {row.title}
-                                    </p>
-                                  </div>
-                                </div>
-                              </td>
-                              <td className="py-3 px-4 font-bold text-accent-ink tabular-nums whitespace-nowrap">
-                                {formatTomatoMetric(row.metric_value, row.metric_unit)}
-                              </td>
-                              <td className="py-3 px-4 text-right text-xs font-semibold text-ochre-ink tabular-nums whitespace-nowrap hidden sm:table-cell">
-                                {formatNumber(row.coins)}
-                              </td>
-                              <td className="py-3 px-4 text-right text-xs text-ink-secondary tabular-nums whitespace-nowrap hidden md:table-cell">
-                                {formatNumber(row.duels_won)}W / {formatNumber(row.duels_lost)}L
-                              </td>
-                              <td className="py-3 px-4 text-right text-xs text-ink-muted tabular-nums whitespace-nowrap hidden md:table-cell">
-                                {row.fastest_dodge_ms
-                                  ? `${formatNumber(row.fastest_dodge_ms)} ms`
-                                  : '—'}
-                              </td>
+                                  </td>
+                                  <td className="py-3 px-4 min-w-[160px]">
+                                    <div className="flex items-center justify-between text-xs mb-1">
+                                      <span className="font-mono font-semibold text-ink tabular-nums">
+                                        Lv {formatNumber(row.level)}
+                                      </span>
+                                      <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                                        {pct}%
+                                      </span>
+                                    </div>
+                                    <div className="h-1.5 w-full rounded-full bg-inset overflow-hidden">
+                                      <div
+                                        className="h-full rounded-full bg-accent"
+                                        style={{ width: `${pct}%` }}
+                                      />
+                                    </div>
+                                  </td>
+                                  {isPeriodWindow && (
+                                    <td className="py-3 px-4 text-right font-mono font-bold text-accent-ink tabular-nums whitespace-nowrap">
+                                      +{formatNumber(row.period_xp)}
+                                    </td>
+                                  )}
+                                  <td className="py-3 px-5 text-right font-mono font-semibold text-ink tabular-nums whitespace-nowrap">
+                                    {formatNumber(row.total_xp)}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      ) : (
+                        <table className="w-full text-left text-sm">
+                          <thead className="bg-canvas/70 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
+                            <tr>
+                              <th className="py-3 px-5 w-20">Rank</th>
+                              <th className="py-3 px-4">Player</th>
+                              <th className="py-3 px-4">{activeCategoryMeta.label}</th>
+                              <th className="py-3 px-4 text-right hidden sm:table-cell">Coins</th>
+                              <th className="py-3 px-4 text-right hidden md:table-cell">Duels</th>
+                              <th className="py-3 px-5 text-right hidden md:table-cell">
+                                Best Reflex
+                              </th>
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    )}
-                  </div>
-
-                  {totalRanked > PAGE_SIZE && (
-                    <div className="px-5 py-3 border-t border-line bg-inset/40 flex items-center justify-between text-xs">
-                      <button
-                        type="button"
-                        disabled={activeOffset === 0 || boardLoading}
-                        onClick={() => setActiveOffset((o) => Math.max(0, o - PAGE_SIZE))}
-                        className="wlm-pressable inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-line bg-card text-ink font-semibold disabled:opacity-40"
-                      >
-                        <ChevronLeftIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                        Previous
-                      </button>
-                      <span className="text-ink-muted tabular-nums">
-                        Page {Math.floor(activeOffset / PAGE_SIZE) + 1} of{' '}
-                        {Math.max(1, Math.ceil(totalRanked / PAGE_SIZE))}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={activeOffset + PAGE_SIZE >= totalRanked || boardLoading}
-                        onClick={() => setActiveOffset((o) => o + PAGE_SIZE)}
-                        className="wlm-pressable inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-line bg-card text-ink font-semibold disabled:opacity-40"
-                      >
-                        Next
-                        <ChevronRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
+                          </thead>
+                          <tbody className="divide-y divide-line">
+                            {entries.map((row) => {
+                              const barPct = Math.max(
+                                6,
+                                Math.min(100, Math.round(((Number(row.metric_value) || 0) / maxTomatoMetric) * 100))
+                              );
+                              return (
+                                <tr
+                                  key={`tomato-${activeGuildId}-${tomatoCategory}-${row.rank}`}
+                                  className={
+                                    row.is_self
+                                      ? 'bg-accent-soft/65'
+                                      : 'hover:bg-hover/60 transition-colors'
+                                  }
+                                >
+                                  <td className="py-3 px-5 font-mono font-bold text-ink-secondary tabular-nums">
+                                    #{String(row.rank).padStart(2, '0')}
+                                  </td>
+                                  <td className="py-3 px-4">
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      <AvatarBadge
+                                        avatarUrl={row.avatar_url}
+                                        displayName={row.display_name}
+                                      />
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-1.5">
+                                          <span className="font-semibold text-ink truncate max-w-[180px]">
+                                            {row.display_name}
+                                          </span>
+                                          {row.is_self && (
+                                            <span className="px-2 py-0.5 rounded-full font-mono text-[10px] font-bold bg-accent text-on-accent shrink-0">
+                                              YOU
+                                            </span>
+                                          )}
+                                        </div>
+                                        <p className="text-xs text-ink-muted truncate">{row.title}</p>
+                                      </div>
+                                    </div>
+                                  </td>
+                                  <td className="py-3 px-4 min-w-[160px]">
+                                    <div className="font-mono font-bold text-band-apricot-accent tabular-nums text-xs mb-1">
+                                      {formatTomatoMetric(row.metric_value, row.metric_unit)}
+                                    </div>
+                                    <div className="h-1.5 w-full rounded-full bg-inset overflow-hidden">
+                                      <div
+                                        className="h-full rounded-full bg-band-apricot-fill"
+                                        style={{ width: `${barPct}%` }}
+                                      />
+                                    </div>
+                                  </td>
+                                  <td className="py-3 px-4 text-right font-mono text-xs font-semibold text-ochre-ink tabular-nums whitespace-nowrap hidden sm:table-cell">
+                                    {formatNumber(row.coins)}
+                                  </td>
+                                  <td className="py-3 px-4 text-right font-mono text-xs text-ink-secondary tabular-nums whitespace-nowrap hidden md:table-cell">
+                                    {formatNumber(row.duels_won)}W / {formatNumber(row.duels_lost)}L
+                                  </td>
+                                  <td className="py-3 px-5 text-right font-mono text-xs text-ink-muted tabular-nums whitespace-nowrap hidden md:table-cell">
+                                    {row.fastest_dodge_ms
+                                      ? `${formatNumber(row.fastest_dodge_ms)} ms`
+                                      : 'N/A'}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      )}
                     </div>
-                  )}
-                </section>
-              </>
-            )}
-          </motion.div>
+
+                    {totalRanked > PAGE_SIZE && (
+                      <div className="px-5 sm:px-7 py-3 border-t border-line bg-canvas/60 flex items-center justify-between text-xs">
+                        <button
+                          type="button"
+                          disabled={activeOffset === 0 || boardLoading}
+                          onClick={() => setActiveOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                          className="wlm-pressable inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-line bg-card text-ink font-semibold disabled:opacity-40"
+                        >
+                          <ChevronLeftIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                          Previous
+                        </button>
+                        <span className="font-mono text-ink-muted tabular-nums">
+                          Page {Math.floor(activeOffset / PAGE_SIZE) + 1} of{' '}
+                          {Math.max(1, Math.ceil(totalRanked / PAGE_SIZE))}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={activeOffset + PAGE_SIZE >= totalRanked || boardLoading}
+                          onClick={() => setActiveOffset((o) => o + PAGE_SIZE)}
+                          className="wlm-pressable inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-line bg-card text-ink font-semibold disabled:opacity-40"
+                        >
+                          Next
+                          <ChevronRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+
+              {/* ============================================================
+                  BAND III: BOTANICAL SAGE PRIVACY & MEMBER HUB STRIP
+                 ============================================================ */}
+              <section
+                id="lb-trust"
+                className="wlm-band-sage px-5 sm:px-7 py-4 flex flex-wrap items-center justify-between gap-3 text-xs"
+              >
+                <div className="space-y-0.5">
+                  <p className="font-atlas font-bold text-sm text-band-sage-ink">
+                    Privacy-Respecting Standings
+                  </p>
+                  <p className="text-band-sage-muted">
+                    Members who pause XP tracking or Tomato Game participation are automatically
+                    excluded. Zero Discord IDs are exposed publicly.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <Link
+                    to={withGuildQuery('/portal', activeGuildId)}
+                    className="wlm-pressable inline-flex items-center gap-1.5 rounded-full border border-band-sage-ink/30 bg-band-sage-surface hover:opacity-95 text-band-sage-ink font-semibold px-3.5 py-1.5"
+                  >
+                    Open Member Hub
+                  </Link>
+                  <Link
+                    to={withGuildQuery('/privacy', activeGuildId)}
+                    className="font-semibold text-band-sage-accent hover:underline px-2 py-1"
+                  >
+                    Privacy Settings
+                  </Link>
+                </div>
+              </section>
+            </div>
+          </div>
         ) : null}
       </div>
     </div>

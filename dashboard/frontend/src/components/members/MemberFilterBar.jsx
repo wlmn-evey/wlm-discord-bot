@@ -1,7 +1,6 @@
 import React from 'react';
 import {
   ArrowsUpDownIcon,
-  FunnelIcon,
   MagnifyingGlassIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
@@ -46,7 +45,7 @@ function buildQuickChips(stats, canModerate) {
         count: stats?.moderation?.members_with_active_warnings,
       },
       { id: 'noted', label: 'Has Notes', count: stats?.moderation?.members_with_notes },
-      { id: 'splatted', label: '🍅 Splatted', count: stats?.moderation?.splatted }
+      { id: 'splatted', label: 'Splatted', count: stats?.moderation?.splatted }
     );
   }
 
@@ -78,27 +77,30 @@ function MemberFilterBar({
   const chips = buildQuickChips(stats, canModerate);
 
   return (
-    <div className="rounded-xl bg-gray-800 border border-gray-700 p-4 space-y-3.5">
+    <div className="px-5 sm:px-6 py-4 bg-canvas/50 space-y-3.5">
       {/* Search + Primary Dropdowns */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5">
         <div className="relative lg:col-span-5">
-          <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+          <MagnifyingGlassIcon
+            className="h-4 w-4 text-ink-muted absolute left-3 top-2.5 pointer-events-none"
+            aria-hidden="true"
+          />
           <input
             type="text"
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
             aria-label="Search server members"
             placeholder="Search by display name, @username, nickname, ID, or role..."
-            className="w-full pl-9 pr-8 py-2 rounded-lg bg-gray-900 border border-gray-700 text-sm text-white placeholder-gray-500 focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
+            className="w-full pl-9 pr-8 py-2 rounded-lg bg-card border border-line text-sm text-ink placeholder:text-ink-muted"
           />
           {search && (
             <button
               type="button"
               onClick={() => onSearchChange('')}
               aria-label="Clear search"
-              className="absolute right-2.5 top-2.5 text-gray-400 hover:text-white"
+              className="absolute right-2.5 top-2.5 text-ink-muted hover:text-ink"
             >
-              <XMarkIcon className="h-4 w-4" />
+              <XMarkIcon className="h-4 w-4" aria-hidden="true" />
             </button>
           )}
         </div>
@@ -107,7 +109,7 @@ function MemberFilterBar({
           value={roleId}
           onChange={(e) => onRoleIdChange(e.target.value)}
           aria-label="Filter by role"
-          className="lg:col-span-3 rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-xs text-white"
+          className="lg:col-span-3 rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink"
         >
           <option value="">All Roles</option>
           <option value="none">No Roles (@everyone only)</option>
@@ -122,13 +124,13 @@ function MemberFilterBar({
           value={presence}
           onChange={(e) => onPresenceChange(e.target.value)}
           aria-label="Filter by presence"
-          className="lg:col-span-2 rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-xs text-white"
+          className="lg:col-span-2 rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink"
         >
           <option value="all">Any Presence</option>
-          <option value="online">🟢 Online</option>
-          <option value="idle">🟠 Idle</option>
-          <option value="dnd">🔴 Do Not Disturb</option>
-          <option value="offline">⚪ Offline</option>
+          <option value="online">Online</option>
+          <option value="idle">Idle</option>
+          <option value="dnd">Do Not Disturb</option>
+          <option value="offline">Offline</option>
         </select>
 
         <div className="lg:col-span-2 flex gap-1.5">
@@ -136,7 +138,7 @@ function MemberFilterBar({
             value={sort}
             onChange={(e) => onSortChange(e.target.value)}
             aria-label="Sort members by"
-            className="flex-1 min-w-0 rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-2 text-xs text-white"
+            className="flex-1 min-w-0 rounded-lg bg-card border border-line px-2.5 py-2 text-xs text-ink"
           >
             <option value="display_name">Name</option>
             <option value="joined_at">Join Date</option>
@@ -153,9 +155,9 @@ function MemberFilterBar({
             onClick={onToggleDir}
             title={dir === 'asc' ? 'Ascending (click to flip)' : 'Descending (click to flip)'}
             aria-label={`Sort direction: ${dir === 'asc' ? 'ascending' : 'descending'}`}
-            className="px-2.5 py-2 rounded-lg bg-gray-900 border border-gray-700 hover:bg-gray-700 text-gray-200 text-xs font-semibold inline-flex items-center gap-1 shrink-0"
+            className="px-2.5 py-2 rounded-lg bg-card border border-line hover:bg-hover text-ink text-xs font-mono font-semibold inline-flex items-center gap-1 shrink-0"
           >
-            <ArrowsUpDownIcon className="h-3.5 w-3.5" />
+            <ArrowsUpDownIcon className="h-3.5 w-3.5" aria-hidden="true" />
             {dir === 'asc' ? 'Asc' : 'Desc'}
           </button>
         </div>
@@ -163,9 +165,8 @@ function MemberFilterBar({
 
       {/* Smart Filter Chips */}
       <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Quick member filters">
-        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-gray-400 mr-1">
-          <FunnelIcon className="h-3.5 w-3.5" />
-          Quick Views:
+        <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-ink-muted mr-1">
+          Views:
         </span>
         {chips.map((chip) => {
           const active = status === chip.id;
@@ -173,18 +174,19 @@ function MemberFilterBar({
             <button
               key={chip.id}
               type="button"
+              aria-pressed={active}
               onClick={() => onStatusChange(chip.id)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold border transition-colors ${
                 active
-                  ? 'bg-indigo-600 text-on-accent border-indigo-500 shadow-xs'
-                  : 'bg-gray-900/80 text-gray-300 border-gray-700 hover:border-gray-500 hover:text-white'
+                  ? 'bg-accent text-on-accent border-accent'
+                  : 'bg-card text-ink-secondary border-line hover:border-line-strong hover:text-ink'
               }`}
             >
               <span>{chip.label}</span>
               {chip.count !== undefined && chip.count !== null && (
                 <span
-                  className={`px-1.5 py-0.2 rounded-full text-[10px] tabular-nums ${
-                    active ? 'bg-indigo-500/80 text-on-accent' : 'bg-gray-800 text-gray-400'
+                  className={`font-mono text-[11px] tabular-nums ${
+                    active ? 'opacity-90' : 'text-ink-muted'
                   }`}
                 >
                   {formatNumber(chip.count)}
@@ -196,14 +198,14 @@ function MemberFilterBar({
       </div>
 
       {/* Secondary Footer Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-gray-700/60 text-xs">
-        <label className="inline-flex items-center gap-2 text-gray-300 cursor-pointer select-none">
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-line/70 text-xs">
+        <label className="inline-flex items-center gap-2 text-ink-secondary cursor-pointer select-none">
           <input
             type="checkbox"
             checked={includeBots || status === 'bots'}
             disabled={status === 'bots'}
             onChange={(e) => onIncludeBotsChange(e.target.checked)}
-            className="rounded border-gray-600 bg-gray-900 accent-indigo-500"
+            className="rounded border-line-strong accent-accent"
           />
           Include bot accounts in results
         </label>
@@ -212,7 +214,7 @@ function MemberFilterBar({
           <button
             type="button"
             onClick={onReset}
-            className="text-xs font-medium text-indigo-300 hover:text-indigo-200 hover:underline"
+            className="text-xs font-semibold text-accent-ink hover:underline"
           >
             Reset all filters
           </button>

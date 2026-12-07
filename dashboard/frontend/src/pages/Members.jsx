@@ -10,10 +10,13 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiDownload, apiFetch, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
+import { useScrollSpy } from '../hooks/useScrollSpy';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
+import { formatNumber } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
+import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import MemberStatsSection from '../components/members/MemberStatsSection';
 import MemberFilterBar from '../components/members/MemberFilterBar';
 import MemberTable from '../components/members/MemberTable';
@@ -68,6 +71,20 @@ function Members({ user }) {
   const lastWrittenSearchRef = useRef(searchParams.toString());
   const statsGuard = useAbortableRequest();
   const dirGuard = useAbortableRequest();
+
+  const memberChapters = useMemo(
+    () => [
+      { id: 'members-stats', label: 'Stats' },
+      { id: 'members-analytics', label: 'Analytics' },
+      { id: 'members-roster', label: 'Directory' },
+    ],
+    []
+  );
+
+  const { activeId: activeChapterId, jumpTo: jumpToChapter } = useScrollSpy(
+    memberChapters.map((c) => c.id),
+    { scrollContainerId: 'main-content', offsetPx: 150 }
+  );
 
   const buildFilterParams = useCallback(
     (includePagination = true) => {
@@ -301,11 +318,11 @@ function Members({ user }) {
 
       const summary = `@${res.role_name}: ${parts.join(', ') || 'no changes'}.`;
       if (res.updated.length === 0 && res.failed.length > 0) {
-        toast.error(`Bulk role update failed — ${summary}`);
+        toast.error(`Bulk role update failed: ${summary}`);
       } else if (res.failed.length > 0) {
-        toast.warning(`Bulk role update finished with issues — ${summary}`);
+        toast.warning(`Bulk role update finished with issues: ${summary}`);
       } else {
-        toast.success(`Bulk role update complete — ${summary}`);
+        toast.success(`Bulk role update complete: ${summary}`);
       }
       setBulkRoleOpen(false);
       setSelectedIds([]);
@@ -425,45 +442,82 @@ function Members({ user }) {
     }
   };
 
+  const ribbonMetrics = useMemo(() => {
+    if (!stats) return [];
+    const onlineCount =
+      (stats.presence?.online || 0) + (stats.presence?.idle || 0) + (stats.presence?.dnd || 0);
+    const list = [
+      { id: 'humans', value: formatNumber(stats.human_members || 0), label: 'Members', tone: 'accent' },
+      { id: 'online', value: formatNumber(onlineCount), label: 'Online', tone: 'success' },
+      {
+        id: 'ready',
+        value: formatNumber(stats.onboarding?.ready_for_graduation || 0),
+        label: 'Ready',
+        tone: (stats.onboarding?.ready_for_graduation || 0) > 0 ? 'success' : 'neutral',
+      },
+    ];
+    if (canModerate && stats.moderation) {
+      list.push({
+        id: 'warned',
+        value: formatNumber(stats.moderation.members_with_active_warnings || 0),
+        label: 'Warned',
+        tone: (stats.moderation.members_with_active_warnings || 0) > 0 ? 'warning' : 'neutral',
+      });
+    }
+    return list;
+  }, [stats, canModerate]);
+
   return (
     <PageGuideLayout
       pageKey="members"
-      title="Member Directory & Insights"
-      subtitle="Search, filter, and manage everyone in the server alongside live community health statistics."
-      actions={
-        <div className="flex flex-wrap items-center gap-2">
-          {canModerate && (
-            <button
-              type="button"
-              onClick={() => setIssueWarnOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white"
-            >
-              <PlusIcon className="h-4 w-4" />
-              Issue Warning
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={exporting || !directory?.bot_connected}
-            onClick={handleExportCsv}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-50"
-          >
-            <ArrowDownTrayIcon className="h-4 w-4" />
-            {exporting ? 'Exporting...' : 'Export CSV'}
-          </button>
-          <button
-            type="button"
-            disabled={refreshing}
-            onClick={refreshAll}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-50"
-          >
-            <ArrowPathIcon className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
-        </div>
-      }
+      topSlot={({ guideButton }) => (
+        <TelescopingRibbon
+          title="Member Directory"
+          metrics={ribbonMetrics}
+          chapters={memberChapters}
+          activeChapterId={activeChapterId}
+          onSelectChapter={jumpToChapter}
+          scrollContainerId="main-content"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              {canModerate && (
+                <button
+                  type="button"
+                  onClick={() => setIssueWarnOpen(true)}
+                  className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-ochre-fill text-on-accent"
+                >
+                  <PlusIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                  Issue Warning
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={exporting || !directory?.bot_connected}
+                onClick={handleExportCsv}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
+              >
+                <ArrowDownTrayIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                {exporting ? 'Exporting...' : 'Export CSV'}
+              </button>
+              <button
+                type="button"
+                disabled={refreshing}
+                onClick={refreshAll}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
+              >
+                <ArrowPathIcon
+                  className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                Refresh
+              </button>
+              {guideButton}
+            </div>
+          }
+        />
+      )}
     >
-      <div className="space-y-5">
+      <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
         <MemberStatsSection
           stats={stats}
           activeStatus={status}
@@ -511,12 +565,12 @@ function Members({ user }) {
 
         {/* Bulk Action Toolbar */}
         {selectedIds.length > 0 && (
-          <div className="rounded-xl bg-indigo-950/70 border border-indigo-500/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-sm text-indigo-100">
-              <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white text-xs font-bold tabular-nums">
+          <div className="bg-accent-soft px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-sm text-ink">
+              <span className="px-2 py-0.5 rounded-md bg-accent text-on-accent font-mono text-xs font-bold tabular-nums">
                 {selectedIds.length}
               </span>
-              <span className="font-medium">
+              <span className="font-semibold">
                 member{selectedIds.length === 1 ? '' : 's'} selected
               </span>
             </div>
@@ -525,9 +579,9 @@ function Members({ user }) {
                 <button
                   type="button"
                   onClick={() => setBulkRoleOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white"
+                  className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
                 >
-                  <TagIcon className="h-3.5 w-3.5" />
+                  <TagIcon className="h-3.5 w-3.5" aria-hidden="true" />
                   Add / Remove Role
                 </button>
               )}
@@ -535,18 +589,18 @@ function Members({ user }) {
                 <button
                   type="button"
                   onClick={() => setGradModalMembers(selectedNewInTownMembers)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-teal-600 hover:bg-teal-500 text-white"
+                  className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-sage-fill text-on-accent"
                 >
-                  <AcademicCapIcon className="h-3.5 w-3.5" />
+                  <AcademicCapIcon className="h-3.5 w-3.5" aria-hidden="true" />
                   Graduate New In Town ({selectedNewInTownMembers.length})
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => setSelectedIds([])}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
+                className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line"
               >
-                <XMarkIcon className="h-3.5 w-3.5" />
+                <XMarkIcon className="h-3.5 w-3.5" aria-hidden="true" />
                 Clear
               </button>
             </div>

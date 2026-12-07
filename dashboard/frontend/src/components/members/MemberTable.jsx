@@ -13,43 +13,43 @@ import { formatNumber, roleColorHex } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
 
 const PRESENCE_DOT = {
-  online: { cls: 'bg-emerald-400', label: 'Online' },
-  idle: { cls: 'bg-amber-400', label: 'Idle' },
-  dnd: { cls: 'bg-red-500', label: 'Do Not Disturb' },
-  offline: { cls: 'bg-gray-500', label: 'Offline' },
+  online: { cls: 'bg-sage-fill', label: 'Online' },
+  idle: { cls: 'bg-ochre-fill', label: 'Idle' },
+  dnd: { cls: 'bg-clay-fill', label: 'Do Not Disturb' },
+  offline: { cls: 'bg-ink-muted/50', label: 'Offline' },
 };
 
 const STAFF_BADGE = {
-  owner: { label: 'Owner', cls: 'bg-amber-900/70 text-amber-200 border-amber-600/70' },
-  admin: { label: 'Admin', cls: 'bg-purple-900/70 text-purple-200 border-purple-600/70' },
-  moderator: { label: 'Mod', cls: 'bg-sky-900/70 text-sky-200 border-sky-600/70' },
-  welcome_wagon: { label: 'WW', cls: 'bg-emerald-900/70 text-emerald-200 border-emerald-600/70' },
+  owner: { label: 'Owner', cls: 'bg-ochre-bg text-ochre-ink border-ochre-border' },
+  admin: { label: 'Admin', cls: 'bg-accent-soft text-accent-ink border-accent-border' },
+  moderator: { label: 'Mod', cls: 'bg-sky-bg text-sky-ink border-sky-border' },
+  welcome_wagon: { label: 'WW', cls: 'bg-sage-bg text-sage-ink border-sage-border' },
 };
 
 const ONBOARDING_BADGE = {
   ready_to_graduate: {
     label: 'Ready to Graduate',
-    cls: 'bg-emerald-900/70 text-emerald-200 border-emerald-600/70',
+    cls: 'bg-sage-bg text-sage-ink border-sage-border',
   },
   new_in_town: {
     label: 'New In Town',
-    cls: 'bg-teal-900/60 text-teal-200 border-teal-700/70',
+    cls: 'bg-accent-soft text-accent-ink border-accent-border',
   },
   waiting_room: {
     label: 'Waiting Room',
-    cls: 'bg-sky-900/60 text-sky-200 border-sky-700/70',
+    cls: 'bg-sky-bg text-sky-ink border-sky-border',
   },
   member: {
     label: 'Member',
-    cls: 'bg-gray-900 text-gray-300 border-gray-700',
+    cls: 'bg-canvas text-ink-secondary border-line',
   },
   bot: {
     label: 'Bot',
-    cls: 'bg-indigo-950/70 text-indigo-200 border-indigo-700/60',
+    cls: 'bg-inset text-ink-muted border-line',
   },
   unassigned: {
     label: 'Unassigned',
-    cls: 'bg-gray-900/70 text-gray-400 border-gray-700',
+    cls: 'bg-inset text-ink-muted border-line',
   },
 };
 
@@ -91,39 +91,41 @@ function MemberTable({
 
   if (loading && !data) {
     return (
-      <div className="rounded-xl bg-gray-800 border border-gray-700 p-10 text-center text-sm text-gray-400">
-        Loading server member directory...
+      <div id="members-roster" className="p-6 space-y-3">
+        <div className="wlm-skeleton h-10 w-full" />
+        <div className="wlm-skeleton h-10 w-full" />
+        <div className="wlm-skeleton h-10 w-full" />
       </div>
     );
   }
 
   if (data && !data.bot_connected) {
     return (
-      <div className="rounded-xl bg-gray-800 border border-amber-700/60 p-8 text-center space-y-2">
-        <p className="text-sm font-semibold text-amber-200">
+      <div id="members-roster" className="p-8 bg-ochre-bg/50 text-center space-y-2">
+        <p className="text-sm font-bold text-ochre-ink">
           Bot is not connected to Discord right now
         </p>
-        <p className="text-xs text-gray-400 max-w-md mx-auto">
+        <p className="text-xs text-ink-secondary max-w-md mx-auto leading-relaxed">
           The live server member directory requires an active Discord connection so roles,
-          nicknames, presence, and onboarding statuses are always accurate.
+          nicknames, presence, and onboarding statuses stay accurate.
         </p>
       </div>
     );
   }
 
   return (
-    <div className="space-y-3">
-      <div className="rounded-xl bg-gray-800 border border-gray-700 overflow-x-auto">
+    <div id="members-roster">
+      <div className="overflow-x-auto">
         {members.length === 0 ? (
-          <div className="p-10 text-center text-sm text-gray-400">
+          <div className="p-10 text-center text-sm text-ink-muted">
             No server members matched your current search and filter settings.
           </div>
         ) : (
           <table className="w-full text-left text-sm">
-            <thead className="bg-gray-900/75 text-[11px] uppercase tracking-wider text-gray-400 border-b border-gray-700">
+            <thead className="bg-canvas/80 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
               <tr>
                 {canBulkSelect && (
-                  <th className="py-3 pl-4 pr-2 w-8">
+                  <th className="py-3 pl-5 pr-2 w-8">
                     <input
                       type="checkbox"
                       disabled={selectableOnPage.length === 0}
@@ -134,7 +136,7 @@ function MemberTable({
                           ? 'Select all human members on this page'
                           : 'Select all New In Town members on this page'
                       }
-                      className="rounded border-gray-600 bg-gray-900 accent-indigo-500 disabled:opacity-40"
+                      className="rounded border-line-strong accent-accent disabled:opacity-40"
                     />
                   </th>
                 )}
@@ -144,10 +146,10 @@ function MemberTable({
                 <th className="py-3 px-3">Activity &amp; Level</th>
                 <th className="py-3 px-3">Joined</th>
                 {canModerate && <th className="py-3 px-3">Record</th>}
-                <th className="py-3 px-4 text-right">Actions</th>
+                <th className="py-3 px-5 text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-gray-700/70">
+            <tbody className="divide-y divide-line">
               {members.map((m) => {
                 const presenceInfo = PRESENCE_DOT[m.presence] || PRESENCE_DOT.offline;
                 const staffBadge = m.staff_tier ? STAFF_BADGE[m.staff_tier] : null;
@@ -164,19 +166,19 @@ function MemberTable({
                 return (
                   <tr
                     key={m.id}
-                    className={`transition ${
-                      isSelected ? 'bg-indigo-950/35 hover:bg-indigo-950/50' : 'hover:bg-gray-700/35'
+                    className={`transition-colors ${
+                      isSelected ? 'bg-accent-soft/60' : 'hover:bg-hover/60'
                     }`}
                   >
                     {canBulkSelect && (
-                      <td className="py-3 pl-4 pr-2 align-middle">
+                      <td className="py-3 pl-5 pr-2 align-middle">
                         {isRowSelectable(m) ? (
                           <input
                             type="checkbox"
                             checked={isSelected}
                             onChange={() => onToggleSelect(m.id)}
                             aria-label={`Select ${m.display_name}`}
-                            className="rounded border-gray-600 bg-gray-900 accent-indigo-500"
+                            className="rounded border-line-strong accent-accent"
                           />
                         ) : (
                           <span className="inline-block w-4" />
@@ -192,15 +194,15 @@ function MemberTable({
                             <img
                               src={m.avatar_url}
                               alt={m.display_name}
-                              className="h-9 w-9 rounded-full border border-gray-600 object-cover"
+                              className="h-9 w-9 rounded-lg border border-line object-cover"
                             />
                           ) : (
-                            <UserCircleIcon className="h-9 w-9 text-gray-500" />
+                            <UserCircleIcon className="h-9 w-9 text-ink-muted" aria-hidden="true" />
                           )}
                           <span
                             title={presenceInfo.label}
                             aria-label={presenceInfo.label}
-                            className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full ring-2 ring-gray-800 ${presenceInfo.cls}`}
+                            className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-card ${presenceInfo.cls}`}
                           />
                         </div>
 
@@ -210,18 +212,18 @@ function MemberTable({
                               <button
                                 type="button"
                                 onClick={() => onOpenDossier(m.id, m.display_name)}
-                                className="text-sm font-semibold text-white hover:text-indigo-300 hover:underline truncate max-w-[210px] text-left"
+                                className="text-sm font-bold text-ink hover:text-accent-ink hover:underline truncate max-w-[210px] text-left"
                               >
                                 {m.display_name}
                               </button>
                             ) : (
-                              <span className="text-sm font-semibold text-white truncate max-w-[210px]">
+                              <span className="text-sm font-bold text-ink truncate max-w-[210px]">
                                 {m.display_name}
                               </span>
                             )}
                             {staffBadge && (
                               <span
-                                className={`px-1.5 py-0.2 rounded text-[10px] font-semibold border ${staffBadge.cls}`}
+                                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold uppercase border ${staffBadge.cls}`}
                               >
                                 {staffBadge.label}
                               </span>
@@ -229,22 +231,22 @@ function MemberTable({
                             {m.premium_since && (
                               <span
                                 title="Server Booster"
-                                className="px-1.5 py-0.2 rounded text-[10px] font-semibold bg-pink-900/50 text-pink-200 border border-pink-700/60"
+                                className="px-1.5 py-0.5 rounded font-mono text-[10px] font-bold bg-accent-soft text-accent-ink border border-accent-border"
                               >
-                                💎
+                                Boost
                               </span>
                             )}
                           </div>
-                          <div className="flex items-center gap-1.5 text-xs text-gray-400 mt-0.5">
+                          <div className="flex items-center gap-1.5 font-mono text-xs text-ink-muted mt-0.5">
                             <span className="truncate max-w-[140px]">@{m.username}</span>
                             <button
                               type="button"
                               onClick={() => onCopyId(m.id, m.display_name)}
                               title={`Copy Discord ID (${m.id})`}
-                              className="text-gray-500 hover:text-indigo-300 transition p-0.5"
+                              className="text-ink-muted hover:text-accent-ink p-0.5"
                               aria-label={`Copy Discord ID for ${m.display_name}`}
                             >
-                              <ClipboardDocumentIcon className="h-3.5 w-3.5" />
+                              <ClipboardDocumentIcon className="h-3.5 w-3.5" aria-hidden="true" />
                             </button>
                           </div>
                         </div>
@@ -255,31 +257,33 @@ function MemberTable({
                     <td className="py-3 px-3 whitespace-nowrap">
                       <div className="flex flex-col gap-1 items-start">
                         <span
-                          className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${statusBadge.cls}`}
+                          className={`px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold border ${statusBadge.cls}`}
                         >
                           {statusBadge.label}
                         </span>
                         <div className="flex flex-wrap items-center gap-1">
                           {m.pronoun_compliant === true && (
-                            <span className="text-[10px] text-emerald-400">✓ Pronouns</span>
+                            <span className="text-[11px] text-sage-ink font-medium">
+                              Pronouns set
+                            </span>
                           )}
                           {m.pronoun_compliant === false && (
-                            <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-amber-900/50 text-amber-200 border border-amber-700/60">
+                            <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
                               Missing pronouns
                             </span>
                           )}
                           {m.communication_disabled_until && (
-                            <span className="px-1.5 py-0.2 rounded text-[10px] font-semibold bg-orange-900/70 text-orange-200 border border-orange-600/70">
+                            <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-clay-bg text-clay-ink border border-clay-border">
                               Timed Out
                             </span>
                           )}
                           {m.is_splatted && (
-                            <span className="px-1.5 py-0.2 rounded text-[10px] font-semibold bg-red-900/60 text-red-200 border border-red-700/70">
-                              🍅 Splatted
+                            <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-clay-bg text-clay-ink border border-clay-border">
+                              Splatted
                             </span>
                           )}
                           {m.graduation_queued && (
-                            <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-indigo-900/60 text-indigo-200 border border-indigo-700/60">
+                            <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-accent-soft text-accent-ink border border-accent-border">
                               Queued
                             </span>
                           )}
@@ -290,7 +294,7 @@ function MemberTable({
                     {/* Roles */}
                     <td className="py-3 px-3 max-w-[240px]">
                       {visibleRoles.length === 0 ? (
-                        <span className="text-xs text-gray-500 italic">@everyone only</span>
+                        <span className="text-xs text-ink-muted italic">@everyone only</span>
                       ) : (
                         <div className="flex flex-wrap gap-1">
                           {visibleRoles.map((rid) => {
@@ -302,7 +306,7 @@ function MemberTable({
                                 type="button"
                                 onClick={() => onFilterRole(rid)}
                                 title={`Filter by @${role ? role.name : rid}`}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-gray-900 hover:bg-gray-700 border border-gray-700 text-gray-200 transition max-w-[130px]"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs bg-canvas hover:bg-hover border border-line text-ink-secondary hover:text-ink max-w-[130px]"
                               >
                                 <span
                                   className="h-2 w-2 rounded-full shrink-0"
@@ -315,7 +319,7 @@ function MemberTable({
                           {extraRoles.length > 0 && (
                             <span
                               title={extraRoleNames}
-                              className="px-1.5 py-0.5 rounded-full text-[10px] bg-gray-900 border border-gray-700 text-gray-400"
+                              className="px-1.5 py-0.5 rounded-md font-mono text-[11px] bg-canvas border border-line text-ink-muted"
                             >
                               +{extraRoles.length}
                             </span>
@@ -327,18 +331,18 @@ function MemberTable({
                     {/* Activity & Level */}
                     <td className="py-3 px-3 whitespace-nowrap">
                       {m.is_bot ? (
-                        <span className="text-xs text-gray-500">—</span>
+                        <span className="font-mono text-xs text-ink-muted">N/A</span>
                       ) : (
-                        <div className="space-y-0.5">
+                        <div className="space-y-0.5 tabular-nums">
                           <div className="flex items-center gap-1.5 text-xs">
-                            <span className="px-1.5 py-0.2 rounded bg-indigo-950/70 border border-indigo-700/50 text-indigo-200 font-semibold tabular-nums">
+                            <span className="px-1.5 py-0.5 rounded bg-accent-soft border border-accent-border text-accent-ink font-mono font-bold">
                               Lv {m.level}
                             </span>
-                            <span className="text-gray-300 tabular-nums">
+                            <span className="font-mono text-ink-secondary">
                               {formatNumber(m.message_count)} msgs
                             </span>
                           </div>
-                          <p className="text-[11px] text-gray-400 tabular-nums">
+                          <p className="font-mono text-[11px] text-ink-muted">
                             {formatNumber(m.xp)} XP
                             {m.last_active_at ? (
                               <>
@@ -356,16 +360,16 @@ function MemberTable({
                     {/* Joined & Account Age */}
                     <td className="py-3 px-3 whitespace-nowrap text-xs">
                       <div className="space-y-0.5">
-                        <p className="text-gray-200">
+                        <p className="text-ink">
                           <TimeDisplay value={m.joined_at} fallback="Unknown" />
                         </p>
                         <p
-                          className={`text-[11px] ${
-                            isNewAccount ? 'text-amber-300 font-medium' : 'text-gray-500'
+                          className={`font-mono text-[11px] ${
+                            isNewAccount ? 'text-ochre-ink font-semibold' : 'text-ink-muted'
                           }`}
                         >
                           {isNewAccount
-                            ? `⚠️ New acct (${m.account_age_days}d)`
+                            ? `New acct (${m.account_age_days}d)`
                             : m.account_age_days >= 365
                               ? `Acct ${(m.account_age_days / 365).toFixed(1)}y old`
                               : `Acct ${m.account_age_days}d old`}
@@ -373,7 +377,7 @@ function MemberTable({
                       </div>
                     </td>
 
-                    {/* Moderation Record (Moderators & Admins only) */}
+                    {/* Moderation Record */}
                     {canModerate && (
                       <td className="py-3 px-3 whitespace-nowrap">
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -381,26 +385,26 @@ function MemberTable({
                             <button
                               type="button"
                               onClick={() => onOpenDossier(m.id, m.display_name)}
-                              className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                              className={`px-2 py-0.5 rounded-md font-mono text-[11px] font-bold border ${
                                 (m.active_red_warnings || 0) > 0
-                                  ? 'bg-red-900/70 text-red-200 border-red-700'
-                                  : 'bg-amber-900/70 text-amber-200 border-amber-700'
+                                  ? 'bg-clay-bg text-clay-ink border-clay-border'
+                                  : 'bg-ochre-bg text-ochre-ink border-ochre-border'
                               }`}
                             >
                               {m.active_warnings} warn{m.active_warnings === 1 ? '' : 's'}
                             </button>
                           ) : (m.total_warnings || 0) > 0 ? (
-                            <span className="text-[11px] text-gray-400">
+                            <span className="font-mono text-xs text-ink-muted">
                               {m.total_warnings} resolved
                             </span>
                           ) : (
-                            <span className="text-[11px] text-gray-500">Clean</span>
+                            <span className="text-xs text-ink-muted">Clean</span>
                           )}
                           {(m.note_count || 0) > 0 && (
                             <button
                               type="button"
                               onClick={() => onOpenDossier(m.id, m.display_name)}
-                              className="px-2 py-0.5 rounded-full text-[11px] bg-indigo-900/50 text-indigo-200 border border-indigo-700/60 hover:bg-indigo-900/80"
+                              className="px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold bg-accent-soft text-accent-ink border border-accent-border"
                             >
                               {m.note_count} note{m.note_count === 1 ? '' : 's'}
                             </button>
@@ -410,16 +414,16 @@ function MemberTable({
                     )}
 
                     {/* Quick Actions */}
-                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                    <td className="py-3 px-5 text-right whitespace-nowrap">
                       <div className="inline-flex items-center justify-end gap-1.5">
                         {canModerate && m.onboarding_status === 'waiting_room' && (
                           <button
                             type="button"
                             onClick={() => onQuickApprove(m)}
                             title="Approve member from Waiting Room"
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white"
+                            className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-sage-fill text-on-accent"
                           >
-                            <CheckBadgeIcon className="h-3.5 w-3.5" />
+                            <CheckBadgeIcon className="h-3.5 w-3.5" aria-hidden="true" />
                             Approve
                           </button>
                         )}
@@ -430,9 +434,9 @@ function MemberTable({
                               type="button"
                               onClick={() => onQuickGraduate(m)}
                               title={`Graduate from New In Town (${m.message_count}/${threshold} msgs)`}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-teal-600 hover:bg-teal-500 text-white"
+                              className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
                             >
-                              <AcademicCapIcon className="h-3.5 w-3.5" />
+                              <AcademicCapIcon className="h-3.5 w-3.5" aria-hidden="true" />
                               Graduate
                             </button>
                           )}
@@ -440,7 +444,7 @@ function MemberTable({
                           <button
                             type="button"
                             onClick={() => onOpenDossier(m.id, m.display_name)}
-                            className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white"
+                            className="wlm-pressable px-2.5 py-1.5 rounded-lg text-xs font-mono font-bold uppercase border border-line-strong bg-canvas hover:bg-accent hover:text-on-accent hover:border-accent text-ink transition-colors"
                           >
                             Dossier
                           </button>
@@ -449,9 +453,9 @@ function MemberTable({
                           to={guildPath(guildId, `/roles-permissions?user=${encodeURIComponent(m.id)}`)}
                           title="Inspect effective channel permissions"
                           aria-label={`Inspect permissions for ${m.display_name}`}
-                          className="p-1.5 rounded-lg text-gray-400 hover:text-indigo-300 hover:bg-gray-700/70 transition"
+                          className="p-1.5 rounded-lg text-ink-muted hover:text-accent-ink hover:bg-hover transition-colors"
                         >
-                          <ShieldCheckIcon className="h-4 w-4" />
+                          <ShieldCheckIcon className="h-4 w-4" aria-hidden="true" />
                         </Link>
                       </div>
                     </td>
@@ -465,12 +469,12 @@ function MemberTable({
 
       {/* Pagination Footer */}
       {data && data.bot_connected && (
-        <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-gray-400">
-          <div className="flex items-center gap-3">
-            <span>
+        <div className="px-5 py-3 border-t border-line bg-canvas/60 flex flex-wrap items-center justify-between gap-3 text-xs text-ink-muted">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-mono tabular-nums">
               {totalFiltered === 0
                 ? '0 matching members'
-                : `Showing ${formatNumber(Math.min(offset + 1, totalFiltered))}–${formatNumber(
+                : `Showing ${formatNumber(Math.min(offset + 1, totalFiltered))} to ${formatNumber(
                     Math.min(offset + pageSize, totalFiltered)
                   )} of ${formatNumber(totalFiltered)} matching members`}
             </span>
@@ -480,7 +484,7 @@ function MemberTable({
                 value={pageSize}
                 onChange={(e) => onPageSizeChange(Number(e.target.value))}
                 aria-label="Members per page"
-                className="rounded bg-gray-800 border border-gray-700 px-2 py-1 text-xs text-white"
+                className="rounded-md bg-card border border-line px-2 py-1 text-xs text-ink"
               >
                 <option value={25}>25</option>
                 <option value={50}>50</option>
@@ -494,11 +498,11 @@ function MemberTable({
               type="button"
               disabled={offset === 0}
               onClick={() => onOffsetChange(Math.max(0, offset - pageSize))}
-              className="px-3 py-1.5 rounded-lg bg-gray-800 border border-gray-700 text-white hover:bg-gray-700 disabled:opacity-40"
+              className="wlm-pressable px-3 py-1.5 rounded-lg bg-card border border-line text-ink font-semibold hover:bg-hover disabled:opacity-40"
             >
               Previous
             </button>
-            <span className="tabular-nums text-gray-300">
+            <span className="font-mono tabular-nums text-ink-secondary">
               Page {Math.floor(offset / pageSize) + 1} of{' '}
               {Math.max(1, Math.ceil(totalFiltered / pageSize))}
             </span>
@@ -506,7 +510,7 @@ function MemberTable({
               type="button"
               disabled={offset + pageSize >= totalFiltered}
               onClick={() => onOffsetChange(offset + pageSize)}
-              className="px-3 py-1.5 rounded-lg bg-gray-800 border border-gray-700 text-white hover:bg-gray-700 disabled:opacity-40"
+              className="wlm-pressable px-3 py-1.5 rounded-lg bg-card border border-line text-ink font-semibold hover:bg-hover disabled:opacity-40"
             >
               Next
             </button>
