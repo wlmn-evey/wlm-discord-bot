@@ -58,6 +58,7 @@ const AskAMod = lazy(() => import('./pages/AskAMod'));
 const RolesPermissions = lazy(() => import('./pages/RolesPermissions'));
 const Configuration = lazy(() => import('./pages/Configuration'));
 const PrivacyAdmin = lazy(() => import('./pages/PrivacyAdmin'));
+const AuditLog = lazy(() => import('./pages/AuditLog'));
 const DonationsAdmin = lazy(() => import('./pages/DonationsAdmin'));
 const AnnouncementsProfiles = lazy(() => import('./pages/AnnouncementsProfiles'));
 const ServerPicker = lazy(() => import('./pages/ServerPicker'));
@@ -139,6 +140,7 @@ const LEGACY_STAFF_SUBPATHS = [
   '/announcements',
   '/donations',
   '/privacy-admin',
+  '/audit-log',
   '/configuration',
 ];
 
@@ -509,6 +511,16 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
                 element={
                   isAdmin ? (
                     <PrivacyAdmin user={effectiveUser} />
+                  ) : (
+                    <Navigate to={guildHome} replace />
+                  )
+                }
+              />
+              <Route
+                path="/audit-log"
+                element={
+                  isAdmin ? (
+                    <AuditLog user={effectiveUser} activeGuild={activeGuild} />
                   ) : (
                     <Navigate to={guildHome} replace />
                   )
