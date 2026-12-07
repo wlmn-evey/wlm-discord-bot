@@ -10,6 +10,7 @@ import {
   LightBulbIcon,
   LockClosedIcon,
   MegaphoneIcon,
+  RectangleStackIcon,
   ShieldCheckIcon,
   ShieldExclamationIcon,
   SparklesIcon,
@@ -135,6 +136,13 @@ export const NAV_GROUPS = [
         icon: TableCellsIcon,
         keywords: 'matrix overwrites hierarchy priority conflicts',
         allowed: () => true,
+      },
+      {
+        name: 'Channels & Categories',
+        href: '/channels',
+        icon: RectangleStackIcon,
+        keywords: 'channels categories reorder topics slowmode voice forum nsfw sync permissions bulk',
+        allowed: (c) => Boolean(c && c.is_admin),
       },
       {
         name: 'Supporters & Donations',

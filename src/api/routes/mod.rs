@@ -3,6 +3,7 @@ mod announcements;
 mod ask_mod;
 pub mod audit_log;
 mod automod;
+mod channels_studio;
 mod community;
 mod config;
 mod config_regex;
@@ -87,6 +88,21 @@ pub use automod::{
     delete_escalation_tier_api, get_raid_mode_api, get_user_escalation_preview, list_automod_rules,
     list_escalation_tiers_api, promote_automod_rule, test_automod_rules, update_automod_rule,
     update_escalation_tier_api,
+};
+pub use channels_studio::{
+    BulkChannelFailureDto, BulkChannelSkipDto, BulkChannelUpdateRequest, BulkChannelUpdateResponse,
+    ChannelPositionUpdateItem, ChannelStudioResponse, ChannelUsageBadgeDto, CloneChannelRequest,
+    CloneChannelResponse, CreateChannelRequest, CreateChannelResponse, DeleteChannelQuery,
+    DeleteChannelResponse, GuildSystemChannelRefs, StudioCategoryGroupDto, StudioChannelDto,
+    StudioChannelLockDto, StudioEmojiDto, StudioForumEmojiDto, StudioForumTagDto,
+    SyncChannelPermissionsResponse, UpdateChannelPositionsRequest, UpdateChannelPositionsResponse,
+    UpdateChannelRequest, UpdateChannelResponse, ValidatedBulkAction, ValidatedCreateChannel,
+    ValidatedForumEmoji, ValidatedForumTag, ValidatedPositionItem, bulk_update_channels_api,
+    clone_channel_api, collect_guild_channel_usages, compute_channel_sync_status,
+    compute_guild_max_bitrate, create_channel_api, delete_channel_api,
+    evaluate_channel_studio_actor_access, get_channels_studio, sync_channel_permissions_api,
+    update_channel_api, update_channel_positions_api, validate_bulk_action,
+    validate_create_channel, validate_edit_channel, validate_position_updates,
 };
 pub use community::{
     AdjustXpRequest, AdjustXpResponse, CommunityQuery, CommunityStatsResponse, LevelLeaderDto,
