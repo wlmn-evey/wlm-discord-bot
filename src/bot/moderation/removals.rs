@@ -3,8 +3,9 @@ use serenity::{Color, Member, Permissions, User, UserId};
 use tracing::error;
 
 use crate::bot::ui::{defer_modal_ephemeral, open_command_modal, reply_modal_ephemeral};
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::{normalize_reason, parse_snowflake, truncate_chars};
 
 use super::auth::{check_hierarchy, resolve_live_member};
@@ -367,6 +368,19 @@ pub async fn unban(
         &safe_reason,
     )
     .await?;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Moderation,
+            "moderation.member_unbanned",
+            format!("Unbanned user {} via /unban", uid.get()),
+        )
+        .target_member(uid.get(), format!("User {}", uid.get()))
+        .details(serde_json::json!({ "reason": safe_reason })),
+    )
+    .await;
 
     let log_card = ModLogCard::new("🔓 User Unbanned", Color::DARK_GREEN)
         .field("User ID", format!("`{}` (<@{}>)", uid.get(), uid.get()))

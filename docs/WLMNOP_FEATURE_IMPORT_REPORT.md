@@ -21,7 +21,7 @@ This report catalogs every valuable capability from the previous **WLMNOP** plat
 | 8 | Scheduled Announcements & Member Profiles / Birthdays | Tier 2 — High Value | **Shipped (PR #27)** |
 | 9 | XP System Upgrades (Voice/Reaction XP, Multipliers, Daily Caps, Time Windows, Immutable Ledger) | Tier 3 — Targeted Polish | **Shipped** |
 | 10 | Unified Member Self-Service Portal (`/portal`) & Public Leaderboards (`/leaderboard`) | Tier 3 — Targeted Polish | **Shipped (PR #38)** |
-| 11 | Safety Flag Hardening & Dashboard Security/UX Polish (`Cmd+K` & Daily Flag Caps shipped; Admin Audit Log, Step-Up Auth, Config Export/Import, Velocity Escalation remaining) | Tier 3 — Targeted Polish | **Partially Shipped** |
+| 11 | Safety Flag Hardening & Dashboard Security/UX Polish (`Cmd+K`, Daily Flag Caps, Safety Flag Advanced Abuse Controls & Unified Admin Audit Log shipped; Step-Up Auth, Config Export/Import & A11y Polish remaining) | Tier 3 — Targeted Polish | **Partially Shipped** |
 
 ---
 
@@ -124,10 +124,10 @@ This report catalogs every valuable capability from the previous **WLMNOP** plat
 - **WLMNOP Reference:** `packages/moderation/src/safety-alert.service.ts`, `docs/specs/dashboard.md`, `docs/specs/bot.md`
 - **Shipped:**
   - **`Cmd+K` / `Ctrl+K` Command Palette (`QuickJumpModal.jsx`):** Keyboard-first quick jump across staff dashboard sections, servers, and tools (`dashboard/frontend/src/App.jsx`, `dashboard/frontend/src/components/QuickJumpModal.jsx`).
-  - **Safety Flag Per-User Daily Caps (`src/bot/flag.rs`):** Rolling 24-hour per-member cap (`MEMBER_FLAG_DAILY_CAP = 5` per server; staff moderators exempt) alongside per-user/per-channel cooldowns.
+  - **Safety Flag Per-User Daily Caps (`src/bot/flag.rs`):** Rolling 24-hour per-member cap (guild-configurable via `safety_flag_settings`, default `5` per server; staff moderators exempt) alongside per-user/per-channel cooldowns.
+  - **Safety Flag Advanced Abuse Controls (`migrations/0022`, `src/bot/flag_abuse.rs`, `src/api/routes/flag_abuse.rs`, `FlagAbuseTab.jsx`):** Anonymous channel velocity auto-escalation, repeat-pattern detection (burst, cross-channel spread, false-alarm tracking via structured `warnings.resolution_outcome`), manual (`/flag-restrict` & Moderation `Flag Controls` tab) and automatic temporary flag restrictions with 60s auto-restore expiry worker and `/ask-a-mod open` fallback, plus explicit degraded copy on `/red` cards when moderator alert delivery fails.
+  - **Unified Admin Audit Log (`migrations/0023`, `src/db/admin_audit.rs`, `src/api/routes/audit_log.rs`, `AuditLog.jsx`):** Append-only, trigger-protected `admin_audit_logs` ledger covering config, roles, XP, privacy, donations, moderation, automod, onboarding, announcements, community, security, and Bot Owner actions across Discord and the dashboard, with Admin-only `/audit-log` search/detail inspection, GDPR-compliant anonymization/retention, and formula-safe CSV export.
 - **Remaining Backlog:**
-  - **Safety Flag Advanced Abuse Controls:** Channel velocity auto-escalation, repeat-pattern detection, temporary flag abuse restriction with auto-restore, and explicit degraded copy on `/red` cards when moderator alert delivery fails.
-  - **Unified Admin Audit Log:** Dedicated searchable audit log covering *all* config, role, XP, privacy, and moderation mutations (beyond `moderation_logs`).
   - **Step-Up Re-Confirmation:** Generalized single-use confirmation token flow for destructive dashboard mutations (currently implemented for two-step guild XP resets).
   - **Slash Command Dry-Run Diff Preview & JSON Config Export/Import.**
   - **Additional Accessibility Polish:** Non-color state glyphs across every semantic-accent Discord card and automated WCAG CI guardrails.

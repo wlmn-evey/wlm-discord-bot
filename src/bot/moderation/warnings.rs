@@ -8,8 +8,9 @@ use crate::bot::ui::{
     button_row, container, defer_modal_ephemeral, divider, open_command_modal, pagination_row,
     reply_modal_ephemeral, safe_v2_text, section_thumb, select_row, text, unicode_emoji,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::warnings::{FlagType, WarningFilter, WarningRow};
 use crate::serde_snowflake::{
     format_discord_timestamp, from_db_id, normalize_reason, truncate_chars,
@@ -116,6 +117,28 @@ pub async fn warn(
             &safe_reason,
         )
         .await?;
+        let _ = db::admin_audit::record(
+            &ctx.data().pool,
+            audit_entry(
+                ctx,
+                guild_id.get(),
+                AuditCategory::Moderation,
+                "moderation.warning_created",
+                format!(
+                    "Issued {} warning #{warn_id} to {}",
+                    flag_type.as_str(),
+                    member.display_name()
+                ),
+            )
+            .target_member(member.user.id.get(), member.display_name())
+            .details(serde_json::json!({
+                "warning_id": warn_id,
+                "case_id": case_id,
+                "severity": flag_type.as_str(),
+                "reason": safe_reason,
+            })),
+        )
+        .await;
 
         let guild_name = ctx
             .cache()
@@ -320,6 +343,31 @@ pub async fn delwarn(
         &why,
     )
     .await?;
+    let mut audit = audit_entry(
+        ctx,
+        guild_id.get(),
+        AuditCategory::Moderation,
+        if deleted.user_id.is_some() {
+            "moderation.warning_deleted"
+        } else {
+            "moderation.flag_deleted"
+        },
+        format!("Deleted {kind_lower} #{id} via /delwarn"),
+    )
+    .target(
+        AuditTargetType::Flag,
+        id.to_string(),
+        format!("{kind} #{id}"),
+    )
+    .details(serde_json::json!({
+        "flag_id": id,
+        "kind": kind_lower,
+        "reason": reason.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    }));
+    if let Some(uid) = target_uid {
+        audit = audit.target_user_ref(uid);
+    }
+    let _ = db::admin_audit::record(&ctx.data().pool, audit).await;
 
     let mut log_card = ModLogCard::new(format!("🗑️ {kind} #{id} Deleted"), Color::DARK_GREY)
         .field("Deleted By", format!("<@{}>", ctx.author().id.get()));

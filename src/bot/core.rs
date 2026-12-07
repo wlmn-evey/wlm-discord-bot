@@ -14,7 +14,8 @@ use crate::bot::ui::{
     button_row, container, divider, edit_v2_deferred, safe_v2_text, section_thumb,
     send_v2_deferred, spawn_ephemeral_click_notice, text, update_v2_component,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 
 pub use crate::bot::help::help;
 
@@ -85,6 +86,23 @@ pub async fn sync(ctx: BotContext<'_>) -> Result<(), BotError> {
         {
             warn!(guild_id = gid, error = %err, "Failed to record /sync audit action");
         }
+        let _ = crate::db::admin_audit::record(
+            &ctx.data().pool,
+            audit_entry(
+                ctx,
+                gid,
+                AuditCategory::Config,
+                "config.commands_synced",
+                &detail,
+            )
+            .target(AuditTargetType::Guild, gid.to_string(), "Slash Commands")
+            .details(serde_json::json!({
+                "commands_count": commands.len(),
+                "cleared_ok": cleared_ok,
+                "clear_failed_count": clear_failed.len(),
+            })),
+        )
+        .await;
         let scope_summary = if clear_failed.is_empty() {
             format!("Global (cleared stale duplicates on {cleared_ok} server(s))")
         } else {
@@ -485,6 +503,21 @@ pub async fn shutdown(ctx: BotContext<'_>) -> Result<(), BotError> {
         Some(g) => Some(g.get()),
         None => state.primary_guild_id().await,
     };
+    let _ = crate::db::admin_audit::record(
+        &state.pool,
+        audit_entry(
+            ctx,
+            0,
+            AuditCategory::Owner,
+            "owner.bot_shutdown",
+            "Initiated clean bot and dashboard shutdown via /shutdown",
+        )
+        .target(AuditTargetType::Guild, "global", "Bot & Dashboard")
+        .details(serde_json::json!({
+            "origin_guild_id": audit_guild_id.map(|g| g.to_string()),
+        })),
+    )
+    .await;
     if let Some(guild_id) = audit_guild_id {
         if let Err(err) = crate::db::moderation::record_action(
             &state.pool,

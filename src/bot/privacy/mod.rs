@@ -14,6 +14,7 @@ use crate::db::privacy::{self, OPT_OUT_PERSISTENCE_NOTICE, consent_label, restri
 use crate::state::AppState;
 
 pub const JOB_PRIVACY_RETENTION: &str = "privacy_retention_cleanup";
+pub const JOB_GLOBAL_ADMIN_AUDIT_RETENTION: &str = "global_admin_audit_retention";
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum RestrictionChoice {
@@ -666,6 +667,7 @@ pub fn spawn_privacy_retention_task(state: AppState) {
                             lifted_restrictions_anonymized = report.lifted_restrictions_anonymized,
                             revoked_consents_scrubbed = report.revoked_consents_scrubbed,
                             stale_sessions_pruned = report.stale_sessions_pruned,
+                            admin_audit_logs_pruned = report.admin_audit_logs_pruned,
                             "Completed daily GDPR privacy retention sweep"
                         );
                         let _ = db::jobs::record_run(&state.pool, gid, JOB_PRIVACY_RETENTION).await;
@@ -675,6 +677,40 @@ pub fn spawn_privacy_retention_task(state: AppState) {
                             guild_id = gid,
                             error = %err,
                             "Daily GDPR privacy retention sweep failed; will retry"
+                        );
+                    }
+                }
+            }
+
+            if !state.shutdown.is_cancelled()
+                && db::jobs::is_due(
+                    &state.pool,
+                    db::jobs::GLOBAL_JOB_GUILD_ID,
+                    JOB_GLOBAL_ADMIN_AUDIT_RETENTION,
+                    chrono::Duration::hours(24),
+                )
+                .await
+                .unwrap_or(false)
+            {
+                match privacy::prune_global_admin_audit_logs(&state.pool).await {
+                    Ok(pruned) => {
+                        if pruned > 0 {
+                            info!(
+                                admin_audit_logs_pruned = pruned,
+                                "Pruned expired global (guild_id=0) admin audit logs"
+                            );
+                        }
+                        let _ = db::jobs::record_run(
+                            &state.pool,
+                            db::jobs::GLOBAL_JOB_GUILD_ID,
+                            JOB_GLOBAL_ADMIN_AUDIT_RETENTION,
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "Daily global admin audit log retention sweep failed; will retry"
                         );
                     }
                 }

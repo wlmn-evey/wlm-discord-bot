@@ -4,8 +4,9 @@ use serenity::{Color, EditMember, Member, Timestamp};
 use tracing::{error, info};
 
 use crate::bot::ui::{defer_modal_ephemeral, open_command_modal, reply_modal_ephemeral};
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::normalize_reason;
 
 use super::auth::{check_hierarchy, resolve_live_member};
@@ -174,6 +175,23 @@ pub async fn timeout(
                 None
             }
         };
+        let _ = db::admin_audit::record(
+            &ctx.data().pool,
+            audit_entry(
+                ctx,
+                guild_id.get(),
+                AuditCategory::Moderation,
+                "moderation.member_timed_out",
+                format!("Timed out {} for {human_dur}", member.display_name()),
+            )
+            .target_member(member.user.id.get(), member.display_name())
+            .details(serde_json::json!({
+                "case_id": case_id,
+                "duration_minutes": duration_minutes,
+                "reason": safe_reason,
+            })),
+        )
+        .await;
 
         let guild_name = ctx
             .cache()
@@ -339,6 +357,19 @@ pub async fn untimeout(
             "Failed to record untimeout audit action after lifting timeout"
         );
     }
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Moderation,
+            "moderation.member_untimed_out",
+            format!("Lifted timeout for {}", member.display_name()),
+        )
+        .target_member(member.user.id.get(), member.display_name())
+        .details(serde_json::json!({ "reason": safe_reason })),
+    )
+    .await;
 
     let log_card = ModLogCard::new("🔊 Member Timeout Lifted", Color::DARK_GREEN)
         .field("Member", format!("<@{}>", member.user.id.get()))

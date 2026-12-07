@@ -1,9 +1,11 @@
 pub mod activity;
+pub mod admin_audit;
 pub mod announcements;
 pub mod ask_mod;
 pub mod automod;
 pub mod channel_locks;
 pub mod donations;
+pub mod flag_abuse;
 pub mod goose;
 pub mod graduations;
 pub mod guilds;
@@ -177,6 +179,10 @@ pub const BACKUP_TABLES: &[&str] = &[
     "onboarding_checkin_settings",
     "onboarding_checkin_dms",
     "public_leaderboard_settings",
+    "safety_flag_settings",
+    "safety_flag_restrictions",
+    "safety_flag_abuse_events",
+    "admin_audit_logs",
 ];
 
 /// Tables intentionally excluded from logical JSON backups because they store live

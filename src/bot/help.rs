@@ -21,6 +21,7 @@ const STAFF_MOD_COMMANDS: &[&str] = &[
     "waitingroom",
     "locks",
     "flags",
+    "flag-restrict",
     "resolve-flag",
     "reopen-flag",
     "delwarn",
@@ -327,7 +328,7 @@ fn render_help_hub<'a>(
                 lines.push("• `/status` · Check bot health, permissions, channels, and live queues");
                 lines.push("• `/dossier @user` · Single-pane member workstation (overview, warnings, notes, logs, actions)");
                 lines.push("• `/waitingroom` · `/approve @member` · Review and quick-approve waiting members");
-                lines.push("• `/flags` · `/resolve-flag` · `/reopen-flag` · View, search, and resolve channel flags & warnings");
+                lines.push("• `/flags` · `/resolve-flag` · `/reopen-flag` · `/flag-restrict` · View, search, resolve channel flags & warnings, and manage temporary flag restrictions");
                 lines.push("• `/warn` · `/warnings` · `/delwarn` · `/note` · `/notes` · `/delnote` · `/modlogs` · `/modundo` · `/raidmode`");
                 lines.push("• `/sam-report` · `/sam-channel` · `/sam-history` · Channel health, categories, and 7d trends");
                 lines.push("• *Right-click shortcuts:* `Staff Dossier`, `Quick Warn`, `Add Staff Note`, and `Warn & Log Message`");
@@ -698,6 +699,7 @@ mod tests {
         assert!(can_view_command("yellow", &member));
         assert!(can_view_command("red", &member));
         assert!(!can_view_command("flags", &member));
+        assert!(!can_view_command("flag-restrict", &member));
         assert!(!can_view_command("resolve-flag", &member));
         assert!(!can_view_command("reopen-flag", &member));
 
@@ -716,6 +718,7 @@ mod tests {
         let mut mod_perms = regular_member_perms();
         mod_perms.is_mod = true;
         assert!(can_view_command("flags", &mod_perms));
+        assert!(can_view_command("flag-restrict", &mod_perms));
         assert!(can_view_command("resolve-flag", &mod_perms));
         assert!(can_view_command("reopen-flag", &mod_perms));
     }

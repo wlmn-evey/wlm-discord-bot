@@ -6,9 +6,10 @@ use serenity::{
 };
 use tracing::error;
 
-use crate::bot::BotContext;
 use crate::bot::ui::{ModalValues, modal_checkbox, modal_note, modal_radio, modal_text_input};
+use crate::bot::{BotContext, audit_entry_for_user};
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::normalize_reason;
 
 use super::auth::{check_hierarchy_for_actor, member_can_timeout};
@@ -266,6 +267,23 @@ pub(super) async fn process_dossier_timeout_modal(
             None
         }
     };
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry_for_user(
+            &live_actor.user,
+            guild_id.get(),
+            AuditCategory::Moderation,
+            "moderation.member_timed_out",
+            format!("Timed out {} for {human_dur}", member.display_name()),
+        )
+        .target_member(member.user.id.get(), member.display_name())
+        .details(serde_json::json!({
+            "case_id": case_id,
+            "duration_minutes": duration_minutes,
+            "reason": safe_reason,
+        })),
+    )
+    .await;
 
     let guild_name = ctx
         .cache()
@@ -428,6 +446,19 @@ pub(super) async fn process_dossier_untimeout_modal(
         Some(ctx.channel_id().get()),
         live_actor.user.id.get(),
         &safe_reason,
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry_for_user(
+            &live_actor.user,
+            guild_id.get(),
+            AuditCategory::Moderation,
+            "moderation.member_untimed_out",
+            format!("Lifted timeout for {}", member.display_name()),
+        )
+        .target_member(member.user.id.get(), member.display_name())
+        .details(serde_json::json!({ "reason": safe_reason })),
     )
     .await;
 

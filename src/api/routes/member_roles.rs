@@ -374,6 +374,23 @@ pub async fn update_member_roles(
         &format!("{summary_str} (Dashboard): {safe_reason}"),
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Roles,
+            "roles.member_roles_updated",
+            format!("{summary_str} for {}", target_member.display_name()),
+        )
+        .target_member(target_id.get(), target_member.display_name())
+        .details(serde_json::json!({
+            "added_role_ids": added_ids,
+            "removed_role_ids": removed_ids,
+            "reason": safe_reason,
+        })),
+    )
+    .await;
 
     let mut card = ModLogCard::new(
         "🏷️ Member Roles Updated (Dashboard)",
@@ -744,6 +761,31 @@ pub async fn promote_member(
         validated_channel.map(|c| c.get()),
         staff_uid,
         &db_detail,
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Roles,
+            "roles.member_promoted",
+            format!(
+                "{} {} {} @{role_name}",
+                if is_promote { "Promoted" } else { "Demoted" },
+                target_member.display_name(),
+                if is_promote { "to" } else { "from" },
+            ),
+        )
+        .target_member(target_id.get(), target_member.display_name())
+        .details(serde_json::json!({
+            "direction": direction,
+            "role_id": target_role_id.get().to_string(),
+            "role_name": role_name,
+            "removed_role_ids": removed_extra_ids,
+            "dm_sent": dm_sent,
+            "announced": announced,
+        })),
     )
     .await;
 

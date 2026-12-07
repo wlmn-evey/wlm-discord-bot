@@ -523,22 +523,23 @@ pub(super) async fn execute_resolve_flag_modal(
     }
 
     let vals = ModalValues::extract(&modal_sub.data.components);
-    let outcome_label = match vals.radio(FIELD_OUTCOME) {
-        Some("false_alarm") => "False Alarm",
-        Some("escalated") => "Escalated",
-        _ => "Addressed",
+    let (outcome_key, outcome_label) = match vals.radio(FIELD_OUTCOME) {
+        Some("false_alarm") => ("false_alarm", "False Alarm"),
+        Some("escalated") => ("escalated", "Escalated"),
+        _ => ("addressed", "Addressed"),
     };
     let formatted_note = match vals.text(FIELD_NOTE) {
         Some(note) => truncate_chars(&format!("[{outcome_label}] {note}"), 300),
         None => format!("[{outcome_label}]"),
     };
 
-    match db::warnings::resolve_warning(
+    match db::warnings::resolve_warning_with_outcome(
         &state.pool,
         guild_id_raw,
         flag_id,
         actor.user.id.get(),
         Some(&formatted_note),
+        Some(outcome_key),
     )
     .await
     {
@@ -575,6 +576,35 @@ pub(super) async fn execute_resolve_flag_modal(
         target_cid,
         actor.user.id.get(),
         &format!("Resolved {kind_lower} #{flag_id}: {formatted_note}"),
+    )
+    .await;
+    let mut audit = crate::bot::audit_entry_for_user(
+        &actor.user,
+        guild_id_raw,
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.flag_resolved",
+        format!("Resolved {kind_lower} #{flag_id} ({outcome_label})"),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Flag,
+        flag_id.to_string(),
+        format!("{kind} #{flag_id}"),
+    )
+    .details(serde_json::json!({
+        "flag_id": flag_id,
+        "kind": kind_lower,
+        "outcome": outcome_label,
+    }));
+    if let Some(uid) = target_uid {
+        audit = audit.target_user_ref(uid);
+    }
+    let _ = db::admin_audit::record(&state.pool, audit).await;
+
+    crate::bot::flag_abuse::on_channel_flag_resolved(
+        state,
+        guild_id_raw,
+        &existing,
+        Some(outcome_key),
     )
     .await;
 

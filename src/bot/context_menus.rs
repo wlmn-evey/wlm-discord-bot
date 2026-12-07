@@ -17,8 +17,9 @@ use crate::bot::ui::{
     ModalValues, defer_modal_ephemeral, modal_checkbox, modal_note, modal_radio, modal_text_input,
     open_command_modal, reply_modal_ephemeral,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry_for_user};
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::db::warnings::FlagType;
 use crate::serde_snowflake::{normalize_reason, truncate_chars};
 
@@ -559,6 +560,30 @@ pub async fn ctx_warn_message(ctx: BotContext<'_>, msg: Message) -> Result<(), B
     )
     .await
     .ok();
+    let _ = db::admin_audit::record(
+        &state.pool,
+        audit_entry_for_user(
+            &actor.user,
+            guild_id.get(),
+            AuditCategory::Moderation,
+            "moderation.warning_created",
+            format!(
+                "Issued {} message warning #{warn_id} to {}",
+                flag_type.as_str(),
+                target_member.display_name()
+            ),
+        )
+        .target_member(target_member.user.id.get(), target_member.display_name())
+        .details(serde_json::json!({
+            "warning_id": warn_id,
+            "case_id": case_id,
+            "severity": flag_type.as_str(),
+            "channel_id": msg.channel_id.get().to_string(),
+            "message_deleted": deleted_status == "Deleted",
+            "reason": safe_reason,
+        })),
+    )
+    .await;
 
     let guild_name = ctx
         .cache()

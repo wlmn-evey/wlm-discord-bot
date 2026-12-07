@@ -623,6 +623,27 @@ pub async fn revoke_admin_user_sessions(
         &format!("Force-revoked {revoked_count} active dashboard session(s)"),
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        crate::api::routes::audit_log::staff_audit_entry(
+            &admin,
+            gid,
+            db::admin_audit::AuditCategory::Security,
+            "security.sessions_revoked",
+            format!(
+                "Revoked {revoked_count} dashboard session(s) for user {}",
+                uid_nz.get()
+            ),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Session,
+            uid_nz.get(),
+            format!("User {}", uid_nz.get()),
+        )
+        .target_user_ref(uid_nz.get())
+        .details(serde_json::json!({ "revoked_count": revoked_count })),
+    )
+    .await;
 
     Ok(Json(RevokeUserSessionsResponse { revoked_count }))
 }
@@ -646,7 +667,7 @@ pub async fn list_owner_sessions(
 
 /// Force-revoke all sessions globally for a Discord user (Bot Owner only).
 pub async fn revoke_owner_user_sessions(
-    BotOwnerAuth(_owner): BotOwnerAuth,
+    BotOwnerAuth(owner): BotOwnerAuth,
     State(state): State<AppState>,
     AxumPath(user_id_str): AxumPath<String>,
 ) -> Result<Json<RevokeUserSessionsResponse>, ApiError> {
@@ -661,5 +682,26 @@ pub async fn revoke_owner_user_sessions(
                 "Failed to revoke user sessions.",
             )
         })?;
+    db::admin_audit::record(
+        &state.pool,
+        crate::api::routes::audit_log::staff_audit_entry(
+            &owner,
+            0,
+            db::admin_audit::AuditCategory::Security,
+            "security.sessions_revoked_global",
+            format!(
+                "Revoked {revoked_count} global session(s) for user {}",
+                uid_nz.get()
+            ),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Session,
+            uid_nz.get(),
+            format!("User {}", uid_nz.get()),
+        )
+        .target_user_ref(uid_nz.get())
+        .details(serde_json::json!({ "revoked_count": revoked_count })),
+    )
+    .await;
     Ok(Json(RevokeUserSessionsResponse { revoked_count }))
 }

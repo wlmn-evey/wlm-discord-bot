@@ -7,7 +7,8 @@ use tracing::warn;
 
 use crate::bot::moderation::{check_hierarchy, is_staff_moderator};
 use crate::bot::ui::{container, divider, send_v2_deferred, text};
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 
 use super::events::build_custom_pronoun_modal;
 use super::pronouns::{
@@ -297,6 +298,22 @@ pub async fn approve(
         Ok(ApprovalOutcome::Approved {
             granted_new_in_town,
         }) => {
+            let _ = crate::db::admin_audit::record(
+                &ctx.data().pool,
+                audit_entry(
+                    ctx,
+                    guild_id.get(),
+                    AuditCategory::Onboarding,
+                    "onboarding.member_approved",
+                    format!("Approved member {} via /approve", member.display_name()),
+                )
+                .target_member(member.user.id.get(), member.display_name())
+                .details(serde_json::json!({
+                    "granted_new_in_town": granted_new_in_town,
+                    "nickname_updated": updated_nick.is_some(),
+                })),
+            )
+            .await;
             let nick_note = updated_nick
                 .map(|n| format!(" (nickname set to `{n}`)"))
                 .unwrap_or_default();
@@ -439,6 +456,29 @@ pub async fn setup_waiting_room(
             Some(target_channel.get()),
             ctx.author().id.get(),
             "Posted waiting room pronoun panel via /setup-waiting-room",
+        )
+        .await;
+        let _ = crate::db::admin_audit::record(
+            &ctx.data().pool,
+            audit_entry(
+                ctx,
+                guild_id.get(),
+                AuditCategory::Config,
+                "config.panel_posted",
+                format!(
+                    "Posted waiting room pronoun panel in channel {}",
+                    target_channel.get()
+                ),
+            )
+            .target(
+                AuditTargetType::Channel,
+                target_channel.get().to_string(),
+                format!("#{}", target_channel.get()),
+            )
+            .details(serde_json::json!({
+                "panel_type": "waiting_room",
+                "channel_id": target_channel.get().to_string(),
+            })),
         )
         .await;
         let log_card = crate::bot::moderation::ModLogCard::new(

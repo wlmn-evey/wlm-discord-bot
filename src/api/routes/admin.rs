@@ -15,8 +15,10 @@ use tracing::{error, info, warn};
 use crate::api::auth::{AdminAuth, ApiError, BotOwnerAuth};
 use crate::bot::approval::post_waiting_room_panel;
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::state::AppState;
 
+use super::audit_log::staff_audit_entry;
 use super::{AllowedChannelKinds, parse_optional_snowflake, validate_guild_channel_strict};
 
 #[derive(Debug, Deserialize, Default)]
@@ -95,6 +97,20 @@ pub async fn action_setup_waiting_room(
         )
     })?;
 
+    db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Config,
+            "config.panel_posted",
+            format!("Posted waiting room pronoun panel in {channel_label}"),
+        )
+        .target(AuditTargetType::Channel, target_cid, &channel_label)
+        .details(serde_json::json!({ "panel": "waiting_room" })),
+    )
+    .await;
+
     info!(by = %staff.username, guild_id = gid, channel_id = target_cid, "Posted waiting room pronoun panel via dashboard");
     Ok(Json(ActionResultResponse {
         ok: true,
@@ -135,6 +151,19 @@ pub async fn action_sync_commands(
                     "Discord rejected global slash command registration.",
                 )
             })?;
+        db::admin_audit::record(
+            &state.pool,
+            staff_audit_entry(
+                &staff,
+                gid,
+                AuditCategory::Config,
+                "config.commands_synced",
+                format!("Synced {count} global slash commands and cleared legacy overrides"),
+            )
+            .target(AuditTargetType::Guild, gid, &guild_label)
+            .details(serde_json::json!({ "command_count": count, "global_sync": true })),
+        )
+        .await;
         info!(by = %staff.username, guild_id = gid, count, "Synced global slash commands via dashboard");
         Ok(Json(ActionResultResponse {
             ok: true,
@@ -143,6 +172,19 @@ pub async fn action_sync_commands(
             ),
         }))
     } else {
+        db::admin_audit::record(
+            &state.pool,
+            staff_audit_entry(
+                &staff,
+                gid,
+                AuditCategory::Config,
+                "config.commands_synced",
+                format!("Cleared legacy guild slash command overrides in {guild_label}"),
+            )
+            .target(AuditTargetType::Guild, gid, &guild_label)
+            .details(serde_json::json!({ "command_count": count, "global_sync": false })),
+        )
+        .await;
         info!(by = %staff.username, guild_id = gid, "Cleared legacy guild slash command overrides via dashboard");
         Ok(Json(ActionResultResponse {
             ok: true,
@@ -238,6 +280,19 @@ pub async fn download_sqlite_backup(
         )
         .await;
     }
+    db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            0,
+            AuditCategory::Security,
+            "security.backup_downloaded",
+            format!("Downloaded sanitized PostgreSQL backup ({file_len} bytes)"),
+        )
+        .target(AuditTargetType::Backup, "postgres", "PostgreSQL Backup")
+        .details(serde_json::json!({ "bytes": file_len })),
+    )
+    .await;
 
     info!(by = %staff.username, bytes = file_len, "Admin streaming sanitized online PostgreSQL backup");
 

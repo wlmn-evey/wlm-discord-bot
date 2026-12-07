@@ -13,8 +13,9 @@ use crate::bot::ui::{
     button_row, container, divider, pagination_row, safe_v2_text, select_row, send_v2_deferred,
     text, unicode_emoji, v2_channel_message,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::onboarding::census::{self, CensusCategoryWithOptions, CensusSettingsRow};
 use crate::serde_snowflake::truncate_chars;
 use crate::state::AppState;
@@ -338,6 +339,28 @@ pub async fn setup_census_panel(
 
     match post_census_panel(ctx.http(), &state.pool, gid, target_channel, &guild_name).await {
         Ok(()) => {
+            let _ = db::admin_audit::record(
+                &state.pool,
+                audit_entry(
+                    ctx,
+                    gid,
+                    AuditCategory::Onboarding,
+                    "onboarding.census_panel_posted",
+                    format!(
+                        "Posted Onboarding Census panel in channel {}",
+                        target_channel.get()
+                    ),
+                )
+                .target(
+                    AuditTargetType::Channel,
+                    target_channel.get().to_string(),
+                    format!("#{}", target_channel.get()),
+                )
+                .details(serde_json::json!({
+                    "channel_id": target_channel.get().to_string(),
+                })),
+            )
+            .await;
             info!(
                 guild_id = gid,
                 channel_id = target_channel.get(),

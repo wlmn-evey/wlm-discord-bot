@@ -407,6 +407,29 @@ pub async fn adjust_member_xp(
         &detail,
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Xp,
+            "xp.member_adjusted",
+            format!(
+                "Adjusted XP ({action_label}): {} -> {} XP",
+                adj.old_xp, adj.new_xp
+            ),
+        )
+        .target_member(uid_nz.get(), format!("User {}", uid_nz.get()))
+        .details(serde_json::json!({
+            "action": action,
+            "old_xp": adj.old_xp,
+            "new_xp": adj.new_xp,
+            "old_level": adj.old_level,
+            "new_level": adj.new_level,
+            "reason": safe_reason,
+        })),
+    )
+    .await;
 
     if let Some(handle) = state.discord_handle().await {
         let card = ModLogCard::new("✨ XP Adjusted (Dashboard)", Color::from_rgb(99, 102, 241))

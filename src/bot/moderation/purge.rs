@@ -13,8 +13,9 @@ use crate::bot::ui::{
     button_row, container, divider, edit_v2_deferred, safe_v2_text, send_v2_deferred,
     spawn_ephemeral_click_notice, text, update_v2_component,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::serde_snowflake::normalize_reason;
 
 use super::channel_ops::{ChannelPermTarget, check_channel_permissions};
@@ -129,6 +130,26 @@ pub async fn slowmode(
             "Failed to record slowmode audit action"
         );
     }
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Moderation,
+            "moderation.channel_slowmode",
+            format!("Set slowmode in channel {} to {label}", target_id.get()),
+        )
+        .target(
+            AuditTargetType::Channel,
+            target_id.get().to_string(),
+            format!("#{}", target_id.get()),
+        )
+        .details(serde_json::json!({
+            "seconds": seconds,
+            "reason": safe_reason,
+        })),
+    )
+    .await;
 
     let log_card = ModLogCard::new(
         "🐢 Channel Slowmode Updated",
@@ -519,6 +540,30 @@ pub async fn purge(
             "Failed to record purge audit action after deleting messages"
         );
     }
+    let mut audit = audit_entry(
+        ctx,
+        guild_id.get(),
+        AuditCategory::Moderation,
+        "moderation.channel_purged",
+        format!(
+            "Purged {deleted_count} {msg_word} in channel {}",
+            channel_id.get()
+        ),
+    )
+    .target(
+        AuditTargetType::Channel,
+        channel_id.get().to_string(),
+        format!("#{}", channel_id.get()),
+    )
+    .details(serde_json::json!({
+        "deleted_count": deleted_count,
+        "include_pinned": allow_pinned,
+        "reason": safe_reason,
+    }));
+    if let Some(uid) = target_uid {
+        audit = audit.target_user_ref(uid);
+    }
+    let _ = db::admin_audit::record(&ctx.data().pool, audit).await;
 
     let mut sorted_authors: Vec<(u64, usize)> = author_counts.into_iter().collect();
     sorted_authors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

@@ -308,7 +308,7 @@ pub use restrictions::{
     add_restriction, is_restricted, is_restricted_fail_closed, is_restricted_for_guild_fail_closed,
     lift_restriction, list_active_restrictions,
 };
-pub use retention::{RetentionRunReport, run_retention_cleanup};
+pub use retention::{RetentionRunReport, prune_global_admin_audit_logs, run_retention_cleanup};
 
 #[cfg(test)]
 mod tests {

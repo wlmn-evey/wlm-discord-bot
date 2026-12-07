@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 
+use crate::db::admin_audit::{AuditCategory, AuditEntry, AuditSource, AuditTargetType};
 use crate::db::networks;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 
@@ -1135,6 +1136,14 @@ pub async fn preview_member_erasure_scoped(
                     uid,
                     guild_filter,
                 )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM safety_flag_restrictions WHERE moderator_id = $1 OR lifted_by = $1",
+                    "SELECT COUNT(*) FROM safety_flag_restrictions WHERE (moderator_id = $1 OR lifted_by = $1) AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
                 .await?,
             "Staff actor IDs scrubbed while preserving server moderation and community records",
         ),
@@ -1265,6 +1274,20 @@ pub async fn preview_member_erasure_scoped(
             "Appeal reason redacted and appellant ID removed while preserving case outcome",
         ),
         step(
+            "safety_flag_abuse_events",
+            "Safety Flag Anti-Abuse Telemetry",
+            "anonymize",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM safety_flag_abuse_events WHERE user_id = $1",
+                "SELECT COUNT(*) FROM safety_flag_abuse_events WHERE user_id = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Member ID and summary redacted while preserving aggregate anti-abuse telemetry",
+        ),
+        step(
             "warnings",
             "Safety Flags & Warnings",
             "exempt",
@@ -1305,6 +1328,62 @@ pub async fn preview_member_erasure_scoped(
             )
             .await?,
             "Retained for community safety and active ban enforcement",
+        ),
+        step(
+            "safety_flag_restrictions",
+            "Safety Flag Restriction Records",
+            "exempt",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM safety_flag_restrictions WHERE user_id = $1",
+                "SELECT COUNT(*) FROM safety_flag_restrictions WHERE user_id = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Retained for community safety and flag abuse prevention",
+        ),
+        step(
+            "admin_audit_actor_refs",
+            "Admin Audit Log Staff Actor References",
+            "anonymize",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM admin_audit_logs WHERE actor_id = $1",
+                "SELECT COUNT(*) FROM admin_audit_logs WHERE actor_id = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Staff actor ID and display name scrubbed while preserving immutable audit trail",
+        ),
+        step(
+            "admin_audit_target_non_exempt",
+            "Admin Audit Log Non-Exempt Target References",
+            "anonymize",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM admin_audit_logs WHERE target_user_id = $1 AND category NOT IN ('moderation', 'automod', 'privacy')",
+                "SELECT COUNT(*) FROM admin_audit_logs WHERE target_user_id = $1 AND category NOT IN ('moderation', 'automod', 'privacy') AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Member identifiers scrubbed from non-exempt administrative audit entries",
+        ),
+        step(
+            "admin_audit_target_exempt",
+            "Admin Audit Log Safety & Privacy Compliance Entries",
+            "exempt",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM admin_audit_logs WHERE target_user_id = $1 AND category IN ('moderation', 'automod', 'privacy')",
+                "SELECT COUNT(*) FROM admin_audit_logs WHERE target_user_id = $1 AND category IN ('moderation', 'automod', 'privacy') AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Retained for community safety and legal compliance accountability",
         ),
     ];
 
@@ -2049,6 +2128,15 @@ pub(crate) async fn execute_member_erasure_in_tx(
     )
     .await?;
 
+    let anon_flag_abuse_events = exec_guilds(
+        tx,
+        "UPDATE safety_flag_abuse_events SET user_id = NULL, summary = '[redacted]' WHERE user_id = $1",
+        "UPDATE safety_flag_abuse_events SET user_id = NULL, summary = '[redacted]' WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
     // Scrub staff-actor columns referencing the erased user across moderation & community tables.
     let anon_ask_mod_staff = exec_guilds(
         tx,
@@ -2124,13 +2212,31 @@ pub(crate) async fn execute_member_erasure_in_tx(
     )
     .await?;
 
+    let anon_flag_restriction_staff = exec_guilds(
+        tx,
+        "UPDATE safety_flag_restrictions
+         SET moderator_id = CASE WHEN moderator_id = $1 THEN 0 ELSE moderator_id END,
+             lifted_by = CASE WHEN lifted_by = $1 THEN NULL ELSE lifted_by END,
+             updated_at = utc_now_iso()
+         WHERE moderator_id = $1 OR lifted_by = $1",
+        "UPDATE safety_flag_restrictions
+         SET moderator_id = CASE WHEN moderator_id = $1 THEN 0 ELSE moderator_id END,
+             lifted_by = CASE WHEN lifted_by = $1 THEN NULL ELSE lifted_by END,
+             updated_at = utc_now_iso()
+         WHERE (moderator_id = $1 OR lifted_by = $1) AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
     let anon_staff_actor_refs = anon_member_notes_author
         + anon_ask_mod_staff
         + anon_case_comments
         + anon_qa_q_staff
         + anon_qa_a_staff
         + anon_sug_staff
-        + anon_appeal_reviewer;
+        + anon_appeal_reviewer
+        + anon_flag_restriction_staff;
 
     // Count legal-exempt moderation records (retained per GDPR Art. 17(3)(e))
     let exempt_warnings = count_guilds_rows_in_tx(
@@ -2153,6 +2259,59 @@ pub(crate) async fn execute_member_erasure_in_tx(
         tx,
         "SELECT COUNT(*) FROM temp_bans WHERE user_id = $1",
         "SELECT COUNT(*) FROM temp_bans WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+    let exempt_flag_restrictions = count_guilds_rows_in_tx(
+        tx,
+        "SELECT COUNT(*) FROM safety_flag_restrictions WHERE user_id = $1",
+        "SELECT COUNT(*) FROM safety_flag_restrictions WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    sqlx::query("SET LOCAL wlm.allow_admin_audit_purge = 'on'")
+        .execute(&mut **tx)
+        .await?;
+    let anon_admin_audit_actors = exec_guilds(
+        tx,
+        "UPDATE admin_audit_logs SET actor_id = NULL, actor_name = '[erased]' WHERE actor_id = $1",
+        "UPDATE admin_audit_logs SET actor_id = NULL, actor_name = '[erased]' WHERE actor_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+    let anon_admin_audit_targets = exec_guilds(
+        tx,
+        "UPDATE admin_audit_logs
+         SET target_user_id = NULL,
+             target_id = CASE WHEN target_type = 'member' THEN NULL ELSE target_id END,
+             target_label = '[erased]',
+             details = ((details || '{\"_target_erased\":true}'::jsonb) - 'member_id' - 'user_id' - 'username' - 'masked_email')
+         WHERE target_user_id = $1
+           AND category NOT IN ('moderation', 'automod', 'privacy')",
+        "UPDATE admin_audit_logs
+         SET target_user_id = NULL,
+             target_id = CASE WHEN target_type = 'member' THEN NULL ELSE target_id END,
+             target_label = '[erased]',
+             details = ((details || '{\"_target_erased\":true}'::jsonb) - 'member_id' - 'user_id' - 'username' - 'masked_email')
+         WHERE target_user_id = $1
+           AND category NOT IN ('moderation', 'automod', 'privacy')
+           AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+    sqlx::query("SET LOCAL wlm.allow_admin_audit_purge = 'off'")
+        .execute(&mut **tx)
+        .await?;
+
+    let exempt_admin_audit = count_guilds_rows_in_tx(
+        tx,
+        "SELECT COUNT(*) FROM admin_audit_logs WHERE target_user_id = $1 AND category IN ('moderation', 'automod', 'privacy')",
+        "SELECT COUNT(*) FROM admin_audit_logs WHERE target_user_id = $1 AND category IN ('moderation', 'automod', 'privacy') AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -2426,6 +2585,13 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "Appeal reason redacted and appellant ID removed while preserving case outcome",
         ),
         step(
+            "safety_flag_abuse_events",
+            "Safety Flag Anti-Abuse Telemetry",
+            "anonymize",
+            anon_flag_abuse_events,
+            "Member ID and summary redacted while preserving aggregate anti-abuse telemetry",
+        ),
+        step(
             "warnings",
             "Safety Flags & Warnings",
             "exempt",
@@ -2445,6 +2611,34 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "exempt",
             exempt_temp_bans,
             "Retained for community safety and active ban enforcement",
+        ),
+        step(
+            "safety_flag_restrictions",
+            "Safety Flag Restriction Records",
+            "exempt",
+            exempt_flag_restrictions,
+            "Retained for community safety and flag abuse prevention",
+        ),
+        step(
+            "admin_audit_actor_refs",
+            "Admin Audit Log Staff Actor References",
+            "anonymize",
+            anon_admin_audit_actors,
+            "Staff actor ID and display name scrubbed while preserving immutable audit trail",
+        ),
+        step(
+            "admin_audit_target_non_exempt",
+            "Admin Audit Log Non-Exempt Target References",
+            "anonymize",
+            anon_admin_audit_targets,
+            "Member identifiers scrubbed from non-exempt administrative audit entries",
+        ),
+        step(
+            "admin_audit_target_exempt",
+            "Admin Audit Log Safety & Privacy Compliance Entries",
+            "exempt",
+            exempt_admin_audit,
+            "Retained for community safety and legal compliance accountability",
         ),
     ];
 
@@ -2504,6 +2698,31 @@ pub async fn execute_network_member_erasure(
             Some(user_id),
             actor_id,
             &note,
+        )
+        .await?;
+        crate::db::admin_audit::record_in_tx(
+            &mut tx,
+            AuditEntry::new(
+                gid,
+                AuditCategory::Privacy,
+                "privacy.network_erasure_executed",
+                format!("Executed network #{network_id} erasure"),
+            )
+            .actor(Some(actor_id), "")
+            .target(
+                AuditTargetType::Network,
+                network_id,
+                format!("Network #{network_id}"),
+            )
+            .target_user_ref(user_id)
+            .details(serde_json::json!({
+                "network_id": network_id,
+                "deleted": summary.total_deleted,
+                "anonymized": summary.total_anonymized,
+                "exempt": summary.total_exempt,
+                "retained_shared": summary.total_retained_shared,
+            }))
+            .source(AuditSource::Dashboard),
         )
         .await?;
     }

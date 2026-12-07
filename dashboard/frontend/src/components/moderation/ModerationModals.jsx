@@ -175,12 +175,36 @@ export function IssueWarningModal({ open, busy, onSubmit, onCancel }) {
   );
 }
 
+const RESOLVE_OUTCOMES = [
+  {
+    id: 'addressed',
+    label: 'Addressed',
+    activeClass: 'bg-sage-bg border-sage-border text-sage-ink',
+  },
+  {
+    id: 'false_alarm',
+    label: 'False Alarm',
+    activeClass: 'bg-ochre-bg border-ochre-border text-ochre-ink',
+  },
+  {
+    id: 'escalated',
+    label: 'Escalated',
+    activeClass: 'bg-clay-bg border-clay-border text-clay-ink',
+  },
+];
+
 export function ResolveFlagModal({ flag, busy, onSubmit, onCancel }) {
   const [note, setNote] = useState('');
+  const [outcome, setOutcome] = useState('addressed');
 
   useEffect(() => {
-    if (!flag) setNote('');
+    if (!flag) {
+      setNote('');
+      setOutcome('addressed');
+    }
   }, [flag]);
+
+  const isChannelFlag = Boolean(flag && !flag.user_id);
 
   return (
     <ConfirmDialog
@@ -190,22 +214,55 @@ export function ResolveFlagModal({ flag, busy, onSubmit, onCancel }) {
       description="Marks this item as resolved while keeping it in the server history for future reference."
       confirmLabel="Mark Resolved"
       busy={busy}
-      onConfirm={() => onSubmit(flag.id, note.trim() || undefined)}
+      onConfirm={() => onSubmit(flag.id, note.trim() || undefined, outcome)}
       onCancel={onCancel}
     >
-      <div>
-        <label htmlFor="resolve-note" className="block text-xs font-medium text-ink-secondary mb-1">
-          Resolution Note (optional)
-        </label>
-        <textarea
-          id="resolve-note"
-          rows={2}
-          maxLength={300}
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-          placeholder="e.g. Talked it through in chat and everyone cooled down."
-          className="w-full rounded-lg bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
-        />
+      <div className="space-y-3">
+        <div>
+          <span className="block text-xs font-medium text-ink-secondary mb-1.5">
+            Outcome
+          </span>
+          <div className="grid grid-cols-3 gap-2" role="group" aria-label="Resolution outcome">
+            {RESOLVE_OUTCOMES.map((opt) => {
+              const selected = outcome === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setOutcome(opt.id)}
+                  className={`wlm-pressable py-2 px-2.5 rounded-lg text-xs font-semibold border transition-colors ${
+                    selected
+                      ? opt.activeClass
+                      : 'bg-inset border-line text-ink-muted hover:text-ink hover:bg-hover'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+          {isChannelFlag && (
+            <p className="mt-1.5 text-[11px] text-ink-muted leading-relaxed">
+              Selecting False Alarm counts toward repeat false-alarm detection and automatic flag abuse safeguards for the reporter.
+            </p>
+          )}
+        </div>
+
+        <div>
+          <label htmlFor="resolve-note" className="block text-xs font-medium text-ink-secondary mb-1">
+            Resolution Note (optional)
+          </label>
+          <textarea
+            id="resolve-note"
+            rows={2}
+            maxLength={300}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder="e.g. Talked it through in chat and everyone cooled down."
+            className="w-full rounded-lg bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
+          />
+        </div>
       </div>
     </ConfirmDialog>
   );

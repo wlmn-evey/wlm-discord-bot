@@ -681,6 +681,9 @@ pub async fn update_config(
 
     let mut cleared_fields: Vec<String> = cleared_set.into_iter().collect();
     cleared_fields.sort();
+    let audit_cleared_fields = cleared_fields.clone();
+    let audit_busy_mode = busy_mode.clone();
+    let audit_sam_cadence = sam_digest_cadence.clone();
 
     db::settings::upsert_guild_settings(
         &state.pool,
@@ -744,6 +747,31 @@ pub async fn update_config(
             "Updated guild settings (threshold={}, announcements={})",
             payload.welcome_graduation_threshold, payload.level_up_announcements
         ),
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Config,
+            "config.settings_updated",
+            "Updated server configuration settings",
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Settings,
+            gid,
+            "Guild Settings",
+        )
+        .details(serde_json::json!({
+            "approval_enabled": payload.approval_enabled,
+            "welcome_wagon_enabled": payload.welcome_wagon_enabled,
+            "welcome_graduation_threshold": payload.welcome_graduation_threshold,
+            "level_up_announcements": payload.level_up_announcements,
+            "sam_digest_cadence": audit_sam_cadence,
+            "busy_mode": audit_busy_mode,
+            "cleared_fields": audit_cleared_fields,
+        })),
     )
     .await;
 

@@ -645,6 +645,26 @@ pub async fn add_moderation_case_comment(
         moderation_cases::add_case_comment(&state.pool, gid, case_id, staff_uid, &payload.content)
             .await
             .map_err(map_case_error)?;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.case_comment_added",
+            format!(
+                "Added internal comment #{} to moderation case #{case_id}",
+                created.id
+            ),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Case,
+            case_id,
+            format!("Case #{case_id}"),
+        )
+        .details(serde_json::json!({ "case_id": case_id, "comment_id": created.id })),
+    )
+    .await;
     let mut enriched = enrich_comments(&state, gid, vec![created]).await;
     Ok((StatusCode::CREATED, Json(enriched.remove(0))))
 }
@@ -768,6 +788,29 @@ pub async fn void_moderation_case(
         );
         send_mod_log_v2(&handle.http, &state, guild_id, card).await;
     }
+
+    let mut void_entry = super::audit_log::staff_audit_entry(
+        &staff,
+        gid,
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.case_voided",
+        format!("Voided moderation case #{case_id} ({})", voided.action),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Case,
+        case_id,
+        format!("Case #{case_id}"),
+    )
+    .details(serde_json::json!({
+        "case_id": case_id,
+        "original_action": voided.action,
+        "reverse": payload.reverse,
+        "reversal_status": reversal_status,
+    }));
+    if let Some(uid) = target_uid {
+        void_entry = void_entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, void_entry).await;
 
     let mut enriched = enrich_mod_log_rows(&state, gid, vec![voided]).await;
     Ok(Json(VoidCaseResponse {
@@ -993,6 +1036,33 @@ pub async fn resolve_staff_appeal(
         send_mod_log_v2(&handle.http, &state, guild_id, card).await;
     }
 
+    let mut appeal_entry = super::audit_log::staff_audit_entry(
+        &staff,
+        gid,
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.appeal_resolved",
+        format!(
+            "Resolved appeal #{} for case #{} ({})",
+            resolved.id, resolved.case_id, resolved.status
+        ),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Appeal,
+        resolved.id,
+        format!("Appeal #{}", resolved.id),
+    )
+    .details(serde_json::json!({
+        "appeal_id": resolved.id,
+        "case_id": resolved.case_id,
+        "status": resolved.status,
+        "reversal_status": reversal_status,
+        "dm_sent": dm_sent,
+    }));
+    if let Some(uid) = target_uid {
+        appeal_entry = appeal_entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, appeal_entry).await;
+
     let mut enriched = enrich_appeals(&state, gid, vec![resolved]).await;
     Ok(Json(ResolveAppealResponse {
         appeal: enriched.remove(0),
@@ -1155,6 +1225,23 @@ pub async fn lift_temp_ban_early(
         ),
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.temp_ban_lifted",
+            format!("Lifted temporary ban #{} early", active_tb.id),
+        )
+        .target_member(uid, format!("User {uid}"))
+        .details(serde_json::json!({
+            "temp_ban_id": active_tb.id,
+            "case_id": active_tb.case_id,
+            "discord_status": discord_status,
+        })),
+    )
+    .await;
 
     let mut card = ModLogCard::new(
         "🔓 Temporary Ban Lifted Early (Dashboard)",
@@ -1245,6 +1332,27 @@ pub async fn create_moderation_template(
         ),
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.template_created",
+            format!("Created moderation template \"{}\"", row.name),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Template,
+            row.id,
+            &row.name,
+        )
+        .details(serde_json::json!({
+            "template_id": row.id,
+            "action": row.action,
+            "track": row.track,
+        })),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -1283,6 +1391,27 @@ pub async fn update_moderation_template(
         ),
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.template_updated",
+            format!("Updated moderation template \"{}\"", row.name),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Template,
+            row.id,
+            &row.name,
+        )
+        .details(serde_json::json!({
+            "template_id": row.id,
+            "action": row.action,
+            "track": row.track,
+        })),
+    )
+    .await;
     Ok(Json(row))
 }
 
@@ -1311,6 +1440,22 @@ pub async fn delete_moderation_template(
         None,
         staff_uid,
         &format!("Deleted moderation template #{template_id}"),
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.template_deleted",
+            format!("Deleted moderation template #{template_id}"),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Template,
+            template_id,
+            format!("Template #{template_id}"),
+        ),
     )
     .await;
     Ok(StatusCode::NO_CONTENT)

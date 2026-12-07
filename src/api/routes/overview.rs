@@ -256,6 +256,10 @@ pub async fn get_overview(
         ("donation_reconciliation", "Hourly Givebutter Sync"),
         ("scheduled_messages", "Scheduled Announcements (1m)"),
         ("birthday_announcements", "Daily Birthday Announcements"),
+        (
+            crate::bot::flag_abuse::JOB_FLAG_RESTRICTION_EXPIRY,
+            "Flag Restriction Auto-Restore (1m)",
+        ),
     ];
     let scheduled_jobs: Vec<ScheduledJobStatusDto> = known_jobs
         .into_iter()

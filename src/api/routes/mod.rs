@@ -1,12 +1,14 @@
 mod admin;
 mod announcements;
 mod ask_mod;
+pub mod audit_log;
 mod automod;
 mod community;
 mod config;
 mod config_regex;
 mod donations;
 mod entities;
+mod flag_abuse;
 mod flags;
 mod goose;
 mod member_actions;
@@ -38,6 +40,7 @@ mod welcome_wagon_actions;
 mod xp_admin;
 
 use axum::http::StatusCode;
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
 use serenity::model::Permissions;
 use serenity::model::channel::ChannelType;
 use serenity::model::id::{ChannelId, GuildId};
@@ -69,6 +72,11 @@ pub use ask_mod::{
     close_ask_mod_inquiry, get_ask_mod_inquiry_detail, get_ask_mod_settings,
     list_ask_mod_inquiries, reopen_ask_mod_inquiry, reply_ask_mod_inquiry, update_ask_mod_note,
     update_ask_mod_settings,
+};
+pub use audit_log::{
+    AdminAuditDetailResponse, AdminAuditEntryDto, AdminAuditExportQuery, AdminAuditLogListResponse,
+    AdminAuditLogQuery, AdminAuditSummaryDto, AuditCategoryMetaDto, OwnerAuditLogQuery,
+    export_audit_log_csv, get_audit_log_entry, list_audit_log, list_owner_audit_log,
 };
 pub use automod::{
     ActivateRaidModeRequest, AutomodRuleDto, AutomodRulesListResponse, DeactivateRaidModeRequest,
@@ -105,6 +113,14 @@ pub use donations::{
     update_admin_donation_settings, verify_admin_donor_link, verify_member_donation_claim,
 };
 pub use entities::{ModerationLogDto, WarningDto};
+pub use flag_abuse::{
+    CreateFlagRestrictionRequest, CreateFlagRestrictionResponse, FlagAbuseEventDto,
+    FlagAbuseEventsListResponse, FlagAbuseEventsQuery, FlagRestrictionDto,
+    FlagRestrictionsListResponse, FlagRestrictionsQuery, LiftFlagRestrictionRequest,
+    LiftFlagRestrictionResponse, SafetyFlagSettingsDto, create_flag_restriction,
+    get_flag_abuse_settings, lift_flag_restriction, list_flag_abuse_events, list_flag_restrictions,
+    update_flag_abuse_settings,
+};
 pub use flags::{
     FlagMutationResponse, FlagsQuery, FlagsResponse, ResolveFlagRequest, delete_flag, get_flags,
     reopen_flag, resolve_flag,
@@ -321,6 +337,56 @@ pub(super) fn parse_optional_snowflake(
             .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("{label}: {msg}"))),
         None => Ok(None),
     }
+}
+
+/// Parse an optional date/timestamp boundary (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, or RFC 3339)
+/// and normalize it into canonical UTC `YYYY-MM-DDTHH:MM:SSZ` format.
+pub(super) fn parse_date_bound(
+    raw: Option<&str>,
+    label: &str,
+    is_upper: bool,
+) -> Result<Option<(DateTime<Utc>, String)>, ApiError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        let raw_utc = dt.with_timezone(&Utc);
+        let mut bound_utc = raw_utc.with_nanosecond(0).unwrap_or(raw_utc);
+        if !is_upper && raw_utc.nanosecond() > 0 {
+            bound_utc += Duration::seconds(1);
+        }
+        let formatted = bound_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        return Ok(Some((raw_utc, formatted)));
+    }
+
+    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        let utc = naive.and_utc();
+        let formatted = utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        return Ok(Some((utc, formatted)));
+    }
+
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let naive = if is_upper {
+            date.and_hms_opt(23, 59, 59)
+        } else {
+            date.and_hms_opt(0, 0, 0)
+        }
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid {label} date boundary."),
+            )
+        })?;
+        let utc = naive.and_utc();
+        let formatted = utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        return Ok(Some((utc, formatted)));
+    }
+
+    Err(ApiError::new(
+        StatusCode::BAD_REQUEST,
+        format!("Invalid {label} timestamp (use YYYY-MM-DD or RFC 3339 UTC)."),
+    ))
 }
 
 pub(super) fn validate_snowflake_vec(

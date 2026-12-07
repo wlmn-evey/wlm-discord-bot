@@ -1,5 +1,6 @@
 import {
   ChatBubbleLeftRightIcon,
+  ClipboardDocumentListIcon,
   Cog6ToothIcon,
   FireIcon,
   FlagIcon,
@@ -148,6 +149,13 @@ export const NAV_GROUPS = [
         href: '/privacy-admin',
         icon: LockClosedIcon,
         keywords: 'gdpr export erasure retention consent',
+        allowed: (c) => Boolean(c && c.is_admin),
+      },
+      {
+        name: 'Admin Audit Log',
+        href: '/audit-log',
+        icon: ClipboardDocumentListIcon,
+        keywords: 'audit log history admin changes accountability export csv trail security privacy config',
         allowed: (c) => Boolean(c && c.is_admin),
       },
       {

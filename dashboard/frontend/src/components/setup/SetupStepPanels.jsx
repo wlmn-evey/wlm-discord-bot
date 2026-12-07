@@ -1,13 +1,16 @@
 import React, { useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
+  ArrowRightIcon,
   BeakerIcon,
   CheckCircleIcon,
   ExclamationTriangleIcon,
   PaperAirplaneIcon,
   PlusIcon,
+  ShieldExclamationIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../../api';
+import { apiFetch, guildPath } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { pluralize, roleColorHex } from '../../utils/format';
@@ -467,7 +470,7 @@ export function WelcomeWagonStepPanel({ form, updateField, onFocusStep }) {
 }
 
 export function ModerationStepPanel({ form, updateField, onFocusStep }) {
-  const { roles, getRole, botConnected } = useGuildMetadata();
+  const { roles, getRole, botConnected, guildId } = useGuildMetadata();
   const toast = useToast();
   const [pickModRole, setPickModRole] = useState('');
   const [notifyUserInput, setNotifyUserInput] = useState('');
@@ -638,6 +641,30 @@ export function ModerationStepPanel({ form, updateField, onFocusStep }) {
             ))}
           </div>
         )}
+      </div>
+
+      <div className="rounded-xl bg-inset/35 border border-line p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+          <ShieldExclamationIcon
+            className="h-5 w-5 text-accent-ink shrink-0 mt-0.5"
+            aria-hidden="true"
+          />
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-ink">
+              Safety Flag Abuse Controls &amp; Auto-Escalation
+            </p>
+            <p className="text-xs text-ink-secondary leading-relaxed mt-0.5">
+              Configure daily member flag caps, channel velocity auto-escalation, repeat-pattern alerts, and temporary flag restrictions in Flags &amp; Moderation.
+            </p>
+          </div>
+        </div>
+        <Link
+          to={guildPath(guildId, '/moderation?tab=flag_controls')}
+          className="wlm-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-accent-ink border border-accent-border shrink-0"
+        >
+          Open Flag Controls
+          <ArrowRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
+        </Link>
       </div>
     </div>
   );

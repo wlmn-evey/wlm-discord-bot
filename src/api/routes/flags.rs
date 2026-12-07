@@ -41,6 +41,7 @@ pub struct FlagsResponse {
 #[derive(Debug, Deserialize, Default)]
 pub struct ResolveFlagRequest {
     pub resolution_note: Option<String>,
+    pub outcome: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -203,22 +204,56 @@ pub async fn resolve_flag(
         ));
     }
 
-    let cleaned_note = payload
+    let outcome_key = match payload
+        .outcome
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match db::warnings::normalize_resolution_outcome(Some(raw)) {
+            Some(valid) => Some(valid),
+            None => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "outcome must be 'addressed', 'false_alarm', or 'escalated'.",
+                ));
+            }
+        },
+        None => None,
+    };
+
+    let outcome_label = match outcome_key {
+        Some("false_alarm") => Some("False Alarm"),
+        Some("escalated") => Some("Escalated"),
+        Some("addressed") => Some("Addressed"),
+        _ => None,
+    };
+
+    let raw_note = payload
         .resolution_note
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| truncate_chars(s, 300));
 
-    let updated = db::warnings::resolve_warning(
+    let cleaned_note = match (outcome_label, raw_note) {
+        (Some(lbl), Some(n)) if !n.starts_with('[') => {
+            Some(truncate_chars(&format!("[{lbl}] {n}"), 300))
+        }
+        (Some(lbl), None) => Some(format!("[{lbl}]")),
+        (_, note) => note,
+    };
+
+    let updated = db::warnings::resolve_warning_with_outcome(
         &state.pool,
         gid,
         flag_id,
         staff_uid,
         cleaned_note.as_deref(),
+        outcome_key,
     )
     .await
-    .map_err(|err| internal_db_error("resolve_warning", err))?;
+    .map_err(|err| internal_db_error("resolve_warning_with_outcome", err))?;
 
     if !updated {
         return Err(ApiError::with_code(
@@ -249,6 +284,25 @@ pub async fn resolve_flag(
         &audit_msg,
     )
     .await;
+    let mut entry = super::audit_log::staff_audit_entry(
+        &staff,
+        gid,
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.flag_resolved",
+        format!("Resolved {kind_lower} #{flag_id}"),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Flag,
+        flag_id,
+        format!("{kind} #{flag_id}"),
+    )
+    .details(serde_json::json!({ "flag_id": flag_id, "kind": kind_lower, "has_note": cleaned_note.is_some() }));
+    if let Some(uid) = target_uid {
+        entry = entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, entry).await;
+
+    crate::bot::flag_abuse::on_channel_flag_resolved(&state, gid, &existing, outcome_key).await;
 
     post_dashboard_flag_log(
         &state,
@@ -266,12 +320,11 @@ pub async fn resolve_flag(
     .await;
 
     if let Some(handle) = state.discord_handle().await {
-        sync_resolved_mod_log_button(
-            &handle.http,
-            &existing,
-            format!("Resolved by {}", staff.display_name),
-        )
-        .await;
+        let sync_label = match outcome_label {
+            Some(lbl) => format!("Resolved ({lbl}) by {}", staff.display_name),
+            None => format!("Resolved by {}", staff.display_name),
+        };
+        sync_resolved_mod_log_button(&handle.http, &existing, sync_label).await;
     }
 
     let active_count = db::warnings::count_active_flags(&state.pool, gid)
@@ -335,6 +388,23 @@ pub async fn reopen_flag(
         &format!("Reopened {kind_lower} #{flag_id} via dashboard"),
     )
     .await;
+    let mut entry = super::audit_log::staff_audit_entry(
+        &staff,
+        gid,
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.flag_reopened",
+        format!("Reopened {kind_lower} #{flag_id}"),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Flag,
+        flag_id,
+        format!("{kind} #{flag_id}"),
+    )
+    .details(serde_json::json!({ "flag_id": flag_id, "kind": kind_lower }));
+    if let Some(uid) = target_uid {
+        entry = entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, entry).await;
 
     if let Some((ch_id, msg_id)) = post_dashboard_flag_log(
         &state,
@@ -407,6 +477,27 @@ pub async fn delete_flag(
         &format!("Deleted {kind_lower} #{flag_id} via dashboard"),
     )
     .await;
+    let mut entry = super::audit_log::staff_audit_entry(
+        &staff,
+        gid,
+        db::admin_audit::AuditCategory::Moderation,
+        if deleted.user_id.is_some() {
+            "moderation.warning_deleted"
+        } else {
+            "moderation.flag_deleted"
+        },
+        format!("Deleted {kind_lower} #{flag_id}"),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Flag,
+        flag_id,
+        format!("{kind} #{flag_id}"),
+    )
+    .details(serde_json::json!({ "flag_id": flag_id, "kind": kind_lower }));
+    if let Some(uid) = target_uid {
+        entry = entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, entry).await;
 
     post_dashboard_flag_log(
         &state,

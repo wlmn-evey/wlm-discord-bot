@@ -5,7 +5,9 @@ use serenity::{
 };
 
 use crate::bot::ui::{send_v2_deferred, v2_channel_message};
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
+use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::ask_mod::{self, AskModFilter};
 use crate::state::AppState;
 
@@ -137,6 +139,26 @@ pub async fn setup_ask_mod_panel(
 
     match post_ask_mod_hub_panel(ctx.http(), &state, guild_id.get(), target_ch).await {
         Ok(msg) => {
+            let _ = db::admin_audit::record(
+                &state.pool,
+                audit_entry(
+                    ctx,
+                    guild_id.get(),
+                    AuditCategory::Moderation,
+                    "moderation.ask_mod_panel_posted",
+                    format!("Posted Ask a Mod panel in channel {}", target_ch.get()),
+                )
+                .target(
+                    AuditTargetType::Channel,
+                    target_ch.get().to_string(),
+                    format!("#{}", target_ch.get()),
+                )
+                .details(serde_json::json!({
+                    "channel_id": target_ch.get().to_string(),
+                    "message_id": msg.id.get().to_string(),
+                })),
+            )
+            .await;
             let card = build_info_card(
                 Color::DARK_GREEN,
                 "Ask a Mod Panel Posted",

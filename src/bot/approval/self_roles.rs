@@ -16,8 +16,9 @@ use crate::bot::ui::{
     button_row, container, divider, pagination_row, safe_v2_text, select_row, send_v2_deferred,
     text, unicode_emoji, v2_channel_message,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::guilds::ResolvedGuildConfig;
 use crate::db::onboarding::self_roles::{self, SelfRoleGroupWithOptions};
 use crate::serde_snowflake::{from_db_id, truncate_chars};
@@ -543,6 +544,28 @@ pub async fn setup_roles_panel(
     .await
     {
         Ok(()) => {
+            let _ = db::admin_audit::record(
+                &state.pool,
+                audit_entry(
+                    ctx,
+                    gid,
+                    AuditCategory::Onboarding,
+                    "onboarding.self_role_panel_posted",
+                    format!(
+                        "Posted self-roles panel in channel {}",
+                        target_channel.get()
+                    ),
+                )
+                .target(
+                    AuditTargetType::Channel,
+                    target_channel.get().to_string(),
+                    format!("#{}", target_channel.get()),
+                )
+                .details(serde_json::json!({
+                    "channel_id": target_channel.get().to_string(),
+                })),
+            )
+            .await;
             info!(
                 guild_id = gid,
                 channel_id = target_channel.get(),

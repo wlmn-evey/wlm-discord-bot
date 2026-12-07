@@ -6,9 +6,11 @@ use serenity::{
 };
 use tracing::warn;
 
+use crate::bot::audit_entry_for_user;
 use crate::bot::moderation::member_is_staff_moderator;
 use crate::bot::ui::{ModalValues, container, text, v2_channel_message};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::ask_mod::{self, AskModFilter};
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
@@ -304,6 +306,35 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
 
         match ask_mod::claim_inquiry(&state.pool, gid, inquiry_id, next_claim).await {
             Ok(updated) => {
+                let mut audit = audit_entry_for_user(
+                    &comp.user,
+                    gid,
+                    AuditCategory::Moderation,
+                    if next_claim.is_some() {
+                        "moderation.ask_mod_claimed"
+                    } else {
+                        "moderation.ask_mod_unclaimed"
+                    },
+                    if next_claim.is_some() {
+                        format!("Claimed Ask a Mod inquiry #{inquiry_id}")
+                    } else {
+                        format!("Unclaimed Ask a Mod inquiry #{inquiry_id}")
+                    },
+                )
+                .target(
+                    AuditTargetType::Inquiry,
+                    inquiry_id.to_string(),
+                    format!("Inquiry #{inquiry_id}"),
+                )
+                .details(serde_json::json!({
+                    "inquiry_id": inquiry_id,
+                    "claimed": next_claim.is_some(),
+                    "takeover": was_claimed_by_other && next_claim.is_some(),
+                }));
+                if let Some(author_uid) = from_db_id(updated.author_id) {
+                    audit = audit.target_user_ref(author_uid.get());
+                }
+                let _ = db::admin_audit::record(&state.pool, audit).await;
                 sync_inquiry_cards(&ctx.http, Some(&ctx.cache), state, gid, &updated).await;
                 let actor = actor_display_name(comp.member.as_deref(), &comp.user);
                 if let Some(tid_nz) = from_db_id(updated.thread_id) {
@@ -535,6 +566,23 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                     &format!("Reopened Ask a Mod #{}", reopened.id),
                 )
                 .await;
+                let mut audit = audit_entry_for_user(
+                    &comp.user,
+                    gid,
+                    AuditCategory::Moderation,
+                    "moderation.ask_mod_reopened",
+                    format!("Reopened Ask a Mod inquiry #{}", reopened.id),
+                )
+                .target(
+                    AuditTargetType::Inquiry,
+                    reopened.id.to_string(),
+                    format!("Inquiry #{}", reopened.id),
+                )
+                .details(serde_json::json!({ "inquiry_id": reopened.id }));
+                if let Some(author_uid) = from_db_id(reopened.author_id) {
+                    audit = audit.target_user_ref(author_uid.get());
+                }
+                let _ = db::admin_audit::record(&state.pool, audit).await;
                 edit_comp_deferred(
                     &ctx.http,
                     comp,
@@ -662,6 +710,30 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
                         .unwrap_or("Closed Ask a Mod thread"),
                 )
                 .await;
+                let mut audit = audit_entry_for_user(
+                    &modal.user,
+                    gid,
+                    AuditCategory::Moderation,
+                    "moderation.ask_mod_closed",
+                    format!(
+                        "{} Ask a Mod inquiry #{}",
+                        if resolved { "Resolved" } else { "Closed" },
+                        closed.id
+                    ),
+                )
+                .target(
+                    AuditTargetType::Inquiry,
+                    closed.id.to_string(),
+                    format!("Inquiry #{}", closed.id),
+                )
+                .details(serde_json::json!({
+                    "inquiry_id": closed.id,
+                    "resolved": resolved,
+                }));
+                if let Some(author_uid) = from_db_id(closed.author_id) {
+                    audit = audit.target_user_ref(author_uid.get());
+                }
+                let _ = db::admin_audit::record(&state.pool, audit).await;
                 edit_modal_deferred(
                     &ctx.http,
                     modal,

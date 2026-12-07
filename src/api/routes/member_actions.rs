@@ -316,6 +316,23 @@ pub async fn timeout_member(
     )
     .await
     .ok();
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.member_timed_out",
+            format!("Timed out {} for {human_dur}", target_member.display_name()),
+        )
+        .target_member(uid_nz.get(), target_member.display_name())
+        .details(serde_json::json!({
+            "case_id": case_id,
+            "duration_minutes": payload.duration_minutes,
+            "reason": safe_reason,
+        })),
+    )
+    .await;
 
     let dm_sent = if payload.dm_user {
         let privacy_url = resolve_dm_privacy_url(&state, gid).await;
@@ -452,6 +469,19 @@ pub async fn untimeout_member(
         None,
         staff_uid,
         &safe_reason,
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.member_untimed_out",
+            format!("Lifted timeout on {}", target_member.display_name()),
+        )
+        .target_member(uid_nz.get(), target_member.display_name())
+        .details(serde_json::json!({ "reason": safe_reason })),
     )
     .await;
 

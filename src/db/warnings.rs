@@ -25,6 +25,7 @@ pub struct WarningRow {
     pub resolved_by: Option<i64>,
     pub resolved_at: Option<String>,
     pub resolution_note: Option<String>,
+    pub resolution_outcome: Option<String>,
     #[serde(skip_serializing)]
     pub log_channel_id: Option<i64>,
     #[serde(skip_serializing)]
@@ -178,7 +179,7 @@ pub async fn get_warning_by_id(
         r#"
         SELECT id, guild_id, channel_id, user_id, moderator_id, reason, warning_type,
                is_active, created_at, resolved_by, resolved_at,
-               resolution_note, log_channel_id, log_message_id, alert_channel_id, alert_message_id
+               resolution_note, resolution_outcome, log_channel_id, log_message_id, alert_channel_id, alert_message_id
         FROM warnings
         WHERE id = $1 AND guild_id = $2 AND deleted_at IS NULL
         "#,
@@ -187,6 +188,16 @@ pub async fn get_warning_by_id(
     .bind(guild_id as i64)
     .fetch_optional(pool)
     .await
+}
+
+/// Validate and normalize a structured resolution outcome (`addressed`, `false_alarm`, `escalated`).
+pub fn normalize_resolution_outcome(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v.eq_ignore_ascii_case("addressed") => Some("addressed"),
+        Some(v) if v.eq_ignore_ascii_case("false_alarm") => Some("false_alarm"),
+        Some(v) if v.eq_ignore_ascii_case("escalated") => Some("escalated"),
+        _ => None,
+    }
 }
 
 /// Mark a warning/flag as resolved (inactive), optionally storing a resolution note.
@@ -198,19 +209,43 @@ pub async fn resolve_warning(
     resolved_by: u64,
     resolution_note: Option<&str>,
 ) -> sqlx::Result<bool> {
+    resolve_warning_with_outcome(
+        pool,
+        guild_id,
+        warning_id,
+        resolved_by,
+        resolution_note,
+        None,
+    )
+    .await
+}
+
+/// Mark a warning/flag as resolved (inactive), storing an optional note and structured outcome.
+/// Returns `true` if an active row was updated.
+pub async fn resolve_warning_with_outcome(
+    pool: &PgPool,
+    guild_id: u64,
+    warning_id: i64,
+    resolved_by: u64,
+    resolution_note: Option<&str>,
+    resolution_outcome: Option<&str>,
+) -> sqlx::Result<bool> {
     let cleaned_note = resolution_note.map(str::trim).filter(|s| !s.is_empty());
+    let cleaned_outcome = normalize_resolution_outcome(resolution_outcome);
     let res = sqlx::query(
         r#"
         UPDATE warnings
         SET is_active = FALSE,
             resolved_by = $1,
             resolved_at = utc_now_iso(),
-            resolution_note = $2
-        WHERE id = $3 AND guild_id = $4 AND is_active = TRUE AND deleted_at IS NULL
+            resolution_note = $2,
+            resolution_outcome = $3
+        WHERE id = $4 AND guild_id = $5 AND is_active = TRUE AND deleted_at IS NULL
         "#,
     )
     .bind(resolved_by as i64)
     .bind(cleaned_note)
+    .bind(cleaned_outcome)
     .bind(warning_id)
     .bind(guild_id as i64)
     .execute(pool)
@@ -227,7 +262,8 @@ pub async fn reopen_warning(pool: &PgPool, guild_id: u64, warning_id: i64) -> sq
         SET is_active = TRUE,
             resolved_by = NULL,
             resolved_at = NULL,
-            resolution_note = NULL
+            resolution_note = NULL,
+            resolution_outcome = NULL
         WHERE id = $1 AND guild_id = $2 AND is_active = FALSE AND deleted_at IS NULL
         "#,
     )
@@ -253,7 +289,7 @@ pub async fn soft_delete_warning(
         WHERE id = $1 AND guild_id = $2 AND deleted_at IS NULL
         RETURNING id, guild_id, channel_id, user_id, moderator_id, reason, warning_type,
                   is_active, created_at, resolved_by, resolved_at,
-                  resolution_note, log_channel_id, log_message_id, alert_channel_id, alert_message_id
+                  resolution_note, resolution_outcome, log_channel_id, log_message_id, alert_channel_id, alert_message_id
         "#,
     )
     .bind(warning_id)
@@ -441,7 +477,7 @@ pub async fn list_warnings_filtered(
         r#"
         SELECT id, guild_id, channel_id, user_id, moderator_id, reason, warning_type,
                is_active, created_at, resolved_by, resolved_at,
-               resolution_note, log_channel_id, log_message_id, alert_channel_id, alert_message_id
+               resolution_note, resolution_outcome, log_channel_id, log_message_id, alert_channel_id, alert_message_id
         FROM warnings
         WHERE guild_id = $1
           AND deleted_at IS NULL

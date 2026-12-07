@@ -8,6 +8,7 @@ pub mod core;
 pub mod donations;
 mod errors;
 pub mod flag;
+pub mod flag_abuse;
 pub mod goose;
 pub mod help;
 pub mod levels;
@@ -37,6 +38,36 @@ use crate::state::{AppState, DiscordHandle};
 
 pub type BotError = anyhow::Error;
 pub type BotContext<'a> = poise::Context<'a, AppState, BotError>;
+
+/// Build a Discord slash-command [`AuditEntry`] pre-populated with the invoking user and `AuditSource::Discord`.
+pub fn audit_entry(
+    ctx: BotContext<'_>,
+    guild_id: u64,
+    category: crate::db::admin_audit::AuditCategory,
+    action: impl Into<String>,
+    summary: impl Into<String>,
+) -> crate::db::admin_audit::AuditEntry {
+    audit_entry_for_user(ctx.author(), guild_id, category, action, summary)
+}
+
+/// Build a Discord interaction [`AuditEntry`] for a given [`serenity::User`].
+pub fn audit_entry_for_user(
+    user: &serenity::User,
+    guild_id: u64,
+    category: crate::db::admin_audit::AuditCategory,
+    action: impl Into<String>,
+    summary: impl Into<String>,
+) -> crate::db::admin_audit::AuditEntry {
+    let actor_name = user
+        .global_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&user.name)
+        .to_string();
+    crate::db::admin_audit::AuditEntry::new(guild_id, category, action, summary)
+        .actor(Some(user.id.get()), actor_name)
+        .source(crate::db::admin_audit::AuditSource::Discord)
+}
 
 const FULL_SYNC_CHUNK_NONCE: &str = "wlm_full_member_sync";
 
@@ -242,6 +273,7 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         // Channel Flags & Full Moderation
         flag::yellow(),
         flag::red(),
+        flag_abuse::flag_restrict(),
         moderation::warn(),
         moderation::warnings(),
         moderation::flags(),
@@ -499,6 +531,7 @@ async fn handle_event(
                 qa::spawn_qa_forum_reply_reconcile_task(state.clone());
                 privacy::spawn_privacy_retention_task(state.clone());
                 moderation::spawn_temp_ban_expiry_task(state.clone());
+                flag_abuse::spawn_flag_restriction_expiry_task(state.clone());
                 moderation::spawn_appeal_timeout_task(state.clone());
                 automod::spawn_raid_mode_expiry_task(state.clone());
                 goose::spawn_goose_rampage_task(state.clone());
@@ -842,6 +875,8 @@ async fn handle_event(
                 // Handled by persistent Onboarding Census (/census & Welcome DM) dispatcher.
             } else if welcome_wagon::handle_checkin_interaction(ctx, interaction, state).await {
                 // Handled by persistent Check-In DM button dispatcher.
+            } else if flag_abuse::handle_flag_abuse_interaction(ctx, interaction, state).await {
+                // Handled by persistent Safety Flag Abuse Controls button/modal dispatcher.
             } else if let Interaction::Component(component) = interaction
                 && component
                     .data

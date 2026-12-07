@@ -9,6 +9,7 @@ use tracing::{error, info};
 
 use crate::api::auth::{ApiError, BotOwnerAuth};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::guilds::GuildWithNetworkRow;
 use crate::db::networks::{
     CommunityNetworkRow, CreateNetworkInput, NetworkError, UpdateNetworkInput,
@@ -17,6 +18,7 @@ use crate::db::privacy::{ErasureSummary, PrivacyError};
 use crate::serde_snowflake::{from_db_id, parse_snowflake};
 use crate::state::AppState;
 
+use super::audit_log::staff_audit_entry;
 use super::{ActionResultResponse, internal_db_error, parse_optional_snowflake};
 
 #[derive(Debug, Serialize)]
@@ -326,6 +328,19 @@ pub async fn set_owner_primary_guild(
         })?;
     state.invalidate_all_guild_configs();
 
+    db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &owner,
+            gid,
+            AuditCategory::Owner,
+            "owner.primary_guild_set",
+            format!("Designated guild {gid} as primary server"),
+        )
+        .target(AuditTargetType::Guild, gid, format!("Guild {gid}")),
+    )
+    .await;
+
     info!(by = %owner.username, guild_id = gid, "Bot owner updated primary guild");
     Ok(Json(SetPrimaryGuildResponse {
         ok: true,
@@ -367,6 +382,26 @@ pub async fn set_owner_guild_network(
         other => internal_db_error("set_guild_network", other),
     })?;
     state.invalidate_all_guild_configs();
+
+    db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &owner,
+            gid,
+            AuditCategory::Owner,
+            "owner.guild_network_updated",
+            match payload.network_id {
+                Some(nid) => format!("Attached guild {gid} to Community Network #{nid}"),
+                None => format!("Detached guild {gid} from its Community Network"),
+            },
+        )
+        .target(AuditTargetType::Guild, gid, format!("Guild {gid}"))
+        .details(serde_json::json!({
+            "network_id": payload.network_id,
+            "merged_tomato_profiles": merged_tomato_profiles,
+        })),
+    )
+    .await;
 
     info!(
         by = %owner.username,
@@ -412,6 +447,25 @@ pub async fn create_owner_network(
         .map_err(map_network_error)?;
     state.invalidate_all_guild_configs();
 
+    db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &owner,
+            0,
+            AuditCategory::Owner,
+            "owner.network_created",
+            format!("Created Community Network \"{}\" (#{})", row.name, row.id),
+        )
+        .target(AuditTargetType::Network, row.id, &row.name)
+        .details(serde_json::json!({
+            "slug": row.slug,
+            "share_tomato_economy": row.share_tomato_economy,
+            "share_privacy_preferences": row.share_privacy_preferences,
+            "share_givebutter_supporters": row.share_givebutter_supporters,
+        })),
+    )
+    .await;
+
     info!(by = %owner.username, network_id = row.id, slug = %row.slug, "Bot owner created Community Network");
     Ok((
         StatusCode::CREATED,
@@ -451,6 +505,26 @@ pub async fn update_owner_network(
         .collect();
     let guild_count = guild_ids.len();
 
+    db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &owner,
+            0,
+            AuditCategory::Owner,
+            "owner.network_updated",
+            format!("Updated Community Network \"{}\" (#{})", row.name, row.id),
+        )
+        .target(AuditTargetType::Network, row.id, &row.name)
+        .details(serde_json::json!({
+            "slug": row.slug,
+            "guild_count": guild_count,
+            "share_tomato_economy": row.share_tomato_economy,
+            "share_privacy_preferences": row.share_privacy_preferences,
+            "share_givebutter_supporters": row.share_givebutter_supporters,
+        })),
+    )
+    .await;
+
     info!(by = %owner.username, network_id = row.id, slug = %row.slug, "Bot owner updated Community Network");
     Ok(Json(OwnerNetworkDto {
         id: row.id,
@@ -488,6 +562,21 @@ pub async fn delete_owner_network(
         ));
     }
     state.invalidate_all_guild_configs();
+    db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &owner,
+            0,
+            AuditCategory::Owner,
+            "owner.network_deleted",
+            format!("Deleted Community Network #{id}"),
+        )
+        .target(AuditTargetType::Network, id, format!("Network #{id}"))
+        .details(serde_json::json!({
+            "tomato_destination_guild_id": dest_gid.map(|g| g.to_string()),
+        })),
+    )
+    .await;
     info!(
         by = %owner.username,
         network_id = id,
@@ -550,6 +639,31 @@ pub async fn execute_owner_network_privacy_erasure(
     )
     .await;
 
+    db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &owner,
+            0,
+            AuditCategory::Owner,
+            "owner.network_erasure_executed",
+            format!("Executed network #{network_id} GDPR erasure across {guild_count} server(s)"),
+        )
+        .target(
+            AuditTargetType::Network,
+            network_id,
+            format!("Network #{network_id}"),
+        )
+        .target_user_ref(uid)
+        .details(serde_json::json!({
+            "network_id": network_id,
+            "guild_count": guild_count,
+            "deleted": summary.total_deleted,
+            "anonymized": summary.total_anonymized,
+            "exempt": summary.total_exempt,
+        })),
+    )
+    .await;
+
     info!(
         by = %owner.username,
         network_id,
@@ -592,6 +706,20 @@ pub async fn action_owner_sync_commands(
                 "Discord rejected global slash command registration.",
             )
         })?;
+
+    db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &owner,
+            0,
+            AuditCategory::Owner,
+            "owner.commands_synced_global",
+            format!("Synced {count} global slash commands"),
+        )
+        .target(AuditTargetType::Guild, 0, "Global Application")
+        .details(serde_json::json!({ "command_count": count })),
+    )
+    .await;
 
     info!(by = %owner.username, count, "Synced global slash commands via owner dashboard");
     Ok(Json(ActionResultResponse {

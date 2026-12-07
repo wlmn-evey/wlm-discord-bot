@@ -8,9 +8,9 @@
 
 # WLM Network Discord Bot & Staff Dashboard
 
-A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn More Network**, powered by `poise` / `serenity`, `axum`, `sqlx` (async PostgreSQL with Rustls TLS), and a React 19 + Vite 6 + Tailwind CSS v4 frontend (**The Sunlit Atelier** design system).
+A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn More Network**, powered by `poise` / `serenity`, `axum`, `sqlx` (async PostgreSQL with Rustls TLS), and a React 19 + Vite 6 + Tailwind CSS v4 frontend (**WLMN Synthesis** design system).
 
-Ships **82 slash commands**, **6 Discord context menus**, **23 background workers**, a multi-server **Staff Console**, and **6 unified Member Self-Service Portals**.
+Ships **83 slash commands**, **6 Discord context menus**, **24 background workers**, a multi-server **Staff Console**, and **6 unified Member Self-Service Portals**.
 
 ---
 
@@ -22,7 +22,7 @@ Ships **82 slash commands**, **6 Discord context menus**, **23 background worker
   - Self-assignable roles & Onboarding Census: `/roles` & `/setup-roles-panel` (guild-configurable single/multi-select role dropdown groups), `/census` & `/setup-census-panel` (post-approval dropdown categories mapping choices to Discord roles)
 - **Welcome Wagon**: Tracks non-bot activity, `/newmembers` (interactive Welcome Queue claiming, engaging, and graduation), `/graduate`, `/ungraduate`, daily graduation suggestion reports, Welcome Queue claiming/undo/escalation/notes in the dashboard (`/welcome-wagon`), automated post-approval check-in DMs, and 7-day falling-off detection
 - **Moderation, Safety Flags, Appeals, Locks & Dossier**:
-  - Two-tier channel safety flags: anonymous `/yellow` (gentle reminder + `#flag-alerts` / `#mod-log` heads-up) and `/red` (urgent stop notice + moderator role pings + instant staff DMs) with per-member 24h daily caps (`5/24h`) and cooldowns; staff triage via `/flags`, `/resolve-flag`, `/reopen-flag`
+  - Two-tier channel safety flags & abuse controls: anonymous `/yellow` (gentle reminder + `#flag-alerts` / `#mod-log` heads-up) and `/red` (urgent stop notice with degraded delivery notice when alert channels fail + moderator role pings + instant staff DMs) with configurable per-member 24h daily caps (`5/24h` default), cooldowns, anonymous channel velocity auto-escalation, repeat-pattern & false-alarm detection, and manual/automatic temporary restrictions with auto-restore via `/flag-restrict` (`impose|lift|status|list`) and the Moderation `Flag Controls` tab; staff triage via `/flags`, `/resolve-flag` (with structured outcome tracking), `/reopen-flag`
   - Member moderation & dossier: `/dossier` (single-pane member workstation), `/warn`, `/warnings`, `/delwarn`, `/note`, `/notes`, `/delnote`, `/modlogs`, `/timeout`, `/untimeout`, `/kick`, `/ban` (permanent, softban, or temporary ban with auto-expiry worker), `/unban`, `/appeal` (`submit|status`, 72h review window with conflict-of-interest lock), `/modundo` (case voiding with optional Discord reversal), and guild-managed moderation reason templates
   - Channel controls & roles: `/lock` (with optional auto-unlock timer), `/unlock`, `/locks`, `/slowmode`, `/purge` (filtered bulk delete with Confirm/Cancel card on high-impact purges), `/role` (`add|remove|hierarchy|move|organize`), and `/promote`
 - **Custom Automod, Advisory Escalation Ladder & Raid Mode**:
@@ -48,15 +48,15 @@ Ships **82 slash commands**, **6 Discord context menus**, **23 background worker
 - **Discord Context Menus (6 total — 5 User + 1 Message)**:
   - *User context menus* (Right-click member -> **Apps**): `🍅 Toss Tomato`, `✨ Check Rank`, `📋 Staff Dossier`, `⚠️ Quick Warn`, `📝 Add Staff Note`
   - *Message context menu* (Right-click message -> **Apps**): `🚨 Warn & Log Message`
-- **Multi-Server Console, Community Networks & Unified Member Portals**:
-  - Discord OAuth2 login with automatic server discovery (`/servers`), live Server Switcher (`/g/:guildId/*`), `Cmd+K` / `Ctrl+K` Quick Jump palette, editable per-server **Setup Wizard** (`/configuration`), and Bot Owner **Community Networks Console** (`/owner/networks`) for opt-in sharing of Tomato economy, privacy preferences, and Givebutter Supporter perks across linked sister servers
+- **Multi-Server Console, Admin Audit Log, Community Networks & Unified Member Portals**:
+  - Discord OAuth2 login with automatic server discovery (`/servers`), live Server Switcher (`/g/:guildId/*`), `Cmd+K` / `Ctrl+K` Quick Jump palette, editable per-server **Setup Wizard** (`/configuration`), append-only searchable **Admin Audit Log** (`/audit-log` with category/action/actor/target filters, detail drawer, and formula-safe CSV export), and Bot Owner **Community Networks Console** (`/owner/networks`) for opt-in sharing of Tomato economy, privacy preferences, and Givebutter Supporter perks across linked sister servers
   - Unified Member Self-Service & Public Portals (all supporting `?guild_id=`): **My Hub** (`/portal`), **Public Leaderboards** (`/leaderboard`), **Community Profile** (`/profile`), **Privacy Settings** (`/privacy`), **Moderation Appeals** (`/appeals`), **Supporter Role Claim** (`/donate`), plus public **Privacy Policy** (`/legal/privacy`) and **No-Login Data Rights Request Form** (`/privacy/request`)
 
 ---
 
 ## Documentation
 
-- [Architecture Guide](docs/ARCHITECTURE.md) — single-binary layout, multi-guild scoping & Community Networks, RBAC tiers, migrations (`0001..0021`), 23 background workers, and caches
+- [Architecture Guide](docs/ARCHITECTURE.md) — single-binary layout, multi-guild scoping & Community Networks, RBAC tiers, migrations (`0001..0023`), 24 background workers, and caches
 - [Deployment Runbook](docs/DEPLOYMENT_RUNBOOK.md) — VPS & managed PostgreSQL deployment, log rotation, `pg_dump`/restore, `/api/health` checks, and rollback with [`scripts/deploy.example.sh`](scripts/deploy.example.sh)
 - [Security Policy](SECURITY.md) — vulnerability disclosure, secret rotation checklist, HTTPS/Givebutter requirements, fail-closed allowlist, proxy CIDRs, and GDPR guarantees
 - [Contributing Guide](CONTRIBUTING.md) — local setup, verification checklist, migration conventions, and PR workflow
