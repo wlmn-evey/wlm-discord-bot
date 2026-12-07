@@ -30,13 +30,13 @@ export default function SplattedRolePicker({ value, onChange, onFocus, onBeforeN
   const savedRoleHasNoColor = Boolean(savedRoleEligibleMeta && savedRoleEligibleMeta.color === 0);
 
   return (
-    <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-4 space-y-2.5" onFocus={onFocus}>
-      <label htmlFor="cfg-splatted-role" className="block text-sm font-semibold text-white">
+    <div className="rounded-xl bg-inset/35 border border-line p-4 space-y-2.5" onFocus={onFocus}>
+      <label htmlFor="cfg-splatted-role" className="block text-sm font-semibold text-ink">
         🍅 Tomato Game: Temporary Splatted Role
       </label>
-      <p className="text-xs text-gray-400">
+      <p className="text-xs text-ink-secondary leading-relaxed">
         When someone gets hit by a tomato, they wear this temporary role for 30 minutes (or until a
-        friend wipes them clean with <code className="text-gray-200">/basil</code>). Auto-created
+        friend wipes them clean with <code className="font-mono text-ink">/basil</code>). Auto-created
         &quot;🍅 Splatted&quot; is placed above other cosmetic roles (below the bot &amp; staff) so
         its tomato-red color briefly overrides theirs.
       </p>
@@ -44,7 +44,7 @@ export default function SplattedRolePicker({ value, onChange, onFocus, onBeforeN
         id="cfg-splatted-role"
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className="w-full rounded-lg bg-gray-950 border border-gray-700 px-3 py-2 text-sm text-white focus:border-indigo-500 focus-visible:ring-2 focus-visible:ring-accent"
+        className="w-full rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink focus:border-accent"
       >
         <option value="auto">Auto-create &quot;🍅 Splatted&quot; role (Recommended)</option>
         <option value="__disabled__">Disabled (show SPLATTED badge on bot cards only)</option>
@@ -53,7 +53,7 @@ export default function SplattedRolePicker({ value, onChange, onFocus, onBeforeN
         )}
         {savedRoleDeleted && (
           <option value={value}>
-            Saved role (deleted in Discord — will auto-recreate on next splat)
+            Saved role (deleted in Discord; will auto-recreate on next splat)
           </option>
         )}
         {savedRoleIneligible && (
@@ -68,25 +68,25 @@ export default function SplattedRolePicker({ value, onChange, onFocus, onBeforeN
         ))}
       </select>
       {savedRoleIneligible && (
-        <p className="text-xs text-amber-300/90">
+        <p className="text-xs text-ochre-ink">
           {savedRoleMeta.cosmetic_ineligible_reason ||
             'This saved role is no longer eligible as a cosmetic Splatted role. Pick another cosmetic role or switch to Auto-create.'}
         </p>
       )}
       {savedRoleDeleted && (
-        <p className="text-xs text-amber-300/90">
+        <p className="text-xs text-ochre-ink">
           The previously saved Discord role was deleted. On the next tomato hit the bot will
           automatically re-bind or recreate &quot;🍅 Splatted&quot;, or you can pick a new role now.
         </p>
       )}
       {savedRoleHasNoColor && (
-        <p className="text-xs text-amber-300/90">
+        <p className="text-xs text-ochre-ink">
           @{savedRoleEligibleMeta.name} has no role color set in Discord, so it won&apos;t change
           splatted members&apos; username color.
         </p>
       )}
       {!savedRoleHasNoColor && higherColoredCosmeticRoles.length > 0 && (
-        <p className="text-xs text-amber-300/90">
+        <p className="text-xs text-ochre-ink">
           @{savedRoleEligibleMeta.name} currently sits below {higherColoredCosmeticRoles.length}{' '}
           higher colored cosmetic {higherColoredCosmeticRoles.length === 1 ? 'role' : 'roles'}{' '}
           (e.g. @{higherColoredCosmeticRoles[0].name}). Move it higher in{' '}
@@ -97,7 +97,7 @@ export default function SplattedRolePicker({ value, onChange, onFocus, onBeforeN
                 e.preventDefault();
               }
             }}
-            className="underline text-amber-200 hover:text-white"
+            className="underline font-semibold text-ochre-ink hover:text-ink"
           >
             Roles &amp; Permissions
           </Link>{' '}
@@ -105,7 +105,7 @@ export default function SplattedRolePicker({ value, onChange, onFocus, onBeforeN
         </p>
       )}
       {!botConnected && (
-        <p className="text-xs text-amber-300/90">
+        <p className="text-xs text-ochre-ink">
           Bot is currently offline, so Discord roles can&apos;t be loaded or verified right now.
         </p>
       )}

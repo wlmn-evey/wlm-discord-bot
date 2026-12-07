@@ -32,30 +32,30 @@ function ChannelPicker({
 
   return (
     <div className="space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <label htmlFor={id} className="block text-sm font-medium text-gray-200">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label htmlFor={id} className="block text-sm font-semibold text-ink">
           {label}
         </label>
         {value && status === 'ok' && (
-          <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-300">
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-sage-ink">
             <CheckCircleIcon className="h-4 w-4" aria-hidden="true" />
             Bot can view &amp; post
           </span>
         )}
         {value && status === 'missing_send' && (
-          <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-300">
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-ochre-ink">
             <ExclamationTriangleIcon className="h-4 w-4" aria-hidden="true" />
             Needs Send Messages permission
           </span>
         )}
         {value && status === 'missing_view' && (
-          <span className="inline-flex items-center gap-1 text-xs font-medium text-red-300">
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-clay-ink">
             <ExclamationTriangleIcon className="h-4 w-4" aria-hidden="true" />
             Bot cannot view this channel
           </span>
         )}
         {value && status === 'missing' && (
-          <span className="inline-flex items-center gap-1 text-xs font-medium text-red-300">
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-clay-ink">
             <ExclamationTriangleIcon className="h-4 w-4" aria-hidden="true" />
             Channel not found in server
           </span>
@@ -67,7 +67,7 @@ function ChannelPicker({
         value={value || ''}
         onFocus={onFocusField}
         onChange={(e) => onChange(e.target.value)}
-        className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white focus:border-indigo-500"
+        className="w-full rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink focus:border-accent"
       >
         <option value="">{emptyLabel}</option>
         {!valueExistsInList && value && (
@@ -93,12 +93,12 @@ function ChannelPicker({
       </select>
 
       {!botConnected && (
-        <p className="flex items-center gap-1.5 text-xs text-amber-300/90">
+        <p className="flex items-center gap-1.5 text-xs text-ochre-ink">
           <InformationCircleIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
           Live channel list will appear once the bot finishes connecting to Discord.
         </p>
       )}
-      {helperText && <p className="text-xs text-gray-400 leading-relaxed">{helperText}</p>}
+      {helperText && <p className="text-xs text-ink-muted leading-relaxed">{helperText}</p>}
     </div>
   );
 }
