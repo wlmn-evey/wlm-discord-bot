@@ -530,6 +530,29 @@ async fn approve_member_inner(
     // Tidy up their old waiting-room join greeting card if we posted one during this uptime.
     cleanup_waiting_room_greeting(http, state, guild_id.get(), user_id.get()).await;
 
+    // Best-effort donor Supporter role sync now that Waiting Room approval has completed
+    // (donors whose role was deferred while unapproved receive `@Supporter` automatically).
+    if !member.user.bot() {
+        let mut post_approval_roles: Vec<RoleId> = member
+            .roles
+            .iter()
+            .copied()
+            .filter(|r| *r != unapproved_role)
+            .collect();
+        if !post_approval_roles.contains(&member_role) {
+            post_approval_roles.push(member_role);
+        }
+        let _ = crate::bot::donations::roles::resync_supporter_role_for_approved_member(
+            http,
+            cache,
+            guild_id,
+            user_id,
+            &post_approval_roles,
+            state,
+        )
+        .await;
+    }
+
     let _ = db::levels::set_user_approved(&state.pool, user_id.get(), guild_id.get(), true).await;
     let (actor_id, reason) = match (approved_by, approved_by_label) {
         (Some(staff_id), Some(label)) => {

@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 
@@ -62,6 +64,20 @@ pub struct UpsertDonationRecordOutcome {
     pub inserted: bool,
     pub changed: bool,
     pub transitioned_to_refunded: bool,
+}
+
+/// Maximum rows upserted inside a single batched Givebutter page transaction.
+pub const DONATION_UPSERT_BATCH_CHUNK: usize = 100;
+
+/// Aggregate summary returned by [`upsert_donation_records_batch`].
+#[derive(Debug, Clone, Default)]
+pub struct BatchUpsertDonationRecordsOutcome {
+    pub records_upserted: i64,
+    pub inserted_count: i64,
+    pub drift_count: i64,
+    pub refunds_processed: i64,
+    pub refunded_email_hashes: Vec<String>,
+    pub records: Vec<UpsertDonationRecordOutcome>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
@@ -269,6 +285,385 @@ pub async fn upsert_donation_record(
         changed,
         transitioned_to_refunded: !was_refunded && is_now_refunded,
     })
+}
+
+fn merge_donation_status(
+    a_status: &str,
+    b_status: &str,
+    merged_amount: i64,
+    merged_refunded: i64,
+) -> String {
+    if a_status == "refunded"
+        || b_status == "refunded"
+        || (merged_amount > 0 && merged_refunded >= merged_amount)
+    {
+        "refunded".to_string()
+    } else if a_status == "partially_refunded"
+        || b_status == "partially_refunded"
+        || merged_refunded > 0
+    {
+        "partially_refunded".to_string()
+    } else if a_status == "succeeded" || b_status == "succeeded" {
+        "succeeded".to_string()
+    } else if a_status == "failed" || b_status == "failed" {
+        "failed".to_string()
+    } else {
+        "pending".to_string()
+    }
+}
+
+/// Deduplicate any repeated `(guild_id, provider, external_transaction_id)` rows within a single
+/// batch using the same monotonic conflict-resolution rules as PostgreSQL's `ON CONFLICT DO UPDATE`,
+/// returning entries in deterministic canonical key order (preventing `21000` duplicate-row errors
+/// and ensuring deadlock-free lock acquisition order).
+fn deduplicate_and_sort_batch(
+    inputs: &[UpsertDonationRecordInput],
+) -> Vec<UpsertDonationRecordInput> {
+    let mut by_key: BTreeMap<(i64, String, String), UpsertDonationRecordInput> = BTreeMap::new();
+    for raw in inputs {
+        let clean_amount = raw.amount_cents.max(0);
+        let clean_refunded = raw.refunded_cents.max(0);
+        let normalized_status = if clean_amount > 0 && clean_refunded >= clean_amount {
+            "refunded".to_string()
+        } else {
+            raw.status.clone()
+        };
+        let key = (
+            raw.guild_id as i64,
+            raw.provider.clone(),
+            raw.external_transaction_id.clone(),
+        );
+        match by_key.get_mut(&key) {
+            Some(existing) => {
+                let merged_amount = existing.amount_cents.max(clean_amount);
+                let merged_refunded = existing.refunded_cents.max(clean_refunded);
+                existing.status = merge_donation_status(
+                    &existing.status,
+                    &normalized_status,
+                    merged_amount,
+                    merged_refunded,
+                );
+                existing.amount_cents = merged_amount;
+                existing.refunded_cents = merged_refunded;
+                if raw.donor_email_hash.is_some() {
+                    existing.donor_email_hash = raw.donor_email_hash.clone();
+                }
+                if raw.masked_email.is_some() {
+                    existing.masked_email = raw.masked_email.clone();
+                }
+                existing.currency = raw.currency.clone();
+                existing.is_recurring = existing.is_recurring || raw.is_recurring;
+                if raw.campaign_code.is_some() {
+                    existing.campaign_code = raw.campaign_code.clone();
+                }
+                if raw.refunded_at.is_some() {
+                    existing.refunded_at = raw.refunded_at.clone();
+                }
+            }
+            None => {
+                let mut cloned = raw.clone();
+                cloned.amount_cents = clean_amount;
+                cloned.refunded_cents = clean_refunded;
+                cloned.status = normalized_status;
+                by_key.insert(key, cloned);
+            }
+        }
+    }
+    by_key.into_values().collect()
+}
+
+/// Bulk-upsert a page of donation records using `UNNEST` inside bounded transactions (up to
+/// [`DONATION_UPSERT_BATCH_CHUNK`] rows per transaction), preserving the exact advisory-lock,
+/// monotonic merge, drift-detection, and refund-transition semantics of [`upsert_donation_record`].
+pub async fn upsert_donation_records_batch(
+    pool: &PgPool,
+    inputs: &[UpsertDonationRecordInput],
+) -> DonationResult<BatchUpsertDonationRecordsOutcome> {
+    if inputs.is_empty() {
+        return Ok(BatchUpsertDonationRecordsOutcome::default());
+    }
+
+    let merged = deduplicate_and_sort_batch(inputs);
+    let mut out = BatchUpsertDonationRecordsOutcome::default();
+    let mut refunded_hashes_seen: HashSet<String> = HashSet::new();
+
+    for chunk in merged.chunks(DONATION_UPSERT_BATCH_CHUNK) {
+        let mut guild_ids: Vec<i64> = Vec::with_capacity(chunk.len());
+        let mut providers: Vec<&str> = Vec::with_capacity(chunk.len());
+        let mut tx_ids: Vec<&str> = Vec::with_capacity(chunk.len());
+        let mut email_hashes: Vec<Option<&str>> = Vec::with_capacity(chunk.len());
+        let mut masked_emails: Vec<Option<&str>> = Vec::with_capacity(chunk.len());
+        let mut amounts: Vec<i64> = Vec::with_capacity(chunk.len());
+        let mut refundeds: Vec<i64> = Vec::with_capacity(chunk.len());
+        let mut currencies: Vec<&str> = Vec::with_capacity(chunk.len());
+        let mut statuses: Vec<&str> = Vec::with_capacity(chunk.len());
+        let mut is_recurrings: Vec<bool> = Vec::with_capacity(chunk.len());
+        let mut campaign_codes: Vec<Option<&str>> = Vec::with_capacity(chunk.len());
+        let mut donated_ats: Vec<&str> = Vec::with_capacity(chunk.len());
+        let mut refunded_ats: Vec<Option<&str>> = Vec::with_capacity(chunk.len());
+        let mut sources: Vec<&str> = Vec::with_capacity(chunk.len());
+
+        let mut lock_email_gids: Vec<i64> = Vec::new();
+        let mut lock_email_hashes: Vec<&str> = Vec::new();
+        let mut locked_email_pairs: HashSet<(i64, String)> = HashSet::new();
+
+        for item in chunk {
+            let gid_i64 = item.guild_id as i64;
+            guild_ids.push(gid_i64);
+            providers.push(item.provider.as_str());
+            tx_ids.push(item.external_transaction_id.as_str());
+            email_hashes.push(item.donor_email_hash.as_deref());
+            masked_emails.push(item.masked_email.as_deref());
+            amounts.push(item.amount_cents.max(0));
+            refundeds.push(item.refunded_cents.max(0));
+            currencies.push(item.currency.as_str());
+            statuses.push(item.status.as_str());
+            is_recurrings.push(item.is_recurring);
+            campaign_codes.push(item.campaign_code.as_deref());
+            donated_ats.push(item.donated_at.as_str());
+            refunded_ats.push(item.refunded_at.as_deref());
+            sources.push(item.source.as_str());
+
+            if let Some(ref hash) = item.donor_email_hash
+                && locked_email_pairs.insert((gid_i64, hash.clone()))
+            {
+                lock_email_gids.push(gid_i64);
+                lock_email_hashes.push(hash.as_str());
+            }
+        }
+
+        let mut tx = pool.begin().await?;
+
+        // 1. Acquire transaction-scoped advisory locks on all external transactions in canonical order.
+        sqlx::query(
+            r#"
+            SELECT pg_advisory_xact_lock(k1, k2)
+            FROM (
+                SELECT DISTINCT
+                    hashtext('donation_tx:' || t.guild_id::text) AS k1,
+                    hashtext(t.provider || ':' || t.external_transaction_id) AS k2
+                FROM UNNEST($1::bigint[], $2::text[], $3::text[])
+                    AS t(guild_id, provider, external_transaction_id)
+                ORDER BY 1, 2
+            ) locks
+            "#,
+        )
+        .bind(&guild_ids)
+        .bind(&providers)
+        .bind(&tx_ids)
+        .execute(&mut *tx)
+        .await?;
+
+        // 2. Acquire shared per-donor-email advisory locks in canonical order to serialize with refunds.
+        if !lock_email_gids.is_empty() {
+            sqlx::query(
+                r#"
+                SELECT pg_advisory_xact_lock(k1, k2)
+                FROM (
+                    SELECT DISTINCT
+                        hashtext('donor_email:' || t.guild_id::text) AS k1,
+                        hashtext(t.email_hash) AS k2
+                    FROM UNNEST($1::bigint[], $2::text[])
+                        AS t(guild_id, email_hash)
+                    ORDER BY 1, 2
+                ) locks
+                "#,
+            )
+            .bind(&lock_email_gids)
+            .bind(&lock_email_hashes)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // 3. Snapshot pre-existing rows FOR UPDATE so we can detect drift and refund transitions accurately.
+        #[allow(clippy::type_complexity)]
+        let existing_rows: Vec<(i64, String, String, String, i64, i64, Option<String>)> =
+            sqlx::query_as(
+                r#"
+                SELECT dr.guild_id, dr.provider, dr.external_transaction_id,
+                       dr.status, dr.amount_cents, dr.refunded_cents, dr.donor_email_hash
+                FROM donation_records dr
+                JOIN UNNEST($1::bigint[], $2::text[], $3::text[])
+                    AS k(guild_id, provider, external_transaction_id)
+                  ON dr.guild_id = k.guild_id
+                 AND dr.provider = k.provider
+                 AND dr.external_transaction_id = k.external_transaction_id
+                ORDER BY dr.guild_id, dr.provider, dr.external_transaction_id
+                FOR UPDATE OF dr
+                "#,
+            )
+            .bind(&guild_ids)
+            .bind(&providers)
+            .bind(&tx_ids)
+            .fetch_all(&mut *tx)
+            .await?;
+
+        type ExistingDonationKey = (i64, String, String);
+        type ExistingDonationSnapshot = (String, i64, i64, Option<String>);
+
+        let mut existing_map: HashMap<ExistingDonationKey, ExistingDonationSnapshot> =
+            HashMap::with_capacity(existing_rows.len());
+        let mut extra_email_gids: Vec<i64> = Vec::new();
+        let mut extra_email_hashes: Vec<String> = Vec::new();
+        for (gid, prov, ext_id, st, amt, ref_c, hash) in existing_rows {
+            if let Some(ref existing_hash) = hash
+                && locked_email_pairs.insert((gid, existing_hash.clone()))
+            {
+                extra_email_gids.push(gid);
+                extra_email_hashes.push(existing_hash.clone());
+            }
+            existing_map.insert((gid, prov, ext_id), (st, amt, ref_c, hash));
+        }
+
+        if !extra_email_gids.is_empty() {
+            sqlx::query(
+                r#"
+                SELECT pg_advisory_xact_lock(k1, k2)
+                FROM (
+                    SELECT DISTINCT
+                        hashtext('donor_email:' || t.guild_id::text) AS k1,
+                        hashtext(t.email_hash) AS k2
+                    FROM UNNEST($1::bigint[], $2::text[])
+                        AS t(guild_id, email_hash)
+                    ORDER BY 1, 2
+                ) locks
+                "#,
+            )
+            .bind(&extra_email_gids)
+            .bind(&extra_email_hashes)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // 4. Bulk upsert all rows in this page via UNNEST in a single SQL round-trip.
+        let upserted_rows: Vec<UpsertedDonationRecordRow> = sqlx::query_as(
+            r#"
+            INSERT INTO donation_records (
+                guild_id, provider, external_transaction_id, donor_email_hash, masked_email,
+                amount_cents, refunded_cents, currency, status, is_recurring,
+                campaign_code, donated_at, refunded_at, source, created_at, updated_at
+            )
+            SELECT
+                u.guild_id, u.provider, u.external_transaction_id, u.donor_email_hash, u.masked_email,
+                u.amount_cents, u.refunded_cents, u.currency, u.status, u.is_recurring,
+                u.campaign_code, u.donated_at, u.refunded_at, u.source, utc_now_iso(), utc_now_iso()
+            FROM UNNEST(
+                $1::bigint[], $2::text[], $3::text[], $4::text[], $5::text[],
+                $6::bigint[], $7::bigint[], $8::text[], $9::text[], $10::bool[],
+                $11::text[], $12::text[], $13::text[], $14::text[]
+            ) AS u(
+                guild_id, provider, external_transaction_id, donor_email_hash, masked_email,
+                amount_cents, refunded_cents, currency, status, is_recurring,
+                campaign_code, donated_at, refunded_at, source
+            )
+            ON CONFLICT (guild_id, provider, external_transaction_id) DO UPDATE SET
+                donor_email_hash = COALESCE(EXCLUDED.donor_email_hash, donation_records.donor_email_hash),
+                masked_email     = COALESCE(EXCLUDED.masked_email, donation_records.masked_email),
+                amount_cents     = GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents),
+                refunded_cents   = GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents),
+                currency         = EXCLUDED.currency,
+                status           = CASE
+                                     WHEN donation_records.status = 'refunded'
+                                          OR EXCLUDED.status = 'refunded'
+                                          OR (
+                                              GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents) > 0
+                                              AND GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents)
+                                                  >= GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents)
+                                          )
+                                         THEN 'refunded'
+                                     WHEN donation_records.status = 'partially_refunded'
+                                          OR EXCLUDED.status = 'partially_refunded'
+                                          OR GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents) > 0
+                                         THEN 'partially_refunded'
+                                     WHEN donation_records.status = 'succeeded'
+                                          OR EXCLUDED.status = 'succeeded'
+                                         THEN 'succeeded'
+                                     WHEN donation_records.status = 'failed'
+                                          OR EXCLUDED.status = 'failed'
+                                         THEN 'failed'
+                                     ELSE 'pending'
+                                   END,
+                is_recurring     = EXCLUDED.is_recurring OR donation_records.is_recurring,
+                campaign_code    = COALESCE(EXCLUDED.campaign_code, donation_records.campaign_code),
+                refunded_at      = COALESCE(EXCLUDED.refunded_at, donation_records.refunded_at),
+                updated_at       = utc_now_iso()
+            RETURNING id, guild_id, provider, external_transaction_id, donor_email_hash, masked_email,
+                      amount_cents, refunded_cents, currency, status, is_recurring, campaign_code,
+                      donated_at, refunded_at, source, created_at, updated_at,
+                      (xmax = 0) AS was_inserted
+            "#,
+        )
+        .bind(&guild_ids)
+        .bind(&providers)
+        .bind(&tx_ids)
+        .bind(&email_hashes)
+        .bind(&masked_emails)
+        .bind(&amounts)
+        .bind(&refundeds)
+        .bind(&currencies)
+        .bind(&statuses)
+        .bind(&is_recurrings)
+        .bind(&campaign_codes)
+        .bind(&donated_ats)
+        .bind(&refunded_ats)
+        .bind(&sources)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        for upserted in upserted_rows {
+            let inserted = upserted.was_inserted;
+            let record = upserted.record;
+            let key = (
+                record.guild_id,
+                record.provider.clone(),
+                record.external_transaction_id.clone(),
+            );
+            let existing = existing_map.get(&key);
+            let was_refunded = existing.is_some_and(|(st, amt, ref_c, _)| {
+                st == "refunded" || (*amt > 0 && *ref_c >= *amt)
+            });
+            let changed = match existing {
+                None => true,
+                Some((st, amt, ref_c, hash)) => {
+                    st != &record.status
+                        || *amt != record.amount_cents
+                        || *ref_c != record.refunded_cents
+                        || *hash != record.donor_email_hash
+                }
+            };
+            let is_now_refunded = record.is_fully_refunded();
+            let transitioned_to_refunded = !was_refunded && is_now_refunded;
+
+            out.records_upserted += 1;
+            if inserted {
+                out.inserted_count += 1;
+            }
+            if changed {
+                out.drift_count += 1;
+            }
+            if is_now_refunded {
+                if transitioned_to_refunded {
+                    out.refunds_processed += 1;
+                }
+                if let Some(ref hash) = record.donor_email_hash
+                    && refunded_hashes_seen.insert(hash.clone())
+                {
+                    out.refunded_email_hashes.push(hash.clone());
+                }
+            }
+
+            out.records.push(UpsertDonationRecordOutcome {
+                record,
+                inserted,
+                changed,
+                transitioned_to_refunded,
+            });
+        }
+    }
+
+    Ok(out)
 }
 
 /// Returns true if the given HMAC email hash has at least one active, non-fully-refunded donation.

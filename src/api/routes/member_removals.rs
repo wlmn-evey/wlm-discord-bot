@@ -18,7 +18,7 @@ use crate::bot::moderation::{
     send_kick_dm_v2, send_mod_log_v2,
 };
 use crate::db;
-use crate::serde_snowflake::{normalize_reason, parse_snowflake};
+use crate::serde_snowflake::{normalize_reason, parse_snowflake, strip_nul_bytes};
 use crate::state::{AppState, DiscordHandle};
 
 const MAX_PURGE_SECONDS: u32 = 604_800; // 7 days
@@ -186,7 +186,8 @@ pub async fn kick_member(
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
     let gid = staff.require_guild_id()?;
-    let trimmed = payload.reason.trim();
+    let cleaned_reason = strip_nul_bytes(&payload.reason);
+    let trimmed = cleaned_reason.trim();
     if trimmed.is_empty() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -359,7 +360,8 @@ pub async fn ban_member(
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
     let gid = staff.require_guild_id()?;
-    let trimmed = payload.reason.trim();
+    let cleaned_reason = strip_nul_bytes(&payload.reason);
+    let trimmed = cleaned_reason.trim();
     if trimmed.is_empty() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -771,8 +773,8 @@ pub async fn unban_member(
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     verify_actor_ban_permission(&handle, &state, guild_id, &staff, staff_uid)?;
 
-    let safe_reason = payload
-        .reason
+    let cleaned_reason = payload.reason.as_deref().map(strip_nul_bytes);
+    let safe_reason = cleaned_reason
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
