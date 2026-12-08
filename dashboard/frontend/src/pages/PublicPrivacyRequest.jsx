@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { CheckCircleIcon, ShieldCheckIcon, InformationCircleIcon } from '@heroicons/react/24/outline';
-import MemberPortalHeader from '../components/MemberPortalHeader';
-import { apiFetch } from '../api';
+import MemberAtlasShell from '../components/MemberAtlasShell';
+import { apiFetch, withGuildQuery } from '../api';
 
 export default function PublicPrivacyRequest() {
   const [searchParams] = useSearchParams();
@@ -19,8 +19,19 @@ export default function PublicPrivacyRequest() {
   const [submitError, setSubmitError] = useState(null);
   const [confirmation, setConfirmation] = useState(null);
 
+  const inFlightRef = useRef(false);
+  const activeGuildRef = useRef(selectedGuildId);
+  const guildEpochRef = useRef(0);
+
   useEffect(() => {
-    document.title = 'Data Rights Request · WLM Community';
+    document.title = 'Data Rights Request · WLMN';
+    activeGuildRef.current = selectedGuildId;
+    guildEpochRef.current += 1;
+    inFlightRef.current = false;
+    setSubmitting(false);
+    setSubmitError(null);
+    setConfirmation(null);
+
     const controller = new AbortController();
     setLoading(true);
     setLoadError(null);
@@ -51,6 +62,8 @@ export default function PublicPrivacyRequest() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (inFlightRef.current) return;
+
     setSubmitError(null);
     const cleanedId = discordUserId.trim();
     const isValidSnowflake =
@@ -72,12 +85,15 @@ export default function PublicPrivacyRequest() {
       return;
     }
 
+    const targetGuildId = activeGuildRef.current;
+    const startEpoch = guildEpochRef.current;
+    inFlightRef.current = true;
     setSubmitting(true);
     try {
       const resp = await apiFetch('/api/public/privacy/request', {
         method: 'POST',
         suppressUnauthorized: true,
-        guildId: selectedGuildId,
+        guildId: targetGuildId,
         body: JSON.stringify({
           discord_user_id: cleanedId,
           discord_username: discordUsername.trim() || null,
@@ -85,38 +101,41 @@ export default function PublicPrivacyRequest() {
           notes: notes.trim() || null,
         }),
       });
+      if (targetGuildId !== activeGuildRef.current || startEpoch !== guildEpochRef.current) return;
       setConfirmation(resp);
     } catch (err) {
+      if (targetGuildId !== activeGuildRef.current || startEpoch !== guildEpochRef.current) return;
       setSubmitError(err.message || 'We could not submit your request right now.');
     } finally {
-      setSubmitting(false);
+      if (startEpoch === guildEpochRef.current) {
+        inFlightRef.current = false;
+        setSubmitting(false);
+      }
     }
   };
 
   return (
-    <div className="min-h-screen wlm-atelier-bg text-ink py-8 sm:py-10 px-4 sm:px-6">
-      <div className="max-w-3xl mx-auto space-y-6">
-        <MemberPortalHeader activePortal="request" selectedGuildId={selectedGuildId} />
+    <MemberAtlasShell activePortal="request" selectedGuildId={selectedGuildId}>
+      <div className="wlm-ledger rounded-2xl overflow-hidden divide-y divide-line">
+        <header className="wlm-band-sage px-6 py-7 sm:px-8 sm:py-8 space-y-2">
+          <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-band-sage-accent flex items-center gap-1.5">
+            <ShieldCheckIcon className="h-4 w-4" aria-hidden="true" />
+            WLMN · Data Rights
+          </p>
+          <h1 className="font-atlas text-2xl sm:text-3xl font-extrabold tracking-tight text-band-sage-ink">
+            {schema?.title || 'Submit a Data Rights Request'}
+          </h1>
+          <p className="text-sm text-band-sage-muted max-w-2xl leading-relaxed">
+            {schema?.intro ||
+              'Use this form to ask for a copy of your data, request deletion, or update how we use your data, with no login required.'}
+          </p>
+        </header>
 
-        <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
-          <header className="wlm-band-sage px-6 py-7 sm:px-8 sm:py-8 space-y-2">
-            <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-band-sage-accent flex items-center gap-1.5">
-              <ShieldCheckIcon className="h-4 w-4" aria-hidden="true" />
-              WLMN / DATA RIGHTS
-            </p>
-            <h1 className="font-atlas text-2xl sm:text-3xl font-extrabold tracking-tight text-band-sage-ink">
-              {schema?.title || 'Submit a Data Rights Request'}
-            </h1>
-            <p className="text-sm text-band-sage-muted max-w-2xl leading-relaxed">
-              {schema?.intro ||
-                'Use this form to ask for a copy of your data, request deletion, or update how we use your data, with no login required.'}
-            </p>
-          </header>
-
-          <div className="bg-card p-6 sm:p-8 space-y-6">
-
+        <div className="bg-card p-6 sm:p-8 space-y-6">
           {loading && (
-            <div className="py-10 text-center text-ink-muted text-sm">Loading request options...</div>
+            <div className="py-10 text-center text-ink-muted text-sm">
+              Loading request options...
+            </div>
           )}
 
           {loadError && (
@@ -131,12 +150,15 @@ export default function PublicPrivacyRequest() {
           {confirmation ? (
             <div className="rounded-xl bg-sage-bg border border-sage-border p-6 space-y-4">
               <div className="flex items-start gap-3">
-                <CheckCircleIcon className="h-6 w-6 text-sage-ink shrink-0 mt-0.5" aria-hidden="true" />
+                <CheckCircleIcon
+                  className="h-6 w-6 text-sage-ink shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
                 <div className="space-y-1">
-                  <h2 className="font-display text-lg font-semibold text-sage-ink">
-                    Request Received
-                  </h2>
-                  <p className="text-sm text-ink-secondary leading-relaxed">{confirmation.message}</p>
+                  <h2 className="font-atlas text-lg font-bold text-sage-ink">Request Received</h2>
+                  <p className="text-sm text-ink-secondary leading-relaxed">
+                    {confirmation.message}
+                  </p>
                 </div>
               </div>
               <div className="flex flex-wrap gap-3 pt-2">
@@ -151,7 +173,7 @@ export default function PublicPrivacyRequest() {
                   Submit Another Request
                 </button>
                 <Link
-                  to="/legal/privacy"
+                  to={withGuildQuery('/legal/privacy', selectedGuildId)}
                   className="wlm-pressable rounded-xl bg-accent-soft hover:bg-accent-soft-hover border border-accent-border px-4 py-2 text-sm font-semibold text-accent-ink transition-colors"
                 >
                   Read Privacy Policy
@@ -185,13 +207,22 @@ export default function PublicPrivacyRequest() {
                     className="w-full rounded-xl bg-inset border border-line-strong px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                   />
                   <p className="mt-1.5 text-xs text-ink-muted">
-                    In Discord, turn on <strong className="text-ink-secondary">Settings → Advanced → Developer Mode</strong>, then click your profile and choose <strong className="text-ink-secondary">Copy User ID</strong>.
+                    In Discord, turn on{' '}
+                    <strong className="text-ink-secondary">
+                      Settings → Advanced → Developer Mode
+                    </strong>
+                    , then click your profile and choose{' '}
+                    <strong className="text-ink-secondary">Copy User ID</strong>.
                   </p>
                 </div>
 
                 <div>
-                  <label htmlFor="dsr-username" className="block text-sm font-medium text-ink mb-1.5">
-                    Discord Username <span className="text-ink-muted font-normal">(optional)</span>
+                  <label
+                    htmlFor="dsr-username"
+                    className="block text-sm font-medium text-ink mb-1.5"
+                  >
+                    Discord Username{' '}
+                    <span className="text-ink-muted font-normal">(optional)</span>
                   </label>
                   <input
                     id="dsr-username"
@@ -240,7 +271,10 @@ export default function PublicPrivacyRequest() {
 
                 <div>
                   <label htmlFor="dsr-notes" className="block text-sm font-medium text-ink mb-1.5">
-                    Additional Details <span className="text-ink-muted font-normal">(optional, up to 1,000 characters)</span>
+                    Additional Details{' '}
+                    <span className="text-ink-muted font-normal">
+                      (optional, up to 1,000 characters)
+                    </span>
                   </label>
                   <textarea
                     id="dsr-notes"
@@ -254,10 +288,15 @@ export default function PublicPrivacyRequest() {
                 </div>
 
                 <div className="wlm-inset p-3.5 text-xs text-ink-secondary flex gap-2.5">
-                  <InformationCircleIcon className="h-4 w-4 text-accent-ink shrink-0 mt-0.5" aria-hidden="true" />
+                  <InformationCircleIcon
+                    className="h-4 w-4 text-accent-ink shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
                   <p>
-                    We respond to all requests within <strong className="text-ink">{schema.response_window_days || 30} days</strong>.
-                    Before releasing or deleting data, an administrator will verify your identity to protect your account.
+                    We respond to all requests within{' '}
+                    <strong className="text-ink">{schema.response_window_days || 30} days</strong>.
+                    Before releasing or deleting data, an administrator will verify your identity to
+                    protect your account.
                   </p>
                 </div>
 
@@ -271,9 +310,8 @@ export default function PublicPrivacyRequest() {
               </form>
             )
           )}
-          </div>
         </div>
       </div>
-    </div>
+    </MemberAtlasShell>
   );
 }

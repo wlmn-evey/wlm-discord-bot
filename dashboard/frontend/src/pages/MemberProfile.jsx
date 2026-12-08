@@ -9,8 +9,10 @@ import {
 import { apiFetch, apiUrl, withGuildQuery } from '../api';
 import { useToast } from '../context/ToastContext';
 import ConfirmDialog from '../components/ConfirmDialog';
-import MemberPortalHeader from '../components/MemberPortalHeader';
+import MemberAtlasShell from '../components/MemberAtlasShell';
 import MemberServerPicker from '../components/MemberServerPicker';
+
+const DEFAULT_GUILD_SENTINEL = '__default__';
 
 const MONTHS = [
   { value: '', label: 'Month...' },
@@ -91,27 +93,16 @@ export default function MemberProfile() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [authErrorParam] = useState(() => searchParams.get('auth_error'));
+
   const requestSeqRef = useRef(0);
   const abortRef = useRef(null);
-
-  useEffect(() => {
-    if (!searchParams.has('auth_error')) return;
-    const next = new URLSearchParams(searchParams);
-    next.delete('auth_error');
-    setSearchParams(next, { replace: true });
-  }, [searchParams, setSearchParams]);
-
-  const handleSelectGuild = useCallback(
-    (gid, _guild, opts = {}) => {
-      const next = new URLSearchParams(searchParams);
-      if (gid) next.set('guild_id', gid);
-      else next.delete('guild_id');
-      setSearchParams(next, { replace: Boolean(opts.replace) });
-      setConfirmDelete(false);
-      setError(null);
-    },
-    [searchParams, setSearchParams]
-  );
+  const activeGuildRef = useRef(selectedGuildId);
+  const loadedGuildIdRef = useRef(null);
+  const inFlightGuildIdRef = useRef(null);
+  const guildSwitchEpochRef = useRef(0);
+  const saveInFlightRef = useRef(false);
+  const optOutInFlightRef = useRef(false);
+  const deleteInFlightRef = useRef(false);
 
   // Form state
   const [displayName, setDisplayName] = useState('');
@@ -122,6 +113,13 @@ export default function MemberProfile() {
   const [birthdayMonth, setBirthdayMonth] = useState('');
   const [birthdayDay, setBirthdayDay] = useState('');
   const [avatarUrl, setAvatarUrl] = useState('');
+
+  useEffect(() => {
+    if (!searchParams.has('auth_error')) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete('auth_error');
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
 
   const hydrateForm = useCallback((profile, me) => {
     setDisplayName(profile?.display_name || me?.display_name || me?.username || '');
@@ -135,72 +133,152 @@ export default function MemberProfile() {
   }, []);
 
   const resetSessionState = useCallback(() => {
+    loadedGuildIdRef.current = null;
+    inFlightGuildIdRef.current = null;
+    saveInFlightRef.current = false;
+    optOutInFlightRef.current = false;
+    deleteInFlightRef.current = false;
     setMember(null);
     setMeta(null);
     setError(null);
     setConfirmDelete(false);
+    setSaving(false);
+    setOptOutBusy(false);
+    setDeleting(false);
     hydrateForm(null, null);
   }, [hydrateForm]);
 
-  const loadProfile = useCallback(async () => {
-    const seq = ++requestSeqRef.current;
-    if (abortRef.current) {
-      abortRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    setLoading(true);
-    setError(null);
-    let meResolved = false;
-    try {
-      const me = await apiFetch('/api/member/me', {
-        suppressUnauthorized: true,
-        signal: controller.signal,
-      });
-      if (seq !== requestSeqRef.current) return;
-      meResolved = true;
-      setMember(me);
-
-      const data = await apiFetch('/api/member/profile', {
-        suppressUnauthorized: true,
-        guildId: selectedGuildId,
-        signal: controller.signal,
-      });
-      if (seq !== requestSeqRef.current) return;
-      setMeta(data);
-      hydrateForm(data.profile, me);
-      setError(null);
-    } catch (err) {
-      if (err?.name === 'AbortError' || seq !== requestSeqRef.current) return;
-      if (err.status === 401 || (!meResolved && err.status === 403)) {
-        resetSessionState();
-      } else if (err.status === 403) {
-        setMeta(null);
-        setError(err.message || 'You do not have access to your profile on this server.');
-      } else {
-        setError(err.message || 'Could not load your community profile right now.');
-      }
-    } finally {
-      if (seq === requestSeqRef.current) setLoading(false);
-    }
-  }, [selectedGuildId, hydrateForm, resetSessionState]);
-
-  useEffect(() => {
-    document.title = 'My Community Profile · WLM Community';
-    loadProfile();
-    return () => {
+  const loadProfile = useCallback(
+    async (guildIdOverride = activeGuildRef.current) => {
+      const targetGuildId = guildIdOverride ?? null;
+      const seq = ++requestSeqRef.current;
       if (abortRef.current) {
         abortRef.current.abort();
       }
-    };
-  }, [loadProfile]);
+      const controller = new AbortController();
+      abortRef.current = controller;
+      inFlightGuildIdRef.current = targetGuildId || DEFAULT_GUILD_SENTINEL;
 
-  const maxDayForMonth =
-    MONTHS.find((m) => m.value === birthdayMonth)?.maxDay || 31;
+      setLoading(true);
+      setError(null);
+      let meResolved = false;
+      try {
+        const me = await apiFetch('/api/member/me', {
+          suppressUnauthorized: true,
+          signal: controller.signal,
+        });
+        if (seq !== requestSeqRef.current) return;
+        meResolved = true;
+        setMember(me);
+
+        if (!targetGuildId && me?.guild_id) {
+          inFlightGuildIdRef.current = me.guild_id;
+          if (!activeGuildRef.current) {
+            activeGuildRef.current = me.guild_id;
+          }
+        }
+
+        const data = await apiFetch('/api/member/profile', {
+          suppressUnauthorized: true,
+          guildId: targetGuildId,
+          signal: controller.signal,
+        });
+        if (seq !== requestSeqRef.current) return;
+
+        const resolvedGuildId = data?.guild_id || targetGuildId || me?.guild_id || null;
+        loadedGuildIdRef.current = resolvedGuildId;
+        inFlightGuildIdRef.current = null;
+        if (resolvedGuildId && !activeGuildRef.current) {
+          activeGuildRef.current = resolvedGuildId;
+        }
+
+        setMeta(data);
+        hydrateForm(data.profile, me);
+        setError(null);
+      } catch (err) {
+        if (err?.name === 'AbortError' || seq !== requestSeqRef.current) return;
+        inFlightGuildIdRef.current = null;
+        loadedGuildIdRef.current = null;
+        if (err.status === 401 || (!meResolved && err.status === 403)) {
+          resetSessionState();
+        } else if (err.status === 403) {
+          setMeta(null);
+          setError(err.message || 'You do not have access to your profile on this server.');
+        } else {
+          setError(err.message || 'Could not load your community profile right now.');
+        }
+      } finally {
+        if (seq === requestSeqRef.current) setLoading(false);
+      }
+    },
+    [hydrateForm, resetSessionState]
+  );
+
+  const handleSelectGuild = useCallback(
+    (gid, _guild, opts = {}) => {
+      if (
+        opts.replace &&
+        opts.isPrimaryFallback &&
+        gid &&
+        (inFlightGuildIdRef.current === DEFAULT_GUILD_SENTINEL ||
+          inFlightGuildIdRef.current === gid ||
+          loadedGuildIdRef.current === gid)
+      ) {
+        if (inFlightGuildIdRef.current === DEFAULT_GUILD_SENTINEL) {
+          inFlightGuildIdRef.current = gid;
+        }
+        activeGuildRef.current = gid;
+      }
+      const next = new URLSearchParams(searchParams);
+      if (gid) next.set('guild_id', gid);
+      else next.delete('guild_id');
+      setSearchParams(next, { replace: Boolean(opts.replace) });
+    },
+    [searchParams, setSearchParams]
+  );
+
+  // Sync guild state & clear transient modals/drafts on any guild change (including Back/Forward),
+  // while skipping redundant reloads when bare /profile resolves to the already-loaded primary guild.
+  useEffect(() => {
+    document.title = 'My Community Profile · WLMN';
+
+    if (
+      selectedGuildId &&
+      (selectedGuildId === loadedGuildIdRef.current ||
+        selectedGuildId === inFlightGuildIdRef.current)
+    ) {
+      activeGuildRef.current = selectedGuildId;
+      return;
+    }
+
+    activeGuildRef.current = selectedGuildId;
+    loadedGuildIdRef.current = null;
+    inFlightGuildIdRef.current = null;
+    guildSwitchEpochRef.current += 1;
+    saveInFlightRef.current = false;
+    optOutInFlightRef.current = false;
+    deleteInFlightRef.current = false;
+
+    setConfirmDelete(false);
+    setSaving(false);
+    setOptOutBusy(false);
+    setDeleting(false);
+    setMeta(null);
+    setError(null);
+    loadProfile(selectedGuildId);
+  }, [selectedGuildId, loadProfile]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const maxDayForMonth = MONTHS.find((m) => m.value === birthdayMonth)?.maxDay || 31;
 
   const handleSave = async (e) => {
     e.preventDefault();
+    if (saveInFlightRef.current) return;
     if (birthdayMonth && !birthdayDay) {
       toast.error('Please pick both a birthday month and day, or clear the month.');
       return;
@@ -212,12 +290,16 @@ export default function MemberProfile() {
       );
       return;
     }
+
+    const targetGuildId = activeGuildRef.current;
+    const startEpoch = guildSwitchEpochRef.current;
+    saveInFlightRef.current = true;
+    setSaving(true);
     try {
-      setSaving(true);
       const res = await apiFetch('/api/member/profile', {
         method: 'PUT',
         suppressUnauthorized: true,
-        guildId: selectedGuildId,
+        guildId: targetGuildId,
         body: JSON.stringify({
           display_name: displayName,
           pronouns: pronouns || null,
@@ -229,10 +311,16 @@ export default function MemberProfile() {
           avatar_url: trimmedAvatar || null,
         }),
       });
+      if (targetGuildId !== activeGuildRef.current || startEpoch !== guildSwitchEpochRef.current) {
+        return;
+      }
       setMeta(res);
       hydrateForm(res.profile, member);
       toast.success('Saved your community profile!');
     } catch (err) {
+      if (targetGuildId !== activeGuildRef.current || startEpoch !== guildSwitchEpochRef.current) {
+        return;
+      }
       if (err.status === 401) {
         resetSessionState();
         toast.warning('Your session expired. Please sign in with Discord again.');
@@ -240,32 +328,53 @@ export default function MemberProfile() {
         toast.error(err.message || 'Could not save your profile.');
       }
     } finally {
-      setSaving(false);
+      if (startEpoch === guildSwitchEpochRef.current) {
+        saveInFlightRef.current = false;
+        setSaving(false);
+      }
     }
   };
 
   const handleToggleBirthdayOptOut = async () => {
-    if (!meta || optOutBusy) return;
+    if (!meta || optOutInFlightRef.current) return;
+    const targetGuildId = activeGuildRef.current;
+    const startEpoch = guildSwitchEpochRef.current;
+    optOutInFlightRef.current = true;
     setOptOutBusy(true);
     try {
       if (meta.birthday_opted_out) {
         await apiFetch('/api/member/privacy/restrictions/birthday_announcements', {
           method: 'DELETE',
           suppressUnauthorized: true,
-          guildId: selectedGuildId,
+          guildId: targetGuildId,
         });
+        if (
+          targetGuildId !== activeGuildRef.current ||
+          startEpoch !== guildSwitchEpochRef.current
+        ) {
+          return;
+        }
         toast.success('Birthday announcements resumed.');
       } else {
         await apiFetch('/api/member/privacy/restrictions', {
           method: 'POST',
           suppressUnauthorized: true,
-          guildId: selectedGuildId,
+          guildId: targetGuildId,
           body: JSON.stringify({ restriction_type: 'birthday_announcements' }),
         });
+        if (
+          targetGuildId !== activeGuildRef.current ||
+          startEpoch !== guildSwitchEpochRef.current
+        ) {
+          return;
+        }
         toast.success('Paused birthday announcements for your account.');
       }
-      await loadProfile();
+      await loadProfile(targetGuildId);
     } catch (err) {
+      if (targetGuildId !== activeGuildRef.current || startEpoch !== guildSwitchEpochRef.current) {
+        return;
+      }
       if (err.status === 401) {
         resetSessionState();
         toast.warning('Your session expired. Please sign in with Discord again.');
@@ -273,22 +382,35 @@ export default function MemberProfile() {
         toast.error(err.message || 'Could not update birthday preference.');
       }
     } finally {
-      setOptOutBusy(false);
+      if (startEpoch === guildSwitchEpochRef.current) {
+        optOutInFlightRef.current = false;
+        setOptOutBusy(false);
+      }
     }
   };
 
   const handleDeleteProfile = async () => {
+    if (deleteInFlightRef.current) return;
+    const targetGuildId = activeGuildRef.current;
+    const startEpoch = guildSwitchEpochRef.current;
+    deleteInFlightRef.current = true;
+    setDeleting(true);
     try {
-      setDeleting(true);
       await apiFetch('/api/member/profile', {
         method: 'DELETE',
         suppressUnauthorized: true,
-        guildId: selectedGuildId,
+        guildId: targetGuildId,
       });
+      if (targetGuildId !== activeGuildRef.current || startEpoch !== guildSwitchEpochRef.current) {
+        return;
+      }
       toast.success('Removed your community profile.');
       setConfirmDelete(false);
-      await loadProfile();
+      await loadProfile(targetGuildId);
     } catch (err) {
+      if (targetGuildId !== activeGuildRef.current || startEpoch !== guildSwitchEpochRef.current) {
+        return;
+      }
       if (err.status === 401) {
         resetSessionState();
         toast.warning('Your session expired. Please sign in with Discord again.');
@@ -296,7 +418,10 @@ export default function MemberProfile() {
         toast.error(err.message || 'Could not delete your profile.');
       }
     } finally {
-      setDeleting(false);
+      if (startEpoch === guildSwitchEpochRef.current) {
+        deleteInFlightRef.current = false;
+        setDeleting(false);
+      }
     }
   };
 
@@ -321,29 +446,30 @@ export default function MemberProfile() {
     }
   };
 
-  return (
-    <div className="min-h-screen wlm-atelier-bg text-ink py-8 sm:py-10 px-4 sm:px-6">
-      <div className="max-w-3xl mx-auto space-y-6">
-        <MemberPortalHeader activePortal="profile" selectedGuildId={selectedGuildId} />
+  const effectiveGuildId = selectedGuildId || member?.guild_id || null;
 
+  return (
+    <>
+      <MemberAtlasShell activePortal="profile" selectedGuildId={effectiveGuildId}>
         <MemberServerPicker
           enabled={Boolean(member)}
           selectedGuildId={selectedGuildId}
           onSelectGuild={handleSelectGuild}
         />
 
-        <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+        <div className="wlm-ledger rounded-2xl overflow-hidden divide-y divide-line">
           <header className="wlm-band-lagoon px-6 py-7 sm:px-8 sm:py-8 flex flex-wrap items-start justify-between gap-4">
             <div className="space-y-2 max-w-xl">
               <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-band-lagoon-accent flex items-center gap-1.5">
                 <IdentificationIcon className="h-4 w-4" aria-hidden="true" />
-                WLMN / COMMUNITY PROFILE
+                WLMN · Community Profile
               </p>
               <h1 className="font-atlas text-2xl sm:text-3xl font-extrabold tracking-tight text-band-lagoon-ink">
                 My Community Profile
               </h1>
               <p className="text-sm text-band-lagoon-muted leading-relaxed">
-                Customize how you want to be known and optionally add your birthday (month &amp; day only).
+                Customize how you want to be known and optionally add your birthday (month &amp; day
+                only).
               </p>
             </div>
             {member && (
@@ -366,289 +492,291 @@ export default function MemberProfile() {
           </header>
 
           <div className="bg-card p-6 sm:p-8 space-y-6">
-
-          {authErrorParam && !member && (
-            <div
-              role="alert"
-              className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm"
-            >
-              {AUTH_ERROR_MESSAGES[authErrorParam] ||
-                'Discord sign-in could not be completed. Please try again.'}
-            </div>
-          )}
-
-          {loading ? (
-            <div className="py-10 text-center text-sm text-ink-muted">
-              Loading your community profile...
-            </div>
-          ) : error ? (
-            <div
-              role="alert"
-              className="rounded-xl bg-clay-bg border border-clay-border p-4 text-sm text-clay-ink flex items-center justify-between gap-3"
-            >
-              <span>{error}</span>
-              <button
-                type="button"
-                onClick={loadProfile}
-                className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent transition-opacity"
+            {authErrorParam && !member && (
+              <div
+                role="alert"
+                className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm"
               >
-                Retry
-              </button>
-            </div>
-          ) : !member ? (
-            <div className="wlm-inset p-6 text-center space-y-4">
-              <h2 className="font-display text-lg font-semibold text-ink">
-                Sign in with Discord to edit your profile
-              </h2>
-              <p className="text-sm text-ink-secondary max-w-md mx-auto">
-                Your profile details are private by default and can be exported or erased anytime
-                under Privacy Settings.
-              </p>
-              <a
-                href={apiUrl(
-                  `/api/auth/login?mode=member&return_to=${encodeURIComponent(
-                    withGuildQuery('/profile', selectedGuildId)
-                  )}`
-                )}
-                className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-accent hover:bg-accent-hover px-5 py-2.5 text-sm font-semibold text-on-accent transition-colors"
+                {AUTH_ERROR_MESSAGES[authErrorParam] ||
+                  'Discord sign-in could not be completed. Please try again.'}
+              </div>
+            )}
+
+            {loading ? (
+              <div className="py-10 text-center text-sm text-ink-muted">
+                Loading your community profile...
+              </div>
+            ) : error ? (
+              <div
+                role="alert"
+                className="rounded-xl bg-clay-bg border border-clay-border p-4 text-sm text-clay-ink flex items-center justify-between gap-3"
               >
-                Sign in with Discord
-              </a>
-            </div>
-          ) : (
-            <form onSubmit={handleSave} className="space-y-5">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label
-                    htmlFor="prof-name"
-                    className="block text-xs font-medium text-ink-secondary mb-1.5"
-                  >
-                    Display Name *
-                  </label>
-                  <input
-                    id="prof-name"
-                    type="text"
-                    required
-                    maxLength={100}
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="prof-pronouns"
-                    className="block text-xs font-medium text-ink-secondary mb-1.5"
-                  >
-                    Pronouns (optional)
-                  </label>
-                  <input
-                    id="prof-pronouns"
-                    type="text"
-                    maxLength={50}
-                    value={pronouns}
-                    onChange={(e) => setPronouns(e.target.value)}
-                    placeholder="e.g. she/her, they/them"
-                    className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label htmlFor="prof-bio" className="text-xs font-medium text-ink-secondary">
-                    Bio (optional)
-                  </label>
-                  <span className="text-[11px] text-ink-muted tabular-nums">{bio.length} / 500</span>
-                </div>
-                <textarea
-                  id="prof-bio"
-                  rows={3}
-                  maxLength={500}
-                  value={bio}
-                  onChange={(e) => setBio(e.target.value)}
-                  placeholder="Share a bit about yourself..."
-                  className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label
-                    htmlFor="prof-location"
-                    className="block text-xs font-medium text-ink-secondary mb-1.5"
-                  >
-                    Location (optional, private)
-                  </label>
-                  <input
-                    id="prof-location"
-                    type="text"
-                    maxLength={100}
-                    value={location}
-                    onChange={(e) => setLocation(e.target.value)}
-                    placeholder="e.g. Seattle, WA"
-                    className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
-                  />
-                </div>
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label htmlFor="prof-tz" className="text-xs font-medium text-ink-secondary">
-                      Timezone (IANA, optional)
-                    </label>
-                    <button
-                      type="button"
-                      onClick={handleDetectTimezone}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-accent-ink hover:underline"
-                    >
-                      <GlobeAltIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                      Auto-detect
-                    </button>
-                  </div>
-                  <input
-                    id="prof-tz"
-                    type="text"
-                    list="member-iana-tz"
-                    maxLength={50}
-                    value={timezone}
-                    onChange={(e) => setTimezone(e.target.value)}
-                    placeholder="America/New_York"
-                    className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
-                  />
-                  <datalist id="member-iana-tz">
-                    {COMMON_TIMEZONES.map((tz) => (
-                      <option key={tz} value={tz} />
-                    ))}
-                  </datalist>
-                </div>
-              </div>
-
-              <div className="wlm-inset p-4 space-y-3">
-                <div className="flex items-center gap-2 text-sm font-semibold text-ink">
-                  <CakeIcon className="h-4 w-4 text-ochre-ink" aria-hidden="true" />
-                  Optional Birthday (Month &amp; Day Only)
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <select
-                    aria-label="Birthday month"
-                    value={birthdayMonth}
-                    onChange={(e) => {
-                      const nextM = e.target.value;
-                      setBirthdayMonth(nextM);
-                      if (!nextM) {
-                        setBirthdayDay('');
-                      } else {
-                        const maxD = MONTHS.find((m) => m.value === nextM)?.maxDay || 31;
-                        if (Number(birthdayDay) > maxD) setBirthdayDay(String(maxD));
-                      }
-                    }}
-                    className="rounded-xl bg-card border border-line-strong px-3 py-2 text-sm text-ink focus:border-accent"
-                  >
-                    {MONTHS.map((m) => (
-                      <option key={m.value || 'none'} value={m.value}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    aria-label="Birthday day"
-                    disabled={!birthdayMonth}
-                    required={Boolean(birthdayMonth)}
-                    value={birthdayDay}
-                    onChange={(e) => setBirthdayDay(e.target.value)}
-                    className="rounded-xl bg-card border border-line-strong px-3 py-2 text-sm text-ink disabled:opacity-40 focus:border-accent"
-                  >
-                    <option value="">Day...</option>
-                    {Array.from({ length: maxDayForMonth }, (_, idx) => (
-                      <option key={idx + 1} value={String(idx + 1)}>
-                        {idx + 1}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                {meta && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-ink-muted">
-                    <span>
-                      {meta.birthday_opted_out
-                        ? 'Birthday announcements are paused for your account.'
-                        : meta.birthday_announcements_enabled
-                          ? `Daily birthday wishes post using the server timezone (${meta.guild_timezone}).`
-                          : 'Daily birthday announcements are currently turned off by server admins.'}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={optOutBusy}
-                      onClick={handleToggleBirthdayOptOut}
-                      className="text-accent-ink hover:underline font-medium"
-                    >
-                      {optOutBusy
-                        ? 'Updating...'
-                        : meta.birthday_opted_out
-                          ? 'Resume Birthday Wishes'
-                          : 'Opt Out of Birthday Wishes'}
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div>
-                <label
-                  htmlFor="prof-avatar"
-                  className="block text-xs font-medium text-ink-secondary mb-1.5"
-                >
-                  Custom Avatar URL (Discord CDN HTTPS only, optional)
-                </label>
-                <input
-                  id="prof-avatar"
-                  type="url"
-                  maxLength={500}
-                  value={avatarUrl}
-                  onChange={(e) => setAvatarUrl(e.target.value)}
-                  placeholder="https://cdn.discordapp.com/avatars/..."
-                  className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
-                />
-                <p className="text-[11px] text-ink-muted mt-1">
-                  Only HTTPS links hosted on <code className="text-ink-secondary">cdn.discordapp.com</code> or{' '}
-                  <code className="text-ink-secondary">media.discordapp.net</code> are accepted.
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-line">
-                {meta?.profile ? (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDelete(true)}
-                    className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-clay-bg hover:bg-clay-fill text-clay-ink hover:text-on-accent border border-clay-border transition-colors"
-                  >
-                    <TrashIcon className="h-4 w-4" aria-hidden="true" />
-                    Delete Profile
-                  </button>
-                ) : (
-                  <span />
-                )}
+                <span>{error}</span>
                 <button
-                  type="submit"
-                  disabled={saving || !displayName.trim()}
-                  className="wlm-pressable px-5 py-2.5 rounded-xl text-sm font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50 transition-colors"
+                  type="button"
+                  onClick={() => loadProfile(selectedGuildId)}
+                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent transition-opacity"
                 >
-                  {saving ? 'Saving...' : 'Save Profile'}
+                  Retry
                 </button>
               </div>
-            </form>
-          )}
+            ) : !member ? (
+              <div className="wlm-inset p-6 text-center space-y-4">
+                <h2 className="font-atlas text-lg font-bold text-ink">
+                  Sign in with Discord to edit your profile
+                </h2>
+                <p className="text-sm text-ink-secondary max-w-md mx-auto">
+                  Your profile details are private by default and can be exported or erased anytime
+                  under Privacy Settings.
+                </p>
+                <a
+                  href={apiUrl(
+                    `/api/auth/login?mode=member&return_to=${encodeURIComponent(
+                      withGuildQuery('/profile', selectedGuildId)
+                    )}`
+                  )}
+                  className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-accent hover:bg-accent-hover px-5 py-2.5 text-sm font-semibold text-on-accent transition-colors"
+                >
+                  Sign in with Discord
+                </a>
+              </div>
+            ) : (
+              <form onSubmit={handleSave} className="space-y-5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label
+                      htmlFor="prof-name"
+                      className="block text-xs font-medium text-ink-secondary mb-1.5"
+                    >
+                      Display Name *
+                    </label>
+                    <input
+                      id="prof-name"
+                      type="text"
+                      required
+                      maxLength={100}
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="prof-pronouns"
+                      className="block text-xs font-medium text-ink-secondary mb-1.5"
+                    >
+                      Pronouns (optional)
+                    </label>
+                    <input
+                      id="prof-pronouns"
+                      type="text"
+                      maxLength={50}
+                      value={pronouns}
+                      onChange={(e) => setPronouns(e.target.value)}
+                      placeholder="e.g. she/her, they/them"
+                      className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label htmlFor="prof-bio" className="text-xs font-medium text-ink-secondary">
+                      Bio (optional)
+                    </label>
+                    <span className="text-[11px] text-ink-muted tabular-nums">
+                      {bio.length} / 500
+                    </span>
+                  </div>
+                  <textarea
+                    id="prof-bio"
+                    rows={3}
+                    maxLength={500}
+                    value={bio}
+                    onChange={(e) => setBio(e.target.value)}
+                    placeholder="Share a bit about yourself..."
+                    className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label
+                      htmlFor="prof-location"
+                      className="block text-xs font-medium text-ink-secondary mb-1.5"
+                    >
+                      Location (optional, private)
+                    </label>
+                    <input
+                      id="prof-location"
+                      type="text"
+                      maxLength={100}
+                      value={location}
+                      onChange={(e) => setLocation(e.target.value)}
+                      placeholder="e.g. Seattle, WA"
+                      className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label htmlFor="prof-tz" className="text-xs font-medium text-ink-secondary">
+                        Timezone (optional)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={handleDetectTimezone}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-accent-ink hover:underline"
+                      >
+                        <GlobeAltIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                        Auto-detect
+                      </button>
+                    </div>
+                    <input
+                      id="prof-tz"
+                      type="text"
+                      list="member-iana-tz"
+                      maxLength={50}
+                      value={timezone}
+                      onChange={(e) => setTimezone(e.target.value)}
+                      placeholder="America/New_York"
+                      className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
+                    />
+                    <datalist id="member-iana-tz">
+                      {COMMON_TIMEZONES.map((tz) => (
+                        <option key={tz} value={tz} />
+                      ))}
+                    </datalist>
+                  </div>
+                </div>
+
+                <div className="wlm-inset p-4 space-y-3">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-ink">
+                    <CakeIcon className="h-4 w-4 text-ochre-ink" aria-hidden="true" />
+                    Optional Birthday (Month &amp; Day Only)
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <select
+                      aria-label="Birthday month"
+                      value={birthdayMonth}
+                      onChange={(e) => {
+                        const nextM = e.target.value;
+                        setBirthdayMonth(nextM);
+                        if (!nextM) {
+                          setBirthdayDay('');
+                        } else {
+                          const maxD = MONTHS.find((m) => m.value === nextM)?.maxDay || 31;
+                          if (Number(birthdayDay) > maxD) setBirthdayDay(String(maxD));
+                        }
+                      }}
+                      className="rounded-xl bg-card border border-line-strong px-3 py-2 text-sm text-ink focus:border-accent"
+                    >
+                      {MONTHS.map((m) => (
+                        <option key={m.value || 'none'} value={m.value}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label="Birthday day"
+                      disabled={!birthdayMonth}
+                      required={Boolean(birthdayMonth)}
+                      value={birthdayDay}
+                      onChange={(e) => setBirthdayDay(e.target.value)}
+                      className="rounded-xl bg-card border border-line-strong px-3 py-2 text-sm text-ink disabled:opacity-40 focus:border-accent"
+                    >
+                      <option value="">Day...</option>
+                      {Array.from({ length: maxDayForMonth }, (_, idx) => (
+                        <option key={idx + 1} value={String(idx + 1)}>
+                          {idx + 1}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {meta && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-ink-muted">
+                      <span>
+                        {meta.birthday_opted_out
+                          ? 'Birthday announcements are paused for your account.'
+                          : meta.birthday_announcements_enabled
+                            ? `Daily birthday wishes post using the server timezone (${meta.guild_timezone}).`
+                            : 'Daily birthday announcements are currently turned off by server admins.'}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={optOutBusy}
+                        onClick={handleToggleBirthdayOptOut}
+                        className="text-accent-ink hover:underline font-medium"
+                      >
+                        {optOutBusy
+                          ? 'Updating...'
+                          : meta.birthday_opted_out
+                            ? 'Resume Birthday Wishes'
+                            : 'Opt Out of Birthday Wishes'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="prof-avatar"
+                    className="block text-xs font-medium text-ink-secondary mb-1.5"
+                  >
+                    Custom Avatar URL (Discord CDN HTTPS only, optional)
+                  </label>
+                  <input
+                    id="prof-avatar"
+                    type="url"
+                    maxLength={500}
+                    value={avatarUrl}
+                    onChange={(e) => setAvatarUrl(e.target.value)}
+                    placeholder="https://cdn.discordapp.com/avatars/..."
+                    className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
+                  />
+                  <p className="text-[11px] text-ink-muted mt-1">
+                    Only HTTPS links hosted on{' '}
+                    <code className="text-ink-secondary">cdn.discordapp.com</code> or{' '}
+                    <code className="text-ink-secondary">media.discordapp.net</code> are accepted.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-line">
+                  {meta?.profile ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(true)}
+                      className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-clay-bg hover:bg-clay-fill text-clay-ink hover:text-on-accent border border-clay-border transition-colors"
+                    >
+                      <TrashIcon className="h-4 w-4" aria-hidden="true" />
+                      Delete Profile
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  <button
+                    type="submit"
+                    disabled={saving || !displayName.trim()}
+                    className="wlm-pressable px-5 py-2.5 rounded-xl text-sm font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50 transition-colors"
+                  >
+                    {saving ? 'Saving...' : 'Save Profile'}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
-      </div>
+      </MemberAtlasShell>
 
       <ConfirmDialog
         open={confirmDelete}
         variant="danger"
         title="Delete your community profile?"
-        description="This permanently removes your saved bio, location, timezone, pronouns, avatar URL, and birthday from the community profile table."
+        description="This permanently deletes your saved bio, location, timezone, pronouns, avatar URL, and birthday."
         confirmLabel="Delete My Profile"
         busy={deleting}
         onConfirm={handleDeleteProfile}
         onCancel={() => setConfirmDelete(false)}
       />
-    </div>
+    </>
   );
 }

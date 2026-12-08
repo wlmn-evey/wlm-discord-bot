@@ -11,7 +11,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { BrandBadge } from './BrandLogo';
 import ComfortControls from './ComfortControls';
-import MolecularField from './MolecularField';
+import { usePreferences } from '../context/PreferencesContext';
 import { withGuildQuery } from '../api';
 
 const PORTAL_TABS = [
@@ -23,26 +23,17 @@ const PORTAL_TABS = [
   { id: 'donate', label: 'Supporter', path: '/donate', icon: HeartIcon },
 ];
 
-const TAB_SPRING = { type: 'spring', stiffness: 450, damping: 35, mass: 0.7 };
+const TAB_TRANSITION = { duration: 0.18, ease: [0.22, 1, 0.36, 1] };
 
 /**
- * Luminous Sunlit Atelier header bar for all 6 Member Self-Service Portals.
- * Features an interactive WLMN molecular light backdrop, gliding spring tab bar,
- * and integrated Display & Sensory Comfort controls.
+ * Flat WLMN Synthesis hairline header bar for all Member Hub & Public pages.
+ * Keeps Display & Comfort popovers unclipped (no overflow-hidden on <header>).
  */
 export default function MemberPortalHeader({ activePortal, selectedGuildId = null }) {
-  return (
-    <header className="wlm-surface relative z-30 p-4 sm:p-5 flex flex-col gap-4">
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]"
-      >
-        <MolecularField density={14} />
-        <div
-          className="pointer-events-none absolute inset-0 bg-gradient-to-r from-card/85 via-card/45 to-transparent"
-        />
-      </div>
+  const { isCalmMotion } = usePreferences();
 
+  return (
+    <header className="bg-card border border-line rounded-2xl relative z-30 p-4 sm:p-5 flex flex-col gap-4">
       <div className="relative z-20 flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-line">
         <Link
           to="/"
@@ -50,10 +41,10 @@ export default function MemberPortalHeader({ activePortal, selectedGuildId = nul
         >
           <BrandBadge size="sm" />
           <div className="leading-tight">
-            <span className="font-display text-sm font-extrabold tracking-tight block">
+            <span className="font-atlas text-sm font-extrabold tracking-tight block">
               Wanna Learn More Network
             </span>
-            <span className="text-[11px] text-ink-muted block">Member Self-Service</span>
+            <span className="text-[11px] text-ink-muted block">Member Hub</span>
           </div>
         </Link>
 
@@ -61,7 +52,7 @@ export default function MemberPortalHeader({ activePortal, selectedGuildId = nul
           <ComfortControls />
           <Link
             to="/"
-            className="wlm-pressable text-xs font-medium rounded-xl border border-line bg-card/90 hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 shadow-2xs"
+            className="wlm-pressable text-xs font-medium rounded-lg border border-line bg-canvas hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5"
           >
             Staff Console
           </Link>
@@ -85,14 +76,20 @@ export default function MemberPortalHeader({ activePortal, selectedGuildId = nul
                   active ? 'text-accent-ink' : 'text-ink-secondary hover:text-ink'
                 }`}
               >
-                {active && (
-                  <motion.span
-                    layoutId="wlm-member-portal-tab"
-                    transition={TAB_SPRING}
-                    className="absolute inset-0 rounded-lg bg-card border border-accent-border shadow-2xs"
-                    aria-hidden="true"
-                  />
-                )}
+                {active &&
+                  (isCalmMotion ? (
+                    <span
+                      className="absolute inset-0 rounded-lg bg-card border border-accent-border"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <motion.span
+                      layoutId="wlm-member-portal-tab"
+                      transition={TAB_TRANSITION}
+                      className="absolute inset-0 rounded-lg bg-card border border-accent-border"
+                      aria-hidden="true"
+                    />
+                  ))}
                 <span className="relative z-10 inline-flex items-center gap-1.5">
                   <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span>{tab.label}</span>
@@ -104,7 +101,7 @@ export default function MemberPortalHeader({ activePortal, selectedGuildId = nul
 
         <div className="flex items-center gap-3 text-xs text-ink-muted">
           <Link
-            to="/legal/privacy"
+            to={withGuildQuery('/legal/privacy', selectedGuildId)}
             aria-current={activePortal === 'policy' ? 'page' : undefined}
             className={
               activePortal === 'policy'
