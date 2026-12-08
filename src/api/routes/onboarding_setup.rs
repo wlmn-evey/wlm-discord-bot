@@ -264,8 +264,10 @@ pub struct GrandfatherPreviewRequest {
     #[serde(default, alias = "member_role_id")]
     pub target_role_id: Option<String>,
     #[serde(default)]
+    pub unapproved_role_id: Option<String>,
+    #[serde(default)]
     pub cutoff_before: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "exclude_unapproved_role")]
     pub exclude_unapproved: bool,
 }
 
@@ -305,8 +307,10 @@ pub struct GrandfatherExecuteRequest {
     #[serde(default, alias = "member_role_id")]
     pub target_role_id: Option<String>,
     #[serde(default)]
+    pub unapproved_role_id: Option<String>,
+    #[serde(default)]
     pub cutoff_before: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "exclude_unapproved_role")]
     pub exclude_unapproved: bool,
     #[serde(default)]
     pub policy: Option<String>,
@@ -2821,7 +2825,7 @@ pub async fn provision_channel_api(
     let gcfg = state.guild_config(gid).await;
 
     let mut staff_role_ids: Vec<u64> = match payload.staff_role_ids.as_ref() {
-        Some(list) => {
+        Some(list) if !list.is_empty() => {
             let mut parsed = Vec::with_capacity(list.len());
             for raw in list {
                 let id = parse_snowflake(raw)
@@ -2833,9 +2837,22 @@ pub async fn provision_channel_api(
                     parsed.push(id);
                 }
             }
-            parsed
+            if parsed.is_empty() {
+                gcfg.flag_moderator_role_ids
+                    .iter()
+                    .copied()
+                    .filter(|&id| id != gid)
+                    .collect()
+            } else {
+                parsed
+            }
         }
-        None => gcfg.flag_moderator_role_ids.iter().copied().collect(),
+        _ => gcfg
+            .flag_moderator_role_ids
+            .iter()
+            .copied()
+            .filter(|&id| id != gid)
+            .collect(),
     };
     staff_role_ids.sort_unstable();
 
@@ -2922,22 +2939,16 @@ pub async fn provision_channel_api(
         unapproved_role_id.filter(|rid| ctx.roles.contains_key(&RoleId::new(*rid)));
     let valid_member = member_role_id.filter(|rid| ctx.roles.contains_key(&RoleId::new(*rid)));
 
-    // Resolve or prepare optional parent category creation.
+    // Resolve or plan optional parent category creation / reuse BEFORE computing overwrites.
     let mut warnings: Vec<String> = Vec::new();
     let mut resolved_parent_id = parent_id;
     let mut created_category_meta: Option<GuildChannelMeta> = None;
 
-    let channels_needed = if payload.create_parent_category.is_some() && parent_id.is_none() {
-        2usize
-    } else {
-        1usize
-    };
-    if ctx.channels.len() + channels_needed > MAX_GUILD_CHANNELS {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            format!("This server is at Discord's {MAX_GUILD_CHANNELS}-channel limit."),
-        ));
+    struct PendingParentCategory {
+        name: String,
+        overwrites: Vec<PermissionOverwrite>,
     }
+    let mut pending_parent_category: Option<PendingParentCategory> = None;
 
     if let Some(pid) = resolved_parent_id {
         let Some(parent_ch) = ctx.channels.get(&ChannelId::new(pid)) else {
@@ -2966,79 +2977,30 @@ pub async fn provision_channel_api(
                 ),
             ));
         }
-    }
-
-    let parent_ows: Option<Vec<PermissionOverwrite>> = resolved_parent_id
-        .and_then(|pid| ctx.channels.get(&ChannelId::new(pid)))
-        .map(|p| p.permission_overwrites.to_vec());
-
-    let overwrites = build_channel_provision_overwrites(
-        gid,
-        ctx.bot_uid.get(),
-        &payload.purpose,
-        kind,
-        privacy_preset,
-        &staff_role_ids,
-        valid_unapproved,
-        valid_member,
-        parent_ows.as_deref(),
-        ctx.bot_guild_perms,
-    )
-    .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
-
-    let diff_bits = compute_overwrite_diff_bits(&[], &overwrites);
-    let require_manage_roles = !overwrites.is_empty();
-
-    // Actor RBAC & overwrite privilege-ceiling check (reusing channels_studio guard).
-    evaluate_channel_studio_actor_access(
-        ctx.actor_is_local_bypass,
-        ctx.actor_is_bot_owner,
-        ctx.actor_is_guild_owner,
-        ctx.actor_guild_perms,
-        None,
-        require_manage_roles,
-        diff_bits,
-    )
-    .map_err(|msg| ApiError::new(StatusCode::FORBIDDEN, msg))?;
-
-    // Bot permission & ceiling check.
-    if !(ctx.bot_guild_perms.administrator()
-        || ctx.bot_guild_perms.contains(Permissions::MANAGE_CHANNELS))
-    {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "The bot needs the Manage Channels permission in Discord to create channels.",
-        ));
-    }
-    if require_manage_roles
-        && !(ctx.bot_guild_perms.administrator()
-            || (ctx.bot_guild_perms.contains(Permissions::MANAGE_ROLES)
-                && ctx.bot_guild_perms.contains(diff_bits)))
-    {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "The bot needs Manage Roles and the required channel permissions to apply privacy overwrites on create.",
-        ));
-    }
-
-    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
-        &format!(
-            "Onboarding channel provisioned by {} (purpose={}).",
-            actor.username, payload.purpose
-        ),
-        512,
-    );
-
-    // Optionally create (or reuse existing matching) parent category first.
-    if resolved_parent_id.is_none()
-        && let Some(ref cat_spec) = payload.create_parent_category
-    {
+    } else if let Some(ref cat_spec) = payload.create_parent_category {
         let cat_name = validate_channel_name(&cat_spec.name)
             .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
         let cat_slug = normalize_entity_slug(&cat_name);
-        if let Some(existing_cat) = ctx.channels.values().find(|c| {
-            c.base.kind == ChannelType::Category && normalize_entity_slug(&c.base.name) == cat_slug
-        }) {
+        if !cat_slug.is_empty()
+            && let Some(existing_cat) = ctx.channels.values().find(|c| {
+                c.base.kind == ChannelType::Category
+                    && normalize_entity_slug(&c.base.name) == cat_slug
+            })
+        {
+            let child_count = ctx
+                .channels
+                .values()
+                .filter(|c| c.parent_id == Some(existing_cat.id))
+                .count();
+            if child_count >= MAX_CATEGORY_CHILDREN {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Category '{}' already has {MAX_CATEGORY_CHILDREN} channels (Discord limit).",
+                        existing_cat.base.name
+                    ),
+                ));
+            }
             resolved_parent_id = Some(existing_cat.id.get());
         } else {
             let cat_preset = if cat_spec.private_to_staff {
@@ -3059,48 +3021,162 @@ pub async fn provision_channel_api(
                 ctx.bot_guild_perms,
             )
             .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
-            let cat_diff = compute_overwrite_diff_bits(&[], &cat_ows);
-            evaluate_channel_studio_actor_access(
-                ctx.actor_is_local_bypass,
-                ctx.actor_is_bot_owner,
-                ctx.actor_is_guild_owner,
-                ctx.actor_guild_perms,
-                None,
-                !cat_ows.is_empty(),
-                cat_diff,
-            )
-            .map_err(|msg| ApiError::new(StatusCode::FORBIDDEN, msg))?;
-
-            let mut cat_builder = CreateChannel::new(cat_name.clone())
-                .kind(ChannelType::Category)
-                .audit_log_reason(&audit_reason);
-            if !cat_ows.is_empty() {
-                cat_builder = cat_builder.permissions(cat_ows);
-            }
-            let created_cat = ctx
-                .guild_id
-                .create_channel(&ctx.handle.http, cat_builder)
-                .await
-                .map_err(|err| {
-                    warn!(guild_id = gid, error = %err, "Discord rejected creating parent category");
-                    ApiError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "Discord rejected creating the parent category. Check bot Manage Channels and Manage Roles permissions.",
-                    )
-                })?;
-            resolved_parent_id = Some(created_cat.id.get());
-            ctx.channels.insert(created_cat.id, created_cat.clone());
-            created_category_meta = Some(build_channel_meta(
-                gid,
-                ctx.owner_id,
-                ctx.bot_uid,
-                Some(&ctx.bot_roles),
-                &ctx.roles,
-                &created_cat,
-                &ctx.channels,
-            ));
+            pending_parent_category = Some(PendingParentCategory {
+                name: cat_name,
+                overwrites: cat_ows,
+            });
         }
     }
+
+    let channels_needed = if pending_parent_category.is_some() {
+        2usize
+    } else {
+        1usize
+    };
+    if ctx.channels.len() + channels_needed > MAX_GUILD_CHANNELS {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("This server is at Discord's {MAX_GUILD_CHANNELS}-channel limit."),
+        ));
+    }
+
+    // Bot Manage Channels check before any Discord mutation.
+    if !(ctx.bot_guild_perms.administrator()
+        || ctx.bot_guild_perms.contains(Permissions::MANAGE_CHANNELS))
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "The bot needs the Manage Channels permission in Discord to create channels.",
+        ));
+    }
+
+    let verify_overwrite_guards = |ctx: &LiveOnboardingGuildContext,
+                                   ows: &[PermissionOverwrite],
+                                   bot_err_msg: &str|
+     -> Result<(), ApiError> {
+        let diff_bits = compute_overwrite_diff_bits(&[], ows);
+        let require_manage_roles = !ows.is_empty();
+        evaluate_channel_studio_actor_access(
+            ctx.actor_is_local_bypass,
+            ctx.actor_is_bot_owner,
+            ctx.actor_is_guild_owner,
+            ctx.actor_guild_perms,
+            None,
+            require_manage_roles,
+            diff_bits,
+        )
+        .map_err(|msg| ApiError::new(StatusCode::FORBIDDEN, msg))?;
+        if require_manage_roles
+            && !(ctx.bot_guild_perms.administrator()
+                || (ctx.bot_guild_perms.contains(Permissions::MANAGE_ROLES)
+                    && ctx.bot_guild_perms.contains(diff_bits)))
+        {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, bot_err_msg));
+        }
+        Ok(())
+    };
+
+    // Enforce actor RBAC and bot MANAGE_ROLES + cat_diff BEFORE creating a new parent category.
+    if let Some(ref pending_cat) = pending_parent_category {
+        verify_overwrite_guards(
+            &ctx,
+            &pending_cat.overwrites,
+            "The bot needs Manage Roles and the required channel permissions to apply privacy overwrites on the parent category.",
+        )?;
+    }
+
+    // Pre-check planned channel overwrites (accounting for planned or reused parent category)
+    // BEFORE mutating Discord so we never leave an orphaned category behind on a 403.
+    let planned_parent_ows: Option<Vec<PermissionOverwrite>> =
+        if let Some(ref pending_cat) = pending_parent_category {
+            Some(pending_cat.overwrites.clone())
+        } else {
+            resolved_parent_id
+                .and_then(|pid| ctx.channels.get(&ChannelId::new(pid)))
+                .map(|p| p.permission_overwrites.to_vec())
+        };
+    let planned_overwrites = build_channel_provision_overwrites(
+        gid,
+        ctx.bot_uid.get(),
+        &payload.purpose,
+        kind,
+        privacy_preset,
+        &staff_role_ids,
+        valid_unapproved,
+        valid_member,
+        planned_parent_ows.as_deref(),
+        ctx.bot_guild_perms,
+    )
+    .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    verify_overwrite_guards(
+        &ctx,
+        &planned_overwrites,
+        "The bot needs Manage Roles and the required channel permissions to apply privacy overwrites on create.",
+    )?;
+
+    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
+        &format!(
+            "Onboarding channel provisioned by {} (purpose={}).",
+            actor.username, payload.purpose
+        ),
+        512,
+    );
+
+    // Create the new parent category now that all pre-flight checks passed.
+    if let Some(pending_cat) = pending_parent_category {
+        let mut cat_builder = CreateChannel::new(pending_cat.name)
+            .kind(ChannelType::Category)
+            .audit_log_reason(&audit_reason);
+        if !pending_cat.overwrites.is_empty() {
+            cat_builder = cat_builder.permissions(pending_cat.overwrites);
+        }
+        let created_cat = ctx
+            .guild_id
+            .create_channel(&ctx.handle.http, cat_builder)
+            .await
+            .map_err(|err| {
+                warn!(guild_id = gid, error = %err, "Discord rejected creating parent category");
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "Discord rejected creating the parent category. Check bot Manage Channels and Manage Roles permissions.",
+                )
+            })?;
+        resolved_parent_id = Some(created_cat.id.get());
+        ctx.channels.insert(created_cat.id, created_cat.clone());
+        created_category_meta = Some(build_channel_meta(
+            gid,
+            ctx.owner_id,
+            ctx.bot_uid,
+            Some(&ctx.bot_roles),
+            &ctx.roles,
+            &created_cat,
+            &ctx.channels,
+        ));
+    }
+
+    // Compute final channel overwrites AFTER resolved_parent_id is finalized so `inherit_category`
+    // inherits the finalized parent category's overwrites (including the bot non-lockout guard).
+    let parent_ows: Option<Vec<PermissionOverwrite>> = resolved_parent_id
+        .and_then(|pid| ctx.channels.get(&ChannelId::new(pid)))
+        .map(|p| p.permission_overwrites.to_vec());
+    let overwrites = build_channel_provision_overwrites(
+        gid,
+        ctx.bot_uid.get(),
+        &payload.purpose,
+        kind,
+        privacy_preset,
+        &staff_role_ids,
+        valid_unapproved,
+        valid_member,
+        parent_ows.as_deref(),
+        ctx.bot_guild_perms,
+    )
+    .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    verify_overwrite_guards(
+        &ctx,
+        &overwrites,
+        "The bot needs Manage Roles and the required channel permissions to apply privacy overwrites on create.",
+    )?;
 
     // Build final channel creation request with atomic overwrites.
     let mut builder = CreateChannel::new(name.clone())
@@ -3469,14 +3545,6 @@ pub async fn provision_role_api(
     }
 
     ctx.roles.insert(created.id, created.clone());
-    let role_meta = build_role_meta(
-        gid,
-        &created,
-        ctx.bot_top_rank,
-        bot_can_manage_roles,
-        0,
-        &gcfg,
-    );
 
     let default_setting = default_role_setting_for_purpose(&payload.purpose);
     let target_setting = payload
@@ -3489,6 +3557,20 @@ pub async fn provision_role_api(
     {
         bound_setting = Some(setting_key.to_string());
     }
+
+    let role_meta_gcfg = if bound_setting.is_some() {
+        state.guild_config(gid).await
+    } else {
+        gcfg
+    };
+    let role_meta = build_role_meta(
+        gid,
+        &created,
+        ctx.bot_top_rank,
+        bot_can_manage_roles,
+        0,
+        &role_meta_gcfg,
+    );
 
     let actor_uid = actor.user_id.parse::<u64>().unwrap_or(0);
     let detail = format!(
@@ -3582,12 +3664,14 @@ struct GrandfatherPlan {
     sample_members: Vec<GrandfatherSampleMemberDto>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn compute_grandfather_plan(
     state: &AppState,
     gid: u64,
     gcfg: &ResolvedGuildConfig,
     mode: &str,
     target_role_override: Option<u64>,
+    unapproved_role_override: Option<u64>,
     cutoff_dt: DateTime<Utc>,
     exclude_unapproved: bool,
 ) -> GrandfatherPlan {
@@ -3674,7 +3758,10 @@ async fn compute_grandfather_plan(
             Some("Select an Approved Member role before running role backfill.".to_string());
     }
 
-    let unapproved_rid = gcfg.approval_unapproved_role_id.map(RoleId::new);
+    let unapproved_rid = unapproved_role_override
+        .filter(|&id| id != gid)
+        .or(gcfg.approval_unapproved_role_id)
+        .map(RoleId::new);
     let target_rid = target_role_id.map(RoleId::new);
 
     for m in guild.members.iter() {
@@ -3755,6 +3842,8 @@ pub async fn preview_onboarding_grandfather_api(
     };
     let target_role_override =
         parse_optional_snowflake(payload.target_role_id.as_deref(), "target_role_id")?;
+    let unapproved_role_override =
+        parse_optional_snowflake(payload.unapproved_role_id.as_deref(), "unapproved_role_id")?;
     let (cutoff_dt, cutoff_iso) = parse_cutoff_or_now(payload.cutoff_before.as_deref())?;
 
     let gcfg = state.guild_config(gid).await;
@@ -3764,6 +3853,7 @@ pub async fn preview_onboarding_grandfather_api(
         &gcfg,
         mode,
         target_role_override,
+        unapproved_role_override,
         cutoff_dt,
         payload.exclude_unapproved,
     )
@@ -3827,6 +3917,8 @@ pub async fn execute_onboarding_grandfather_api(
 
     let target_role_override =
         parse_optional_snowflake(payload.target_role_id.as_deref(), "target_role_id")?;
+    let unapproved_role_override =
+        parse_optional_snowflake(payload.unapproved_role_id.as_deref(), "unapproved_role_id")?;
     let (cutoff_dt, cutoff_iso) = parse_cutoff_or_now(payload.cutoff_before.as_deref())?;
     let gcfg = state.guild_config(gid).await;
 
@@ -3836,6 +3928,7 @@ pub async fn execute_onboarding_grandfather_api(
         &gcfg,
         mode,
         target_role_override,
+        unapproved_role_override,
         cutoff_dt,
         payload.exclude_unapproved,
     )

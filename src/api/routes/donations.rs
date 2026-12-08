@@ -82,6 +82,8 @@ impl From<DonorMemberLinkRow> for MemberDonorLinkDto {
 
 #[derive(Debug, Serialize)]
 pub struct MemberDonationStatusResponse {
+    pub guild_name: String,
+    pub organization_name: String,
     pub donation_url: String,
     pub self_service_claim_enabled: bool,
     pub claim_ready: bool,
@@ -772,7 +774,31 @@ pub async fn get_member_donation_status(
         && email_delivery_configured
         && state.config.valid_donation_hash_secret().is_some();
 
+    let live_guild_name = if let Some(handle) = state.discord_handle().await {
+        handle
+            .cache
+            .guild(GuildId::new(guild_id))
+            .map(|g| g.name.to_string())
+    } else {
+        None
+    };
+    let guild_name = live_guild_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            gcfg.guild_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Server {guild_id}"));
+    let organization_name = gcfg.effective_organization_name(&state.config);
+
     Ok(Json(MemberDonationStatusResponse {
+        guild_name,
+        organization_name,
         donation_url: ledger_settings.donation_url,
         self_service_claim_enabled: ledger_settings.self_service_claim_enabled,
         claim_ready,
