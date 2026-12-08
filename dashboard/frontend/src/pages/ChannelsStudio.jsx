@@ -46,8 +46,10 @@ function ChannelsStudio({ user, onDirtyChange }) {
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [inspectorDirty, setInspectorDirty] = useState(false);
   const [pendingInspectorAction, setPendingInspectorAction] = useState(null);
+  const [pendingReorderGuardAction, setPendingReorderGuardAction] = useState(null);
 
   const [selectedBulkIds, setSelectedBulkIds] = useState(() => new Set());
+  const [bulkResultSummary, setBulkResultSummary] = useState(null);
 
   const [savingPositions, setSavingPositions] = useState(false);
   const [savingInspector, setSavingInspector] = useState(false);
@@ -127,6 +129,27 @@ function ChannelsStudio({ user, onDirtyChange }) {
   useEffect(() => {
     onDirtyChange?.(Boolean(positionDiff.hasChanges || inspectorDirty));
   }, [positionDiff.hasChanges, inspectorDirty, onDirtyChange]);
+
+  useEffect(
+    () => () => {
+      onDirtyChange?.(false);
+    },
+    [onDirtyChange]
+  );
+
+  // [STUDIO-18] Guard any reload or mutation that would replace `draftTree` / `syncOnMoveMap`
+  // while the admin has unsaved channel order changes.
+  const runWithReorderGuard = useCallback(
+    (label, fn) => {
+      if (positionDiff.hasChanges) {
+        setPendingReorderGuardAction({ label, run: fn });
+        return false;
+      }
+      fn();
+      return true;
+    },
+    [positionDiff.hasChanges]
+  );
 
   const allChannels = useMemo(() => flattenChannelsFromTree(draftTree), [draftTree]);
   const nonCategoryChannels = useMemo(
@@ -285,7 +308,7 @@ function ChannelsStudio({ user, onDirtyChange }) {
     }
   };
 
-  const handleSaveChannelSettings = async (channelId, patch) => {
+  const executeSaveChannelSettings = async (channelId, patch) => {
     if (savingInspector) return;
     try {
       setSavingInspector(true);
@@ -302,6 +325,18 @@ function ChannelsStudio({ user, onDirtyChange }) {
     } finally {
       setSavingInspector(false);
     }
+  };
+
+  const handleSaveChannelSettings = async (channelId, patch) => {
+    if (savingInspector) return;
+    if (positionDiff.hasChanges) {
+      setPendingReorderGuardAction({
+        label: 'saving channel settings',
+        run: () => executeSaveChannelSettings(channelId, patch),
+      });
+      return;
+    }
+    await executeSaveChannelSettings(channelId, patch);
   };
 
   const handleConfirmSyncPermissions = async () => {
@@ -435,7 +470,7 @@ function ChannelsStudio({ user, onDirtyChange }) {
     }
   };
 
-  const handleExecuteBulk = async (payload) => {
+  const executeBulkRequest = async (payload) => {
     if (runningBulk) return false;
     try {
       setRunningBulk(true);
@@ -444,27 +479,59 @@ function ChannelsStudio({ user, onDirtyChange }) {
         body: JSON.stringify(payload),
       });
       const updatedCount = res?.updated?.length || 0;
-      const skippedCount = res?.skipped?.length || 0;
-      const failedCount = res?.failed?.length || 0;
+      const skippedItems = Array.isArray(res?.skipped) ? res.skipped : [];
+      const failedItems = Array.isArray(res?.failed) ? res.failed : [];
+      const skippedCount = skippedItems.length;
+      const failedCount = failedItems.length;
       if (failedCount > 0) {
         toast.warning(
           `Bulk update finished: ${updatedCount} updated, ${skippedCount} skipped, ${failedCount} failed.`
         );
+        // [STUDIO-11] Keep failed channel IDs selected so staff can immediately inspect or retry them.
+        setSelectedBulkIds(new Set(failedItems.map((item) => item.channel_id)));
+        setBulkResultSummary({
+          action: res?.action || payload.action,
+          updatedCount,
+          skipped: skippedItems,
+          failed: failedItems,
+        });
       } else {
         toast.success(
           `Bulk update finished: ${updatedCount} updated${skippedCount > 0 ? `, ${skippedCount} skipped` : ''}.`
         );
+        setSelectedBulkIds(new Set());
+        setBulkResultSummary(
+          skippedCount > 0
+            ? {
+                action: res?.action || payload.action,
+                updatedCount,
+                skipped: skippedItems,
+                failed: [],
+              }
+            : null
+        );
       }
-      setSelectedBulkIds(new Set());
       await loadStudio({ keepSelection: true });
       refreshMetadata?.();
-      return true;
+      return failedCount === 0;
     } catch (err) {
       toast.error(err?.message || 'Could not complete bulk channel update.');
       return false;
     } finally {
       setRunningBulk(false);
     }
+  };
+
+  const handleExecuteBulk = async (payload) => {
+    if (runningBulk) return false;
+    if (positionDiff.hasChanges) {
+      setPendingReorderGuardAction({
+        label: 'running this bulk channel update',
+        run: () => executeBulkRequest(payload),
+      });
+      return false;
+    }
+    return executeBulkRequest(payload);
   };
 
   return (
@@ -481,7 +548,11 @@ function ChannelsStudio({ user, onDirtyChange }) {
               <button
                 type="button"
                 disabled={loading}
-                onClick={() => loadStudio({ keepSelection: true })}
+                onClick={() =>
+                  runWithReorderGuard('refreshing channels', () =>
+                    loadStudio({ keepSelection: true })
+                  )
+                }
                 className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-inset hover:bg-hover text-ink border border-line disabled:opacity-50"
               >
                 <ArrowPathIcon
@@ -493,7 +564,11 @@ function ChannelsStudio({ user, onDirtyChange }) {
               <button
                 type="button"
                 disabled={!canEdit}
-                onClick={() => setCreateModal({ open: true, kind: 'category', parentId: '' })}
+                onClick={() =>
+                  runWithReorderGuard('creating a category', () =>
+                    setCreateModal({ open: true, kind: 'category', parentId: '' })
+                  )
+                }
                 className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-accent-soft hover:bg-accent-soft-hover text-accent-ink border border-accent-border disabled:opacity-45"
               >
                 <FolderPlusIcon className="h-3.5 w-3.5" aria-hidden="true" />
@@ -502,7 +577,11 @@ function ChannelsStudio({ user, onDirtyChange }) {
               <button
                 type="button"
                 disabled={!canEdit}
-                onClick={() => setCreateModal({ open: true, kind: 'text', parentId: '' })}
+                onClick={() =>
+                  runWithReorderGuard('creating a channel', () =>
+                    setCreateModal({ open: true, kind: 'text', parentId: '' })
+                  )
+                }
                 className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-45"
               >
                 <PlusIcon className="h-3.5 w-3.5" aria-hidden="true" />
@@ -584,6 +663,56 @@ function ChannelsStudio({ user, onDirtyChange }) {
             </div>
           )}
 
+          {bulkResultSummary && (
+            <div
+              role="status"
+              className={`rounded-2xl border px-4 py-3 text-xs space-y-2 ${
+                bulkResultSummary.failed.length > 0
+                  ? 'bg-clay-bg border-clay-border text-clay-ink'
+                  : 'bg-ochre-bg border-ochre-border text-ochre-ink'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-semibold">
+                  Bulk update summary ({bulkResultSummary.action}): {bulkResultSummary.updatedCount}{' '}
+                  updated
+                  {bulkResultSummary.skipped.length > 0
+                    ? `, ${bulkResultSummary.skipped.length} skipped`
+                    : ''}
+                  {bulkResultSummary.failed.length > 0
+                    ? `, ${bulkResultSummary.failed.length} failed (kept selected for retry)`
+                    : ''}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setBulkResultSummary(null)}
+                  className="wlm-pressable px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-card border border-line text-ink hover:bg-hover"
+                >
+                  Dismiss
+                </button>
+              </div>
+              {bulkResultSummary.failed.length > 0 && (
+                <ul className="space-y-1 list-disc list-inside text-ink-secondary">
+                  {bulkResultSummary.failed.map((item) => (
+                    <li key={`fail-${item.channel_id}`}>
+                      <span className="font-semibold text-ink">#{item.name}</span>: {item.error}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {bulkResultSummary.skipped.length > 0 && (
+                <ul className="space-y-1 list-disc list-inside text-ink-secondary">
+                  {bulkResultSummary.skipped.map((item) => (
+                    <li key={`skip-${item.channel_id}`}>
+                      <span className="font-semibold text-ink">#{item.name}</span> (skipped):{' '}
+                      {item.reason}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
           {snapshot && !snapshot.bot_connected && (
             <div
               role="status"
@@ -660,7 +789,9 @@ function ChannelsStudio({ user, onDirtyChange }) {
               onDiscardPositions={handleDiscardPositions}
               onSavePositions={handleSavePositions}
               onQuickCreateInCategory={(catId) =>
-                setCreateModal({ open: true, kind: 'text', parentId: catId })
+                runWithReorderGuard('creating a channel', () =>
+                  setCreateModal({ open: true, kind: 'text', parentId: catId })
+                )
               }
             />
 
@@ -679,9 +810,15 @@ function ChannelsStudio({ user, onDirtyChange }) {
               onCloseMobile={handleCloseMobileInspector}
               onDirtyChange={setInspectorDirty}
               onSave={handleSaveChannelSettings}
-              onRequestSync={(ch) => setSyncTarget(ch)}
-              onRequestClone={(ch) => setCloneTarget(ch)}
-              onRequestDelete={openDeleteDialog}
+              onRequestSync={(ch) =>
+                runWithReorderGuard('syncing channel permissions', () => setSyncTarget(ch))
+              }
+              onRequestClone={(ch) =>
+                runWithReorderGuard('cloning a channel', () => setCloneTarget(ch))
+              }
+              onRequestDelete={(ch) =>
+                runWithReorderGuard('deleting a channel', () => openDeleteDialog(ch))
+              }
             />
           </div>
         ) : null}
@@ -763,6 +900,24 @@ function ChannelsStudio({ user, onDirtyChange }) {
           }
         }}
         onCancel={() => setPendingInspectorAction(null)}
+      />
+
+      {/* Unsaved Channel Order Guard */}
+      <ConfirmDialog
+        open={Boolean(pendingReorderGuardAction)}
+        variant="warning"
+        title="Discard unsaved channel order changes?"
+        description={`You have ${positionDiff.updates.length} unsaved channel position change${positionDiff.updates.length === 1 ? '' : 's'}. Continuing with ${pendingReorderGuardAction?.label || 'this action'} will reload the server channel tree and discard your draft order.`}
+        confirmLabel="Discard Order & Continue"
+        cancelLabel="Stay Here"
+        onConfirm={() => {
+          const next = pendingReorderGuardAction;
+          setPendingReorderGuardAction(null);
+          setDraftTree(originalTree);
+          setSyncOnMoveMap({});
+          next?.run?.();
+        }}
+        onCancel={() => setPendingReorderGuardAction(null)}
       />
 
       {/* Delete Channel / Category Confirmation */}

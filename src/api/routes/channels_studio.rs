@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use axum::Json;
@@ -17,11 +17,14 @@ use serenity::model::id::{ChannelId, EmojiId, GuildId, RoleId, UserId};
 use serenity::model::permissions::Permissions;
 use serenity::nonmax::NonMaxU16;
 use serenity::small_fixed_array::FixedString;
+use sqlx::PgPool;
 use tracing::{info, warn};
 
 use crate::api::auth::{AdminAuth, ApiError, StaffSession};
 use crate::api::routes::config::PatchField;
+use crate::api::routes::roles_studio::strip_id_from_json_array;
 use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::{from_db_id, parse_snowflake, truncate_chars};
 use crate::state::AppState;
 
@@ -731,6 +734,44 @@ fn validate_rtc_region(raw: &str) -> Result<String, &'static str> {
     Ok(trimmed.to_string())
 }
 
+fn is_valid_unicode_emoji_name(raw: &str) -> bool {
+    let char_count = raw.chars().count();
+    if char_count == 0 || char_count > 64 {
+        return false;
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    // Every valid Unicode emoji (including keycap sequences like `1️⃣` which contain U+20E3/U+FE0F)
+    // contains at least one non-ASCII code point; reject plain ASCII words/digits/shortcodes.
+    raw.chars().any(|c| !c.is_ascii())
+}
+
+fn validate_guild_forum_emoji_ownership(
+    guild_emojis: &[StudioEmojiDto],
+    default_emoji: Option<&ValidatedForumEmoji>,
+    tags: Option<&[ValidatedForumTag]>,
+) -> Result<(), &'static str> {
+    let valid_ids: HashSet<&str> = guild_emojis.iter().map(|e| e.id.as_str()).collect();
+    if let Some(eid) = default_emoji.and_then(|e| e.emoji_id) {
+        let id_str = eid.to_string();
+        if !valid_ids.contains(id_str.as_str()) {
+            return Err("Default reaction custom emoji was not found in this Discord server.");
+        }
+    }
+    if let Some(tag_list) = tags {
+        for tag in tag_list {
+            if let Some(eid) = tag.emoji_id {
+                let id_str = eid.to_string();
+                if !valid_ids.contains(id_str.as_str()) {
+                    return Err("Forum tag custom emoji was not found in this Discord server.");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_forum_emoji(raw: &StudioForumEmojiDto) -> Result<ValidatedForumEmoji, &'static str> {
     let id_str = raw
         .emoji_id
@@ -757,8 +798,8 @@ fn validate_forum_emoji(raw: &StudioForumEmojiDto) -> Result<ValidatedForumEmoji
             })
         }
         (None, Some(name_raw)) => {
-            if name_raw.chars().count() > 64 || name_raw.chars().any(char::is_control) {
-                return Err("Forum emoji_name must be 1 to 64 printable characters.");
+            if !is_valid_unicode_emoji_name(name_raw) {
+                return Err("Forum emoji_name must be a valid Unicode emoji (1 to 64 characters).");
             }
             Ok(ValidatedForumEmoji {
                 emoji_id: None,
@@ -777,6 +818,7 @@ fn validate_forum_tags(
     }
     let mut out = Vec::with_capacity(tags.len());
     let mut seen_ids = HashSet::new();
+    let mut seen_names = HashSet::new();
     for tag in tags {
         let name = tag.name.trim();
         if name.is_empty() || name.chars().count() > MAX_FORUM_TAG_NAME_CHARS {
@@ -784,6 +826,9 @@ fn validate_forum_tags(
         }
         if tag.name.chars().any(char::is_control) {
             return Err("Forum tag names cannot contain control characters.");
+        }
+        if !seen_names.insert(name.to_lowercase()) {
+            return Err("Duplicate forum tag names are not allowed.");
         }
         let parsed_id = match tag.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw_id) => {
@@ -818,8 +863,10 @@ fn validate_forum_tags(
                 (Some(id), None)
             }
             (None, Some(name_s)) => {
-                if name_s.chars().count() > 64 || name_s.chars().any(char::is_control) {
-                    return Err("Forum tag emoji_name must be 1 to 64 printable characters.");
+                if !is_valid_unicode_emoji_name(name_s) {
+                    return Err(
+                        "Forum tag emoji_name must be a valid Unicode emoji (1 to 64 characters).",
+                    );
                 }
                 (None, Some(name_s.to_string()))
             }
@@ -2050,13 +2097,71 @@ fn partition_actor_viewable_channels(
     (visible, hidden)
 }
 
+fn audit_actor_uid(actor: &StaffSession) -> u64 {
+    actor.user_id.parse::<u64>().unwrap_or(0)
+}
+
+fn percent_encode_audit_reason(reason: &str) -> String {
+    let mut out = String::with_capacity(reason.len());
+    for byte in reason.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+async fn edit_guild_channel_positions_with_reason(
+    http: &serenity::http::Http,
+    guild_id: GuildId,
+    patches: &[DiscordChannelPositionPatch],
+    audit_reason: &str,
+) -> Result<(), ApiError> {
+    let clamped = crate::bot::automod::clamp_discord_audit_reason(audit_reason, 512);
+    let body = serde_json::to_vec(patches).map_err(|err| {
+        warn!(guild_id = guild_id.get(), error = %err, "Failed to serialize channel position patches");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to encode channel position update payload.",
+        )
+    })?;
+    let mut req = serenity::http::Request::new(
+        serenity::http::Route::GuildChannels { guild_id },
+        serenity::http::LightMethod::Patch,
+    )
+    .body(Some(body));
+    if !clamped.is_empty() {
+        let encoded = percent_encode_audit_reason(&clamped);
+        if let Ok(val) = reqwest::header::HeaderValue::try_from(encoded) {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert("X-Audit-Log-Reason", val);
+            req = req.headers(Some(headers));
+        }
+    }
+    http.request(req).await.map(|_| ()).map_err(|err| {
+        warn!(
+            guild_id = guild_id.get(),
+            error = %err,
+            "Discord rejected edit_guild_channel_positions"
+        );
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "Discord rejected saving the new channel order. Check bot permissions and try again.",
+        )
+    })
+}
+
 /// Loads live Discord channels, roles, bot member, and actor member (with safe cache fallback for
-/// read-only snapshots) and extracts lightweight guild metadata, dropping the Serenity `DashMap`
-/// read guard immediately before returning.
+/// read-only snapshots, and strict live fail-closed semantics on mutating routes) and extracts
+/// lightweight guild metadata, dropping the Serenity `DashMap` read guard immediately before returning.
 async fn load_live_studio_context(
     state: &AppState,
     gid: u64,
     actor: &StaffSession,
+    require_live_auth: bool,
 ) -> Result<Option<LiveStudioGuildContext>, ApiError> {
     let Some(handle) = state.discord_handle().await else {
         return Ok(None);
@@ -2085,17 +2190,39 @@ async fn load_live_studio_context(
             }
         },
     );
-    let live_channels_opt: Option<HashMap<ChannelId, GuildChannel>> =
-        live_channels_res.ok().map(|extract_map| {
+    let live_channels_opt: Option<HashMap<ChannelId, GuildChannel>> = match live_channels_res {
+        Ok(extract_map) => Some(
             extract_map
                 .into_iter()
                 .filter(|ch| is_studio_guild_channel_kind(ch.base.kind))
                 .map(|ch| (ch.id, ch))
-                .collect()
-        });
-    let live_roles_opt: Option<HashMap<RoleId, serenity::model::guild::Role>> = live_roles_res
-        .ok()
-        .map(|roles| roles.into_iter().map(|r| (r.id, r)).collect());
+                .collect(),
+        ),
+        Err(err) => {
+            if require_live_auth {
+                warn!(guild_id = gid, error = %err, "Failed to fetch live guild channels for Channel Studio mutation");
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "Could not load live channels from Discord. Please try again.",
+                ));
+            }
+            None
+        }
+    };
+    let live_roles_opt: Option<HashMap<RoleId, serenity::model::guild::Role>> = match live_roles_res
+    {
+        Ok(roles) => Some(roles.into_iter().map(|r| (r.id, r)).collect()),
+        Err(err) => {
+            if require_live_auth {
+                warn!(guild_id = gid, error = %err, "Failed to fetch live guild roles for Channel Studio mutation");
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "Could not load live roles from Discord. Please try again.",
+                ));
+            }
+            None
+        }
+    };
     let live_bot_member = live_bot_member_res.ok();
 
     // Clone all required guild metadata and immediately drop the DashMap read guard.
@@ -2238,18 +2365,41 @@ async fn load_live_studio_context(
     };
 
     let actor_is_guild_owner = actor_uid.is_some_and(|uid| uid == guild_owner_id);
-    let actor_role_ids = if is_local_bypass || actor_is_bot_owner || actor_is_guild_owner {
+    let actor_is_privileged_owner = is_local_bypass || actor_is_bot_owner || actor_is_guild_owner;
+    let actor_role_ids = if actor_is_privileged_owner {
         cached_actor_role_ids
     } else {
         match live_actor_member_res {
             Some(Ok(m)) => Some(m.roles.iter().copied().collect()),
             Some(Err(serenity::Error::Http(ref err)))
-                if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+                if matches!(
+                    err.status_code(),
+                    Some(
+                        serenity::http::StatusCode::NOT_FOUND
+                            | serenity::http::StatusCode::FORBIDDEN
+                    )
+                ) =>
             {
-                // Member confirmed absent from this server — fail closed.
+                // [STUDIO-05] Member confirmed absent or forbidden in this server — fail closed
+                // and never fall back to stale cached roles.
                 None
             }
-            Some(Err(_)) | None => cached_actor_role_ids,
+            Some(Err(err)) => {
+                if require_live_auth {
+                    warn!(
+                        guild_id = gid,
+                        actor_uid = ?actor_uid,
+                        error = %err,
+                        "Failed to fetch live acting member for Channel Studio mutation"
+                    );
+                    return Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Could not verify your live Discord permissions right now. Please try again.",
+                    ));
+                }
+                cached_actor_role_ids
+            }
+            None => None,
         }
     };
     let actor_guild_perms = match (actor_uid, actor_role_ids.as_deref()) {
@@ -2324,7 +2474,7 @@ async fn require_live_studio_context(
     actor: &StaffSession,
     offline_action_label: &str,
 ) -> Result<LiveStudioGuildContext, ApiError> {
-    match load_live_studio_context(state, gid, actor).await? {
+    match load_live_studio_context(state, gid, actor, true).await? {
         Some(ctx) => Ok(ctx),
         None => Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2497,7 +2647,7 @@ pub async fn get_channels_studio(
         return Ok(Json(offline_studio_response(None)));
     };
 
-    let Some(ctx) = load_live_studio_context(&state, gid, &actor).await? else {
+    let Some(ctx) = load_live_studio_context(&state, gid, &actor, false).await? else {
         return Ok(Json(offline_studio_response(Some(gid))));
     };
 
@@ -2728,9 +2878,21 @@ pub async fn create_channel_api(
         ));
     }
 
-    let audit_reason = format!(
-        "Channel created from Staff Dashboard by {}.",
-        actor.username
+    if validated.kind == ChannelType::Forum {
+        validate_guild_forum_emoji_ownership(
+            &ctx.emojis,
+            validated.default_reaction_emoji.as_ref(),
+            validated.available_tags.as_deref(),
+        )
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    }
+
+    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
+        &format!(
+            "Channel created from Staff Dashboard by {}.",
+            actor.username
+        ),
+        512,
     );
     let mut builder = CreateChannel::new(validated.name.clone())
         .kind(validated.kind)
@@ -2851,6 +3013,19 @@ pub async fn create_channel_api(
         format!("#{}", created.base.name)
     };
     let summary = format!("Created {kind_str} channel {target_label}");
+    if let Err(err) = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "channel_created",
+        None,
+        Some(created.id.get()),
+        audit_actor_uid(&actor),
+        &summary,
+    )
+    .await
+    {
+        warn!(guild_id = gid, error = %err, "Failed to record channel_created moderation log");
+    }
     db::admin_audit::record(
         &state.pool,
         super::audit_log::staff_audit_entry(
@@ -2942,10 +3117,12 @@ pub async fn update_channel_api(
     let mut new_parent_id_audit = previous_parent_id.clone();
 
     if let Some(ref name) = payload.name {
-        patch.name = Some(
-            validate_channel_name(name).map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?,
-        );
-        changed_fields.push("name".to_string());
+        let validated_name =
+            validate_channel_name(name).map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;
+        if validated_name != ch.base.name.as_str() {
+            patch.name = Some(validated_name);
+            changed_fields.push("name".to_string());
+        }
     }
 
     let mut effective_kind = ch.base.kind;
@@ -2977,10 +3154,10 @@ pub async fn update_channel_api(
                         "The bot needs guild-wide Manage Channels to move a channel out of a category into uncategorized.",
                     ));
                 }
+                patch.parent_id = Some(None);
+                new_parent_id_audit = None;
+                changed_fields.push("parent_id".to_string());
             }
-            patch.parent_id = Some(None);
-            new_parent_id_audit = None;
-            changed_fields.push("parent_id".to_string());
         }
         PatchField::Value(raw) => {
             let trimmed = raw.trim();
@@ -2994,10 +3171,10 @@ pub async fn update_channel_api(
                             "The bot needs guild-wide Manage Channels to move a channel out of a category into uncategorized.",
                         ));
                     }
+                    patch.parent_id = Some(None);
+                    new_parent_id_audit = None;
+                    changed_fields.push("parent_id".to_string());
                 }
-                patch.parent_id = Some(None);
-                new_parent_id_audit = None;
-                changed_fields.push("parent_id".to_string());
             } else {
                 let pid = ChannelId::new(
                     parse_snowflake(trimmed)
@@ -3034,77 +3211,108 @@ pub async fn update_channel_api(
                             "Destination category already has Discord's maximum of 50 channels.",
                         ));
                     }
+                    patch.parent_id = Some(Some(pid.get().to_string()));
+                    new_parent_id_audit = Some(pid.get().to_string());
+                    changed_fields.push("parent_id".to_string());
                 }
-                patch.parent_id = Some(Some(pid.get().to_string()));
-                new_parent_id_audit = Some(pid.get().to_string());
-                changed_fields.push("parent_id".to_string());
             }
         }
     }
 
+    let current_topic = ch.topic.as_deref().filter(|s| !s.is_empty());
     match &payload.topic {
         PatchField::Missing => {}
         PatchField::Null => {
-            patch.topic = Some(None);
-            changed_fields.push("topic".to_string());
+            if current_topic.is_some() {
+                patch.topic = Some(None);
+                changed_fields.push("topic".to_string());
+            }
         }
         PatchField::Value(t) => {
-            if t.is_empty() {
-                patch.topic = Some(None);
-            } else {
-                patch.topic = Some(Some(t.clone()));
+            let desired = if t.is_empty() { None } else { Some(t.as_str()) };
+            if desired != current_topic {
+                patch.topic = Some(desired.map(str::to_string));
+                changed_fields.push("topic".to_string());
             }
-            changed_fields.push("topic".to_string());
         }
     }
 
-    if let Some(nsfw) = payload.nsfw {
+    if let Some(nsfw) = payload.nsfw
+        && nsfw != ch.nsfw
+    {
         patch.nsfw = Some(nsfw);
         changed_fields.push("nsfw".to_string());
     }
     if let Some(slowmode) = payload.rate_limit_per_user {
-        patch.rate_limit_per_user = Some(slowmode);
-        changed_fields.push("rate_limit_per_user".to_string());
+        let current = ch.base.rate_limit_per_user.map(|n| n.get()).unwrap_or(0);
+        if slowmode != current {
+            patch.rate_limit_per_user = Some(slowmode);
+            changed_fields.push("rate_limit_per_user".to_string());
+        }
     }
-    if let Some(archive) = payload.default_auto_archive_duration {
+    if let Some(archive) = payload.default_auto_archive_duration
+        && ch.default_auto_archive_duration.map(|d| d.0) != Some(archive)
+    {
         patch.default_auto_archive_duration = Some(archive);
         changed_fields.push("default_auto_archive_duration".to_string());
     }
     if let Some(thread_slow) = payload.default_thread_rate_limit_per_user {
-        patch.default_thread_rate_limit_per_user = Some(thread_slow);
-        changed_fields.push("default_thread_rate_limit_per_user".to_string());
+        let current = ch
+            .default_thread_rate_limit_per_user
+            .map(|n| n.get())
+            .unwrap_or(0);
+        if thread_slow != current {
+            patch.default_thread_rate_limit_per_user = Some(thread_slow);
+            changed_fields.push("default_thread_rate_limit_per_user".to_string());
+        }
     }
-    if let Some(bitrate) = payload.bitrate {
+    if let Some(bitrate) = payload.bitrate
+        && ch.bitrate.map(|b| b.get()) != Some(bitrate)
+    {
         patch.bitrate = Some(bitrate);
         changed_fields.push("bitrate".to_string());
     }
     if let Some(limit) = payload.user_limit {
-        patch.user_limit = Some(limit);
-        changed_fields.push("user_limit".to_string());
+        let current = ch.user_limit.map(|u| u.get()).unwrap_or(0);
+        if limit != current {
+            patch.user_limit = Some(limit);
+            changed_fields.push("user_limit".to_string());
+        }
     }
+    let current_rtc = ch.rtc_region.as_deref().filter(|s| !s.is_empty());
     match &payload.rtc_region {
         PatchField::Missing => {}
         PatchField::Null => {
-            patch.rtc_region = Some(None);
-            changed_fields.push("rtc_region".to_string());
+            if current_rtc.is_some() {
+                patch.rtc_region = Some(None);
+                changed_fields.push("rtc_region".to_string());
+            }
         }
         PatchField::Value(r) => {
             let trimmed = r.trim();
-            patch.rtc_region = if trimmed.is_empty() {
-                Some(None)
+            let desired = if trimmed.is_empty() {
+                None
             } else {
-                Some(Some(trimmed.to_string()))
+                Some(trimmed)
             };
-            changed_fields.push("rtc_region".to_string());
+            if desired != current_rtc {
+                patch.rtc_region = Some(desired.map(str::to_string));
+                changed_fields.push("rtc_region".to_string());
+            }
         }
     }
     if let Some(vqm) = payload.video_quality_mode {
-        patch.video_quality_mode = Some(vqm);
-        changed_fields.push("video_quality_mode".to_string());
+        let current = ch.video_quality_mode.map(|m| m.0).unwrap_or(1);
+        if vqm != current {
+            patch.video_quality_mode = Some(vqm);
+            changed_fields.push("video_quality_mode".to_string());
+        }
     }
     let mut tags_count_audit = None;
     if let Some(ref tags) = payload.available_tags {
         let validated_tags = validate_forum_tags(tags, true)
+            .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;
+        validate_guild_forum_emoji_ownership(&ctx.emojis, None, Some(&validated_tags))
             .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;
         let existing_tag_ids: HashSet<u64> = ch.available_tags.iter().map(|t| t.id.get()).collect();
         let discord_tags: Vec<DiscordEditForumTag> = validated_tags
@@ -3121,42 +3329,100 @@ pub async fn update_channel_api(
                 emoji_name: t.emoji_name,
             })
             .collect();
-        tags_count_audit = Some(discord_tags.len());
-        patch.available_tags = Some(discord_tags);
-        changed_fields.push("available_tags".to_string());
+        let tags_changed = {
+            let current_tags: Vec<(Option<String>, &str, bool, Option<String>, Option<&str>)> = ch
+                .available_tags
+                .iter()
+                .map(|t| {
+                    let (eid, ename) = match t.emoji.as_ref() {
+                        Some(ForumEmoji::Id(id)) => (Some(id.get().to_string()), None),
+                        Some(ForumEmoji::Name(n)) => (None, Some(n.as_str())),
+                        _ => (None, None),
+                    };
+                    (
+                        Some(t.id.get().to_string()),
+                        t.name.as_str(),
+                        t.moderated,
+                        eid,
+                        ename,
+                    )
+                })
+                .collect();
+            let next_tags: Vec<(Option<String>, &str, bool, Option<String>, Option<&str>)> =
+                discord_tags
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.id.clone(),
+                            t.name.as_str(),
+                            t.moderated,
+                            t.emoji_id.clone(),
+                            t.emoji_name.as_deref(),
+                        )
+                    })
+                    .collect();
+            next_tags != current_tags
+        };
+        if tags_changed {
+            tags_count_audit = Some(discord_tags.len());
+            patch.available_tags = Some(discord_tags);
+            changed_fields.push("available_tags".to_string());
+        }
     }
+    let current_sort_order = ch.default_sort_order.map(|s| s.0);
     match payload.default_sort_order {
         PatchField::Missing => {}
         PatchField::Null => {
-            patch.default_sort_order = Some(None);
-            changed_fields.push("default_sort_order".to_string());
+            if current_sort_order.is_some() {
+                patch.default_sort_order = Some(None);
+                changed_fields.push("default_sort_order".to_string());
+            }
         }
         PatchField::Value(v) => {
-            patch.default_sort_order = Some(Some(v));
-            changed_fields.push("default_sort_order".to_string());
+            if current_sort_order != Some(v) {
+                patch.default_sort_order = Some(Some(v));
+                changed_fields.push("default_sort_order".to_string());
+            }
         }
     }
     if let Some(layout) = payload.default_forum_layout {
-        patch.default_forum_layout = Some(layout);
-        changed_fields.push("default_forum_layout".to_string());
+        let current = ch.default_forum_layout.map(|l| l.0).unwrap_or(0);
+        if layout != current {
+            patch.default_forum_layout = Some(layout);
+            changed_fields.push("default_forum_layout".to_string());
+        }
     }
+    let current_default_emoji: (Option<u64>, Option<&str>) =
+        match ch.default_reaction_emoji.as_ref() {
+            Some(ForumEmoji::Id(id)) => (Some(id.get()), None),
+            Some(ForumEmoji::Name(n)) => (None, Some(n.as_str())),
+            _ => (None, None),
+        };
     match &payload.default_reaction_emoji {
         PatchField::Missing => {}
         PatchField::Null => {
-            patch.default_reaction_emoji = Some(None);
-            changed_fields.push("default_reaction_emoji".to_string());
+            if current_default_emoji != (None, None) {
+                patch.default_reaction_emoji = Some(None);
+                changed_fields.push("default_reaction_emoji".to_string());
+            }
         }
         PatchField::Value(e) => {
             let ve =
                 validate_forum_emoji(e).map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;
-            patch.default_reaction_emoji = Some(Some(DiscordEditForumEmoji {
-                emoji_id: ve.emoji_id.map(|id| id.to_string()),
-                emoji_name: ve.emoji_name,
-            }));
-            changed_fields.push("default_reaction_emoji".to_string());
+            validate_guild_forum_emoji_ownership(&ctx.emojis, Some(&ve), None)
+                .map_err(|m| ApiError::new(StatusCode::BAD_REQUEST, m))?;
+            if (ve.emoji_id, ve.emoji_name.as_deref()) != current_default_emoji {
+                patch.default_reaction_emoji = Some(Some(DiscordEditForumEmoji {
+                    emoji_id: ve.emoji_id.map(|id| id.to_string()),
+                    emoji_name: ve.emoji_name,
+                }));
+                changed_fields.push("default_reaction_emoji".to_string());
+            }
         }
     }
-    if let Some(require_tag) = payload.require_tag {
+    if let Some(require_tag) = payload.require_tag
+        && require_tag != ch.flags.contains(ChannelFlags::REQUIRE_TAG)
+    {
         let mut bits = ch.flags.bits();
         if require_tag {
             bits |= ChannelFlags::REQUIRE_TAG.bits();
@@ -3168,15 +3434,21 @@ pub async fn update_channel_api(
     }
 
     if changed_fields.is_empty() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "No effective channel changes were provided.",
-        ));
+        return Ok(Json(UpdateChannelResponse {
+            ok: true,
+            channel_id: channel_id.get().to_string(),
+            name: ch.base.name.to_string(),
+            kind: channel_kind_label(ch.base.kind).to_string(),
+            changed_fields: vec![],
+        }));
     }
 
-    let audit_reason = format!(
-        "Channel settings updated from Staff Dashboard by {}.",
-        actor.username
+    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
+        &format!(
+            "Channel settings updated from Staff Dashboard by {}.",
+            actor.username
+        ),
+        512,
     );
     let updated_channel = ctx
         .handle
@@ -3210,6 +3482,19 @@ pub async fn update_channel_api(
         format!("#{final_name}")
     };
     let summary = format!("Updated {target_label} ({})", changed_fields.join(", "));
+    if let Err(err) = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "channel_updated",
+        None,
+        Some(channel_id.get()),
+        audit_actor_uid(&actor),
+        &summary,
+    )
+    .await
+    {
+        warn!(guild_id = gid, error = %err, "Failed to record channel_updated moderation log");
+    }
     db::admin_audit::record(
         &state.pool,
         super::audit_log::staff_audit_entry(
@@ -3388,7 +3673,24 @@ pub async fn update_channel_positions_api(
         });
     }
 
-    let mut children_per_cat: HashMap<ChannelId, usize> = HashMap::new();
+    // [STUDIO-16] Seed per-category counts with hidden children (present in full guild channel
+    // counts before VIEW_CHANNEL filtering) so Discord's 50-child limit is enforced accurately.
+    let mut visible_children_per_cat: HashMap<ChannelId, usize> = HashMap::new();
+    for ch in ctx.channels.values() {
+        if ch.base.kind != ChannelType::Category
+            && let Some(pid) = ch.parent_id
+        {
+            *visible_children_per_cat.entry(pid).or_insert(0) += 1;
+        }
+    }
+    let mut children_per_cat: HashMap<ChannelId, usize> = ctx
+        .category_child_counts
+        .iter()
+        .map(|(&pid, &total)| {
+            let visible = visible_children_per_cat.get(&pid).copied().unwrap_or(0);
+            (pid, total.saturating_sub(visible))
+        })
+        .collect();
     for (&cid, &parent_opt) in &simulated_parents {
         if ctx
             .channels
@@ -3412,20 +3714,33 @@ pub async fn update_channel_positions_api(
         }
     }
 
-    ctx.handle
-        .http
-        .edit_guild_channel_positions(ctx.guild_id, discord_patches.into_iter())
-        .await
-        .map_err(|err| {
-            warn!(guild_id = gid, error = %err, "Discord rejected edit_guild_channel_positions");
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "Discord rejected saving the new channel order. Check bot permissions and try again.",
-            )
-        })?;
+    let audit_reason = format!(
+        "Channel order updated from Staff Dashboard by {}.",
+        actor.username
+    );
+    edit_guild_channel_positions_with_reason(
+        &ctx.handle.http,
+        ctx.guild_id,
+        &discord_patches,
+        &audit_reason,
+    )
+    .await?;
 
     let updated_count = validated.len();
     let summary = format!("Reordered {updated_count} channel(s) / category position(s)");
+    if let Err(err) = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "channel_positions_updated",
+        None,
+        None,
+        audit_actor_uid(&actor),
+        &summary,
+    )
+    .await
+    {
+        warn!(guild_id = gid, error = %err, "Failed to record channel_positions_updated moderation log");
+    }
     db::admin_audit::record(
         &state.pool,
         super::audit_log::staff_audit_entry(
@@ -3522,9 +3837,12 @@ pub async fn sync_channel_permissions_api(
         permission_overwrites: Some(parent_overwrites),
         ..Default::default()
     };
-    let audit_reason = format!(
-        "Synced channel permissions with category '{}' from Staff Dashboard by {}.",
-        parent.base.name, actor.username
+    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
+        &format!(
+            "Synced channel permissions with category '{}' from Staff Dashboard by {}.",
+            parent.base.name, actor.username
+        ),
+        512,
     );
     ctx.handle
         .http
@@ -3548,6 +3866,19 @@ pub async fn sync_channel_permissions_api(
         "Synced permissions for {target_label} with category '{}'",
         parent.base.name
     );
+    if let Err(err) = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "channel_permissions_synced",
+        None,
+        Some(channel_id.get()),
+        audit_actor_uid(&actor),
+        &summary,
+    )
+    .await
+    {
+        warn!(guild_id = gid, error = %err, "Failed to record channel_permissions_synced moderation log");
+    }
     db::admin_audit::record(
         &state.pool,
         super::audit_log::staff_audit_entry(
@@ -3727,9 +4058,12 @@ pub async fn clone_channel_api(
             MAX_CHANNEL_NAME_CHARS,
         )
     });
-    let audit_reason = format!(
-        "Cloned channel #{} from Staff Dashboard by {}.",
-        source.base.name, actor.username
+    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
+        &format!(
+            "Cloned channel #{} from Staff Dashboard by {}.",
+            source.base.name, actor.username
+        ),
+        512,
     );
     let mut builder = CreateChannel::new(clone_name)
         .kind(source.base.kind)
@@ -3770,10 +4104,24 @@ pub async fn clone_channel_api(
     }
     if matches!(source.base.kind, ChannelType::Voice | ChannelType::Stage) {
         if let Some(bitrate) = source.bitrate {
-            builder = builder.bitrate(bitrate.get());
+            // [STUDIO-14] Clamp cloned bitrates to the guild's current ceiling (or Stage 64 kbps cap)
+            // so cloning legacy channels created under a higher boost tier does not fail with HTTP 400.
+            let max_bitrate = if source.base.kind == ChannelType::Stage {
+                STAGE_MAX_BITRATE
+            } else {
+                ctx.guild_max_bitrate
+            };
+            builder = builder.bitrate(bitrate.get().clamp(MIN_BITRATE, max_bitrate));
         }
         if let Some(limit) = source.user_limit {
-            builder = builder.user_limit(limit);
+            let max_limit = if source.base.kind == ChannelType::Stage {
+                STAGE_MAX_USER_LIMIT
+            } else {
+                VOICE_MAX_USER_LIMIT
+            };
+            if let Some(nz) = NonMaxU16::new(limit.get().min(max_limit)) {
+                builder = builder.user_limit(nz);
+            }
         }
         if let Some(ref region) = source.rtc_region {
             builder = builder.rtc_region(Cow::Owned(region.to_string()));
@@ -3846,6 +4194,19 @@ pub async fn clone_channel_api(
     let kind_str = channel_kind_label(created.base.kind);
     let target_label = format!("#{}", created.base.name);
     let summary = format!("Cloned #{} into {target_label}", source.base.name);
+    if let Err(err) = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "channel_cloned",
+        None,
+        Some(created.id.get()),
+        audit_actor_uid(&actor),
+        &summary,
+    )
+    .await
+    {
+        warn!(guild_id = gid, error = %err, "Failed to record channel_cloned moderation log");
+    }
     db::admin_audit::record(
         &state.pool,
         super::audit_log::staff_audit_entry(
@@ -3878,6 +4239,421 @@ pub async fn clone_channel_api(
         parent_id: created.parent_id.map(|p| p.get().to_string()),
         copied_permissions: payload.copy_permissions,
     }))
+}
+
+#[derive(sqlx::FromRow)]
+struct GuildSettingsChannelCleanupRow {
+    approval_waiting_room_channel_id: Option<i64>,
+    mod_log_channel_id: Option<i64>,
+    flag_alert_channel_id: Option<i64>,
+    welcome_wagon_report_channel_id: Option<i64>,
+    welcome_celebration_channel_id: Option<i64>,
+    level_up_channel_id: Option<i64>,
+    sam_report_channel_id: Option<i64>,
+    sam_excluded_channel_ids: Option<String>,
+    sam_excluded_category_ids: Option<String>,
+    xp_excluded_channel_ids: Option<String>,
+    xp_excluded_category_ids: Option<String>,
+    busy_exempt_channel_ids: String,
+    busy_exempt_category_ids: String,
+    cleared_fields: Option<String>,
+}
+
+/// `[CHAOS-07]` Clean up all dangling bot-configuration references to a deleted Discord channel
+/// (or category) inside a single transaction so background jobs, alerts, and commands never keep
+/// failing with 404 against a deleted channel.
+async fn cleanup_deleted_channel_config_refs(
+    pool: &PgPool,
+    gcfg: &ResolvedGuildConfig,
+    guild_id: u64,
+    channel_id: u64,
+) -> sqlx::Result<(Vec<String>, bool)> {
+    let gid_i64 = guild_id as i64;
+    let cid_i64 = channel_id as i64;
+    let mut cleaned = Vec::new();
+    let mut tx = pool.begin().await?;
+
+    let gcfg_refs_channel = gcfg.approval_waiting_room_channel_id == Some(channel_id)
+        || gcfg.mod_log_channel_id == Some(channel_id)
+        || gcfg.flag_alert_channel_id == Some(channel_id)
+        || gcfg.welcome_wagon_report_channel_id == Some(channel_id)
+        || gcfg.welcome_celebration_channel_id == Some(channel_id)
+        || gcfg.level_up_channel_id == Some(channel_id)
+        || gcfg.sam_report_channel_id == Some(channel_id)
+        || gcfg.sam_excluded_channel_ids.contains(&channel_id)
+        || gcfg.sam_excluded_category_ids.contains(&channel_id)
+        || gcfg.xp_excluded_channel_ids.contains(&channel_id)
+        || gcfg.xp_excluded_category_ids.contains(&channel_id)
+        || gcfg.busy_exempt_channel_ids.contains(&channel_id)
+        || gcfg.busy_exempt_category_ids.contains(&channel_id);
+    if gcfg_refs_channel {
+        sqlx::query(
+            "INSERT INTO guild_settings (guild_id) VALUES ($1) ON CONFLICT (guild_id) DO NOTHING",
+        )
+        .bind(gid_i64)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    if let Some(mut row) = sqlx::query_as::<_, GuildSettingsChannelCleanupRow>(
+        r#"
+        SELECT approval_waiting_room_channel_id,
+               mod_log_channel_id,
+               flag_alert_channel_id,
+               welcome_wagon_report_channel_id,
+               welcome_celebration_channel_id,
+               level_up_channel_id,
+               sam_report_channel_id,
+               sam_excluded_channel_ids,
+               sam_excluded_category_ids,
+               xp_excluded_channel_ids,
+               xp_excluded_category_ids,
+               busy_exempt_channel_ids,
+               busy_exempt_category_ids,
+               cleared_fields
+        FROM guild_settings
+        WHERE guild_id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(gid_i64)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        let mut cleared_set: BTreeSet<String> = row
+            .cleared_fields
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let mut gs_dirty = false;
+
+        if row.approval_waiting_room_channel_id == Some(cid_i64)
+            || gcfg.approval_waiting_room_channel_id == Some(channel_id)
+        {
+            row.approval_waiting_room_channel_id = None;
+            cleared_set.insert("approval_waiting_room_channel_id".to_string());
+            gs_dirty = true;
+            cleaned.push("guild_settings.approval_waiting_room_channel_id".to_string());
+        }
+        if row.mod_log_channel_id == Some(cid_i64) || gcfg.mod_log_channel_id == Some(channel_id) {
+            row.mod_log_channel_id = None;
+            cleared_set.insert("mod_log_channel_id".to_string());
+            gs_dirty = true;
+            cleaned.push("guild_settings.mod_log_channel_id".to_string());
+        }
+        if row.flag_alert_channel_id == Some(cid_i64)
+            || gcfg.flag_alert_channel_id == Some(channel_id)
+        {
+            row.flag_alert_channel_id = None;
+            cleared_set.insert("flag_alert_channel_id".to_string());
+            gs_dirty = true;
+            cleaned.push("guild_settings.flag_alert_channel_id".to_string());
+        }
+        if row.welcome_wagon_report_channel_id == Some(cid_i64)
+            || gcfg.welcome_wagon_report_channel_id == Some(channel_id)
+        {
+            row.welcome_wagon_report_channel_id = None;
+            cleared_set.insert("welcome_wagon_report_channel_id".to_string());
+            gs_dirty = true;
+            cleaned.push("guild_settings.welcome_wagon_report_channel_id".to_string());
+        }
+        if row.welcome_celebration_channel_id == Some(cid_i64)
+            || gcfg.welcome_celebration_channel_id == Some(channel_id)
+        {
+            row.welcome_celebration_channel_id = None;
+            cleared_set.insert("welcome_celebration_channel_id".to_string());
+            gs_dirty = true;
+            cleaned.push("guild_settings.welcome_celebration_channel_id".to_string());
+        }
+        if row.level_up_channel_id == Some(cid_i64) || gcfg.level_up_channel_id == Some(channel_id)
+        {
+            row.level_up_channel_id = None;
+            cleared_set.insert("level_up_channel_id".to_string());
+            gs_dirty = true;
+            cleaned.push("guild_settings.level_up_channel_id".to_string());
+        }
+        if row.sam_report_channel_id == Some(cid_i64)
+            || gcfg.sam_report_channel_id == Some(channel_id)
+        {
+            row.sam_report_channel_id = None;
+            cleared_set.insert("sam_report_channel_id".to_string());
+            gs_dirty = true;
+            cleaned.push("guild_settings.sam_report_channel_id".to_string());
+        }
+        if let Some(raw) = row.sam_excluded_channel_ids.as_deref()
+            && let Some(updated) = strip_id_from_json_array(raw, channel_id)
+        {
+            row.sam_excluded_channel_ids = Some(updated);
+            gs_dirty = true;
+            cleaned.push("guild_settings.sam_excluded_channel_ids".to_string());
+        }
+        if let Some(raw) = row.sam_excluded_category_ids.as_deref()
+            && let Some(updated) = strip_id_from_json_array(raw, channel_id)
+        {
+            row.sam_excluded_category_ids = Some(updated);
+            gs_dirty = true;
+            cleaned.push("guild_settings.sam_excluded_category_ids".to_string());
+        }
+        if let Some(raw) = row.xp_excluded_channel_ids.as_deref()
+            && let Some(updated) = strip_id_from_json_array(raw, channel_id)
+        {
+            row.xp_excluded_channel_ids = Some(updated);
+            gs_dirty = true;
+            cleaned.push("guild_settings.xp_excluded_channel_ids".to_string());
+        }
+        if let Some(raw) = row.xp_excluded_category_ids.as_deref()
+            && let Some(updated) = strip_id_from_json_array(raw, channel_id)
+        {
+            row.xp_excluded_category_ids = Some(updated);
+            gs_dirty = true;
+            cleaned.push("guild_settings.xp_excluded_category_ids".to_string());
+        }
+        if let Some(updated) = strip_id_from_json_array(&row.busy_exempt_channel_ids, channel_id) {
+            row.busy_exempt_channel_ids = updated;
+            gs_dirty = true;
+            cleaned.push("guild_settings.busy_exempt_channel_ids".to_string());
+        }
+        if let Some(updated) = strip_id_from_json_array(&row.busy_exempt_category_ids, channel_id) {
+            row.busy_exempt_category_ids = updated;
+            gs_dirty = true;
+            cleaned.push("guild_settings.busy_exempt_category_ids".to_string());
+        }
+
+        if gs_dirty {
+            let cleared_vec: Vec<String> = cleared_set.into_iter().collect();
+            let cleared_json = if cleared_vec.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&cleared_vec).ok()
+            };
+            sqlx::query(
+                r#"
+                UPDATE guild_settings
+                SET approval_waiting_room_channel_id = $2,
+                    mod_log_channel_id = $3,
+                    flag_alert_channel_id = $4,
+                    welcome_wagon_report_channel_id = $5,
+                    welcome_celebration_channel_id = $6,
+                    level_up_channel_id = $7,
+                    sam_report_channel_id = $8,
+                    sam_excluded_channel_ids = $9,
+                    sam_excluded_category_ids = $10,
+                    xp_excluded_channel_ids = $11,
+                    xp_excluded_category_ids = $12,
+                    busy_exempt_channel_ids = $13,
+                    busy_exempt_category_ids = $14,
+                    cleared_fields = $15,
+                    updated_at = utc_now_iso()
+                WHERE guild_id = $1
+                "#,
+            )
+            .bind(gid_i64)
+            .bind(row.approval_waiting_room_channel_id)
+            .bind(row.mod_log_channel_id)
+            .bind(row.flag_alert_channel_id)
+            .bind(row.welcome_wagon_report_channel_id)
+            .bind(row.welcome_celebration_channel_id)
+            .bind(row.level_up_channel_id)
+            .bind(row.sam_report_channel_id)
+            .bind(row.sam_excluded_channel_ids)
+            .bind(row.sam_excluded_category_ids)
+            .bind(row.xp_excluded_channel_ids)
+            .bind(row.xp_excluded_category_ids)
+            .bind(row.busy_exempt_channel_ids)
+            .bind(row.busy_exempt_category_ids)
+            .bind(cleared_json)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    if sqlx::query(
+        r#"
+        UPDATE qa_settings
+        SET default_forum_channel_id = CASE WHEN default_forum_channel_id = $2 THEN NULL ELSE default_forum_channel_id END,
+            mod_alert_channel_id = CASE WHEN mod_alert_channel_id = $2 THEN NULL ELSE mod_alert_channel_id END,
+            helper_channel_id = CASE WHEN helper_channel_id = $2 THEN NULL ELSE helper_channel_id END,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1
+          AND (default_forum_channel_id = $2 OR mod_alert_channel_id = $2 OR helper_channel_id = $2)
+        "#,
+    )
+    .bind(gid_i64)
+    .bind(cid_i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0
+    {
+        cleaned.push("qa_settings".to_string());
+    }
+
+    if sqlx::query(
+        "UPDATE qa_categories SET forum_channel_id = NULL, updated_at = utc_now_iso() WHERE guild_id = $1 AND forum_channel_id = $2",
+    )
+    .bind(gid_i64)
+    .bind(cid_i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0
+    {
+        cleaned.push("qa_categories.forum_channel_id".to_string());
+    }
+
+    if sqlx::query(
+        r#"
+        UPDATE suggestion_settings
+        SET board_channel_id = CASE WHEN board_channel_id = $2 THEN NULL ELSE board_channel_id END,
+            mod_alert_channel_id = CASE WHEN mod_alert_channel_id = $2 THEN NULL ELSE mod_alert_channel_id END,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1
+          AND (board_channel_id = $2 OR mod_alert_channel_id = $2)
+        "#,
+    )
+    .bind(gid_i64)
+    .bind(cid_i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0
+    {
+        cleaned.push("suggestion_settings".to_string());
+    }
+
+    if sqlx::query(
+        r#"
+        UPDATE ask_mod_settings
+        SET parent_channel_id = CASE WHEN parent_channel_id = $2 THEN NULL ELSE parent_channel_id END,
+            staff_alert_channel_id = CASE WHEN staff_alert_channel_id = $2 THEN NULL ELSE staff_alert_channel_id END,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1
+          AND (parent_channel_id = $2 OR staff_alert_channel_id = $2)
+        "#,
+    )
+    .bind(gid_i64)
+    .bind(cid_i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0
+    {
+        cleaned.push("ask_mod_settings".to_string());
+    }
+
+    if sqlx::query(
+        "UPDATE goose_settings SET channel_id = NULL, updated_at = utc_now_iso() WHERE guild_id = $1 AND channel_id = $2",
+    )
+    .bind(gid_i64)
+    .bind(cid_i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0
+    {
+        cleaned.push("goose_settings.channel_id".to_string());
+    }
+
+    if sqlx::query(
+        "UPDATE profile_birthday_settings SET birthday_channel_id = NULL, updated_at = utc_now_iso() WHERE guild_id = $1 AND birthday_channel_id = $2",
+    )
+    .bind(gid_i64)
+    .bind(cid_i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0
+    {
+        cleaned.push("profile_birthday_settings.birthday_channel_id".to_string());
+    }
+
+    if sqlx::query(
+        r#"
+        UPDATE scheduled_messages
+        SET failed_at = utc_now_iso(),
+            failure_reason = 'Target Discord channel was deleted.',
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1
+          AND channel_id = $2
+          AND posted_at IS NULL
+          AND failed_at IS NULL
+        "#,
+    )
+    .bind(gid_i64)
+    .bind(cid_i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0
+    {
+        cleaned.push("scheduled_messages".to_string());
+    }
+
+    if sqlx::query(
+        "UPDATE onboarding_checkin_settings SET falling_off_channel_id = NULL, updated_at = utc_now_iso() WHERE guild_id = $1 AND falling_off_channel_id = $2",
+    )
+    .bind(gid_i64)
+    .bind(cid_i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0
+    {
+        cleaned.push("onboarding_checkin_settings.falling_off_channel_id".to_string());
+    }
+
+    if sqlx::query(
+        "UPDATE donation_settings SET alert_channel_id = NULL, updated_at = utc_now_iso() WHERE guild_id = $1 AND alert_channel_id = $2",
+    )
+    .bind(gid_i64)
+    .bind(cid_i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0
+    {
+        cleaned.push("donation_settings.alert_channel_id".to_string());
+    }
+
+    let automod_rows = sqlx::query_as::<_, (i64, String)>(
+        "SELECT id, exempt_channel_ids FROM automod_rules WHERE guild_id = $1 FOR UPDATE",
+    )
+    .bind(gid_i64)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut automod_cleaned = false;
+    for (rule_id, exempt_raw) in automod_rows {
+        if let Some(updated) = strip_id_from_json_array(&exempt_raw, channel_id) {
+            sqlx::query(
+                "UPDATE automod_rules SET exempt_channel_ids = $2, updated_at = utc_now_iso() WHERE id = $1",
+            )
+            .bind(rule_id)
+            .bind(updated)
+            .execute(&mut *tx)
+            .await?;
+            automod_cleaned = true;
+        }
+    }
+    if automod_cleaned {
+        cleaned.push("automod_rules.exempt_channel_ids".to_string());
+    }
+
+    let cleaned_lock =
+        sqlx::query("DELETE FROM channel_locks WHERE guild_id = $1 AND channel_id = $2")
+            .bind(gid_i64)
+            .bind(cid_i64)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+    if cleaned_lock {
+        cleaned.push("channel_locks".to_string());
+    }
+
+    tx.commit().await?;
+    Ok((cleaned, cleaned_lock))
 }
 
 /// `DELETE /api/channels/{channel_id}?confirm=true&acknowledge_bot_usage=false&reason=...`
@@ -3958,18 +4734,17 @@ pub async fn delete_channel_api(
     }
 
     let orphaned_children_count = if ch.base.kind == ChannelType::Category {
-        ctx.channels
-            .values()
-            .filter(|c| c.parent_id == Some(channel_id))
-            .count()
+        // [STUDIO-16] Use pre-filter guild-wide child count so hidden children are counted accurately.
+        ctx.category_child_count(channel_id)
     } else {
         0
     };
 
-    let audit_reason = match clean_reason.as_deref() {
+    let raw_audit_reason = match clean_reason.as_deref() {
         Some(r) => format!("Deleted from Staff Dashboard by {}: {r}", actor.username),
         None => format!("Deleted from Staff Dashboard by {}.", actor.username),
     };
+    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(&raw_audit_reason, 512);
     ctx.handle
         .http
         .delete_channel(channel_id.widen(), Some(&audit_reason))
@@ -3987,10 +4762,33 @@ pub async fn delete_channel_api(
             )
         })?;
 
-    // Clean up any stale channel_locks snapshots so /locks and the auto-unlock sweeper never retain dead rows.
-    let cleaned_lock = db::channel_locks::delete_lock_snapshots(&state.pool, gid, channel_id.get())
-        .await
-        .unwrap_or(false);
+    // [CHAOS-07] Clean up all dangling DB config references & channel_locks snapshots atomically
+    // and invalidate the guild config cache so background jobs never target a deleted channel.
+    let gcfg = state.guild_config(gid).await;
+    let (cleaned_config_refs, cleaned_lock) = match cleanup_deleted_channel_config_refs(
+        &state.pool,
+        &gcfg,
+        gid,
+        channel_id.get(),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            warn!(
+                guild_id = gid,
+                channel_id = channel_id.get(),
+                error = %err,
+                "Failed to clean up dangling DB config references after deleting channel"
+            );
+            let fallback_lock =
+                db::channel_locks::delete_lock_snapshots(&state.pool, gid, channel_id.get())
+                    .await
+                    .unwrap_or(false);
+            (Vec::new(), fallback_lock)
+        }
+    };
+    state.invalidate_guild_config(gid);
 
     let kind_str = channel_kind_label(ch.base.kind);
     let target_label = if ch.base.kind == ChannelType::Category {
@@ -4005,6 +4803,19 @@ pub async fn delete_channel_api(
     } else {
         format!("Deleted {kind_str} channel {target_label}")
     };
+    if let Err(err) = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "channel_deleted",
+        None,
+        Some(channel_id.get()),
+        audit_actor_uid(&actor),
+        &summary,
+    )
+    .await
+    {
+        warn!(guild_id = gid, error = %err, "Failed to record channel_deleted moderation log");
+    }
     db::admin_audit::record(
         &state.pool,
         super::audit_log::staff_audit_entry(
@@ -4024,6 +4835,7 @@ pub async fn delete_channel_api(
             "orphaned_children_count": orphaned_children_count,
             "cleaned_lock": cleaned_lock,
             "linked_usage_count": linked_usages.len(),
+            "cleaned_config_refs": cleaned_config_refs,
         })),
     )
     .await;
@@ -4137,26 +4949,24 @@ pub async fn bulk_update_channels_api(
             let mut existing_dest_children = dest_parent
                 .map(|p| ctx.category_child_count(p.id))
                 .unwrap_or(0);
-            let mut next_position: u16 = dest_parent
-                .map(|p| {
-                    ctx.channels
-                        .values()
-                        .filter(|c| c.parent_id == Some(p.id))
-                        .map(|c| c.position)
-                        .max()
-                        .map_or(0, |m| m.saturating_add(1))
-                })
-                .unwrap_or_else(|| {
-                    ctx.channels
-                        .values()
-                        .filter(|c| c.base.kind != ChannelType::Category && c.parent_id.is_none())
-                        .map(|c| c.position)
-                        .max()
-                        .map_or(0, |m| m.saturating_add(1))
-                });
+            // [STUDIO-11] Track text/news/forum vs voice/stage target positions separately so
+            // Discord's separate per-type ordering buckets are never interleaved or scrambled.
+            let mut next_position_by_group: HashMap<u8, u16> = HashMap::new();
+            for c in ctx.channels.values() {
+                let in_target = match dest_parent {
+                    Some(p) => c.parent_id == Some(p.id),
+                    None => c.base.kind != ChannelType::Category && c.parent_id.is_none(),
+                };
+                if in_target {
+                    let grp = studio_channel_sort_group(c.base.kind);
+                    let entry = next_position_by_group.entry(grp).or_insert(0);
+                    *entry = (*entry).max(c.position.saturating_add(1));
+                }
+            }
 
             let mut patches: Vec<DiscordChannelPositionPatch> = Vec::new();
             let mut pending_ids: Vec<String> = Vec::new();
+            let mut same_cat_syncs: Vec<(ChannelId, String)> = Vec::new();
 
             for id_u64 in channel_ids {
                 let cid = ChannelId::new(id_u64);
@@ -4177,13 +4987,39 @@ pub async fn bulk_update_channels_api(
                     continue;
                 }
                 let target_pid = dest_parent.map(|p| p.id);
-                if ch.parent_id == target_pid && !lock_permissions {
-                    skipped.push(BulkChannelSkipDto {
-                        channel_id: id_u64.to_string(),
-                        name: ch.base.name.to_string(),
-                        reason: "Already in the target category".to_string(),
-                    });
-                    continue;
+                let is_same_category = ch.parent_id == target_pid;
+                if is_same_category {
+                    if !lock_permissions {
+                        skipped.push(BulkChannelSkipDto {
+                            channel_id: id_u64.to_string(),
+                            name: ch.base.name.to_string(),
+                            reason: "Already in the target category".to_string(),
+                        });
+                        continue;
+                    }
+                    let Some(p) = dest_parent else {
+                        skipped.push(BulkChannelSkipDto {
+                            channel_id: id_u64.to_string(),
+                            name: ch.base.name.to_string(),
+                            reason: "Uncategorized channels have no parent category to sync with"
+                                .to_string(),
+                        });
+                        continue;
+                    };
+                    if compute_channel_sync_status(
+                        ch.base.kind,
+                        ch.parent_id,
+                        &ch.permission_overwrites,
+                        Some(&p.permission_overwrites),
+                    ) == "synced"
+                    {
+                        skipped.push(BulkChannelSkipDto {
+                            channel_id: id_u64.to_string(),
+                            name: ch.base.name.to_string(),
+                            reason: "Already in the target category and synced".to_string(),
+                        });
+                        continue;
+                    }
                 }
                 if lock_permissions && locked_ids.contains(&id_u64) {
                     skipped.push(BulkChannelSkipDto {
@@ -4243,7 +5079,16 @@ pub async fn bulk_update_channels_api(
                     });
                     continue;
                 }
-                if target_pid.is_some() && ch.parent_id != target_pid {
+
+                // [STUDIO-11] For channels already in the target category with `lock_permissions=true`,
+                // run an explicit overwrite sync via PATCH /channels/{id} instead of a position move so
+                // their order is preserved and Discord guarantees the permission sync.
+                if is_same_category {
+                    same_cat_syncs.push((cid, ch.base.name.to_string()));
+                    continue;
+                }
+
+                if target_pid.is_some() {
                     if existing_dest_children >= MAX_CATEGORY_CHILDREN {
                         return Err(ApiError::new(
                             StatusCode::BAD_REQUEST,
@@ -4253,35 +5098,93 @@ pub async fn bulk_update_channels_api(
                     existing_dest_children += 1;
                 }
 
+                let grp = studio_channel_sort_group(ch.base.kind);
+                let next_pos_slot = next_position_by_group.entry(grp).or_insert(0);
+                let assigned_pos = *next_pos_slot;
+                *next_pos_slot = next_pos_slot.saturating_add(1);
+
                 patches.push(DiscordChannelPositionPatch {
                     id: id_u64.to_string(),
-                    position: next_position,
+                    position: assigned_pos,
                     parent_id: Some(target_pid.map(|p| p.get().to_string())),
                     lock_permissions: if lock_permissions { Some(true) } else { None },
                 });
-                next_position = next_position.saturating_add(1);
                 pending_ids.push(id_u64.to_string());
             }
 
             if !patches.is_empty() {
-                ctx.handle
-                    .http
-                    .edit_guild_channel_positions(ctx.guild_id, patches.into_iter())
-                    .await
-                    .map_err(|err| {
-                        warn!(guild_id = gid, error = %err, "Discord rejected bulk move_category");
-                        ApiError::new(
-                            StatusCode::BAD_GATEWAY,
-                            "Discord rejected the bulk category move. Check permissions and try again.",
-                        )
-                    })?;
+                let move_reason = format!(
+                    "Bulk channel category move from Staff Dashboard by {}.",
+                    actor.username
+                );
+                edit_guild_channel_positions_with_reason(
+                    &ctx.handle.http,
+                    ctx.guild_id,
+                    &patches,
+                    &move_reason,
+                )
+                .await
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "Discord rejected the bulk category move. Check permissions and try again.",
+                    )
+                })?;
                 updated.extend(pending_ids);
+            }
+
+            if !same_cat_syncs.is_empty()
+                && let Some(p) = dest_parent
+            {
+                let sync_reason = crate::bot::automod::clamp_discord_audit_reason(
+                    &format!(
+                        "Synced channel permissions with category '{}' from Staff Dashboard by {}.",
+                        p.base.name, actor.username
+                    ),
+                    512,
+                );
+                let sync_patch = DiscordChannelEditPayload {
+                    permission_overwrites: Some(p.permission_overwrites.to_vec()),
+                    ..Default::default()
+                };
+                let mut sync_calls = 0usize;
+                for (cid, cname) in same_cat_syncs {
+                    if sync_calls >= 10 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    sync_calls += 1;
+                    match ctx
+                        .handle
+                        .http
+                        .edit_channel(cid.widen(), &sync_patch, Some(&sync_reason))
+                        .await
+                    {
+                        Ok(_) => updated.push(cid.get().to_string()),
+                        Err(err) => {
+                            warn!(
+                                guild_id = gid,
+                                channel_id = cid.get(),
+                                error = %err,
+                                "Discord rejected same-category permission sync in bulk move"
+                            );
+                            failed.push(BulkChannelFailureDto {
+                                channel_id: cid.get().to_string(),
+                                name: cname,
+                                error: "Discord rejected syncing permissions with the category."
+                                    .to_string(),
+                            });
+                        }
+                    }
+                }
             }
         }
         other_action => {
-            let audit_reason = format!(
-                "Bulk channel update ({action_name}) from Staff Dashboard by {}.",
-                actor.username
+            let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
+                &format!(
+                    "Bulk channel update ({action_name}) from Staff Dashboard by {}.",
+                    actor.username
+                ),
+                512,
             );
             let mut api_calls = 0usize;
 
@@ -4476,37 +5379,53 @@ pub async fn bulk_update_channels_api(
         }
     }
 
-    let summary = format!(
-        "Bulk channel action '{action_name}': {} updated, {} skipped, {} failed",
-        updated.len(),
-        skipped.len(),
-        failed.len()
-    );
-    db::admin_audit::record(
-        &state.pool,
-        super::audit_log::staff_audit_entry(
-            &actor,
+    // [STUDIO-11] Skip audit noise when 0 channels were actually mutated.
+    if !updated.is_empty() {
+        let summary = format!(
+            "Bulk channel action '{action_name}': {} updated, {} skipped, {} failed",
+            updated.len(),
+            skipped.len(),
+            failed.len()
+        );
+        if let Err(err) = db::moderation::record_action(
+            &state.pool,
             gid,
-            db::admin_audit::AuditCategory::Config,
-            "channels.bulk_updated",
+            "channel_bulk_updated",
+            None,
+            None,
+            audit_actor_uid(&actor),
             &summary,
         )
-        .target(
-            db::admin_audit::AuditTargetType::Guild,
-            gid,
-            "Bulk Channel Action",
+        .await
+        {
+            warn!(guild_id = gid, error = %err, "Failed to record channel_bulk_updated moderation log");
+        }
+        db::admin_audit::record(
+            &state.pool,
+            super::audit_log::staff_audit_entry(
+                &actor,
+                gid,
+                db::admin_audit::AuditCategory::Config,
+                "channels.bulk_updated",
+                &summary,
+            )
+            .target(
+                db::admin_audit::AuditTargetType::Guild,
+                gid,
+                "Bulk Channel Action",
+            )
+            .details(serde_json::json!({
+                "action": action_name,
+                "updated_count": updated.len(),
+                "skipped_count": skipped.len(),
+                "failed_count": failed.len(),
+            })),
         )
-        .details(serde_json::json!({
-            "action": action_name,
-            "updated_count": updated.len(),
-            "skipped_count": skipped.len(),
-            "failed_count": failed.len(),
-        })),
-    )
-    .await;
+        .await;
+    }
 
     Ok(Json(BulkChannelUpdateResponse {
-        ok: true,
+        ok: failed.is_empty(),
         action: action_name,
         updated,
         skipped,

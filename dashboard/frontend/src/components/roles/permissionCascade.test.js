@@ -1,6 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { evaluateChannelCascade, evaluateDesiredOutcome } from './permissionCascade';
-import { DISCORD_PERMS } from './permissionDefs';
+import {
+  CONNECT_PREREQ_KEYS,
+  SEND_MESSAGES_PREREQ_KEYS,
+  TIMEOUT_RETAINED_MASK,
+  TIMEOUT_STRIPPED_MASK,
+  evaluateChannelCascade,
+  evaluateDesiredOutcome,
+} from './permissionCascade';
+import { DISCORD_PERMS, parseBitfield } from './permissionDefs';
+import {
+  buildChannelPositionUpdates,
+  moveChannelInTree,
+  reorderCategoryInTree,
+  reorderChannelWithinContainer,
+} from '../channels/channelConstants';
 
 const GUILD_ID = '100000000000000001';
 const MEMBER_ROLE_ID = '200000000000000001';
@@ -383,5 +396,267 @@ describe('permissionCascade core Discord evaluation semantics', () => {
     expect(cascade.summary.canView).toBe(true);
     expect(cascade.summary.canSend).toBe(true);
     expect(cascade.timeoutApplied).toBe(false);
+  });
+});
+
+describe('permissionCascade [STUDIO-07 & STUDIO-10] exact Rust <-> JS parity', () => {
+  it('enforces Discord exact timeout allowlist (VIEW_CHANNEL | READ_MESSAGE_HISTORY only)', () => {
+    expect(TIMEOUT_RETAINED_MASK).toBe(
+      DISCORD_PERMS.VIEW_CHANNEL | DISCORD_PERMS.READ_MESSAGE_HISTORY
+    );
+    expect(TIMEOUT_STRIPPED_MASK & TIMEOUT_RETAINED_MASK).toBe(0n);
+    expect(TIMEOUT_STRIPPED_MASK & DISCORD_PERMS.MANAGE_MESSAGES).toBe(
+      DISCORD_PERMS.MANAGE_MESSAGES
+    );
+    expect(TIMEOUT_STRIPPED_MASK & DISCORD_PERMS.SEND_POLLS).toBe(DISCORD_PERMS.SEND_POLLS);
+    expect(TIMEOUT_STRIPPED_MASK & DISCORD_PERMS.MUTE_MEMBERS).toBe(DISCORD_PERMS.MUTE_MEMBERS);
+
+    const richPerms =
+      DISCORD_PERMS.VIEW_CHANNEL |
+      DISCORD_PERMS.READ_MESSAGE_HISTORY |
+      DISCORD_PERMS.MANAGE_MESSAGES |
+      DISCORD_PERMS.MUTE_MEMBERS |
+      DISCORD_PERMS.SEND_POLLS |
+      DISCORD_PERMS.CREATE_PRIVATE_THREADS |
+      DISCORD_PERMS.USE_APPLICATION_COMMANDS;
+
+    const roles = makeRoles({ everyonePerms: richPerms });
+    const channel = makeChannel({ name: 'general', kind: 'text', access: {} });
+
+    const cascade = evaluateChannelCascade({
+      channel,
+      roles,
+      selectedRoleIds: [MEMBER_ROLE_ID],
+      isTimedOut: true,
+      botTopPosition: 50,
+    });
+
+    expect(cascade.timeoutApplied).toBe(true);
+    expect(cascade.summary.level).toBe('timed_out');
+    expect(cascade.summary.canView).toBe(true);
+    expect(cascade.summary.canReadHistory).toBe(true);
+    expect(cascade.summary.canSend).toBe(false);
+    expect(cascade.stages.prerequisites.effectiveBits).toBe(TIMEOUT_RETAINED_MASK);
+  });
+
+  it('marks timeoutApplied even when only non-modal permissions like SEND_POLLS are stripped', () => {
+    const roles = makeRoles({
+      everyonePerms:
+        DISCORD_PERMS.VIEW_CHANNEL | DISCORD_PERMS.READ_MESSAGE_HISTORY | DISCORD_PERMS.SEND_POLLS,
+    });
+    const channel = makeChannel({ name: 'polls', kind: 'text', access: {} });
+
+    const cascade = evaluateChannelCascade({
+      channel,
+      roles,
+      selectedRoleIds: [MEMBER_ROLE_ID],
+      isTimedOut: true,
+      botTopPosition: 50,
+    });
+
+    expect(cascade.timeoutApplied).toBe(true);
+    expect(cascade.summary.level).toBe('timed_out');
+    expect(cascade.stages.prerequisites.effectiveBits).toBe(TIMEOUT_RETAINED_MASK);
+  });
+
+  it('strips all SEND_MESSAGES dependent bits when SEND_MESSAGES is off', () => {
+    let everyonePerms = DISCORD_PERMS.VIEW_CHANNEL;
+    for (const key of SEND_MESSAGES_PREREQ_KEYS) {
+      everyonePerms |= DISCORD_PERMS[key];
+    }
+    const roles = makeRoles({ everyonePerms });
+    const textChannel = makeChannel({ name: 'readonly', kind: 'text', access: {} });
+    const voiceChannel = makeChannel({ name: 'voice-chat', kind: 'voice', access: {} });
+
+    for (const channel of [textChannel, voiceChannel]) {
+      const cascade = evaluateChannelCascade({
+        channel,
+        roles,
+        selectedRoleIds: [],
+        botTopPosition: 50,
+      });
+      for (const key of SEND_MESSAGES_PREREQ_KEYS) {
+        expect(cascade.stages.prerequisites.effectiveBits & DISCORD_PERMS[key]).toBe(0n);
+      }
+    }
+  });
+
+  it('strips all CONNECT dependent voice bits when CONNECT is off in voice/stage channels', () => {
+    let everyonePerms = DISCORD_PERMS.VIEW_CHANNEL;
+    for (const key of CONNECT_PREREQ_KEYS) {
+      everyonePerms |= DISCORD_PERMS[key];
+    }
+    const roles = makeRoles({ everyonePerms });
+
+    for (const kind of ['voice', 'stage']) {
+      const channel = makeChannel({ name: `room-${kind}`, kind, access: {} });
+      const cascade = evaluateChannelCascade({
+        channel,
+        roles,
+        selectedRoleIds: [],
+        botTopPosition: 50,
+      });
+      expect(cascade.summary.canConnect).toBe(false);
+      expect(cascade.summary.canSpeak).toBe(false);
+      expect(cascade.summary.canRequestToSpeak).toBe(false);
+      for (const key of CONNECT_PREREQ_KEYS) {
+        expect(cascade.stages.prerequisites.effectiveBits & DISCORD_PERMS[key]).toBe(0n);
+      }
+    }
+  });
+
+  it('treats Stage channels with CONNECT + REQUEST_TO_SPEAK as read_write (matching Rust)', () => {
+    const roles = makeRoles({
+      everyonePerms:
+        DISCORD_PERMS.VIEW_CHANNEL | DISCORD_PERMS.CONNECT | DISCORD_PERMS.REQUEST_TO_SPEAK,
+    });
+    const stageChannel = makeChannel({ name: 'town-hall', kind: 'stage', access: {} });
+
+    const withRequest = evaluateChannelCascade({
+      channel: stageChannel,
+      roles,
+      selectedRoleIds: [],
+      botTopPosition: 50,
+    });
+    expect(withRequest.summary.canConnect).toBe(true);
+    expect(withRequest.summary.canSpeak).toBe(false);
+    expect(withRequest.summary.canRequestToSpeak).toBe(true);
+    expect(withRequest.summary.level).toBe('read_write');
+
+    const listenOnlyRoles = makeRoles({
+      everyonePerms: DISCORD_PERMS.VIEW_CHANNEL | DISCORD_PERMS.CONNECT,
+    });
+    const listenOnly = evaluateChannelCascade({
+      channel: stageChannel,
+      roles: listenOnlyRoles,
+      selectedRoleIds: [],
+      botTopPosition: 50,
+    });
+    expect(listenOnly.summary.level).toBe('read_only');
+  });
+
+  it('fails closed on unmanageableRoles when botTopPosition is null', () => {
+    const roles = makeRoles();
+    const channel = makeChannel({ name: 'general', kind: 'text', access: {} });
+
+    const cascade = evaluateChannelCascade({
+      channel,
+      roles,
+      selectedRoleIds: [MEMBER_ROLE_ID, VIP_ROLE_ID],
+      botTopPosition: null,
+    });
+
+    expect(cascade.hierarchyCascade.unmanageableRoles.map((r) => r.id)).toEqual([
+      VIP_ROLE_ID,
+      MEMBER_ROLE_ID,
+    ]);
+  });
+
+  it('rejects negative and malformed inputs in parseBitfield', () => {
+    expect(parseBitfield('3072')).toBe(3072n);
+    expect(parseBitfield(1024)).toBe(1024n);
+    expect(parseBitfield(2048n)).toBe(2048n);
+    expect(parseBitfield('-1')).toBe(0n);
+    expect(parseBitfield('-1024')).toBe(0n);
+    expect(parseBitfield(-5n)).toBe(0n);
+    expect(parseBitfield(-10)).toBe(0n);
+    expect(parseBitfield('0x10')).toBe(0n);
+    expect(parseBitfield('12.5')).toBe(0n);
+    expect(parseBitfield('not-a-number')).toBe(0n);
+    expect(parseBitfield('')).toBe(0n);
+    expect(parseBitfield(null)).toBe(0n);
+    expect(parseBitfield(undefined)).toBe(0n);
+  });
+});
+
+describe('channelConstants [STUDIO-09] unmanageable & unchanged sibling filtering', () => {
+  it('omits unmanageable and unchanged siblings while preserving fixed slots', () => {
+    const originalTree = {
+      uncategorized: [],
+      categories: [
+        {
+          category: {
+            id: 'cat-1',
+            name: 'General',
+            kind: 'category',
+            position: 0,
+            actor_can_manage: true,
+            bot_can_manage: true,
+          },
+          channels: [
+            {
+              id: 'ch-locked',
+              name: 'admin-only',
+              kind: 'text',
+              position: 0,
+              parent_id: 'cat-1',
+              actor_can_manage: false,
+              bot_can_manage: true,
+            },
+            {
+              id: 'ch-a',
+              name: 'chat-a',
+              kind: 'text',
+              position: 1,
+              parent_id: 'cat-1',
+              actor_can_manage: true,
+              bot_can_manage: true,
+            },
+            {
+              id: 'ch-b',
+              name: 'chat-b',
+              kind: 'text',
+              position: 2,
+              parent_id: 'cat-1',
+              actor_can_manage: true,
+              bot_can_manage: true,
+            },
+            {
+              id: 'ch-c',
+              name: 'chat-c',
+              kind: 'text',
+              position: 3,
+              parent_id: 'cat-1',
+              actor_can_manage: true,
+              bot_can_manage: true,
+            },
+          ],
+        },
+      ],
+    };
+
+    // Unmanageable channel refuses reorder / move
+    expect(reorderChannelWithinContainer(originalTree, 'ch-locked', 1)).toBe(originalTree);
+    expect(moveChannelInTree(originalTree, 'ch-locked', null)).toBe(originalTree);
+
+    // Swap ch-b and ch-c while ch-locked stays at fixed slot 0 and ch-a stays unchanged at slot 1
+    const draftTree = reorderChannelWithinContainer(originalTree, 'ch-c', -1);
+    const diff = buildChannelPositionUpdates(originalTree, draftTree);
+
+    expect(diff.hasChanges).toBe(true);
+    expect(diff.updates).toEqual([
+      { id: 'ch-c', position: 2 },
+      { id: 'ch-b', position: 3 },
+    ]);
+    // Neither unmanageable ch-locked nor unchanged ch-a is emitted
+    expect(diff.updates.some((u) => u.id === 'ch-locked')).toBe(false);
+    expect(diff.updates.some((u) => u.id === 'ch-a')).toBe(false);
+  });
+
+  it('refuses to reorder unmanageable categories', () => {
+    const tree = {
+      uncategorized: [],
+      categories: [
+        {
+          category: { id: 'cat-1', name: 'Locked', kind: 'category', position: 0, bot_can_manage: false },
+          channels: [],
+        },
+        {
+          category: { id: 'cat-2', name: 'Open', kind: 'category', position: 1, bot_can_manage: true },
+          channels: [],
+        },
+      ],
+    };
+    expect(reorderCategoryInTree(tree, 'cat-1', 1)).toBe(tree);
   });
 });

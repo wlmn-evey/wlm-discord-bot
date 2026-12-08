@@ -8,6 +8,7 @@ import {
 
 const MAX_FORUM_TAGS = 20;
 const MAX_TAG_NAME = 20;
+const MAX_UNICODE_EMOJI_CHARS = 64;
 
 /**
  * Reusable Forum Tags editor (up to 20 tags).
@@ -33,8 +34,13 @@ function ForumTagsEditor({
       setAddError('Enter a tag name first.');
       return;
     }
-    if (trimmed.length > MAX_TAG_NAME) {
+    if (Array.from(trimmed).length > MAX_TAG_NAME) {
       setAddError(`Tag names cannot exceed ${MAX_TAG_NAME} characters.`);
+      return;
+    }
+    const normalizedNew = trimmed.toLowerCase();
+    if (tags.some((t) => (t.name || '').trim().toLowerCase() === normalizedNew)) {
+      setAddError('A tag with that name already exists.');
       return;
     }
     if (tags.length >= MAX_FORUM_TAGS) {
@@ -44,7 +50,12 @@ function ForumTagsEditor({
     let emoji_id = null;
     let emoji_name = null;
     if (newEmojiMode === 'unicode' && newEmojiUnicode.trim()) {
-      emoji_name = newEmojiUnicode.trim();
+      const trimmedEmoji = newEmojiUnicode.trim();
+      if (Array.from(trimmedEmoji).length > MAX_UNICODE_EMOJI_CHARS) {
+        setAddError(`Unicode emoji cannot exceed ${MAX_UNICODE_EMOJI_CHARS} characters.`);
+        return;
+      }
+      emoji_name = trimmedEmoji;
     } else if (newEmojiMode === 'custom' && newEmojiCustomId) {
       emoji_id = newEmojiCustomId;
     }
@@ -98,11 +109,25 @@ function ForumTagsEditor({
         <ul className="space-y-2">
           {tags.map((tag, idx) => {
             const key = tag.id ? `tag-${tag.id}` : `new-tag-${idx}`;
-            const currentEmojiKind = tag.emoji_id
-              ? 'custom'
-              : tag.emoji_name
-                ? 'unicode'
-                : 'none';
+            // [STUDIO-15] Use `!= null` instead of truthiness so backspacing `emoji_name` to `""`
+            // (or leaving custom emoji on the blank prompt) keeps the editor input mounted.
+            const currentEmojiKind =
+              tag.emoji_id !== null && tag.emoji_id !== undefined
+                ? 'custom'
+                : tag.emoji_name !== null && tag.emoji_name !== undefined
+                  ? 'unicode'
+                  : 'none';
+            const normalizedName = (tag.name || '').trim().toLowerCase();
+            const isDuplicateName =
+              Boolean(normalizedName) &&
+              tags.some(
+                (other, otherIdx) =>
+                  otherIdx !== idx && (other.name || '').trim().toLowerCase() === normalizedName
+              );
+            const hasUnknownCustomEmoji =
+              currentEmojiKind === 'custom' &&
+              Boolean(tag.emoji_id) &&
+              !guildEmojis.some((em) => em.id === tag.emoji_id);
             return (
               <li
                 key={key}
@@ -140,6 +165,12 @@ function ForumTagsEditor({
                   </button>
                 </div>
 
+                {isDuplicateName && (
+                  <p className="text-[11px] text-clay-ink">
+                    Duplicate tag name: Discord requires unique forum tag names.
+                  </p>
+                )}
+
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <select
                     aria-label={`Tag ${idx + 1} emoji type`}
@@ -152,7 +183,10 @@ function ForumTagsEditor({
                       } else if (mode === 'unicode') {
                         handleUpdateTag(idx, {
                           emoji_id: null,
-                          emoji_name: tag.emoji_name || '📌',
+                          emoji_name:
+                            tag.emoji_name !== null && tag.emoji_name !== undefined
+                              ? tag.emoji_name
+                              : '📌',
                         });
                       } else if (mode === 'custom') {
                         handleUpdateTag(idx, {
@@ -165,21 +199,23 @@ function ForumTagsEditor({
                   >
                     <option value="none">No emoji</option>
                     <option value="unicode">Unicode emoji</option>
-                    {guildEmojis.length > 0 && <option value="custom">Server emoji</option>}
+                    {(guildEmojis.length > 0 || currentEmojiKind === 'custom') && (
+                      <option value="custom">Server emoji</option>
+                    )}
                   </select>
 
                   {currentEmojiKind === 'unicode' && (
                     <input
                       type="text"
-                      value={tag.emoji_name || ''}
+                      value={tag.emoji_name ?? ''}
                       disabled={disabled}
                       aria-label={`Tag ${idx + 1} unicode emoji`}
                       placeholder="📌"
-                      maxLength={16}
+                      maxLength={MAX_UNICODE_EMOJI_CHARS}
                       onChange={(e) =>
                         handleUpdateTag(idx, {
                           emoji_id: null,
-                          emoji_name: e.target.value || null,
+                          emoji_name: e.target.value,
                         })
                       }
                       className="w-20 px-2 py-1 rounded-lg bg-card border border-line text-ink text-xs"
@@ -190,16 +226,19 @@ function ForumTagsEditor({
                     <select
                       aria-label={`Tag ${idx + 1} server emoji`}
                       disabled={disabled}
-                      value={tag.emoji_id || ''}
+                      value={tag.emoji_id ?? ''}
                       onChange={(e) =>
                         handleUpdateTag(idx, {
-                          emoji_id: e.target.value || null,
+                          emoji_id: e.target.value,
                           emoji_name: null,
                         })
                       }
                       className="px-2 py-1 rounded-lg bg-card border border-line text-ink text-xs max-w-[180px]"
                     >
                       <option value="">Choose emoji</option>
+                      {hasUnknownCustomEmoji && (
+                        <option value={tag.emoji_id}>Custom emoji ({tag.emoji_id})</option>
+                      )}
                       {guildEmojis.map((em) => (
                         <option key={em.id} value={em.id}>
                           :{em.name}:
@@ -270,7 +309,7 @@ function ForumTagsEditor({
                   type="text"
                   value={newEmojiUnicode}
                   placeholder="📌"
-                  maxLength={16}
+                  maxLength={MAX_UNICODE_EMOJI_CHARS}
                   aria-label="New tag unicode emoji"
                   onChange={(e) => setNewEmojiUnicode(e.target.value)}
                   className="w-20 px-2 py-1 rounded-lg bg-inset border border-line text-ink text-xs"

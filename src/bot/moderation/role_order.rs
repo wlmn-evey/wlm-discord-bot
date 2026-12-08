@@ -115,6 +115,8 @@ pub enum ActorCeiling {
     Rank(RoleRank),
     /// Non-owner actor with no roles (fails closed: cannot reorder any roles).
     NoRoles,
+    /// Explicit alias for a roleless non-owner actor (fails closed: cannot reorder any roles).
+    None,
 }
 
 /// Analyze how many manageable roles sit strictly below the bot & explicit actor ceilings.
@@ -133,7 +135,7 @@ pub fn analyze_role_order_capacity_with_ceiling(
     let effective_ceiling_rank = match (bot_top_rank, actor_ceiling) {
         (Some(b), ActorCeiling::Owner) => Some(b),
         (Some(b), ActorCeiling::Rank(a)) => Some(b.min(a)),
-        (_, ActorCeiling::NoRoles) | (None, _) => None,
+        (_, ActorCeiling::NoRoles | ActorCeiling::None) | (None, _) => None,
     };
     let ceiling_pos = effective_ceiling_rank.map(|(pos, _)| pos);
     let available_slot_count = ceiling_pos
@@ -852,5 +854,15 @@ mod tests {
         assert!(cap.manageable_role_ids.is_empty());
         assert!(!cap.can_reorder_any);
         assert_eq!(cap.ceiling_pos, None);
+
+        let cap_none = analyze_role_order_capacity_with_ceiling(
+            100,
+            &roles,
+            Some(role_rank(8, 150)),
+            ActorCeiling::None,
+        );
+        assert!(cap_none.manageable_role_ids.is_empty());
+        assert!(!cap_none.can_reorder_any);
+        assert_eq!(cap_none.ceiling_pos, None);
     }
 }

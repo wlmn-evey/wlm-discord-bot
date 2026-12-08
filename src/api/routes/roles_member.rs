@@ -19,22 +19,43 @@ use super::roles_audit::{
     compute_multi_role_channel_cascade,
 };
 
+/// Exact permissions retained during an active Discord Timeout (Communication Disabled)
+/// for non-Administrator / non-Owner members (`VIEW_CHANNEL | READ_MESSAGE_HISTORY`).
+pub const TIMEOUT_RETAINED_PERMISSIONS: Permissions = Permissions::from_bits_truncate(
+    Permissions::VIEW_CHANNEL.bits() | Permissions::READ_MESSAGE_HISTORY.bits(),
+);
+
+/// Permissions that implicitly require `SEND_MESSAGES` in Discord.
+pub const SEND_MESSAGES_DEPENDENT_PERMISSIONS: Permissions = Permissions::from_bits_truncate(
+    Permissions::ATTACH_FILES.bits()
+        | Permissions::EMBED_LINKS.bits()
+        | Permissions::MENTION_EVERYONE.bits()
+        | Permissions::SEND_TTS_MESSAGES.bits()
+        | Permissions::SEND_VOICE_MESSAGES.bits()
+        | Permissions::SEND_POLLS.bits(),
+);
+
+/// Voice/stage permissions that implicitly require `CONNECT` in Discord.
+pub const CONNECT_DEPENDENT_PERMISSIONS: Permissions = Permissions::from_bits_truncate(
+    Permissions::SPEAK.bits()
+        | Permissions::STREAM.bits()
+        | Permissions::USE_VAD.bits()
+        | Permissions::PRIORITY_SPEAKER.bits()
+        | Permissions::USE_SOUNDBOARD.bits()
+        | Permissions::USE_EXTERNAL_SOUNDS.bits()
+        | Permissions::USE_EMBEDDED_ACTIVITIES.bits()
+        | Permissions::MUTE_MEMBERS.bits()
+        | Permissions::DEAFEN_MEMBERS.bits()
+        | Permissions::MOVE_MEMBERS.bits()
+        | Permissions::REQUEST_TO_SPEAK.bits()
+        | Permissions::SET_VOICE_CHANNEL_STATUS.bits(),
+);
+
 /// Permissions restricted by an active Discord Timeout (Communication Disabled).
-/// While timed out, non-Administrator / non-Owner members keep VIEW_CHANNEL and
-/// READ_MESSAGE_HISTORY, while interactive chat/voice permissions are stripped.
+/// Discord enforces an exact allowlist: timed-out non-Administrator / non-Owner members
+/// retain ONLY `VIEW_CHANNEL` and `READ_MESSAGE_HISTORY`; every other permission bit is stripped.
 pub fn timeout_stripped_permissions() -> Permissions {
-    Permissions::SEND_MESSAGES
-        | Permissions::ADD_REACTIONS
-        | Permissions::ATTACH_FILES
-        | Permissions::EMBED_LINKS
-        | Permissions::CREATE_PUBLIC_THREADS
-        | Permissions::CREATE_PRIVATE_THREADS
-        | Permissions::SEND_MESSAGES_IN_THREADS
-        | Permissions::CONNECT
-        | Permissions::SPEAK
-        | Permissions::STREAM
-        | Permissions::USE_APPLICATION_COMMANDS
-        | Permissions::MENTION_EVERYONE
+    Permissions::all().difference(TIMEOUT_RETAINED_PERMISSIONS)
 }
 
 const AUDITED_MEMBER_PERMS: &[(Permissions, &str)] = &[
@@ -238,6 +259,31 @@ pub fn compute_member_channel_cascade(
     member_ow: Option<(Permissions, Permissions)>,
     is_voice_like: bool,
 ) -> MemberChannelCascadeResult {
+    compute_member_channel_cascade_for_kind(
+        is_guild_owner,
+        is_timed_out,
+        everyone_base,
+        member_roles_base,
+        everyone_ow,
+        member_role_ows,
+        member_ow,
+        if is_voice_like { "voice" } else { "text" },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_member_channel_cascade_for_kind(
+    is_guild_owner: bool,
+    is_timed_out: bool,
+    everyone_base: Permissions,
+    member_roles_base: &[Permissions],
+    everyone_ow: Option<(Permissions, Permissions)>,
+    member_role_ows: &[(Permissions, Permissions)],
+    member_ow: Option<(Permissions, Permissions)>,
+    channel_kind: &str,
+) -> MemberChannelCascadeResult {
+    let is_stage = channel_kind == "stage";
+    let is_voice_like = channel_kind == "voice" || is_stage;
     let role_cascade = compute_multi_role_channel_cascade(
         everyone_base,
         member_roles_base,
@@ -282,15 +328,16 @@ pub fn compute_member_channel_cascade(
         after_member.insert(member_allow);
     }
 
-    // Stage 6a: Active timeout strips interactive permissions (unless owner/admin).
+    // Stage 6a: Active timeout enforces Discord's exact allowlist (`VIEW_CHANNEL | READ_MESSAGE_HISTORY`)
+    // for non-Owner / non-Administrator members.
     let mut effective = after_member;
     let mut timeout_applied = false;
     if is_timed_out {
-        let stripped = timeout_stripped_permissions();
-        if effective.intersects(stripped) {
+        let retained = effective & TIMEOUT_RETAINED_PERMISSIONS;
+        if effective != retained {
             timeout_applied = true;
         }
-        effective.remove(stripped);
+        effective = retained;
     }
 
     // Stage 6b: Implicit prerequisites.
@@ -316,25 +363,30 @@ pub fn compute_member_channel_cascade(
     }
 
     if !effective.contains(Permissions::SEND_MESSAGES) {
-        effective.remove(
-            Permissions::ATTACH_FILES | Permissions::EMBED_LINKS | Permissions::MENTION_EVERYONE,
-        );
+        effective.remove(SEND_MESSAGES_DEPENDENT_PERMISSIONS);
     }
     let can_connect = effective.contains(Permissions::CONNECT);
     if is_voice_like && !can_connect {
-        effective.remove(Permissions::SPEAK | Permissions::STREAM);
+        effective.remove(CONNECT_DEPENDENT_PERMISSIONS);
     }
 
     let can_send = effective.contains(Permissions::SEND_MESSAGES);
     let can_read_history = effective.contains(Permissions::READ_MESSAGE_HISTORY);
     let can_react = effective.contains(Permissions::ADD_REACTIONS);
     let can_speak = can_connect && effective.contains(Permissions::SPEAK);
+    let can_request_to_speak = can_connect && effective.contains(Permissions::REQUEST_TO_SPEAK);
     let can_manage = effective.contains(Permissions::MANAGE_CHANNELS)
         || effective.contains(Permissions::MANAGE_MESSAGES)
         || effective.contains(Permissions::MANAGE_ROLES);
 
     let level = if timeout_applied {
         "timed_out"
+    } else if is_stage {
+        if can_connect && (can_speak || can_request_to_speak) {
+            "read_write"
+        } else {
+            "read_only"
+        }
     } else if is_voice_like {
         if can_connect && can_speak {
             "read_write"
@@ -448,7 +500,7 @@ pub fn evaluate_and_audit_member(ctx: &MemberAuditContext<'_>) -> MemberAuditRep
         let bypass_note = if p.is_guild_owner || p.is_administrator {
             " (Note: Owner/Administrator bypasses timeout restrictions.)"
         } else {
-            " Discord automatically strips Send Messages, Add Reactions, Threads, Voice Connect, and Speak across all channels until the timeout expires."
+            " Discord automatically strips all permissions except View Channel and Read Message History across all channels until the timeout expires."
         };
         issues.push(PermissionConflictDto {
             id: format!("member:timeout:{}", p.id),
@@ -674,14 +726,13 @@ pub fn evaluate_and_audit_member(ctx: &MemberAuditContext<'_>) -> MemberAuditRep
     let mut clash_channels = 0usize;
 
     for ch in ctx.channels {
-        let is_voice_like = ch.kind == "voice" || ch.kind == "stage";
         let raw_role_ows: Vec<(Permissions, Permissions)> = ch
             .member_role_ows
             .iter()
             .map(|(_, a, d)| (*a, *d))
             .collect();
 
-        let res = compute_member_channel_cascade(
+        let res = compute_member_channel_cascade_for_kind(
             p.is_guild_owner,
             p.is_timed_out,
             ctx.everyone_base,
@@ -689,7 +740,7 @@ pub fn evaluate_and_audit_member(ctx: &MemberAuditContext<'_>) -> MemberAuditRep
             ch.everyone_ow,
             &raw_role_ows,
             ch.member_ow,
-            is_voice_like,
+            &ch.kind,
         );
 
         let mut ch_issue_count = 0usize;
@@ -1161,19 +1212,6 @@ pub async fn get_member_permissions(
     let guild_id = GuildId::new(gid);
     let now_unix = chrono::Utc::now().timestamp();
 
-    // Fetch live roles, bot member, and target member from Discord HTTP (with cache fallback)
-    // so recent role changes, hierarchy drags, or timeouts are always reflected accurately.
-    let (live_roles_res, live_bot_member_res, live_target_member_res) = tokio::join!(
-        guild_id.roles(&handle.http),
-        guild_id.member(&handle.http, bot_uid),
-        guild_id.member(&handle.http, target_uid),
-    );
-    let live_roles_map: Option<HashMap<RoleId, serenity::model::guild::Role>> = live_roles_res
-        .ok()
-        .map(|roles| roles.into_iter().map(|r| (r.id, r)).collect());
-    let live_bot_member = live_bot_member_res.ok();
-    let live_target_member = live_target_member_res.ok();
-
     // Snapshot lightweight guild data out of Serenity's DashMap read guard BEFORE sorting
     // channels, evaluating cascades, and running `evaluate_and_audit_member`.
     struct ChannelSnapshot {
@@ -1192,6 +1230,40 @@ pub async fn get_member_permissions(
         bot_role_ids: Vec<RoleId>,
         channels: Vec<ChannelSnapshot>,
     }
+
+    // Fetch live channels, roles, bot member, and target member from Discord HTTP (with cache fallback)
+    // so recent role changes, overwrite edits, hierarchy drags, or timeouts are always reflected accurately.
+    let (live_channels_res, live_roles_res, live_bot_member_res, live_target_member_res) = tokio::join!(
+        guild_id.channels(&handle.http),
+        guild_id.roles(&handle.http),
+        guild_id.member(&handle.http, bot_uid),
+        guild_id.member(&handle.http, target_uid),
+    );
+    let live_channels_opt: Option<Vec<ChannelSnapshot>> = live_channels_res.ok().map(|chs| {
+        chs.into_iter()
+            .filter(|ch| {
+                !matches!(
+                    ch.base.kind,
+                    ChannelType::PublicThread
+                        | ChannelType::PrivateThread
+                        | ChannelType::NewsThread
+                )
+            })
+            .map(|ch| ChannelSnapshot {
+                id: ch.id,
+                name: ch.base.name.to_string(),
+                kind: ch.base.kind,
+                position: ch.position,
+                parent_id: ch.parent_id,
+                overwrites: ch.permission_overwrites.to_vec(),
+            })
+            .collect()
+    });
+    let live_roles_map: Option<HashMap<RoleId, serenity::model::guild::Role>> = live_roles_res
+        .ok()
+        .map(|roles| roles.into_iter().map(|r| (r.id, r)).collect());
+    let live_bot_member = live_bot_member_res.ok();
+    let live_target_member = live_target_member_res.ok();
 
     let snapshot = handle
         .cache
@@ -1224,18 +1296,21 @@ pub async fn get_member_permissions(
                     .map(|bm| bm.roles.iter().copied().collect())
                     .unwrap_or_default(),
             };
-            let channels: Vec<ChannelSnapshot> = guild
-                .viewable_channels
-                .iter()
-                .map(|ch| ChannelSnapshot {
-                    id: ch.id,
-                    name: ch.base.name.to_string(),
-                    kind: ch.base.kind,
-                    position: ch.position,
-                    parent_id: ch.parent_id,
-                    overwrites: ch.permission_overwrites.to_vec(),
-                })
-                .collect();
+            let channels: Vec<ChannelSnapshot> = match live_channels_opt {
+                Some(live_channels) => live_channels,
+                None => guild
+                    .viewable_channels
+                    .iter()
+                    .map(|ch| ChannelSnapshot {
+                        id: ch.id,
+                        name: ch.base.name.to_string(),
+                        kind: ch.base.kind,
+                        position: ch.position,
+                        parent_id: ch.parent_id,
+                        overwrites: ch.permission_overwrites.to_vec(),
+                    })
+                    .collect(),
+            };
             Ok(GuildMemberPermSnapshot {
                 guild_owner_id: guild.owner_id,
                 member,

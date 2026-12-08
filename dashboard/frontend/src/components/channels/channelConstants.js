@@ -265,12 +265,21 @@ export function findChannelInTree(tree, channelId) {
 }
 
 /**
+ * Returns `true` when both the acting admin and the bot can manage this channel/category.
+ * Omitted capability flags default to manageable so pure helper tests without full DTOs stay ergonomic.
+ */
+export function isChannelManageable(ch) {
+  return Boolean(ch) && ch.actor_can_manage !== false && ch.bot_can_manage !== false;
+}
+
+/**
  * Reorder a category up (`delta = -1`) or down (`delta = 1`), or to an exact index.
  */
 export function reorderCategoryInTree(tree, categoryId, targetIndex) {
   const list = [...tree.categories];
   const fromIdx = list.findIndex((g) => g.category.id === categoryId);
   if (fromIdx === -1) return tree;
+  if (!isChannelManageable(list[fromIdx].category)) return tree;
   const clamped = Math.max(0, Math.min(list.length - 1, targetIndex));
   if (clamped === fromIdx) return tree;
   const [moved] = list.splice(fromIdx, 1);
@@ -297,6 +306,7 @@ export function reorderChannelWithinContainer(tree, channelId, delta) {
     const idx = list.findIndex((c) => c.id === channelId);
     if (idx === -1) return null;
     const ch = list[idx];
+    if (!isChannelManageable(ch)) return null;
     const grp = getChannelSortGroup(ch.kind);
     const sameGroupIndices = list
       .map((item, i) => ({ item, i }))
@@ -356,7 +366,7 @@ export function moveChannelInTree(tree, channelId, targetCategoryId, beforeChann
     }),
   }));
 
-  if (!moving || moving.kind === 'category') {
+  if (!moving || moving.kind === 'category' || !isChannelManageable(moving)) {
     return tree;
   }
 
@@ -408,16 +418,23 @@ function indexTree(tree) {
   const channels = new Map();
 
   (tree.categories || []).forEach((group, idx) => {
-    categories.set(group.category.id, { index: idx, channel: group.category });
+    const rawPos = Number(group.category.position);
+    categories.set(group.category.id, {
+      index: idx,
+      serverPos: Number.isFinite(rawPos) ? rawPos : idx,
+      channel: group.category,
+    });
     const groupCounters = new Map();
     (group.channels || []).forEach((ch) => {
       const sg = getChannelSortGroup(ch.kind);
       const posInGroup = groupCounters.get(sg) || 0;
       groupCounters.set(sg, posInGroup + 1);
+      const rawChPos = Number(ch.position);
       channels.set(ch.id, {
         parentId: group.category.id,
         sortGroup: sg,
         position: posInGroup,
+        serverPos: Number.isFinite(rawChPos) ? rawChPos : posInGroup,
         channel: ch,
       });
     });
@@ -428,10 +445,12 @@ function indexTree(tree) {
     const sg = getChannelSortGroup(ch.kind);
     const posInGroup = uncatCounters.get(sg) || 0;
     uncatCounters.set(sg, posInGroup + 1);
+    const rawChPos = Number(ch.position);
     channels.set(ch.id, {
       parentId: null,
       sortGroup: sg,
       position: posInGroup,
+      serverPos: Number.isFinite(rawChPos) ? rawChPos : posInGroup,
       channel: ch,
     });
   });
@@ -443,6 +462,9 @@ function indexTree(tree) {
  * Pure diff helper that compares the baseline server tree against the admin's draft tree
  * and emits the minimal `PUT /api/channels/positions` payload plus the list of channels
  * that changed parent category (for per-channel `lock_permissions` toggles).
+ *
+ * `[STUDIO-09]` Unmanageable channels/categories are NEVER emitted; their original server
+ * position slots stay reserved/fixed, and unchanged manageable siblings are omitted.
  */
 export function buildChannelPositionUpdates(originalTree, draftTree, syncOnMoveMap = {}) {
   const orig = indexTree(originalTree);
@@ -450,16 +472,36 @@ export function buildChannelPositionUpdates(originalTree, draftTree, syncOnMoveM
   const updates = [];
   const movedChannels = [];
 
-  // 1. Check categories: if any category order changed, send normalized 0..N-1 positions for affected categories.
-  const anyCategoryChanged = (draftTree.categories || []).some((group, idx) => {
+  // 1. Check categories: reserve fixed slots for unmanageable categories, allocate sequential
+  // slots for manageable categories, and omit unchanged entries.
+  const draftCategories = draftTree.categories || [];
+  const anyCategoryChanged = draftCategories.some((group, idx) => {
     const prev = orig.categories.get(group.category.id);
     return !prev || prev.index !== idx;
   });
   if (anyCategoryChanged) {
-    (draftTree.categories || []).forEach((group, idx) => {
+    const fixedCatSlots = new Set();
+    draftCategories.forEach((group, idx) => {
+      if (!isChannelManageable(group.category)) {
+        const prev = orig.categories.get(group.category.id);
+        fixedCatSlots.add(prev ? prev.serverPos : idx);
+      }
+    });
+    let cursor = 0;
+    draftCategories.forEach((group) => {
+      if (!isChannelManageable(group.category)) return;
+      while (fixedCatSlots.has(cursor)) {
+        cursor += 1;
+      }
+      const assignedPos = cursor;
+      cursor += 1;
+      const prev = orig.categories.get(group.category.id);
+      if (prev && prev.serverPos === assignedPos) {
+        return;
+      }
       updates.push({
         id: group.category.id,
-        position: idx,
+        position: assignedPos,
       });
     });
   }
@@ -480,12 +522,31 @@ export function buildChannelPositionUpdates(originalTree, draftTree, syncOnMoveM
       });
       if (!groupDirty) continue;
 
+      const fixedSlots = new Set();
       groupList.forEach((ch, idx) => {
+        if (!isChannelManageable(ch)) {
+          const prev = orig.channels.get(ch.id);
+          fixedSlots.add(prev ? prev.serverPos : idx);
+        }
+      });
+
+      let cursor = 0;
+      groupList.forEach((ch) => {
+        if (!isChannelManageable(ch)) return;
+        while (fixedSlots.has(cursor)) {
+          cursor += 1;
+        }
+        const assignedPos = cursor;
+        cursor += 1;
+
         const prev = orig.channels.get(ch.id);
         const parentChanged = !prev || prev.parentId !== containerParentId;
+        if (!parentChanged && prev && prev.serverPos === assignedPos) {
+          return;
+        }
         const patch = {
           id: ch.id,
-          position: idx,
+          position: assignedPos,
         };
         if (parentChanged) {
           patch.parent_id = containerParentId;
@@ -508,7 +569,7 @@ export function buildChannelPositionUpdates(originalTree, draftTree, syncOnMoveM
   };
 
   inspectContainer(draftTree.uncategorized || [], null);
-  for (const group of draftTree.categories || []) {
+  for (const group of draftCategories) {
     inspectContainer(group.channels || [], group.category.id);
   }
 

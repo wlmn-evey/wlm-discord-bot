@@ -1381,7 +1381,7 @@ async fn load_live_guild_role_context(
     })?;
     let live_roles: HashMap<RoleId, Role> = live_roles_vec.into_iter().map(|r| (r.id, r)).collect();
 
-    let (guild_owner_id, cached_bot_roles, cached_actor_roles) = handle
+    let (guild_owner_id, cached_bot_roles) = handle
         .cache
         .guild(guild_id)
         .map(|g| {
@@ -1390,10 +1390,7 @@ async fn load_live_guild_role_context(
                 .get(&bot_uid)
                 .map(|bm| bm.roles.iter().copied().collect())
                 .unwrap_or_default();
-            let a_roles: Option<Vec<RoleId>> = actor_uid
-                .and_then(|uid| g.members.get(&UserId::new(uid)))
-                .map(|m| m.roles.iter().copied().collect());
-            (g.owner_id, b_roles, a_roles)
+            (g.owner_id, b_roles)
         })
         .ok_or_else(|| {
             ApiError::new(
@@ -1402,18 +1399,45 @@ async fn load_live_guild_role_context(
             )
         })?;
 
+    let is_guild_owner = actor_uid.is_some_and(|uid| UserId::new(uid) == guild_owner_id);
+    let actor_is_privileged_owner = is_local_bypass || is_bot_owner || is_guild_owner;
+
     let bot_role_ids: Vec<RoleId> = match live_bot_member_res.ok() {
         Some(bm) => bm.roles.iter().copied().collect(),
         None => cached_bot_roles,
     };
-    let actor_role_ids: Option<Vec<RoleId>> = match live_actor_member_res {
-        Some(Ok(am)) => Some(am.roles.iter().copied().collect()),
-        Some(Err(serenity::Error::Http(ref err)))
-            if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
-        {
-            None
+    let actor_role_ids: Option<Vec<RoleId>> = if actor_is_privileged_owner {
+        None
+    } else {
+        match live_actor_member_res {
+            Some(Ok(am)) => Some(am.roles.iter().copied().collect()),
+            Some(Err(serenity::Error::Http(ref err)))
+                if matches!(
+                    err.status_code(),
+                    Some(
+                        serenity::http::StatusCode::NOT_FOUND
+                            | serenity::http::StatusCode::FORBIDDEN
+                    )
+                ) =>
+            {
+                // [STUDIO-05] Actor is confirmed absent or forbidden in this server — fail closed
+                // and NEVER fall back to stale cached actor roles.
+                None
+            }
+            Some(Err(err)) => {
+                warn!(
+                    guild_id = gid,
+                    actor_uid = ?actor_uid,
+                    error = %err,
+                    "Failed to fetch live acting member for Role Studio mutation"
+                );
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Could not verify your live Discord permissions right now. Please try again.",
+                ));
+            }
+            None => None,
         }
-        Some(Err(_)) | None => cached_actor_roles,
     };
 
     let everyone_role_id = RoleId::new(gid);
@@ -1447,7 +1471,6 @@ async fn load_live_guild_role_context(
     let bot_can_manage_roles = bot_effective_perms.administrator()
         || bot_effective_perms.contains(Permissions::MANAGE_ROLES);
 
-    let is_guild_owner = actor_uid.is_some_and(|uid| UserId::new(uid) == guild_owner_id);
     let (actor_raw_perms, actor_top_rank) = match actor_role_ids.as_deref() {
         Some(ids) => {
             let (p, rank) = compute_perms_and_rank(ids);
@@ -1524,7 +1547,10 @@ pub async fn create_role(
     )
     .map_err(|(status, msg)| ApiError::new(status, msg))?;
 
-    let audit_reason = format!("Role created from Staff Dashboard by {}.", actor.username);
+    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
+        &format!("Role created from Staff Dashboard by {}.", actor.username),
+        512,
+    );
     // Do NOT chain `.position(...)` onto `EditRole`: Serenity runs a second HTTP call and fails
     // the entire request if positioning fails even though Discord already created the role.
     let builder = EditRole::new()
@@ -1760,7 +1786,10 @@ pub async fn update_role(
         .map_err(|(status, code, msg)| ApiError::with_code(status, code, msg))?;
     }
 
-    let audit_reason = format!("Role updated from Staff Dashboard by {}.", actor.username);
+    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
+        &format!("Role updated from Staff Dashboard by {}.", actor.username),
+        512,
+    );
     let mut builder = EditRole::new().audit_log_reason(&audit_reason);
     if let Some(ref name) = validated.name {
         builder = builder.name(name);
@@ -1938,9 +1967,12 @@ pub async fn clone_role(
     )
     .map_err(|(status, msg)| ApiError::new(status, msg))?;
 
-    let audit_reason = format!(
-        "Role cloned from @{} via Staff Dashboard by {}.",
-        source_snap.name, actor.username
+    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
+        &format!(
+            "Role cloned from @{} via Staff Dashboard by {}.",
+            source_snap.name, actor.username
+        ),
+        512,
     );
     let builder = EditRole::new()
         .name(&validated.name)
@@ -2327,6 +2359,348 @@ pub async fn clone_role(
     ))
 }
 
+/// Strip a deleted snowflake ID from a JSON array string (preserving whether entries are strings
+/// or numbers). Returns `Some(updated_json)` only if at least one matching entry was removed.
+pub(super) fn strip_id_from_json_array(raw: &str, target_id: u64) -> Option<String> {
+    let serde_json::Value::Array(items) = serde_json::from_str::<serde_json::Value>(raw).ok()?
+    else {
+        return None;
+    };
+    let mut removed = false;
+    let mut kept = Vec::with_capacity(items.len());
+    for item in items {
+        let matches = match &item {
+            serde_json::Value::String(s) => s.trim().parse::<u64>().ok() == Some(target_id),
+            serde_json::Value::Number(n) => n.as_u64() == Some(target_id),
+            _ => false,
+        };
+        if matches {
+            removed = true;
+        } else {
+            kept.push(item);
+        }
+    }
+    if !removed {
+        return None;
+    }
+    serde_json::to_string(&kept).ok()
+}
+
+/// `[CHAOS-07]` Clean up all dangling bot-configuration references to a deleted Discord role
+/// inside a single transaction so background jobs and commands never fail against a deleted role.
+async fn cleanup_deleted_role_config_refs(
+    pool: &PgPool,
+    gcfg: &ResolvedGuildConfig,
+    guild_id: u64,
+    role_id: u64,
+) -> sqlx::Result<Vec<String>> {
+    let gid_i64 = guild_id as i64;
+    let rid_i64 = role_id as i64;
+    let mut cleaned = Vec::new();
+    let mut tx = pool.begin().await?;
+
+    let gcfg_refs_role = gcfg.approval_unapproved_role_id == Some(role_id)
+        || gcfg.approval_member_role_id == Some(role_id)
+        || gcfg.welcome_wagon_role_id == Some(role_id)
+        || gcfg.welcome_new_in_town_role_id == Some(role_id)
+        || gcfg.tomato_splatted_role_id == Some(role_id)
+        || gcfg.flag_moderator_role_ids.contains(&role_id);
+    if gcfg_refs_role {
+        sqlx::query(
+            "INSERT INTO guild_settings (guild_id) VALUES ($1) ON CONFLICT (guild_id) DO NOTHING",
+        )
+        .bind(gid_i64)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    type GuildSettingsRoleRow = (
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    );
+    if let Some((
+        mut approval_unapproved_role_id,
+        mut approval_member_role_id,
+        mut welcome_wagon_role_id,
+        mut welcome_new_in_town_role_id,
+        mut tomato_splatted_role_id,
+        mut flag_moderator_role_ids,
+        cleared_raw,
+    )) = sqlx::query_as::<_, GuildSettingsRoleRow>(
+        r#"
+        SELECT approval_unapproved_role_id,
+               approval_member_role_id,
+               welcome_wagon_role_id,
+               welcome_new_in_town_role_id,
+               tomato_splatted_role_id,
+               flag_moderator_role_ids,
+               cleared_fields
+        FROM guild_settings
+        WHERE guild_id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(gid_i64)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        let mut cleared_set: BTreeSet<String> = cleared_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let mut gs_dirty = false;
+        let mut disable_splatted = false;
+
+        if approval_unapproved_role_id == Some(rid_i64)
+            || gcfg.approval_unapproved_role_id == Some(role_id)
+        {
+            approval_unapproved_role_id = None;
+            cleared_set.insert("approval_unapproved_role_id".to_string());
+            gs_dirty = true;
+            cleaned.push("guild_settings.approval_unapproved_role_id".to_string());
+        }
+        if approval_member_role_id == Some(rid_i64) || gcfg.approval_member_role_id == Some(role_id)
+        {
+            approval_member_role_id = None;
+            cleared_set.insert("approval_member_role_id".to_string());
+            gs_dirty = true;
+            cleaned.push("guild_settings.approval_member_role_id".to_string());
+        }
+        if welcome_wagon_role_id == Some(rid_i64) || gcfg.welcome_wagon_role_id == Some(role_id) {
+            welcome_wagon_role_id = None;
+            cleared_set.insert("welcome_wagon_role_id".to_string());
+            gs_dirty = true;
+            cleaned.push("guild_settings.welcome_wagon_role_id".to_string());
+        }
+        if welcome_new_in_town_role_id == Some(rid_i64)
+            || gcfg.welcome_new_in_town_role_id == Some(role_id)
+        {
+            welcome_new_in_town_role_id = None;
+            cleared_set.insert("welcome_new_in_town_role_id".to_string());
+            gs_dirty = true;
+            cleaned.push("guild_settings.welcome_new_in_town_role_id".to_string());
+        }
+        if tomato_splatted_role_id == Some(rid_i64) || gcfg.tomato_splatted_role_id == Some(role_id)
+        {
+            tomato_splatted_role_id = None;
+            cleared_set.insert("tomato_splatted_role_id".to_string());
+            disable_splatted = true;
+            gs_dirty = true;
+            cleaned.push("guild_settings.tomato_splatted_role_id".to_string());
+        }
+        if let Some(raw_flags) = flag_moderator_role_ids.as_deref() {
+            if let Some(updated) = strip_id_from_json_array(raw_flags, role_id) {
+                flag_moderator_role_ids = Some(updated);
+                gs_dirty = true;
+                cleaned.push("guild_settings.flag_moderator_role_ids".to_string());
+            }
+        } else if gcfg.flag_moderator_role_ids.contains(&role_id) {
+            let mut remaining: Vec<String> = gcfg
+                .flag_moderator_role_ids
+                .iter()
+                .copied()
+                .filter(|&id| id != role_id)
+                .map(|id| id.to_string())
+                .collect();
+            remaining.sort();
+            flag_moderator_role_ids =
+                Some(serde_json::to_string(&remaining).unwrap_or_else(|_| "[]".to_string()));
+            gs_dirty = true;
+            cleaned.push("guild_settings.flag_moderator_role_ids".to_string());
+        }
+
+        if gs_dirty {
+            let cleared_vec: Vec<String> = cleared_set.into_iter().collect();
+            let cleared_json = if cleared_vec.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&cleared_vec).ok()
+            };
+            sqlx::query(
+                r#"
+                UPDATE guild_settings
+                SET approval_unapproved_role_id = $2,
+                    approval_member_role_id = $3,
+                    welcome_wagon_role_id = $4,
+                    welcome_new_in_town_role_id = $5,
+                    tomato_splatted_role_id = $6,
+                    tomato_splatted_role_enabled = CASE
+                        WHEN $7 THEN FALSE
+                        ELSE tomato_splatted_role_enabled
+                    END,
+                    flag_moderator_role_ids = $8,
+                    cleared_fields = $9,
+                    updated_at = utc_now_iso()
+                WHERE guild_id = $1
+                "#,
+            )
+            .bind(gid_i64)
+            .bind(approval_unapproved_role_id)
+            .bind(approval_member_role_id)
+            .bind(welcome_wagon_role_id)
+            .bind(welcome_new_in_town_role_id)
+            .bind(tomato_splatted_role_id)
+            .bind(disable_splatted)
+            .bind(flag_moderator_role_ids)
+            .bind(cleared_json)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    if sqlx::query(
+        "UPDATE donation_settings SET supporter_role_id = NULL, updated_at = utc_now_iso() WHERE guild_id = $1 AND supporter_role_id = $2",
+    )
+    .bind(gid_i64)
+    .bind(rid_i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0
+    {
+        cleaned.push("donation_settings.supporter_role_id".to_string());
+    }
+
+    if sqlx::query("DELETE FROM level_role_rewards WHERE guild_id = $1 AND role_id = $2")
+        .bind(gid_i64)
+        .bind(rid_i64)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0
+    {
+        cleaned.push("level_role_rewards".to_string());
+    }
+
+    if sqlx::query("DELETE FROM xp_role_multipliers WHERE guild_id = $1 AND role_id = $2")
+        .bind(gid_i64)
+        .bind(rid_i64)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0
+    {
+        cleaned.push("xp_role_multipliers".to_string());
+    }
+
+    if let Some((excluded_raw,)) = sqlx::query_as::<_, (String,)>(
+        "SELECT excluded_role_ids FROM xp_settings WHERE guild_id = $1 FOR UPDATE",
+    )
+    .bind(gid_i64)
+    .fetch_optional(&mut *tx)
+    .await?
+        && let Some(updated) = strip_id_from_json_array(&excluded_raw, role_id)
+    {
+        sqlx::query(
+            "UPDATE xp_settings SET excluded_role_ids = $2, updated_at = utc_now_iso() WHERE guild_id = $1",
+        )
+        .bind(gid_i64)
+        .bind(updated)
+        .execute(&mut *tx)
+        .await?;
+        cleaned.push("xp_settings.excluded_role_ids".to_string());
+    }
+
+    if sqlx::query("DELETE FROM self_role_options WHERE guild_id = $1 AND role_id = $2")
+        .bind(gid_i64)
+        .bind(rid_i64)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0
+    {
+        cleaned.push("self_role_options".to_string());
+    }
+
+    if sqlx::query(
+        "UPDATE onboarding_census_options SET role_id = NULL WHERE guild_id = $1 AND role_id = $2",
+    )
+    .bind(gid_i64)
+    .bind(rid_i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0
+    {
+        cleaned.push("onboarding_census_options.role_id".to_string());
+    }
+
+    if sqlx::query(
+        "UPDATE qa_settings SET helper_role_id = NULL, updated_at = utc_now_iso() WHERE guild_id = $1 AND helper_role_id = $2",
+    )
+    .bind(gid_i64)
+    .bind(rid_i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0
+    {
+        cleaned.push("qa_settings.helper_role_id".to_string());
+    }
+
+    if let Some((ping_raw,)) = sqlx::query_as::<_, (String,)>(
+        "SELECT ping_role_ids FROM ask_mod_settings WHERE guild_id = $1 FOR UPDATE",
+    )
+    .bind(gid_i64)
+    .fetch_optional(&mut *tx)
+    .await?
+        && let Some(updated) = strip_id_from_json_array(&ping_raw, role_id)
+    {
+        sqlx::query(
+            "UPDATE ask_mod_settings SET ping_role_ids = $2, updated_at = utc_now_iso() WHERE guild_id = $1",
+        )
+        .bind(gid_i64)
+        .bind(updated)
+        .execute(&mut *tx)
+        .await?;
+        cleaned.push("ask_mod_settings.ping_role_ids".to_string());
+    }
+
+    let automod_rows = sqlx::query_as::<_, (i64, String)>(
+        "SELECT id, exempt_role_ids FROM automod_rules WHERE guild_id = $1 FOR UPDATE",
+    )
+    .bind(gid_i64)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut automod_cleaned = false;
+    for (rule_id, exempt_raw) in automod_rows {
+        if let Some(updated) = strip_id_from_json_array(&exempt_raw, role_id) {
+            sqlx::query(
+                "UPDATE automod_rules SET exempt_role_ids = $2, updated_at = utc_now_iso() WHERE id = $1",
+            )
+            .bind(rule_id)
+            .bind(updated)
+            .execute(&mut *tx)
+            .await?;
+            automod_cleaned = true;
+        }
+    }
+    if automod_cleaned {
+        cleaned.push("automod_rules.exempt_role_ids".to_string());
+    }
+
+    if sqlx::query("DELETE FROM channel_locks WHERE guild_id = $1 AND role_id = $2")
+        .bind(gid_i64)
+        .bind(rid_i64)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0
+    {
+        cleaned.push("channel_locks".to_string());
+    }
+
+    tx.commit().await?;
+    Ok(cleaned)
+}
+
 /// `DELETE /api/roles/{role_id}?confirm=true&acknowledge_bot_usage=false` — delete a custom role
 /// after verifying hierarchy, managed status, and active bot-configuration references.
 pub async fn delete_role(
@@ -2410,7 +2784,10 @@ pub async fn delete_role(
         })
         .unwrap_or(0);
 
-    let audit_reason = format!("Role deleted from Staff Dashboard by {}.", actor.username);
+    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
+        &format!("Role deleted from Staff Dashboard by {}.", actor.username),
+        512,
+    );
     ctx.guild_id
         .delete_role(&ctx.handle.http, role_id, Some(&audit_reason))
         .await
@@ -2426,6 +2803,23 @@ pub async fn delete_role(
                 "Discord rejected deleting this role. Verify the bot sits above the role and has Manage Roles.",
             )
         })?;
+
+    // [CHAOS-07] Clean up any dangling DB config references to the deleted role and invalidate the
+    // guild config cache so background jobs and commands stop referencing the deleted role ID.
+    let cleaned_config_refs =
+        match cleanup_deleted_role_config_refs(&state.pool, &gcfg, gid, role_id.get()).await {
+            Ok(refs) => refs,
+            Err(err) => {
+                warn!(
+                    guild_id = gid,
+                    role_id = role_id.get(),
+                    error = %err,
+                    "Failed to clean up dangling DB config references after deleting role"
+                );
+                Vec::new()
+            }
+        };
+    state.invalidate_guild_config(gid);
 
     let color_hex = format_role_color_hex(target_snap.color);
     let detail = format!(
@@ -2467,6 +2861,7 @@ pub async fn delete_role(
             "position": target_snap.position,
             "member_count": cached_member_count,
             "had_bot_usages": had_bot_usages,
+            "cleaned_config_refs": cleaned_config_refs,
             "permissions_bits": target_snap.permissions.bits().to_string(),
         })),
     )

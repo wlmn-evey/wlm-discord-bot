@@ -21,7 +21,11 @@ import RoleEditorDrawer from '../components/roles/RoleEditorDrawer';
 import RoleStudioTab from '../components/roles/RoleStudioTab';
 import RulesCascadeVisualizer from '../components/roles/RulesCascadeVisualizer';
 import UserPermissionsVisualizer from '../components/roles/UserPermissionsVisualizer';
-import { TEXT_OVERWRITE_PERMS, VOICE_OVERWRITE_PERMS } from '../components/roles/permissionDefs';
+import {
+  TEXT_OVERWRITE_PERMS,
+  VOICE_OVERWRITE_PERMS,
+  parseBitfield,
+} from '../components/roles/permissionDefs';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
@@ -33,6 +37,8 @@ import { handleRovingKeyDown } from '../utils/a11y';
 const PERM_LABEL_TO_KEY = new Map(
   [...TEXT_OVERWRITE_PERMS, ...VOICE_OVERWRITE_PERMS].map((p) => [p.label.toLowerCase(), p.key])
 );
+const TEXT_OVERWRITE_MASK = TEXT_OVERWRITE_PERMS.reduce((acc, p) => acc | p.bit, 0n);
+const VOICE_OVERWRITE_MASK = VOICE_OVERWRITE_PERMS.reduce((acc, p) => acc | p.bit, 0n);
 
 const VALID_TABS = new Set(['studio', 'matrix', 'conflicts', 'cascade', 'user']);
 
@@ -86,6 +92,9 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     role: null,
   });
   const [cloneRoleTarget, setCloneRoleTarget] = useState(null);
+  const [pendingHiddenReset, setPendingHiddenReset] = useState(null);
+  const [resettingHidden, setResettingHidden] = useState(false);
+  const userVisualizerContainerRef = useRef(null);
 
   const handleDirtyChange = useCallback(
     (dirty) => {
@@ -271,10 +280,19 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     };
   }, [roles, channels, conflicts]);
 
+  const triggerUserVisualizerReload = useCallback(() => {
+    const reloadBtn = userVisualizerContainerRef.current?.querySelector(
+      'button[title="Reload live member roles and overwrites"]'
+    );
+    if (reloadBtn) {
+      reloadBtn.click();
+    }
+  }, []);
+
   const refreshAfterMutation = useCallback(async () => {
-    await new Promise((resolve) => window.setTimeout(resolve, 350));
     await Promise.all([loadMatrix({ silent: true }), refreshMetadata()]);
-  }, [loadMatrix, refreshMetadata]);
+    triggerUserVisualizerReload();
+  }, [loadMatrix, refreshMetadata, triggerUserVisualizerReload]);
 
   const handleSavePositions = async (positions) => {
     try {
@@ -372,25 +390,95 @@ export default function RolesPermissions({ user, onDirtyChange }) {
           ? 'Reset channel overwrite back to Inherit.'
           : 'Updated channel permissions in Discord.'
       );
-      await new Promise((resolve) => window.setTimeout(resolve, 350));
       await loadMatrix({ silent: true });
+      triggerUserVisualizerReload();
     } catch (e) {
       toast.error(e.message || 'Could not update channel permissions.');
       throw e;
     }
   };
 
+  const executeFullOverwriteDelete = async (channelId, roleId) => {
+    await apiFetch(`/api/roles/channels/${channelId}/overwrites/${roleId}`, {
+      method: 'DELETE',
+    });
+    toast.success('Reset channel overwrite back to Inherit.');
+    await loadMatrix({ silent: true });
+    triggerUserVisualizerReload();
+  };
+
   const handleResetOverwrite = async (channelId, roleId) => {
+    // [STUDIO-17] Check if this overwrite carries extra Discord permission bits outside the
+    // modal's visible set (e.g., voice permissions on a category or advanced channel bits)
+    // before issuing a full DELETE so hidden bits are never wiped silently.
+    const channel =
+      selectedCell?.channel?.id === channelId
+        ? selectedCell.channel
+        : channels.find((c) => c.id === channelId);
+    const role =
+      selectedCell?.role?.id === roleId ? selectedCell.role : roles.find((r) => r.id === roleId);
+    const access =
+      selectedCell?.channel?.id === channelId && selectedCell?.role?.id === roleId
+        ? selectedCell.access
+        : channel?.access?.[roleId];
+
+    if (channel && access) {
+      const isVoiceLike = channel.kind === 'voice' || channel.kind === 'stage';
+      const visibleMask = isVoiceLike ? VOICE_OVERWRITE_MASK : TEXT_OVERWRITE_MASK;
+      const hiddenAllow = parseBitfield(access.overwrite_allow) & ~visibleMask;
+      const hiddenDeny = parseBitfield(access.overwrite_deny) & ~visibleMask;
+      if (hiddenAllow !== 0n || hiddenDeny !== 0n) {
+        setPendingHiddenReset({
+          channelId,
+          roleId,
+          channelName: channel.name || channelId,
+          roleName: role?.is_everyone ? '@everyone' : `@${role?.name || roleId}`,
+          hiddenAllow: hiddenAllow.toString(),
+          hiddenDeny: hiddenDeny.toString(),
+        });
+        return;
+      }
+    }
+
     try {
-      await apiFetch(`/api/roles/channels/${channelId}/overwrites/${roleId}`, {
-        method: 'DELETE',
-      });
-      toast.success('Reset channel overwrite back to Inherit.');
-      await new Promise((resolve) => window.setTimeout(resolve, 350));
-      await loadMatrix({ silent: true });
+      await executeFullOverwriteDelete(channelId, roleId);
     } catch (e) {
       toast.error(e.message || 'Could not reset channel overwrite.');
       throw e;
+    }
+  };
+
+  const handlePreserveHiddenBitsReset = async () => {
+    if (!pendingHiddenReset || resettingHidden) return;
+    const { channelId, roleId, hiddenAllow, hiddenDeny } = pendingHiddenReset;
+    try {
+      setResettingHidden(true);
+      await apiFetch(`/api/roles/channels/${channelId}/overwrites/${roleId}`, {
+        method: 'PUT',
+        body: JSON.stringify({ allow: hiddenAllow, deny: hiddenDeny }),
+      });
+      toast.success('Reset visible permissions to Inherit while preserving hidden overwrite bits.');
+      setPendingHiddenReset(null);
+      await loadMatrix({ silent: true });
+      triggerUserVisualizerReload();
+    } catch (e) {
+      toast.error(e.message || 'Could not update channel permissions.');
+    } finally {
+      setResettingHidden(false);
+    }
+  };
+
+  const handleConfirmClearAllOverwriteBits = async () => {
+    if (!pendingHiddenReset || resettingHidden) return;
+    const { channelId, roleId } = pendingHiddenReset;
+    try {
+      setResettingHidden(true);
+      await executeFullOverwriteDelete(channelId, roleId);
+      setPendingHiddenReset(null);
+    } catch (e) {
+      toast.error(e.message || 'Could not reset channel overwrite.');
+    } finally {
+      setResettingHidden(false);
     }
   };
 
@@ -498,9 +586,14 @@ export default function RolesPermissions({ user, onDirtyChange }) {
   const canCreateRole = Boolean(
     data?.bot_connected && data?.actor_can_manage_roles && data?.bot_can_manage_roles
   );
-  const actorUnrestricted = Boolean(
-    data?.actor_is_guild_owner ||
-      (data?.actor_is_discord_admin && data?.actor_top_position == null)
+  // [STUDIO-06] Rely on explicit backend `actor_is_unrestricted` rather than inferring from
+  // `actor_top_position == null` (which can happen for roleless non-owners).
+  const actorUnrestricted = Boolean(data?.actor_is_unrestricted ?? data?.actor_is_guild_owner);
+  const effectiveActorTopPosition = actorUnrestricted ? null : (data?.actor_top_position ?? 0);
+  // [STUDIO-17] Gate overwrite editing on live Manage Roles capability + role hierarchy.
+  const canEditSelectedOverwrite = Boolean(
+    data?.actor_can_manage_roles &&
+      (selectedCell?.role ? selectedCell.role.editable_by_actor !== false : true)
   );
 
   const ribbonMetrics = useMemo(() => {
@@ -941,7 +1034,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
                 totalContentChannels={stats.contentChannels}
                 botTopRoleId={data.bot_top_role_id}
                 botTopPosition={data.bot_top_position}
-                actorTopPosition={data.actor_top_position}
+                actorTopPosition={effectiveActorTopPosition}
                 botCanManageRoles={Boolean(data.bot_can_manage_roles)}
                 actorCanEdit={Boolean(data.actor_can_edit)}
                 actorCanManageRoles={Boolean(data.actor_can_manage_roles)}
@@ -1008,20 +1101,22 @@ export default function RolesPermissions({ user, onDirtyChange }) {
             )}
 
             {activeTab === 'user' && (
-              <UserPermissionsVisualizer
-                roles={roles}
-                channels={channels}
-                botTopPosition={data.bot_top_position}
-                botTopRoleId={data.bot_top_role_id}
-                botCanManageRoles={data.bot_can_manage_roles}
-                actorCanEdit={Boolean(data.actor_can_edit)}
-                canOpenDossier={canOpenDossier}
-                initialUserId={debugUserId}
-                onOpenDossier={(uid, name) => openDossier(uid, name)}
-                onApplyFixAction={handleApplyFixAction}
-                onInspectInCascade={handleInspectInCascade}
-                onOpenPriorities={handleOpenPriorities}
-              />
+              <div ref={userVisualizerContainerRef}>
+                <UserPermissionsVisualizer
+                  roles={roles}
+                  channels={channels}
+                  botTopPosition={data.bot_top_position}
+                  botTopRoleId={data.bot_top_role_id}
+                  botCanManageRoles={data.bot_can_manage_roles}
+                  actorCanEdit={Boolean(data.actor_can_manage_roles)}
+                  canOpenDossier={canOpenDossier}
+                  initialUserId={debugUserId}
+                  onOpenDossier={(uid, name) => openDossier(uid, name)}
+                  onApplyFixAction={handleApplyFixAction}
+                  onInspectInCascade={handleInspectInCascade}
+                  onOpenPriorities={handleOpenPriorities}
+                />
+              </div>
             )}
           </div>
         </div>
@@ -1034,7 +1129,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
         roles={roles}
         grantablePermissions={data?.grantable_permissions || '0'}
         botTopPosition={data?.bot_top_position ?? null}
-        actorTopPosition={data?.actor_top_position ?? null}
+        actorTopPosition={effectiveActorTopPosition}
         actorUnrestricted={actorUnrestricted}
         onClose={() => setEditorState((prev) => ({ ...prev, open: false }))}
         onSubmit={handleSubmitRoleEditor}
@@ -1045,7 +1140,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
         sourceRole={cloneRoleTarget}
         roles={roles}
         botTopPosition={data?.bot_top_position ?? null}
-        actorTopPosition={data?.actor_top_position ?? null}
+        actorTopPosition={effectiveActorTopPosition}
         actorUnrestricted={actorUnrestricted}
         onClose={() => setCloneRoleTarget(null)}
         onClone={handleCloneRole}
@@ -1058,12 +1153,35 @@ export default function RolesPermissions({ user, onDirtyChange }) {
         roles={roles}
         access={selectedCell?.access}
         suggestedFix={selectedCell?.suggestedFix || null}
-        canEdit={Boolean(data?.actor_can_edit)}
+        canEdit={canEditSelectedOverwrite}
         onClose={() => setSelectedCell(null)}
         onSave={handleSaveOverwrite}
         onReset={handleResetOverwrite}
         onInspectCascade={handleInspectInCascade}
       />
+
+      <ConfirmDialog
+        open={Boolean(pendingHiddenReset)}
+        variant="warning"
+        title={`Hidden permission bits on ${pendingHiddenReset?.roleName || ''} in #${pendingHiddenReset?.channelName || ''}`}
+        description="This channel overwrite contains additional Discord permission bits that are not shown in the modal (such as advanced channel or voice permissions). Choose whether to reset only the visible permissions while preserving those hidden bits, or clear the entire overwrite."
+        confirmLabel="Preserve Hidden Bits"
+        cancelLabel="Cancel"
+        busy={resettingHidden}
+        onConfirm={handlePreserveHiddenBitsReset}
+        onCancel={() => !resettingHidden && setPendingHiddenReset(null)}
+      >
+        <div className="pt-1 flex justify-end">
+          <button
+            type="button"
+            disabled={resettingHidden}
+            onClick={handleConfirmClearAllOverwriteBits}
+            className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-bg border border-clay-border text-clay-ink hover:bg-clay-fill hover:text-on-accent disabled:opacity-50"
+          >
+            Clear All Bits (Full Reset)
+          </button>
+        </div>
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={Boolean(pendingTabAction)}
