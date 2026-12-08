@@ -1036,7 +1036,34 @@ async fn mod05_crisis_cap_cross_channel_cooldown_concurrent_lock_and_restricted_
     .await
     .unwrap();
 
-    // Default ask_mod enabled = true -> includes `/ask-a-mod open`.
+    // Ask a Mod without a configured host channel MUST NOT suggest `/ask-a-mod open`.
+    let msg_unconfigured = check_active_restriction_for_member(&state, guild_id, user_restricted)
+        .await
+        .expect_err("restricted user must be blocked");
+    assert!(
+        !msg_unconfigured.contains("/ask-a-mod open"),
+        "must not suggest /ask-a-mod open when host channel is unconfigured: {msg_unconfigured}"
+    );
+    assert!(msg_unconfigured.contains("message a moderator directly"));
+
+    // Enable AND configure Ask a Mod host channel -> includes `/ask-a-mod open`.
+    ask_mod_settings::upsert_settings(
+        &pool,
+        guild_id,
+        &AskModSettingsUpdate {
+            enabled: true,
+            parent_channel_id: Some(CH_GENERAL),
+            staff_alert_channel_id: None,
+            ping_role_ids: vec![],
+            max_open_per_user: 2,
+            cooldown_minutes: 5,
+            auto_archive_minutes: 4320,
+            welcome_message: None,
+            dm_on_close: true,
+        },
+    )
+    .await
+    .unwrap();
     let msg_enabled = check_active_restriction_for_member(&state, guild_id, user_restricted)
         .await
         .expect_err("restricted user must be blocked");

@@ -1,12 +1,17 @@
 use chrono::Utc;
 use poise::serenity_prelude as serenity;
-use serenity::{ChannelId, Color, CreateAllowedMentions, Permissions, RoleId};
+use serenity::{ChannelId, ChannelType, Color, CreateAllowedMentions, Permissions, RoleId};
 
+use crate::bot::approval::{
+    ExistingMemberPolicy, is_member_stranded_roleless, is_restricted_role,
+    resolve_effective_grandfather_cutoff,
+};
 use crate::bot::moderation::is_staff_moderator;
+use crate::bot::setup_cmd::compute_bot_hierarchy_preflight;
 use crate::bot::ui::{container, divider, safe_v2_text, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::serde_snowflake::format_discord_timestamp;
+use crate::serde_snowflake::{format_discord_timestamp, from_db_id};
 
 /// Check bot health, permissions, configured channels, role order, and active staff queues.
 #[poise::command(slash_command, guild_only)]
@@ -40,22 +45,130 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         None => "warming up".to_string(),
     };
 
-    let channels_to_check: Vec<(&str, Option<u64>, bool)> = vec![
-        (
-            "Waiting Room",
-            gcfg.approval_waiting_room_channel_id,
-            gcfg.approval_enabled,
-        ),
-        ("Mod Log", gcfg.mod_log_channel_id, true),
-        ("Flag Alerts", gcfg.flag_alert_channel_id, false),
-        (
-            "Welcome Suggestions",
-            gcfg.welcome_wagon_report_channel_id,
-            false,
-        ),
-        ("Level-Up Channel", gcfg.level_up_channel_id, false),
-        ("SAM Digest", gcfg.sam_report_channel_id, false),
+    let policy = ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy);
+    let grandfather_cutoff = resolve_effective_grandfather_cutoff(&state.pool, gid, &gcfg).await;
+
+    let ask_mod_cfg = db::ask_mod::settings::get_settings(&state.pool, gid)
+        .await
+        .ok();
+    let qa_cfg = db::qa::get_settings(&state.pool, gid).await.ok();
+    let suggest_cfg = db::suggestions::get_settings(&state.pool, gid).await.ok();
+    let env_supporter = if gcfg.is_primary {
+        cfg.supporter_role_id
+    } else {
+        None
+    };
+    let supporter_role_id = db::donations::get_settings(&state.pool, gid, "", env_supporter)
+        .await
+        .ok()
+        .and_then(|s| s.supporter_role_id)
+        .and_then(from_db_id)
+        .map(|nz| nz.get())
+        .or(env_supporter);
+    let level_rewards = db::levels::list_level_role_rewards(&state.pool, gid)
+        .await
+        .unwrap_or_default();
+
+    struct ChannelCheckSpec {
+        label: &'static str,
+        channel_id: Option<u64>,
+        important: bool,
+        required_perms: Permissions,
+        perm_hint: &'static str,
+    }
+
+    let base_send = Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES;
+    let mut channels_to_check: Vec<ChannelCheckSpec> = vec![
+        ChannelCheckSpec {
+            label: "Waiting Room",
+            channel_id: gcfg.approval_waiting_room_channel_id,
+            important: gcfg.approval_enabled,
+            required_perms: base_send | Permissions::EMBED_LINKS,
+            perm_hint: "View/Send/Embed",
+        },
+        ChannelCheckSpec {
+            label: "Mod Log",
+            channel_id: gcfg.mod_log_channel_id,
+            important: false,
+            required_perms: base_send,
+            perm_hint: "View/Send",
+        },
+        ChannelCheckSpec {
+            label: "Flag Alerts",
+            channel_id: gcfg.flag_alert_channel_id,
+            important: false,
+            required_perms: base_send,
+            perm_hint: "View/Send",
+        },
+        ChannelCheckSpec {
+            label: "Welcome Suggestions",
+            channel_id: gcfg.welcome_wagon_report_channel_id,
+            important: false,
+            required_perms: base_send,
+            perm_hint: "View/Send",
+        },
+        ChannelCheckSpec {
+            label: "Level-Up Channel",
+            channel_id: gcfg.level_up_channel_id,
+            important: false,
+            required_perms: base_send,
+            perm_hint: "View/Send",
+        },
+        ChannelCheckSpec {
+            label: "SAM Digest",
+            channel_id: gcfg.sam_report_channel_id,
+            important: false,
+            required_perms: base_send,
+            perm_hint: "View/Send",
+        },
     ];
+    if let Some(ref am) = ask_mod_cfg
+        && am.enabled
+    {
+        channels_to_check.push(ChannelCheckSpec {
+            label: "Ask a Mod Host",
+            channel_id: am.parent_channel_id.and_then(from_db_id).map(|n| n.get()),
+            important: true,
+            required_perms: Permissions::VIEW_CHANNEL
+                | Permissions::CREATE_PRIVATE_THREADS
+                | Permissions::MANAGE_THREADS
+                | Permissions::SEND_MESSAGES_IN_THREADS,
+            perm_hint: "View + Create Private/Manage/Send Threads",
+        });
+    }
+    if let Some(ref qc) = qa_cfg
+        && qc.enabled
+        && qc.forum_sync_enabled
+        && let Some(forum_id) = qc.default_forum_channel_id.and_then(from_db_id)
+    {
+        channels_to_check.push(ChannelCheckSpec {
+            label: "Q&A Forum",
+            channel_id: Some(forum_id.get()),
+            important: true,
+            required_perms: Permissions::VIEW_CHANNEL
+                | Permissions::SEND_MESSAGES_IN_THREADS
+                | Permissions::MANAGE_THREADS,
+            perm_hint: "View + Send/Manage Threads",
+        });
+    }
+    if let Some(ref sc) = suggest_cfg
+        && sc.enabled
+        && let Some(board_id) = sc.board_channel_id.and_then(from_db_id)
+    {
+        channels_to_check.push(ChannelCheckSpec {
+            label: "Suggestion Board",
+            channel_id: Some(board_id.get()),
+            important: true,
+            required_perms: Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES_IN_THREADS,
+            perm_hint: "View + Send/Threads",
+        });
+    }
+
+    let threads_feature_enabled = ask_mod_cfg.as_ref().is_some_and(|c| c.enabled)
+        || qa_cfg
+            .as_ref()
+            .is_some_and(|c| c.enabled && c.forum_sync_enabled)
+        || suggest_cfg.as_ref().is_some_and(|c| c.enabled);
 
     let mut issues = 0usize;
     let mut channel_lines = Vec::new();
@@ -82,43 +195,51 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
                     .to_string(),
             );
         }
-        for (label, opt_id, important) in &channels_to_check {
-            match opt_id {
+        for spec in &channels_to_check {
+            match spec.channel_id {
                 None => {
-                    if *important {
+                    if spec.important {
                         issues += 1;
-                        channel_lines.push(format!("⚠️ **{label}:** Not set"));
+                        channel_lines.push(format!("⚠️ **{}:** Not set", spec.label));
                     } else {
-                        channel_lines.push(format!("⚪ **{label}:** Not set (optional)"));
+                        channel_lines.push(format!("⚪ **{}:** Not set (optional)", spec.label));
                     }
                 }
                 Some(cid_raw) => {
-                    let cid = ChannelId::new(*cid_raw);
+                    let cid = ChannelId::new(cid_raw);
                     match guild.viewable_channels.get(&cid) {
                         Some(ch) => match bot_member {
                             Some(bm) => {
                                 let p = guild.user_permissions_in(ch, bm);
-                                if p.contains(
-                                    Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
-                                ) {
-                                    channel_lines.push(format!("✅ **{label}:** <#{cid_raw}>"));
+                                // For Forum channels, SEND_MESSAGES_IN_THREADS/SEND_MESSAGES suffice.
+                                let needed = if ch.base.kind == ChannelType::Forum {
+                                    spec.required_perms - Permissions::SEND_MESSAGES
+                                } else {
+                                    spec.required_perms
+                                };
+                                if p.contains(needed) {
+                                    channel_lines
+                                        .push(format!("✅ **{}:** <#{cid_raw}>", spec.label));
                                 } else {
                                     issues += 1;
                                     channel_lines.push(format!(
-                                        "❌ **{label}:** <#{cid_raw}> *(missing View/Send permission)*"
+                                        "❌ **{}:** <#{cid_raw}> *(missing {} permission)*",
+                                        spec.label, spec.perm_hint
                                     ));
                                 }
                             }
                             None => {
                                 channel_lines.push(format!(
-                                    "⚠️ **{label}:** <#{cid_raw}> *(bot cache warming — permissions unverified)*"
+                                    "⚠️ **{}:** <#{cid_raw}> *(bot cache warming — permissions unverified)*",
+                                    spec.label
                                 ));
                             }
                         },
                         None => {
                             issues += 1;
                             channel_lines.push(format!(
-                                "❌ **{label}:** `{cid_raw}` *(deleted or hidden from bot)*"
+                                "❌ **{}:** `{cid_raw}` *(deleted or hidden from bot)*",
+                                spec.label
                             ));
                         }
                     }
@@ -140,28 +261,56 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         };
         let bot_top = bot_member.map(|bm| top_rank(&bm.roles));
 
-        for (label, opt_rid, required) in [
+        if let Some(bm) = bot_member {
+            let roles_meta: Vec<(RoleId, &str, i16)> = guild
+                .roles
+                .iter()
+                .map(|r| (r.id, r.name.as_str(), r.position))
+                .collect();
+            let h = compute_bot_hierarchy_preflight(gid, &bm.roles, &roles_meta);
+            if h.is_compressed {
+                issues += 1;
+                role_lines.push(format!(
+                    "⚠️ **Bot Hierarchy Compressed:** {} roles sit above bot ({} manageable below) — drag the bot's role higher in Discord Server Settings.",
+                    h.roles_above_bot, h.manageable_roles
+                ));
+            }
+        }
+
+        let mut roles_to_check: Vec<(&str, Option<u64>, bool, bool)> = vec![
             (
-                "Member",
+                "Member Role",
                 gcfg.approval_member_role_id,
                 gcfg.approval_enabled,
+                true,
             ),
             (
-                "Unapproved",
+                "Unapproved Role",
                 gcfg.approval_unapproved_role_id,
                 gcfg.approval_enabled,
+                true,
             ),
             (
-                "New In Town",
+                "Newcomer Role",
                 gcfg.welcome_new_in_town_role_id,
                 gcfg.welcome_wagon_enabled,
+                true,
             ),
             (
-                "Welcome Wagon",
+                "Welcome Host Role",
                 gcfg.welcome_wagon_role_id,
                 gcfg.welcome_wagon_enabled,
+                false,
             ),
-        ] {
+        ];
+        if supporter_role_id.is_some() {
+            roles_to_check.push(("Supporter Role", supporter_role_id, false, true));
+        }
+        if gcfg.tomato_splatted_role_id.is_some() {
+            roles_to_check.push(("Splatted Role", gcfg.tomato_splatted_role_id, false, true));
+        }
+
+        for (label, opt_rid, required, check_order) in roles_to_check {
             match opt_rid {
                 None => {
                     if required {
@@ -176,12 +325,11 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
                     match guild.roles.get(&rid) {
                         Some(role) => {
                             let role_rank = (role.position, std::cmp::Reverse(role.id.get()));
-                            let check_order = label != "Welcome Wagon";
                             match bot_top {
                                 Some(top) if check_order && top <= role_rank => {
                                     issues += 1;
                                     role_lines.push(format!(
-                                        "❌ **{label}:** <@&{rid_raw}> *(above bot's highest role!)*"
+                                        "❌ **{label}:** <@&{rid_raw}> *(at/above bot's highest role!)*"
                                     ));
                                 }
                                 None if check_order => {
@@ -204,28 +352,86 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
             }
         }
 
+        // Check configured XP level reward roles against hierarchy & existence.
+        let mut reward_conflicts = Vec::new();
+        for reward in &level_rewards {
+            if let Some(rid_nz) = from_db_id(reward.role_id) {
+                let rid = RoleId::new(rid_nz.get());
+                match guild.roles.get(&rid) {
+                    Some(role) => {
+                        let role_rank = (role.position, std::cmp::Reverse(role.id.get()));
+                        if bot_top.is_some_and(|top| top <= role_rank) {
+                            reward_conflicts.push(format!(
+                                "Lvl {} (<@&{}>)",
+                                reward.level,
+                                rid.get()
+                            ));
+                        }
+                    }
+                    None => {
+                        reward_conflicts.push(format!(
+                            "Lvl {} (deleted `{}`)",
+                            reward.level,
+                            rid.get()
+                        ));
+                    }
+                }
+            }
+        }
+        if !reward_conflicts.is_empty() {
+            issues += reward_conflicts.len();
+            role_lines.push(format!(
+                "❌ **XP Reward Roles Unmanageable:** {}",
+                reward_conflicts.join(", ")
+            ));
+        }
+
         if let Some(bm) = bot_member {
             let gp = guild.member_permissions(bm);
-            let required_perms = [
+            let mut required_perms = vec![
                 ("Manage Roles", Permissions::MANAGE_ROLES),
                 ("Manage Nicknames", Permissions::MANAGE_NICKNAMES),
                 ("Manage Channels", Permissions::MANAGE_CHANNELS),
                 ("Manage Messages", Permissions::MANAGE_MESSAGES),
-                ("Moderate Members", Permissions::MODERATE_MEMBERS),
-                ("Kick Members", Permissions::KICK_MEMBERS),
-                ("Ban Members", Permissions::BAN_MEMBERS),
-                ("View Audit Log", Permissions::VIEW_AUDIT_LOG),
+                ("Embed Links", Permissions::EMBED_LINKS),
             ];
+            if threads_feature_enabled {
+                required_perms.push((
+                    "Create Private Threads",
+                    Permissions::CREATE_PRIVATE_THREADS,
+                ));
+                required_perms.push(("Manage Threads", Permissions::MANAGE_THREADS));
+                required_perms.push((
+                    "Send Messages in Threads",
+                    Permissions::SEND_MESSAGES_IN_THREADS,
+                ));
+            }
             let missing: Vec<&str> = required_perms
                 .iter()
                 .filter(|(_, p)| !gp.contains(*p))
                 .map(|(n, _)| *n)
                 .collect();
             if missing.is_empty() {
-                perm_lines.push("✅ All core staff permissions granted.".to_string());
+                perm_lines.push("✅ All core permissions granted.".to_string());
             } else {
                 issues += missing.len();
                 perm_lines.push(format!("⚠️ Missing: **{}**", missing.join(", ")));
+            }
+            let optional_mod_missing: Vec<&str> = [
+                ("Moderate Members", Permissions::MODERATE_MEMBERS),
+                ("Kick Members", Permissions::KICK_MEMBERS),
+                ("Ban Members", Permissions::BAN_MEMBERS),
+                ("View Audit Log", Permissions::VIEW_AUDIT_LOG),
+            ]
+            .iter()
+            .filter(|(_, p)| !gp.contains(*p))
+            .map(|(n, _)| *n)
+            .collect();
+            if !optional_mod_missing.is_empty() {
+                perm_lines.push(format!(
+                    "ℹ️ Optional mod perms not granted: {}",
+                    optional_mod_missing.join(", ")
+                ));
             }
         }
 
@@ -241,26 +447,42 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
                     continue;
                 }
                 let has_restricted = m.roles.iter().any(|rid| {
-                    guild
-                        .roles
-                        .get(rid)
-                        .is_some_and(|r| crate::bot::approval::is_restricted_role_name(&r.name))
+                    is_restricted_role(
+                        rid.get(),
+                        guild.roles.get(rid).map(|r| r.name.as_str()),
+                        &gcfg,
+                    )
                 });
                 if has_restricted {
                     continue;
                 }
-                if unapp_r.is_some_and(|r| m.roles.contains(&r)) {
+                let has_unapp = unapp_r.is_some_and(|r| m.roles.contains(&r));
+                let has_member = member_r.is_some_and(|r| m.roles.contains(&r));
+                if has_unapp {
                     waiting_count += 1;
-                } else if member_r.is_some_and(|r| !m.roles.contains(&r))
-                    && !crate::bot::approval::is_staff_member(
+                } else if member_r.is_some() {
+                    let is_staff = crate::bot::approval::is_staff_member(
                         cfg,
                         &gcfg,
                         m.user.id.get(),
                         &m.roles,
                         guild.member_permissions(m),
-                    )
-                {
-                    stranded_count += 1;
+                    );
+                    let joined_dt = m
+                        .joined_at
+                        .and_then(|ts| chrono::DateTime::from_timestamp(ts.unix_timestamp(), 0));
+                    if is_member_stranded_roleless(
+                        has_unapp,
+                        has_member,
+                        m.roles.is_empty(),
+                        is_staff,
+                        has_restricted,
+                        joined_dt,
+                        policy,
+                        grandfather_cutoff,
+                    ) {
+                        stranded_count += 1;
+                    }
                 }
             }
         }
@@ -321,9 +543,11 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
                     .unwrap_or_else(|| "Never yet".to_string())
             };
             format!(
-                "• **Pronoun Check:** {}\n• **Welcome Suggestions:** {}\n• **Daily SAM Check:** {}",
+                "• **Pronoun Check (`{}`):** {}\n• **Welcome Suggestions:** {}\n• **Daily SAM Check ({}):** {}",
+                policy.as_str(),
                 find_job("enforce_pronouns"),
                 find_job("suggest_graduates"),
+                if gcfg.sam_enabled { "on" } else { "off" },
                 find_job("daily_sam_appraisal"),
             )
         }
@@ -353,7 +577,9 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         .as_deref()
         .map(|name| format!("Network: **{name}**"))
         .unwrap_or_else(|| "Standalone server".to_string());
-    let tomato_scope_label = if gcfg.share_tomato_economy {
+    let tomato_scope_label = if !gcfg.tomato_enabled {
+        "off"
+    } else if gcfg.share_tomato_economy {
         "shared network"
     } else {
         "server-only"
@@ -365,6 +591,9 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
     );
 
     let bot_name = state.bot_display_name(Some(gid)).await;
+    let footer_hint = crate::bot::dashboard_guild_url(&state, gid, "configuration")
+        .map(|u| format!("-# Run `/setup` for a full preflight check or manage channels/roles in [Setup & Settings]({u})."))
+        .unwrap_or_else(|| "-# Run `/setup` for a full preflight check or visit the Staff Dashboard Setup & Settings page.".to_string());
 
     let card = vec![container(
         accent,
@@ -375,19 +604,17 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
             divider(),
             text(format!(
                 "**Configured Channels**\n{}",
-                safe_v2_text(&channel_lines.join("\n"), 900)
+                safe_v2_text(&channel_lines.join("\n"), 950)
             )),
             text(format!(
                 "**Roles & Hierarchy**\n{}\n{}",
-                safe_v2_text(&role_lines.join("\n"), 600),
+                safe_v2_text(&role_lines.join("\n"), 850),
                 perm_lines.join("\n")
             )),
             divider(),
             text(format!("**Scheduled Tasks**\n{jobs_text}")),
             text(format!("**Live Staff Queues**\n{queue_line}")),
-            text(
-                "-# Need to change channels or rules? Visit the Staff Dashboard Setup Configurator.",
-            ),
+            text(footer_hint),
         ],
     )];
 

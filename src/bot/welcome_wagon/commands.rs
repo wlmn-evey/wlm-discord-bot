@@ -56,18 +56,35 @@ pub async fn resolve_celebration_channel(state: &AppState, guild_id: GuildId) ->
         .map(|nz| ChannelId::new(nz.get()))
 }
 
-/// Build a celebratory Components V2 card for graduating a member from New In Town.
+/// Build a celebratory Components V2 card for graduating a member from the server's newcomer role.
 pub fn build_graduation_celebration_v2<'a>(
     user_id: UserId,
     display_name: &str,
     avatar_url: String,
     personal_note: Option<&str>,
 ) -> Vec<CreateComponent<'a>> {
+    build_graduation_celebration_v2_with_role(
+        user_id,
+        display_name,
+        avatar_url,
+        personal_note,
+        "Newcomer",
+    )
+}
+
+/// Build a celebratory Components V2 card using the server's live newcomer role label.
+pub fn build_graduation_celebration_v2_with_role<'a>(
+    user_id: UserId,
+    display_name: &str,
+    avatar_url: String,
+    personal_note: Option<&str>,
+    newcomer_role_label: &str,
+) -> Vec<CreateComponent<'a>> {
     let mut children = vec![section_thumb(
         vec![
             format!("### 🎓 Congrats, <@{}>!", user_id.get()),
             format!(
-                "**{display_name}** just graduated from **New In Town**! So glad you're part of the community!"
+                "**{display_name}** just graduated from **{newcomer_role_label}**! So glad you're part of the community!"
             ),
         ],
         avatar_url,
@@ -88,6 +105,15 @@ pub fn build_batch_graduation_celebration_v2<'a>(
     graduates: &[(UserId, String)],
     personal_note: Option<&str>,
 ) -> Vec<CreateComponent<'a>> {
+    build_batch_graduation_celebration_v2_with_role(graduates, personal_note, "Newcomer")
+}
+
+/// Build a grouped celebratory Components V2 card using the server's live newcomer role label.
+pub fn build_batch_graduation_celebration_v2_with_role<'a>(
+    graduates: &[(UserId, String)],
+    personal_note: Option<&str>,
+    newcomer_role_label: &str,
+) -> Vec<CreateComponent<'a>> {
     let mentions = graduates
         .iter()
         .map(|(uid, name)| format!("• **{}** (<@{}>)", name, uid.get()))
@@ -95,15 +121,15 @@ pub fn build_batch_graduation_celebration_v2<'a>(
         .join("\n");
     let count = graduates.len();
     let heading = if count == 1 {
-        "### 🎓 New In Town Graduate!"
+        format!("### 🎓 {newcomer_role_label} Graduate!")
     } else {
-        "### 🎓 New In Town Graduates!"
+        format!("### 🎓 {newcomer_role_label} Graduates!")
     };
     let mut children = vec![
         text(heading),
         text(safe_v2_text(
             &format!(
-                "Please join us in congratulating our newest {} from **New In Town**!\n\n{mentions}",
+                "Please join us in congratulating our newest {} from **{newcomer_role_label}**!\n\n{mentions}",
                 if count == 1 { "graduate" } else { "graduates" }
             ),
             3_200,
@@ -125,6 +151,8 @@ pub async fn send_graduation_dm_v2(
     http: &serenity::Http,
     user_id: UserId,
     guild_name: &str,
+    newcomer_role_label: &str,
+    host_role_label: &str,
     personal_note: Option<&str>,
 ) -> bool {
     let Ok(dm) = user_id.create_dm_channel(http).await else {
@@ -132,13 +160,13 @@ pub async fn send_graduation_dm_v2(
     };
     let mut children = vec![text(format!(
         "## 🎓 Congrats on Graduating in {guild_name}!\n\
-         You've officially graduated from **New In Town**! Thank you for jumping into the community and helping make {guild_name} feel like home."
+         You've officially graduated from **{newcomer_role_label}**! Thank you for jumping into the community and helping make {guild_name} feel like home."
     ))];
     if let Some(note) = personal_note.map(str::trim).filter(|s| !s.is_empty()) {
         children.push(divider());
         children.push(text(safe_v2_text(
             &format!(
-                "**Note from the Welcome Wagon:**\n> {}",
+                "**Note from {host_role_label}:**\n> {}",
                 truncate_chars(note, 300)
             ),
             450,
@@ -152,11 +180,11 @@ pub async fn send_graduation_dm_v2(
         .is_ok()
 }
 
-/// Graduate a member from New In Town.
+/// Graduate a member from the server's newcomer role.
 #[poise::command(slash_command, guild_only)]
 pub async fn graduate(
     ctx: BotContext<'_>,
-    #[description = "Member to graduate from New In Town"] member: Member,
+    #[description = "Member to graduate from the newcomer role"] member: Member,
     #[description = "Post a public congrats card? (on if you pick a channel or note)"]
     announce: Option<bool>,
     #[description = "Channel to post the congrats card in (defaults to celebration channel or here)"]
@@ -166,17 +194,25 @@ pub async fn graduate(
     note: Option<String>,
     #[description = "Send them a congrats DM too? (off by default)"] dm_member: Option<bool>,
 ) -> Result<(), BotError> {
+    let gcfg = ctx.data().guild_config(member.guild_id.get()).await;
+    let host_label = crate::bot::role_display_name(
+        ctx.cache(),
+        member.guild_id,
+        gcfg.welcome_wagon_role_id,
+        "Welcome Team",
+    );
     if !has_welcome_wagon_permission(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("Only Welcome Wagon staff and admins can use this command.")
+                .content(format!(
+                    "Only **{host_label}** staff and admins can use this command."
+                ))
                 .ephemeral(true),
         )
         .await?;
         return Ok(());
     }
 
-    let gcfg = ctx.data().guild_config(member.guild_id.get()).await;
     let Some(new_in_town_id) = gcfg
         .welcome_new_in_town_role_id
         .filter(|_| gcfg.welcome_wagon_ready())
@@ -184,13 +220,20 @@ pub async fn graduate(
         ctx.send(
             poise::CreateReply::default()
                 .content(
-                    "Welcome Wagon isn't configured for this server yet. Ask an admin to enable it and set the Welcome Wagon and New In Town roles in the Staff Dashboard.",
+                    "Welcome Wagon isn't configured for this server yet. Ask an admin to enable it and set the Welcome host and Newcomer roles in the Staff Dashboard.",
                 )
                 .ephemeral(true),
         )
         .await?;
         return Ok(());
     };
+    let newcomer_label = crate::bot::role_display_name(
+        ctx.cache(),
+        member.guild_id,
+        Some(new_in_town_id),
+        "Newcomer",
+    );
+    let newcomer_mention = format!("<@&{new_in_town_id}>");
 
     if let Some(ref ch) = channel {
         if ch.base.guild_id != member.guild_id
@@ -247,7 +290,7 @@ pub async fn graduate(
         ctx.send(
             poise::CreateReply::default()
                 .content(format!(
-                    "**{}** doesn't have the **New In Town** role right now.",
+                    "**{}** doesn't have the {newcomer_mention} role right now.",
                     member.display_name()
                 ))
                 .ephemeral(true)
@@ -283,9 +326,9 @@ pub async fn graduate(
         .await
     {
         error!(user_id = member.user.id.get(), error = %err, "Failed to graduate member");
-        ctx.say(
-            "I couldn't remove the New In Town role. Make sure I have Manage Roles and sit above it in the role list.",
-        )
+        ctx.say(format!(
+            "I couldn't remove the {newcomer_mention} role. Make sure I have Manage Roles and sit above it in the role list."
+        ))
         .await?;
         return Ok(());
     }
@@ -371,11 +414,12 @@ pub async fn graduate(
         if !allowed_to_post {
             extras.push("skipped celebration (you need Send Messages in this channel)".to_string());
         } else {
-            let card = build_graduation_celebration_v2(
+            let card = build_graduation_celebration_v2_with_role(
                 member.user.id,
                 member.display_name(),
                 member.face(),
                 clean_note.as_deref(),
+                &newcomer_label,
             );
             if target_ch
                 .send_message(
@@ -405,6 +449,8 @@ pub async fn graduate(
             ctx.http(),
             member.user.id,
             &guild_name,
+            &newcomer_label,
+            &host_label,
             clean_note.as_deref(),
         )
         .await
@@ -421,7 +467,7 @@ pub async fn graduate(
         format!(" · {}", extras.join(" · "))
     };
     ctx.say(format!(
-        "🎓 Graduated **{}** (<@{}>) from New In Town!{suffix}",
+        "🎓 Graduated **{}** (<@{}>) from {newcomer_mention}!{suffix}",
         member.display_name(),
         member.user.id.get()
     ))
@@ -429,22 +475,30 @@ pub async fn graduate(
     Ok(())
 }
 
-/// Give the New In Town role back to someone (undo a graduation).
+/// Give the newcomer role back to someone (undo a graduation).
 #[poise::command(slash_command, guild_only)]
 pub async fn ungraduate(
     ctx: BotContext<'_>,
-    #[description = "Member to put back in New In Town"] member: Member,
+    #[description = "Member to restore to the newcomer role"] member: Member,
 ) -> Result<(), BotError> {
+    let gcfg = ctx.data().guild_config(member.guild_id.get()).await;
+    let host_label = crate::bot::role_display_name(
+        ctx.cache(),
+        member.guild_id,
+        gcfg.welcome_wagon_role_id,
+        "Welcome Team",
+    );
     if !has_welcome_wagon_permission(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("Only Welcome Wagon staff and admins can use this command.")
+                .content(format!(
+                    "Only **{host_label}** staff and admins can use this command."
+                ))
                 .ephemeral(true),
         )
         .await?;
         return Ok(());
     }
-    let gcfg = ctx.data().guild_config(member.guild_id.get()).await;
     let Some(new_in_town_id) = gcfg
         .welcome_new_in_town_role_id
         .filter(|_| gcfg.welcome_wagon_ready())
@@ -452,13 +506,14 @@ pub async fn ungraduate(
         ctx.send(
             poise::CreateReply::default()
                 .content(
-                    "Welcome Wagon isn't configured for this server yet. Ask an admin to enable it and set the Welcome Wagon and New In Town roles in the Staff Dashboard.",
+                    "Welcome Wagon isn't configured for this server yet. Ask an admin to enable it and set the Welcome host and Newcomer roles in the Staff Dashboard.",
                 )
                 .ephemeral(true),
         )
         .await?;
         return Ok(());
     };
+    let newcomer_mention = format!("<@&{new_in_town_id}>");
 
     let role_id = RoleId::new(new_in_town_id);
     let Some(actor_member) = ctx.author_member().await else {
@@ -491,8 +546,11 @@ pub async fn ungraduate(
     {
         ctx.send(
             poise::CreateReply::default()
-                .content("Approve them first before giving them the New In Town role.")
-                .ephemeral(true),
+                .content(format!(
+                    "Approve them first before giving them the {newcomer_mention} role."
+                ))
+                .ephemeral(true)
+                .allowed_mentions(CreateAllowedMentions::new()),
         )
         .await?;
         return Ok(());
@@ -502,10 +560,11 @@ pub async fn ungraduate(
         ctx.send(
             poise::CreateReply::default()
                 .content(format!(
-                    "**{}** already has the **New In Town** role.",
+                    "**{}** already has the {newcomer_mention} role.",
                     member.display_name()
                 ))
-                .ephemeral(true),
+                .ephemeral(true)
+                .allowed_mentions(CreateAllowedMentions::new()),
         )
         .await?;
         return Ok(());
@@ -518,13 +577,15 @@ pub async fn ungraduate(
             member.guild_id,
             member.user.id,
             role_id,
-            Some("Restored to New In Town via /ungraduate."),
+            Some("Restored to newcomer role via /ungraduate."),
         )
         .await
     {
         error!(user_id = member.user.id.get(), error = %err, "Failed to ungraduate member");
-        ctx.say("I couldn't add the New In Town role back. Please check my role permissions.")
-            .await?;
+        ctx.say(format!(
+            "I couldn't add the {newcomer_mention} role back. Please check my role permissions."
+        ))
+        .await?;
         return Ok(());
     }
 
@@ -564,7 +625,7 @@ pub async fn ungraduate(
     .await;
 
     ctx.say(format!(
-        "↩️ Restored **{}** (<@{}>) to **New In Town**.",
+        "↩️ Restored **{}** (<@{}>) to {newcomer_mention}.",
         member.display_name(),
         member.user.id.get()
     ))

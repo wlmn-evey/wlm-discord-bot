@@ -133,11 +133,90 @@ pub async fn setup_ask_mod_panel(
     }
 
     ctx.defer_ephemeral().await?;
-    let target_ch = channel
-        .map(|c| c.id)
-        .unwrap_or_else(|| ctx.channel_id().expect_channel());
+    let gid = guild_id.get();
 
-    match post_ask_mod_hub_panel(ctx.http(), &state, guild_id.get(), target_ch).await {
+    // Validate Ask a Mod prerequisites (enabled + host channel + private thread permissions)
+    // before posting a permanent panel so members never hit a dead button.
+    let am_cfg = ask_mod::get_settings(&state.pool, gid).await?;
+    let setup_link = crate::bot::dashboard_guild_url(&state, gid, "configuration")
+        .map(|u| format!(" ([Open Setup & Settings]({u}))"))
+        .unwrap_or_default();
+    if !am_cfg.enabled || am_cfg.parent_channel_id.is_none() {
+        let card = build_info_card(
+            Color::GOLD,
+            "Ask a Mod Not Configured Yet",
+            format!(
+                "Enable **Ask a Mod** and select a **Host Channel** in the Staff Dashboard{setup_link} before posting the panel."
+            ),
+        );
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
+    if let Some(host_cid_raw) = am_cfg
+        .parent_channel_id
+        .and_then(crate::serde_snowflake::from_db_id)
+    {
+        let host_cid = ChannelId::new(host_cid_raw.get());
+        let bot_id = ctx.framework().bot_id();
+        let host_err = ctx.cache().guild(guild_id).and_then(|g| {
+            let Some(ch) = g.viewable_channels.get(&host_cid) else {
+                return Some(format!(
+                    "The configured Ask a Mod host channel (<#{}>) is hidden or deleted.",
+                    host_cid.get()
+                ));
+            };
+            if ch.base.kind != serenity::ChannelType::Text {
+                return Some(format!(
+                    "The configured Ask a Mod host channel (<#{}>) must be a regular Text channel (Discord does not allow Private Threads in Announcement or Forum channels).",
+                    host_cid.get()
+                ));
+            }
+            if let Some(bm) = g.members.get(&bot_id) {
+                let perms = g.user_permissions_in(ch, bm);
+                let mut missing = Vec::new();
+                if !perms.contains(serenity::Permissions::CREATE_PRIVATE_THREADS) {
+                    missing.push("Create Private Threads");
+                }
+                if !perms.contains(serenity::Permissions::MANAGE_THREADS) {
+                    missing.push("Manage Threads");
+                }
+                if !perms.contains(serenity::Permissions::SEND_MESSAGES_IN_THREADS) {
+                    missing.push("Send Messages in Threads");
+                }
+                if !missing.is_empty() {
+                    return Some(format!(
+                        "I'm missing **{}** permission(s) in the Ask a Mod host channel (<#{}>). Grant those permissions before posting the panel.",
+                        missing.join(", "),
+                        host_cid.get()
+                    ));
+                }
+            }
+            None
+        });
+        if let Some(msg) = host_err {
+            let card = build_info_card(Color::GOLD, "Ask a Mod Host Channel Issue", msg);
+            send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+            return Ok(());
+        }
+    }
+
+    let target_ch = match crate::bot::resolve_panel_target_channel(
+        ctx.cache(),
+        ctx.framework().bot_id(),
+        guild_id,
+        channel.as_ref(),
+        None,
+        ctx.channel_id(),
+    ) {
+        Ok((cid, _)) => cid,
+        Err(msg) => {
+            let card = build_info_card(Color::GOLD, "Invalid Panel Channel", msg);
+            send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+            return Ok(());
+        }
+    };
+
+    match post_ask_mod_hub_panel(ctx.http(), &state, gid, target_ch).await {
         Ok(msg) => {
             let _ = db::admin_audit::record(
                 &state.pool,

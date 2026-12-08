@@ -16,6 +16,7 @@ pub mod moderation;
 pub mod privacy;
 pub mod qa;
 pub mod sam;
+pub mod setup_cmd;
 pub mod status;
 pub mod suggestions;
 pub mod tomato_game;
@@ -258,6 +259,7 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         core::ping(),
         core::about(),
         core::serverinfo(),
+        setup_cmd::setup(),
         status::status(),
         core::sync(),
         core::shutdown(),
@@ -370,6 +372,168 @@ pub(crate) fn channel_belongs_to_guild(
     cache.guild(GuildId::new(guild_id)).is_some_and(|g| {
         g.viewable_channels.contains_key(&cid) || g.threads.iter().any(|t| t.id.get() == channel_id)
     })
+}
+
+/// Build a clickable URL to a guild's Staff Dashboard page (e.g. `/g/{gid}/configuration`),
+/// reusing the `dashboard_origin` parser pattern from `announcements/profile_cmd.rs`.
+pub(crate) fn dashboard_guild_url(
+    state: &AppState,
+    guild_id: u64,
+    subpath: &str,
+) -> Option<String> {
+    let base = state
+        .config
+        .dashboard_origin
+        .split(',')
+        .next()
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))?;
+    let mut parsed = url::Url::parse(base).ok()?;
+    let clean_sub = subpath.trim_start_matches('/');
+    if clean_sub.is_empty() {
+        parsed.set_path(&format!("/g/{guild_id}/configuration"));
+    } else {
+        parsed.set_path(&format!("/g/{guild_id}/{clean_sub}"));
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.to_string())
+}
+
+/// Resolve a live Discord role's name from the guild cache, falling back to `fallback` when the
+/// role ID is unset or not yet cached. Useful for DMs and plain-text messages where `<@&id>` pills
+/// do not render.
+pub(crate) fn role_display_name(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    role_id: Option<u64>,
+    fallback: &str,
+) -> String {
+    role_id
+        .and_then(|rid| {
+            cache.guild(guild_id).and_then(|g| {
+                g.roles
+                    .get(&serenity::RoleId::new(rid))
+                    .map(|r| r.name.to_string())
+            })
+        })
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Render a Discord role mention (`<@&id>`) when configured, or `**fallback**` when unset.
+pub(crate) fn role_mention_or_label(role_id: Option<u64>, fallback: &str) -> String {
+    role_id
+        .map(|rid| format!("<@&{rid}>"))
+        .unwrap_or_else(|| format!("**{fallback}**"))
+}
+
+/// Returns `true` when Ask a Mod is BOTH enabled AND has a host channel configured for `guild_id`.
+pub(crate) async fn is_ask_mod_ready(pool: &sqlx::PgPool, guild_id: u64) -> bool {
+    crate::db::ask_mod::settings::get_settings(pool, guild_id)
+        .await
+        .map(|s| s.enabled && s.parent_channel_id.is_some())
+        .unwrap_or(false)
+}
+
+/// Safely resolve a destination Text or Announcement channel for `/setup-*-panel` commands.
+/// Rejects threads with a friendly message instead of panicking on `GenericChannelId::expect_channel()`,
+/// rejects Forum/Voice/Category channels, and checks bot View/Send/Embed permissions when cached.
+pub(crate) fn resolve_panel_target_channel(
+    cache: &serenity::Cache,
+    bot_id: UserId,
+    guild_id: GuildId,
+    explicit_channel: Option<&serenity::GuildChannel>,
+    default_channel_id: Option<u64>,
+    invoked_channel_id: serenity::GenericChannelId,
+) -> Result<(serenity::ChannelId, bool), String> {
+    let (target_cid, fell_back) = if let Some(ch) = explicit_channel {
+        if !matches!(
+            ch.base.kind,
+            serenity::ChannelType::Text | serenity::ChannelType::News
+        ) {
+            return Err(
+                "Please pick a regular text or announcement channel (threads and forums cannot host permanent setup panels)."
+                    .to_string(),
+            );
+        }
+        (ch.id, false)
+    } else if let Some(default_raw) = default_channel_id {
+        (serenity::ChannelId::new(default_raw), false)
+    } else {
+        let raw_id = invoked_channel_id.get();
+        let invoked_is_thread = cache
+            .guild(guild_id)
+            .is_some_and(|g| g.threads.iter().any(|t| t.id.get() == raw_id));
+        if invoked_is_thread {
+            return Err(
+                "You ran this command inside a thread. Please run it inside a regular text or announcement channel, or specify the `channel:` option."
+                    .to_string(),
+            );
+        }
+        let cid = serenity::ChannelId::new(raw_id);
+        if let Some(g) = cache.guild(guild_id) {
+            match g.viewable_channels.get(&cid) {
+                Some(ch)
+                    if matches!(
+                        ch.base.kind,
+                        serenity::ChannelType::Text | serenity::ChannelType::News
+                    ) => {}
+                Some(_) => {
+                    return Err(
+                        "Permanent setup panels can only be posted in a regular text or announcement channel (not forums, voice, or threads)."
+                            .to_string(),
+                    );
+                }
+                None => {
+                    return Err(
+                        "This channel looks like a thread or isn't a regular text channel I can view. Run this in a text/announcement channel or pass `channel:`."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        (cid, true)
+    };
+
+    if let Some(g) = cache.guild(guild_id) {
+        let Some(ch) = g.viewable_channels.get(&target_cid) else {
+            return Err(format!(
+                "I can't see <#{}> (it may be deleted, hidden, or in a different server). Check my **View Channel** permission.",
+                target_cid.get()
+            ));
+        };
+        if !matches!(
+            ch.base.kind,
+            serenity::ChannelType::Text | serenity::ChannelType::News
+        ) {
+            return Err(format!(
+                "<#{}> is not a text or announcement channel. Pick a regular text channel for this panel.",
+                target_cid.get()
+            ));
+        }
+        if let Some(bot_member) = g.members.get(&bot_id) {
+            let perms = g.user_permissions_in(ch, bot_member);
+            let mut missing = Vec::new();
+            if !perms.contains(serenity::Permissions::VIEW_CHANNEL) {
+                missing.push("View Channel");
+            }
+            if !perms.contains(serenity::Permissions::SEND_MESSAGES) {
+                missing.push("Send Messages");
+            }
+            if !perms.contains(serenity::Permissions::EMBED_LINKS) {
+                missing.push("Embed Links");
+            }
+            if !missing.is_empty() {
+                return Err(format!(
+                    "I'm missing **{}** permission(s) in <#{}>. Grant those permissions and try again.",
+                    missing.join(", "),
+                    target_cid.get()
+                ));
+            }
+        }
+    }
+
+    Ok((target_cid, fell_back))
 }
 
 /// Defense-in-depth check verifying that `channel_id` belongs to `guild_id`.

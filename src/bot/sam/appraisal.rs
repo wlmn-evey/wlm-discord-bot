@@ -160,8 +160,15 @@ pub async fn run_sam_appraisal_with_mode(
                         .map(|t| !t.trim().is_empty())
                         .unwrap_or(false);
 
-                    let is_announcement = c.base.kind == ChannelType::News
-                        || c.base.name.to_lowercase().contains("announce");
+                    let everyone_deny = c
+                        .permission_overwrites
+                        .iter()
+                        .find(|ow| {
+                            ow.kind == serenity::PermissionOverwriteType::Role(everyone_role)
+                        })
+                        .map(|ow| ow.deny);
+                    let is_announcement =
+                        is_announcement_or_readonly_channel(c.base.kind, everyone_deny);
                     let permissions_ok = if is_announcement {
                         announcement_channel_locked(c, everyone_role, member_role, &guild)
                     } else {
@@ -316,14 +323,47 @@ pub async fn run_sam_appraisal_with_mode(
     })
 }
 
-fn is_valid_channel_name(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    // Standard single-word core channels (`general`, `rules`, `welcome`, `announcements`, etc.)
-    // are valid alongside hyphen/underscore names; flag uppercase/spaces/odd punctuation.
-    !lower.is_empty()
-        && lower
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+/// Validate channel naming conventions while welcoming Unicode / emoji prefixes and visual
+/// dividers commonly used on existing Discord servers (e.g. `💬-general`, `📢│news`, `✨welcome`).
+/// Flags empty names, spaces, control chars, uppercase letters, or awkward ASCII punctuation.
+pub fn is_valid_channel_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut has_alnum = false;
+    for c in name.chars() {
+        if c.is_control() || c.is_whitespace() || c.is_uppercase() {
+            return false;
+        }
+        if c.is_ascii() {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                has_alnum = true;
+            } else if c != '-' && c != '_' {
+                return false;
+            }
+        } else if c.is_alphanumeric() {
+            has_alnum = true;
+        }
+    }
+    has_alnum
+}
+
+/// Detect whether a channel is an announcement or read-only broadcast channel using Discord
+/// structure rather than brittle `name.contains("announce")` substring checks:
+/// - `ChannelType::News` (Discord Announcement channel), OR
+/// - a public read-only text channel whose `@everyone` overwrite denies `SEND_MESSAGES`
+///   without also denying `VIEW_CHANNEL` (which distinguishes public broadcast/info channels
+///   like `#rules` or `#updates` from member-gated discussion channels).
+pub fn is_announcement_or_readonly_channel(
+    kind: ChannelType,
+    everyone_overwrite_deny: Option<Permissions>,
+) -> bool {
+    if kind == ChannelType::News {
+        return true;
+    }
+    everyone_overwrite_deny.is_some_and(|deny| {
+        deny.contains(Permissions::SEND_MESSAGES) && !deny.contains(Permissions::VIEW_CHANNEL)
+    })
 }
 
 fn announcement_channel_locked(
@@ -403,6 +443,10 @@ pub fn spawn_daily_appraisal_task(state: AppState) {
                         let state = state.clone();
                         async move {
                             if state.shutdown.is_cancelled() {
+                                return;
+                            }
+                            let gcfg = state.guild_config(gid).await;
+                            if !gcfg.sam_enabled {
                                 return;
                             }
                             let sam_interval = ChronoDuration::hours(24);
@@ -512,5 +556,41 @@ mod tests {
         });
         assert_eq!(boundary_active, 85);
         assert!(!under);
+    }
+
+    #[test]
+    fn channel_naming_accepts_unicode_and_emoji_prefixes_without_penalty() {
+        assert!(is_valid_channel_name("general"));
+        assert!(is_valid_channel_name("help-desk_2026"));
+        assert!(is_valid_channel_name("💬-general"));
+        assert!(is_valid_channel_name("📢│news"));
+        assert!(is_valid_channel_name("🎉・events"));
+        assert!(is_valid_channel_name("✨welcome"));
+        assert!(!is_valid_channel_name(""));
+        assert!(!is_valid_channel_name("💬"));
+        assert!(!is_valid_channel_name("General-Chat"));
+        assert!(!is_valid_channel_name("general chat"));
+        assert!(!is_valid_channel_name("bad!channel"));
+    }
+
+    #[test]
+    fn announcement_detection_uses_channel_type_and_readonly_overwrite_not_name() {
+        // Discord News channel is always detected as an announcement channel.
+        assert!(is_announcement_or_readonly_channel(ChannelType::News, None));
+        // Public read-only text channel (@everyone denies SEND_MESSAGES, keeps VIEW_CHANNEL) is detected.
+        assert!(is_announcement_or_readonly_channel(
+            ChannelType::Text,
+            Some(Permissions::SEND_MESSAGES),
+        ));
+        // Regular chat channel (even if named #announce-ideas!) with no read-only overwrite is NOT flagged.
+        assert!(!is_announcement_or_readonly_channel(
+            ChannelType::Text,
+            None,
+        ));
+        // Private / member-gated text channel (@everyone denies VIEW_CHANNEL + SEND_MESSAGES) is NOT a public broadcast channel.
+        assert!(!is_announcement_or_readonly_channel(
+            ChannelType::Text,
+            Some(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES),
+        ));
     }
 }

@@ -355,16 +355,66 @@ pub fn desired_forum_tags(question: &QaQuestionRow, tags: &[QaTagRow]) -> Vec<De
     out
 }
 
+/// Normalize a Discord Forum tag name by stripping emojis/punctuation, collapsing whitespace,
+/// and lowercasing (e.g. `"✅ Solved!"` -> `"solved"`, `"❓ Open"` -> `"open"`,
+/// `"Won't Fix"` -> `"wont fix"`).
+pub fn normalize_forum_tag_label(raw: &str) -> String {
+    raw.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.replace('\'', "").to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn qa_status_synonyms(canonical_lower: &str) -> Option<&'static [&'static str]> {
+    match canonical_lower {
+        "open" => Some(&["open", "unanswered", "question", "needs answer"]),
+        "answered" => Some(&["answered", "solved", "resolved"]),
+        "closed" => Some(&["closed", "locked", "archived"]),
+        _ => None,
+    }
+}
+
+fn find_matching_qa_forum_tag<'a>(
+    available: &'a [ForumTag],
+    want: &DesiredForumTag,
+) -> Option<&'a ForumTag> {
+    let want_norm = normalize_forum_tag_label(&want.name);
+    // 1. Exact normalized match first (e.g., `"❓ Open"` matches `"Open"` before `"Question"`).
+    if let Some(exact) = available
+        .iter()
+        .find(|t| normalize_forum_tag_label(&t.name) == want_norm)
+    {
+        return Some(exact);
+    }
+    // 2. For moderated lifecycle status tags, match existing synonym tags (e.g. `"Solved"`,
+    //    `"Resolved"`, `"Unanswered"`, `"Locked"`) so existing forums are not polluted with duplicates.
+    if want.moderated
+        && let Some(synonyms) = qa_status_synonyms(&want_norm)
+    {
+        for syn in synonyms {
+            if let Some(found) = available
+                .iter()
+                .find(|t| normalize_forum_tag_label(&t.name) == *syn)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn plan_forum_tag_patch(
     existing: &[ForumTag],
     desired: &[DesiredForumTag],
 ) -> (bool, Vec<PatchForumTag>) {
-    let mut seen_lower: HashSet<String> = HashSet::new();
+    let mut seen_norm: HashSet<String> = HashSet::new();
     let mut patched: Vec<PatchForumTag> = Vec::with_capacity(existing.len() + desired.len());
 
     // Preserve every existing Forum tag WITH its original ID so existing posts keep their tags.
     for tag in existing {
-        seen_lower.insert(tag.name.trim().to_ascii_lowercase());
+        seen_norm.insert(normalize_forum_tag_label(&tag.name));
         let (emoji_id, emoji_name) = match &tag.emoji {
             Some(ForumEmoji::Id(id)) => (Some(*id), None),
             Some(ForumEmoji::Name(name)) => (None, Some(name.to_string())),
@@ -384,8 +434,12 @@ fn plan_forum_tag_patch(
         if patched.len() >= DISCORD_FORUM_MAX_AVAILABLE_TAGS {
             break;
         }
-        let lower = want.name.trim().to_ascii_lowercase();
-        if seen_lower.insert(lower) {
+        // Skip auto-creating a duplicate tag if an existing tag already matches (exact or status synonym).
+        if find_matching_qa_forum_tag(existing, want).is_some() {
+            continue;
+        }
+        let norm = normalize_forum_tag_label(&want.name);
+        if seen_norm.insert(norm) {
             patched.push(PatchForumTag {
                 id: None,
                 name: want.name.clone(),
@@ -407,10 +461,7 @@ fn resolve_applied_tag_ids(available: &[ForumTag], desired: &[DesiredForumTag]) 
         if out.len() >= DISCORD_FORUM_MAX_APPLIED_TAGS {
             break;
         }
-        let target = want.name.trim().to_ascii_lowercase();
-        if let Some(found) = available
-            .iter()
-            .find(|t| t.name.trim().to_ascii_lowercase() == target)
+        if let Some(found) = find_matching_qa_forum_tag(available, want)
             && seen_ids.insert(found.id)
         {
             out.push(found.id);
@@ -559,22 +610,27 @@ async fn ensure_forum_tags_for_question(
     };
 
     let desired_tag_ids = resolve_applied_tag_ids(&effective_tags, &desired);
-    let mut managed_names: HashSet<String> = QA_MANAGED_STATUS_TAG_NAMES
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
+    let mut managed_norm: HashSet<String> = HashSet::new();
+    for &canonical in QA_MANAGED_STATUS_TAG_NAMES {
+        managed_norm.insert(canonical.to_string());
+        if let Some(syns) = qa_status_synonyms(canonical) {
+            for &syn in syns {
+                managed_norm.insert(syn.to_string());
+            }
+        }
+    }
     for want in &desired {
-        managed_names.insert(want.name.trim().to_ascii_lowercase());
+        managed_norm.insert(normalize_forum_tag_label(&want.name));
     }
     for gt in guild_tags {
         let clean = truncate_chars(gt.name.trim(), DISCORD_FORUM_TAG_NAME_MAX_LEN);
         if !clean.is_empty() {
-            managed_names.insert(clean.to_ascii_lowercase());
+            managed_norm.insert(normalize_forum_tag_label(&clean));
         }
     }
     let managed_tag_ids: HashSet<ForumTagId> = effective_tags
         .iter()
-        .filter(|t| managed_names.contains(&t.name.trim().to_ascii_lowercase()))
+        .filter(|t| managed_norm.contains(&normalize_forum_tag_label(&t.name)))
         .map(|t| t.id)
         .collect();
 
@@ -2328,5 +2384,40 @@ mod tests {
         let huge = "a".repeat(BODY_MAX_LEN + 250);
         let extracted = extract_forum_reply_body(&huge, &[]).unwrap();
         assert_eq!(extracted.chars().count(), BODY_MAX_LEN);
+    }
+
+    #[test]
+    fn qa_forum_reuses_emoji_and_synonym_status_tags_without_duplicating() {
+        let mk_tag = |id: u64, name: &str| -> ForumTag {
+            serde_json::from_value(serde_json::json!({
+                "id": id.to_string(),
+                "name": name,
+                "moderated": true,
+                "emoji_id": null,
+                "emoji_name": null
+            }))
+            .unwrap()
+        };
+        let existing = vec![
+            mk_tag(101, "❓ Unanswered"),
+            mk_tag(102, "✅ Solved"),
+            mk_tag(103, "🔒 Locked"),
+        ];
+
+        for (status, accepted, expected_id) in [
+            ("approved", None, 101u64),
+            ("approved", Some(5), 102u64),
+            ("closed", None, 103u64),
+        ] {
+            let q = sample_question(status, accepted);
+            let desired = desired_forum_tags(&q, &[]);
+            let (needs_patch, _) = plan_forum_tag_patch(&existing, &desired);
+            assert!(
+                !needs_patch,
+                "existing synonym tag should be reused without patching a duplicate for status={status}"
+            );
+            let resolved = resolve_applied_tag_ids(&existing, &desired);
+            assert_eq!(resolved, vec![ForumTagId::new(expected_id)]);
+        }
     }
 }

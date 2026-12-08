@@ -37,27 +37,35 @@ enum NewMembersEvent {
     Stop,
 }
 
-/// See who has the New In Town role, their message counts, and when they were last active.
+/// See who has the newcomer role, their message counts, and when they were last active.
 #[poise::command(slash_command, guild_only)]
 pub async fn newmembers(
     ctx: BotContext<'_>,
     #[description = "Only show members who have hit the graduation message count"]
     ready_only: Option<bool>,
 ) -> Result<(), BotError> {
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    let host_label = crate::bot::role_display_name(
+        ctx.cache(),
+        guild_id,
+        gcfg.welcome_wagon_role_id,
+        "Welcome Team",
+    );
     if !has_welcome_wagon_permission(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("Only Welcome Wagon staff and admins can use this command.")
+                .content(format!(
+                    "Only **{host_label}** staff and admins can use this command."
+                ))
                 .ephemeral(true),
         )
         .await?;
         return Ok(());
     }
 
-    let Some(guild_id) = ctx.guild_id() else {
-        return Ok(());
-    };
-    let gcfg = ctx.data().guild_config(guild_id.get()).await;
     let Some(new_in_town_id) = gcfg
         .welcome_new_in_town_role_id
         .filter(|_| gcfg.welcome_wagon_ready())
@@ -65,7 +73,7 @@ pub async fn newmembers(
         ctx.send(
             poise::CreateReply::default()
                 .content(
-                    "Welcome Wagon isn't configured for this server yet. Ask an admin to enable it and set the Welcome Wagon and New In Town roles in the Staff Dashboard.",
+                    "Welcome Wagon isn't configured for this server yet. Ask an admin to enable it and set the Welcome host and Newcomer roles in the Staff Dashboard.",
                 )
                 .ephemeral(true),
         )
@@ -77,13 +85,17 @@ pub async fn newmembers(
 
     let threshold = gcfg.welcome_graduation_threshold;
     let default_celeb_ch = gcfg.welcome_celebration_channel_id.filter(|&id| id > 0);
+    let newcomer_label =
+        crate::bot::role_display_name(ctx.cache(), guild_id, Some(new_in_town_id), "Newcomer");
 
     let role_id = RoleId::new(new_in_town_id);
     let mut enriched =
         load_new_member_entries(&ctx.data().pool, ctx.cache(), guild_id, role_id).await?;
     if enriched.is_empty() {
-        ctx.say("Nobody has the **New In Town** role right now.")
-            .await?;
+        ctx.say(format!(
+            "Nobody has the <@&{new_in_town_id}> role right now."
+        ))
+        .await?;
         return Ok(());
     }
 
@@ -109,8 +121,15 @@ pub async fn newmembers(
     };
 
     let mut only_ready = ready_only.unwrap_or(false);
-    let (components, mut current_page, mut total_pages, mut page_items) =
-        render_newmembers_card(&enriched, threshold, only_ready, sort, 1, Some(ctrl));
+    let (components, mut current_page, mut total_pages, mut page_items) = render_newmembers_card(
+        &enriched,
+        threshold,
+        only_ready,
+        sort,
+        1,
+        &newcomer_label,
+        Some(ctrl),
+    );
     send_v2_deferred(ctx, components, CreateAllowedMentions::new()).await?;
 
     let caller_id = ctx.author().id;
@@ -208,6 +227,7 @@ pub async fn newmembers(
                             &page_items,
                             threshold,
                             default_celeb_ch,
+                            &newcomer_label,
                         ),
                         (),
                         GRAD_MODAL_WAIT_SECS,
@@ -258,6 +278,7 @@ pub async fn newmembers(
                     only_ready,
                     sort,
                     current_page,
+                    &newcomer_label,
                     Some(ctrl),
                 );
                 current_page = p;
@@ -491,6 +512,7 @@ pub async fn newmembers(
                     only_ready,
                     sort,
                     current_page,
+                    &newcomer_label,
                     Some(ctrl),
                 );
                 current_page = p;
@@ -526,8 +548,15 @@ pub async fn newmembers(
         )
         .await;
     } else {
-        let (final_card, _, _, _) =
-            render_newmembers_card(&enriched, threshold, only_ready, sort, current_page, None);
+        let (final_card, _, _, _) = render_newmembers_card(
+            &enriched,
+            threshold,
+            only_ready,
+            sort,
+            current_page,
+            &newcomer_label,
+            None,
+        );
         edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
     }
     Ok(())

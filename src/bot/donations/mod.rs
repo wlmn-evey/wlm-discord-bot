@@ -38,7 +38,25 @@ fn is_valid_http_link(raw: &str) -> bool {
     }
 }
 
-/// Support WLMN on Givebutter and optionally claim your Discord Supporter role
+/// Returns `true` when `raw` is a configured donation link (not empty, invalid, or the bare
+/// unconfigured `https://givebutter.com` root placeholder).
+pub(crate) fn is_configured_donation_url(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if !is_valid_http_link(trimmed) {
+        return false;
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed)
+        && parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("givebutter.com"))
+        && parsed.path().trim_matches('/').is_empty()
+    {
+        return false;
+    }
+    true
+}
+
+/// Support this community on Givebutter and optionally claim your Discord Supporter role
 #[poise::command(slash_command, guild_only)]
 pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
@@ -141,11 +159,29 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
         .find(|l| l.status == "verified")
         .cloned();
 
-    let safe_donation_url = if is_valid_http_link(&policy_settings.donation_url) {
-        policy_settings.donation_url.trim().to_string()
-    } else {
-        db::donations::DEFAULT_DONATION_URL.to_string()
-    };
+    if !policy_settings.enabled || !is_configured_donation_url(&policy_settings.donation_url) {
+        let setup_hint = crate::bot::dashboard_guild_url(&state, guild_id, "configuration")
+            .map(|u| format!(" Admins can configure a donation URL in [Setup & Settings]({u})."))
+            .unwrap_or_else(|| {
+                " Admins can configure a donation URL in the Staff Dashboard.".to_string()
+            });
+        let card = container(
+            Color::DARK_GREY,
+            vec![
+                text("## 💛 Donations Not Configured Yet"),
+                divider(),
+                text(format!(
+                    "Donations aren't configured for this server yet.{setup_hint}"
+                )),
+            ],
+        );
+        send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
+
+    let safe_donation_url = policy_settings.donation_url.trim().to_string();
+    let org_name = gcfg.effective_organization_name(&state.config);
+    let ask_mod_ready = crate::bot::is_ask_mod_ready(&state.pool, guild_id).await;
 
     let claim_url = if policy_settings.self_service_claim_enabled {
         state
@@ -188,8 +224,13 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
     let resync_custom_id = format!("donate_resync_{}_{}", ctx.id(), ctx.author().id.get());
 
     let build_card = |show_resync_button: bool, resync_status: Option<&str>| {
+        let help_channel_hint = if ask_mod_ready {
+            "open `/ask-a-mod open`"
+        } else {
+            "reach out to a moderator"
+        };
         let mut children = vec![
-            text("## 💛 Support the Wanna Learn More Network"),
+            text(format!("## 💛 Support {org_name}")),
             divider(),
             text(
                 "Your donation helps sustain the community and fund programs that support our members.\n\
@@ -225,25 +266,25 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
                      2. Open **Claim Supporter Role** and sign in with Discord.\n\
                      3. Enter the **exact email address** you used on Givebutter — we'll email you a **6-digit verification code** (valid for {} minutes).\n\
                      4. Enter your 6-digit code to apply your Supporter role automatically!\n\n\
-                     -# 🔒 Privacy first: we never save your plaintext email — only an irreversible cryptographic hash. Need help? Open `/ask-a-mod open`.",
+                     -# 🔒 Privacy first: we never save your plaintext email — only an irreversible cryptographic hash. Need help? {help_channel_hint}.",
                     policy_settings.code_ttl_minutes
                 )
             } else {
                 format!(
                     "**How to claim your Supporter role (optional):**\n\
                      1. Donate any amount using **Donate via Givebutter** below.\n\
-                     2. Visit **Claim Supporter Role** ({url}) or reach out via `/ask-a-mod open` with the email you donated with so an admin can verify your Supporter role.\n\n\
+                     2. Visit **Claim Supporter Role** ({url}) or {help_channel_hint} with the email you donated with so an admin can verify your Supporter role.\n\n\
                      -# 🔒 Privacy first: we never store plaintext donor emails — only a one-way cryptographic hash."
                 )
             };
             children.push(text(instructions));
         } else {
-            children.push(text(
+            children.push(text(format!(
                 "**How to claim your Supporter role (optional):**\n\
                  1. Donate any amount using **Donate via Givebutter** below.\n\
-                 2. Open `/ask-a-mod open` and share the email address you donated with so an admin can confirm and apply your Supporter role.\n\n\
-                 -# 🔒 Privacy first: we never store plaintext donor emails — only a one-way cryptographic hash.",
-            ));
+                 2. Please {help_channel_hint} and share the email address you donated with so an admin can confirm and apply your Supporter role.\n\n\
+                 -# 🔒 Privacy first: we never store plaintext donor emails — only a one-way cryptographic hash."
+            )));
         }
 
         let mut buttons = vec![
@@ -313,8 +354,15 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
                     .await
                     .unwrap_or(false);
         }
-        let status_msg = if !still_verified {
-            "⚠️ Your verified donor link is no longer active. Please re-claim or open `/ask-a-mod open` for help."
+        let help_fallback = if ask_mod_ready {
+            "open `/ask-a-mod open`"
+        } else {
+            "message a moderator"
+        };
+        let status_msg: String = if !still_verified {
+            format!(
+                "⚠️ Your verified donor link is no longer active. Please re-claim or {help_fallback} for help."
+            )
         } else if grant_supporter_role_with_options(
             &state,
             guild_id,
@@ -326,12 +374,16 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
         )
         .await
         {
-            "✅ **Supporter role re-applied!** Welcome back and thank you for supporting WLMN."
+            format!(
+                "✅ **Supporter role re-applied!** Welcome back and thank you for supporting {org_name}."
+            )
         } else {
-            "⚠️ Couldn't re-apply the Supporter role right now (the role may be misconfigured or above the bot). Please open `/ask-a-mod open` so staff can help."
+            format!(
+                "⚠️ Couldn't re-apply the Supporter role right now (the role may be misconfigured or above the bot). Please {help_fallback} so staff can help."
+            )
         };
 
-        let updated_card = build_card(false, Some(status_msg));
+        let updated_card = build_card(false, Some(&status_msg));
         if comp
             .edit_response(
                 ctx.http(),
