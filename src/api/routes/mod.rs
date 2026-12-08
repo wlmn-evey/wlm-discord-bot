@@ -24,6 +24,7 @@ mod members;
 mod moderation;
 mod moderation_extended;
 mod onboarding;
+mod onboarding_setup;
 mod overview;
 mod owner;
 mod privacy;
@@ -228,9 +229,23 @@ pub use onboarding::{
     update_census_settings_api, update_checkin_settings_api, update_self_role_group_api,
     update_self_role_option_api, update_welcome_queue_note_api,
 };
+pub use onboarding_setup::{
+    BindSettingParam, CancelGrandfatherJobResponse, CompleteOnboardingRequest,
+    CompleteOnboardingResponse, CreateParentCategorySpec, CurrentSettingBindings,
+    DiscoveryChannelInput, DiscoveryRoleInput, GrandfatherExecuteRequest,
+    GrandfatherExecuteResponse, GrandfatherPreviewRequest, GrandfatherPreviewResponse,
+    GrandfatherSampleMemberDto, MemberImpactDto, OnboardingDiscoveryResponse,
+    OnboardingModuleReadinessDto, OnboardingPreflightDto, ProvisionChannelRequest,
+    ProvisionChannelResponse, ProvisionRoleRequest, ProvisionRoleResponse, SuggestionCandidate,
+    SuggestionSlot, build_channel_provision_overwrites, cancel_onboarding_grandfather_job_api,
+    classify_guild_size, complete_onboarding_setup_api, compute_discovery_suggestions,
+    compute_missing_recommended_permissions, execute_onboarding_grandfather_api,
+    get_onboarding_discovery, get_onboarding_grandfather_job_api, normalize_entity_slug,
+    preview_onboarding_grandfather_api, provision_channel_api, provision_role_api,
+};
 pub use overview::{
-    GuildChannelMeta, GuildMetadataResponse, GuildRoleMeta, OverviewResponse,
-    ScheduledJobStatusDto, get_guild_metadata, get_overview,
+    BotPermissionsMeta, GuildChannelMeta, GuildMetadataQuery, GuildMetadataResponse, GuildRoleMeta,
+    OverviewResponse, ScheduledJobStatusDto, get_guild_metadata, get_overview,
 };
 pub use owner::{
     DeleteNetworkQuery, DeleteNetworkResponse, NetworkPrivacyEraseQuery,
@@ -246,13 +261,13 @@ pub use privacy::{
     MemberConsentRequest, MemberPrivacyStateResponse, MemberRestrictionMutationResponse,
     MemberRestrictionRequest, MemberSelfDeleteRequest, MemberSelfDeleteResponse, PrivacyOptionDto,
     PublicDsrSchemaResponse, PublicDsrSubmitRequest, PublicDsrSubmitResponse,
-    PublicDsrTypeOptionDto, PublicPrivacyPolicyResponse, PublicPrivacyPolicySection,
-    UpdateAdminDsrRequest, UpdatePrivacySettingsRequest, add_my_restriction, delete_my_data,
-    execute_admin_dsr_erasure, export_admin_dsr_data, export_my_data, get_admin_dsr_detail,
-    get_admin_privacy_settings, get_member_privacy_state, get_public_dsr_schema,
-    get_public_privacy_policy, grant_my_consent, lift_my_restriction, list_admin_dsr_archive,
-    list_admin_dsrs, revoke_my_consent, run_admin_privacy_retention, submit_public_dsr,
-    update_admin_dsr, update_admin_privacy_settings, verify_admin_dsr_identity,
+    PublicDsrTypeOptionDto, PublicPrivacyPolicyQuery, PublicPrivacyPolicyResponse,
+    PublicPrivacyPolicySection, UpdateAdminDsrRequest, UpdatePrivacySettingsRequest,
+    add_my_restriction, delete_my_data, execute_admin_dsr_erasure, export_admin_dsr_data,
+    export_my_data, get_admin_dsr_detail, get_admin_privacy_settings, get_member_privacy_state,
+    get_public_dsr_schema, get_public_privacy_policy, grant_my_consent, lift_my_restriction,
+    list_admin_dsr_archive, list_admin_dsrs, revoke_my_consent, run_admin_privacy_retention,
+    submit_public_dsr, update_admin_dsr, update_admin_privacy_settings, verify_admin_dsr_identity,
 };
 pub use public_leaderboard::{
     PublicLeaderboardGuildDto, PublicLeaderboardGuildsResponse, PublicLeaderboardMetaResponse,
@@ -335,20 +350,23 @@ pub use suggestions::{
 pub use warnings::{CreateWarningRequest, CreateWarningResponse, create_warning};
 pub use welcome_wagon::{
     QueuedGraduationDto, SendReportResponse, WaitingRoomMemberDto, WaitingRoomResponse,
-    WelcomeWagonMemberDto, WelcomeWagonResponse, cancel_queued_graduation, get_graduation_history,
-    get_new_members, get_waiting_room_members, send_graduation_report,
+    WelcomeListQuery, WelcomeWagonMemberDto, WelcomeWagonResponse, cancel_queued_graduation,
+    get_graduation_history, get_new_members, get_waiting_room_members, send_graduation_report,
 };
 pub use welcome_wagon_actions::{
     BatchGraduateRequest, BatchGraduateResponse, GraduateMemberRequest, GraduateResponse,
     UngraduateResponse, graduate_member, graduate_members_batch, ungraduate_member,
 };
 pub use xp_admin::{
-    DeleteRoleMultiplierResponse, ExecuteGuildResetRequest, ExportXpCsvQuery,
-    MemberXpDetailResponse, MemberXpQuery, UpdateXpSettingsRequest, UpsertRoleMultiplierRequest,
-    XpLedgerEntryDto, XpLedgerListResponse, XpLedgerQuery, XpRoleMultiplierDto, XpSettingsResponse,
-    delete_xp_multiplier_api, execute_guild_xp_reset_api, export_xp_leaderboard_csv_api,
-    get_member_xp_detail_api, get_xp_settings_api, list_xp_ledger_api, preview_guild_xp_reset_api,
-    update_xp_settings_api, upsert_xp_multiplier_api,
+    DeleteRoleMultiplierResponse, DeleteXpLevelRewardResponse, ExecuteGuildResetRequest,
+    ExportXpCsvQuery, MemberXpDetailResponse, MemberXpQuery, UpdateXpSettingsRequest,
+    UpsertRoleMultiplierRequest, UpsertXpLevelRewardRequest, UpsertXpLevelRewardResponse,
+    XpLedgerEntryDto, XpLedgerListResponse, XpLedgerQuery, XpLevelRewardDto,
+    XpLevelRewardsListResponse, XpRoleMultiplierDto, XpSettingsResponse,
+    delete_xp_level_reward_api, delete_xp_multiplier_api, execute_guild_xp_reset_api,
+    export_xp_leaderboard_csv_api, get_member_xp_detail_api, get_xp_settings_api,
+    list_xp_ledger_api, list_xp_level_rewards_api, preview_guild_xp_reset_api,
+    update_xp_settings_api, upsert_xp_level_reward_api, upsert_xp_multiplier_api,
 };
 
 pub(super) fn default_true() -> bool {
@@ -565,52 +583,110 @@ pub(super) async fn validate_guild_channel_strict(
     };
 
     let bot_id = handle.cache.current_user().id;
-    let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) else {
+    let cid = ChannelId::new(channel_id);
+    let cached_check = handle.cache.guild(GuildId::new(guild_id)).map(|guild| {
+        let guild_name = guild.name.to_string();
+        if let Some(ch) = guild.viewable_channels.get(&cid) {
+            let can_send = guild.members.get(&bot_id).is_some_and(|bot_member| {
+                guild
+                    .user_permissions_in(ch, bot_member)
+                    .contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)
+            });
+            return Ok(Some((
+                guild_name,
+                ch.base.name.to_string(),
+                ch.base.kind,
+                can_send,
+            )));
+        }
+        let was_obfuscated = guild.obfuscated_channels.contains_key(&cid);
+        let owner_id = guild.owner_id;
+        let bot_roles = guild
+            .members
+            .get(&bot_id)
+            .map(|bm| bm.roles.to_vec())
+            .unwrap_or_default();
+        let roles_map: std::collections::HashMap<
+            serenity::model::id::RoleId,
+            serenity::model::guild::Role,
+        > = guild.roles.iter().map(|r| (r.id, r.clone())).collect();
+        Err((guild_name, was_obfuscated, owner_id, bot_roles, roles_map))
+    });
+
+    let Some(cached_check) = cached_check else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "Server channel cache is not ready yet. Try again in a moment.",
         ));
     };
 
-    let cid = ChannelId::new(channel_id);
-    let Some(ch) = guild.viewable_channels.get(&cid) else {
-        let msg = if guild.obfuscated_channels.contains_key(&cid) {
-            format!(
-                "The bot cannot view {label} (`{channel_id}`). Grant View Channel permission first."
-            )
-        } else {
-            format!("{label} (`{channel_id}`) was not found in this Discord server.")
-        };
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
+    let (guild_name, ch_name, ch_kind, can_send) = match cached_check {
+        Ok(Some(found)) => found,
+        Ok(None) => unreachable!(),
+        Err((guild_name, was_obfuscated, owner_id, bot_roles, roles_map)) => {
+            // Single Discord REST fallback on cache miss so newly created channels bind without TOCTOU 400.
+            match GuildId::new(guild_id).channels(&handle.http).await {
+                Ok(live_channels) => {
+                    if let Some(ch) = live_channels.iter().find(|ch| ch.id == cid) {
+                        let perms = overview::compute_channel_permissions_for_member(
+                            guild_id, owner_id, bot_id, &bot_roles, &roles_map, ch,
+                        );
+                        if !perms.contains(Permissions::VIEW_CHANNEL) {
+                            return Err(ApiError::new(
+                                StatusCode::BAD_REQUEST,
+                                format!(
+                                    "The bot cannot view {label} (`{channel_id}`). Grant View Channel permission first."
+                                ),
+                            ));
+                        }
+                        let can_send =
+                            perms.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES);
+                        (guild_name, ch.base.name.to_string(), ch.base.kind, can_send)
+                    } else {
+                        let msg = if was_obfuscated {
+                            format!(
+                                "The bot cannot view {label} (`{channel_id}`). Grant View Channel permission first."
+                            )
+                        } else {
+                            format!(
+                                "{label} (`{channel_id}`) was not found in this Discord server."
+                            )
+                        };
+                        return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
+                    }
+                }
+                Err(_) => {
+                    let msg = if was_obfuscated {
+                        format!(
+                            "The bot cannot view {label} (`{channel_id}`). Grant View Channel permission first."
+                        )
+                    } else {
+                        format!("{label} (`{channel_id}`) was not found in this Discord server.")
+                    };
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
+                }
+            }
+        }
     };
 
-    if !allowed_kinds.matches(ch.base.kind) {
+    if !allowed_kinds.matches(ch_kind) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             format!(
-                "{label} (`#{}`) must be {}.",
-                ch.base.name,
+                "{label} (`#{ch_name}`) must be {}.",
                 allowed_kinds.description()
             ),
         ));
     }
 
-    if require_send_permissions {
-        let can_send = guild.members.get(&bot_id).is_some_and(|bot_member| {
-            guild
-                .user_permissions_in(ch, bot_member)
-                .contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)
-        });
-        if !can_send {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "The bot needs View Channel and Send Messages in `#{}` before posting there.",
-                    ch.base.name
-                ),
-            ));
-        }
+    if require_send_permissions && !can_send {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "The bot needs View Channel and Send Messages in `#{ch_name}` before posting there."
+            ),
+        ));
     }
 
-    Ok(Some((guild.name.to_string(), format!("#{}", ch.base.name))))
+    Ok(Some((guild_name, format!("#{ch_name}"))))
 }

@@ -45,7 +45,13 @@ pub async fn get_settings(pool: &PgPool, guild_id: u64) -> SuggestionResult<Sugg
     .fetch_optional(pool)
     .await?;
 
-    Ok(row.unwrap_or_else(|| SuggestionSettingsRow::defaults_for(guild_id)))
+    if let Some(existing) = row {
+        return Ok(existing);
+    }
+    if crate::db::guilds::is_registered_non_primary_guild(pool, guild_id).await {
+        return Ok(SuggestionSettingsRow::defaults_for_new_guild(guild_id));
+    }
+    Ok(SuggestionSettingsRow::defaults_for(guild_id))
 }
 
 pub async fn upsert_settings(

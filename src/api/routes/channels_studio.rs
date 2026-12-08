@@ -597,7 +597,7 @@ pub fn compute_channel_sync_status(
 /// Compute the symmetric permission diff bitmask across every added, removed, or changed `allow`
 /// and `deny` bit when replacing `existing_overwrites` with `target_overwrites` (`[STUDIO-02]`).
 /// For new/cloned channels (`existing_overwrites = &[]`), unions `ow.allow | ow.deny` for every target.
-fn compute_overwrite_diff_bits(
+pub(crate) fn compute_overwrite_diff_bits(
     existing_overwrites: &[PermissionOverwrite],
     target_overwrites: &[PermissionOverwrite],
 ) -> Permissions {
@@ -706,7 +706,7 @@ pub fn evaluate_channel_studio_actor_access(
     Ok(())
 }
 
-fn validate_channel_name(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn validate_channel_name(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Channel name cannot be empty.");
@@ -809,7 +809,7 @@ fn validate_forum_emoji(raw: &StudioForumEmojiDto) -> Result<ValidatedForumEmoji
     }
 }
 
-fn validate_forum_tags(
+pub(crate) fn validate_forum_tags(
     tags: &[StudioForumTagDto],
     allow_ids: bool,
 ) -> Result<Vec<ValidatedForumTag>, &'static str> {

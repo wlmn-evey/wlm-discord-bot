@@ -21,12 +21,14 @@ pub use extractors::{
     WelcomeWagonAuth,
 };
 pub use oauth::{CallbackQuery, LoginQuery, callback, is_valid_return_to, login};
+pub(crate) use sessions::build_bot_invite_url;
 pub use sessions::{
     AccessibleGuildSummary, InvitableGuildSummary, MemberGuildSummary, MemberGuildsResponse,
-    MyGuildsResponse, RevokeSessionResponse, RevokeUserSessionsResponse, SessionsListResponse,
-    StaffMeResponse, list_admin_sessions, list_member_guilds, list_my_guilds, list_my_sessions,
-    list_owner_sessions, logout, logout_all, me, member_me, revoke_admin_user_sessions,
-    revoke_my_session, revoke_owner_user_sessions,
+    MyGuildsResponse, RECOMMENDED_BOT_PERMISSIONS, RECOMMENDED_BOT_PERMISSIONS_FLAGS,
+    RevokeSessionResponse, RevokeUserSessionsResponse, SessionsListResponse, StaffMeResponse,
+    list_admin_sessions, list_member_guilds, list_my_guilds, list_my_sessions, list_owner_sessions,
+    logout, logout_all, me, member_me, revoke_admin_user_sessions, revoke_my_session,
+    revoke_owner_user_sessions,
 };
 
 pub const SESSION_COOKIE_NAME: &str = "wlm_session";

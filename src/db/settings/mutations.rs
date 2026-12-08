@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use sqlx::PgPool;
 
 use super::{
-    GuildSettingsRow, get_guild_settings, normalize_sam_digest_cadence, parse_id_json_list,
+    GuildSettingsRow, get_guild_settings, normalize_approval_existing_member_policy,
+    normalize_onboarding_mode, normalize_sam_digest_cadence, parse_id_json_list,
 };
 
 /// Persist the auto-created or admin-selected `🍅 Splatted` role ID without disturbing other fields.
@@ -378,4 +379,268 @@ pub async fn list_bot_nicknames(
         }
     }
     Ok(out)
+}
+
+/// Atomically persist `onboarding_mode` (`'existing_server'` | `'new_server'`) without
+/// disturbing other guild settings columns.
+pub async fn set_onboarding_mode(pool: &PgPool, guild_id: u64, mode: &str) -> sqlx::Result<()> {
+    let norm = normalize_onboarding_mode(Some(mode));
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
+        INSERT INTO guild_settings (guild_id, onboarding_mode, updated_at)
+        VALUES ($1, $2, utc_now_iso())
+        ON CONFLICT (guild_id) DO UPDATE SET
+            onboarding_mode = EXCLUDED.onboarding_mode,
+            updated_at = utc_now_iso()
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(norm)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Atomically persist the existing-member grandfathering cutoff timestamp and optional
+/// approval existing-member policy without disturbing other columns.
+pub async fn set_approval_grandfather_cutoff(
+    pool: &PgPool,
+    guild_id: u64,
+    cutoff_before: Option<&str>,
+    policy: Option<&str>,
+) -> sqlx::Result<()> {
+    let norm_policy = policy.map(|p| normalize_approval_existing_member_policy(Some(p)));
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
+        INSERT INTO guild_settings (guild_id, updated_at)
+        VALUES ($1, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("SELECT guild_id FROM guild_settings WHERE guild_id = $1 FOR UPDATE")
+        .bind(guild_id as i64)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE guild_settings
+        SET approval_grandfathered_before = $2,
+            approval_existing_member_policy = COALESCE($3, guild_settings.approval_existing_member_policy),
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(cutoff_before)
+    .bind(norm_policy)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Atomically bind a single `guild_settings` channel column (used by inline onboarding provisioning)
+/// and remove that column from `cleared_fields` under `FOR UPDATE`.
+/// Returns `Ok(true)` if `setting_key` is a recognized `guild_settings` channel setting, else `Ok(false)`.
+pub async fn bind_guild_setting_channel(
+    pool: &PgPool,
+    guild_id: u64,
+    setting_key: &str,
+    channel_id: u64,
+) -> sqlx::Result<bool> {
+    let update_sql = match setting_key {
+        "approval_waiting_room_channel_id" => {
+            "UPDATE guild_settings SET approval_waiting_room_channel_id = $1, cleared_fields = $2, updated_at = utc_now_iso() WHERE guild_id = $3"
+        }
+        "welcome_wagon_report_channel_id" => {
+            "UPDATE guild_settings SET welcome_wagon_report_channel_id = $1, cleared_fields = $2, updated_at = utc_now_iso() WHERE guild_id = $3"
+        }
+        "welcome_celebration_channel_id" => {
+            "UPDATE guild_settings SET welcome_celebration_channel_id = $1, cleared_fields = $2, updated_at = utc_now_iso() WHERE guild_id = $3"
+        }
+        "mod_log_channel_id" => {
+            "UPDATE guild_settings SET mod_log_channel_id = $1, cleared_fields = $2, updated_at = utc_now_iso() WHERE guild_id = $3"
+        }
+        "flag_alert_channel_id" => {
+            "UPDATE guild_settings SET flag_alert_channel_id = $1, cleared_fields = $2, updated_at = utc_now_iso() WHERE guild_id = $3"
+        }
+        "level_up_channel_id" => {
+            "UPDATE guild_settings SET level_up_channel_id = $1, cleared_fields = $2, updated_at = utc_now_iso() WHERE guild_id = $3"
+        }
+        "sam_report_channel_id" => {
+            "UPDATE guild_settings SET sam_report_channel_id = $1, cleared_fields = $2, updated_at = utc_now_iso() WHERE guild_id = $3"
+        }
+        _ => return Ok(false),
+    };
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
+        INSERT INTO guild_settings (guild_id, updated_at)
+        VALUES ($1, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    let (raw_cleared,): (Option<String>,) =
+        sqlx::query_as("SELECT cleared_fields FROM guild_settings WHERE guild_id = $1 FOR UPDATE")
+            .bind(guild_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+    let mut cleared: BTreeSet<String> = raw_cleared
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    cleared.remove(setting_key);
+    let cleared_json = serde_json::to_string(&cleared.into_iter().collect::<Vec<_>>()).ok();
+
+    sqlx::query(update_sql)
+        .bind(channel_id as i64)
+        .bind(&cleared_json)
+        .bind(guild_id as i64)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Atomically bind a single `guild_settings` role column (or append to `flag_moderator_role_ids` /
+/// `restricted_role_ids`) under `FOR UPDATE`.
+/// Returns `Ok(true)` if `setting_key` is a recognized `guild_settings` role setting, else `Ok(false)`.
+pub async fn bind_guild_setting_role(
+    pool: &PgPool,
+    guild_id: u64,
+    setting_key: &str,
+    role_id: u64,
+) -> sqlx::Result<bool> {
+    if setting_key == "tomato_splatted_role_id" {
+        set_tomato_splatted_role_id(pool, guild_id, Some(role_id), false).await?;
+        return Ok(true);
+    }
+
+    if matches!(
+        setting_key,
+        "flag_moderator_role_ids" | "restricted_role_ids"
+    ) {
+        let (select_sql, update_sql) = if setting_key == "flag_moderator_role_ids" {
+            (
+                "SELECT flag_moderator_role_ids, cleared_fields FROM guild_settings WHERE guild_id = $1 FOR UPDATE",
+                "UPDATE guild_settings SET flag_moderator_role_ids = $1, cleared_fields = $2, updated_at = utc_now_iso() WHERE guild_id = $3",
+            )
+        } else {
+            (
+                "SELECT restricted_role_ids, cleared_fields FROM guild_settings WHERE guild_id = $1 FOR UPDATE",
+                "UPDATE guild_settings SET restricted_role_ids = $1, cleared_fields = $2, updated_at = utc_now_iso() WHERE guild_id = $3",
+            )
+        };
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO guild_settings (guild_id, updated_at)
+            VALUES ($1, utc_now_iso())
+            ON CONFLICT (guild_id) DO NOTHING
+            "#,
+        )
+        .bind(guild_id as i64)
+        .execute(&mut *tx)
+        .await?;
+
+        let (raw_list, raw_cleared): (Option<String>, Option<String>) = sqlx::query_as(select_sql)
+            .bind(guild_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+
+        let mut ids: BTreeSet<u64> = parse_id_json_list(raw_list.as_deref())
+            .into_iter()
+            .collect();
+        ids.insert(role_id);
+        let list_json =
+            serde_json::to_string(&ids.into_iter().map(|id| id.to_string()).collect::<Vec<_>>())
+                .unwrap_or_else(|_| "[]".to_string());
+
+        let mut cleared: BTreeSet<String> = raw_cleared
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        cleared.remove(setting_key);
+        let cleared_json = serde_json::to_string(&cleared.into_iter().collect::<Vec<_>>()).ok();
+
+        sqlx::query(update_sql)
+            .bind(&list_json)
+            .bind(&cleared_json)
+            .bind(guild_id as i64)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(true);
+    }
+
+    let update_sql = match setting_key {
+        "approval_unapproved_role_id" => {
+            "UPDATE guild_settings SET approval_unapproved_role_id = $1, cleared_fields = $2, updated_at = utc_now_iso() WHERE guild_id = $3"
+        }
+        "approval_member_role_id" => {
+            "UPDATE guild_settings SET approval_member_role_id = $1, cleared_fields = $2, updated_at = utc_now_iso() WHERE guild_id = $3"
+        }
+        "welcome_wagon_role_id" => {
+            "UPDATE guild_settings SET welcome_wagon_role_id = $1, cleared_fields = $2, updated_at = utc_now_iso() WHERE guild_id = $3"
+        }
+        "welcome_new_in_town_role_id" => {
+            "UPDATE guild_settings SET welcome_new_in_town_role_id = $1, cleared_fields = $2, updated_at = utc_now_iso() WHERE guild_id = $3"
+        }
+        _ => return Ok(false),
+    };
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
+        INSERT INTO guild_settings (guild_id, updated_at)
+        VALUES ($1, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    let (raw_cleared,): (Option<String>,) =
+        sqlx::query_as("SELECT cleared_fields FROM guild_settings WHERE guild_id = $1 FOR UPDATE")
+            .bind(guild_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+    let mut cleared: BTreeSet<String> = raw_cleared
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    cleared.remove(setting_key);
+    let cleared_json = serde_json::to_string(&cleared.into_iter().collect::<Vec<_>>()).ok();
+
+    sqlx::query(update_sql)
+        .bind(role_id as i64)
+        .bind(&cleared_json)
+        .bind(guild_id as i64)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(true)
 }

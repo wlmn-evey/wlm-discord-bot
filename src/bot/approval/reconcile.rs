@@ -1126,6 +1126,7 @@ mod tests {
             busy_mode: "balanced".into(),
             busy_exempt_channel_ids: std::collections::HashSet::new(),
             busy_exempt_category_ids: std::collections::HashSet::new(),
+            ..Default::default()
         };
 
         assert!(is_staff_member(&cfg, &gcfg, 100, &[], Permissions::empty()));

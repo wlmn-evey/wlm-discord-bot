@@ -716,6 +716,7 @@ mod tests {
                 busy_mode: "balanced".to_string(),
                 busy_exempt_channel_ids: std::collections::HashSet::new(),
                 busy_exempt_category_ids: std::collections::HashSet::new(),
+                ..ResolvedGuildConfig::default()
             };
             state
                 .guild_config_cache

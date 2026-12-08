@@ -211,6 +211,13 @@ pub async fn list_owner_guilds(
         .iter()
         .find(|g| g.is_primary)
         .and_then(|g| g.network_id);
+    let primary_setup_completed = match primary_guild_id
+        .as_deref()
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        Some(pgid) => state.guild_config(pgid).await.is_setup_completed(),
+        None => false,
+    };
 
     let guilds = db_guilds
         .into_iter()
@@ -267,6 +274,8 @@ pub async fn list_owner_guilds(
                     && primary_network_id.is_some()
                     && row.network_id == primary_network_id
                     && row.share_givebutter_supporters.unwrap_or(false));
+            let setup_completed =
+                row.setup_completed_at.is_some() || (row.is_primary && primary_setup_completed);
 
             Some(OwnerGuildDto {
                 guild_id: gid.to_string(),
@@ -277,7 +286,7 @@ pub async fn list_owner_guilds(
                 is_primary: row.is_primary,
                 connected,
                 member_count,
-                setup_completed: row.setup_completed_at.is_some(),
+                setup_completed,
                 setup_completed_at: row.setup_completed_at,
                 network_id: row.network_id,
                 network_slug: row.network_slug,

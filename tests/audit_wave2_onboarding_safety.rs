@@ -44,6 +44,7 @@ const INACTIVE_GUILD_ID: u64 = 1_400_200_300_400_500_602;
 
 fn test_state(pool: sqlx::PgPool) -> AppState {
     let mut env = HashMap::new();
+    env.insert("DISCORD_BOT_TOKEN".into(), "wave2-test-bot-token".into());
     env.insert("GUILD_ID".into(), TEST_GUILD_ID.to_string());
     env.insert(
         "SESSION_SECRET".into(),

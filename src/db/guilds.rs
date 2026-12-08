@@ -105,6 +105,76 @@ pub struct ResolvedGuildConfig {
     pub busy_mode: String,
     pub busy_exempt_channel_ids: HashSet<u64>,
     pub busy_exempt_category_ids: HashSet<u64>,
+
+    // Existing-Server Onboarding, Grandfathering & Per-Guild Opt-In Controls
+    pub onboarding_mode: String,
+    pub approval_existing_member_policy: String,
+    pub approval_grandfathered_before: Option<String>,
+    pub restricted_role_ids: HashSet<u64>,
+    pub tomato_enabled: bool,
+    pub sam_enabled: bool,
+    pub organization_name: Option<String>,
+}
+
+impl Default for ResolvedGuildConfig {
+    fn default() -> Self {
+        Self {
+            guild_id: 0,
+            guild_name: None,
+            icon_hash: None,
+            is_active: true,
+            is_primary: false,
+            setup_completed_at: None,
+            network_id: None,
+            network_slug: None,
+            network_name: None,
+            tomato_scope_key: "guild:0".to_string(),
+            privacy_scope_key: "guild:0".to_string(),
+            share_tomato_economy: false,
+            share_privacy_preferences: false,
+            share_givebutter_supporters: false,
+            bot_nickname: None,
+            approval_enabled: false,
+            approval_waiting_room_channel_id: None,
+            approval_unapproved_role_id: None,
+            approval_member_role_id: None,
+            pronoun_regex: DEFAULT_PRONOUN_REGEX.to_string(),
+            pronoun_format_hint: None,
+            welcome_wagon_enabled: false,
+            welcome_wagon_role_id: None,
+            welcome_new_in_town_role_id: None,
+            welcome_wagon_report_channel_id: None,
+            welcome_celebration_channel_id: None,
+            welcome_graduation_threshold: 50,
+            flag_moderator_role_ids: HashSet::new(),
+            flag_notify_user_ids: Vec::new(),
+            mod_log_channel_id: None,
+            flag_alert_channel_id: None,
+            level_up_channel_id: None,
+            level_up_announcements: false,
+            level_up_overflow_only: false,
+            sam_excluded_channel_ids: HashSet::new(),
+            sam_excluded_category_ids: HashSet::new(),
+            sam_report_channel_id: None,
+            sam_digest_cadence: "off".to_string(),
+            xp_excluded_channel_ids: HashSet::new(),
+            xp_excluded_category_ids: HashSet::new(),
+            tomato_splatted_role_id: None,
+            tomato_splatted_role_enabled: false,
+            tomato_splatted_role_disabled: true,
+            tomato_chat_drops_enabled: false,
+            busy_mode: "balanced".to_string(),
+            busy_exempt_channel_ids: HashSet::new(),
+            busy_exempt_category_ids: HashSet::new(),
+            onboarding_mode: "existing_server".to_string(),
+            approval_existing_member_policy: "new_joins_only".to_string(),
+            approval_grandfathered_before: None,
+            restricted_role_ids: HashSet::new(),
+            tomato_enabled: false,
+            sam_enabled: false,
+            organization_name: None,
+        }
+    }
 }
 
 impl ResolvedGuildConfig {
@@ -130,6 +200,41 @@ impl ResolvedGuildConfig {
         self.welcome_wagon_enabled
             && self.welcome_wagon_role_id.is_some()
             && self.welcome_new_in_town_role_id.is_some()
+    }
+
+    /// Effective community / organization display name for this guild (falls back to
+    /// `ORGANIZATION_NAME` env config, then guild name, then a neutral default).
+    pub fn effective_organization_name(&self, app_config: &AppConfig) -> String {
+        self.organization_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                app_config
+                    .default_organization_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.guild_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(crate::config::DEFAULT_ORGANIZATION_NAME)
+            .to_string()
+    }
+
+    /// Unified setup-completion check shared across server picker, owner console, and onboarding.
+    /// Brand-new non-primary guilds require explicit completion (`setup_completed_at IS NOT NULL`),
+    /// while legacy primary guilds with active `.env`/DB configuration remain marked completed.
+    pub fn is_setup_completed(&self) -> bool {
+        self.setup_completed_at.is_some()
+            || (self.is_primary
+                && (self.approval_ready()
+                    || self.welcome_wagon_ready()
+                    || self.mod_log_channel_id.is_some()))
     }
 
     /// True when a role ID belongs to this guild's staff, onboarding, or welcome-wagon system roles.
@@ -1051,6 +1156,39 @@ pub async fn load_resolved_guild_config_with_existence(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let onboarding_mode = db_settings
+        .as_ref()
+        .map(|s| s.onboarding_mode_str().to_string())
+        .unwrap_or_else(|| "existing_server".to_string());
+    let approval_existing_member_policy = db_settings
+        .as_ref()
+        .map(|s| s.approval_existing_member_policy_str().to_string())
+        .unwrap_or_else(|| "new_joins_only".to_string());
+    let approval_grandfathered_before = db_settings
+        .as_ref()
+        .and_then(|s| s.approval_grandfathered_before.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let restricted_role_ids = db_settings
+        .as_ref()
+        .map(|s| s.restricted_roles())
+        .unwrap_or_default();
+    let tomato_enabled = db_settings
+        .as_ref()
+        .and_then(|s| s.tomato_enabled)
+        .unwrap_or(is_primary);
+    let sam_enabled = db_settings
+        .as_ref()
+        .and_then(|s| s.sam_enabled)
+        .unwrap_or(is_primary || sam_digest_cadence != "off");
+    let organization_name = db_settings
+        .as_ref()
+        .and_then(|s| s.organization_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     Ok((
         ResolvedGuildConfig {
             guild_id,
@@ -1105,9 +1243,30 @@ pub async fn load_resolved_guild_config_with_existence(
             busy_mode,
             busy_exempt_channel_ids,
             busy_exempt_category_ids,
+            onboarding_mode,
+            approval_existing_member_policy,
+            approval_grandfathered_before,
+            restricted_role_ids,
+            tomato_enabled,
+            sam_enabled,
+            organization_name,
         },
         exists,
     ))
+}
+
+/// Returns `true` when `guild_id` is registered in `guilds` with `is_primary = FALSE`.
+/// Used so newly onboarded non-primary guilds default to safe opt-in feature states when no
+/// feature settings row has been explicitly saved yet, while keeping legacy primary-guild and
+/// isolated unit-test defaults backwards-compatible.
+pub async fn is_registered_non_primary_guild(pool: &PgPool, guild_id: u64) -> bool {
+    sqlx::query_scalar::<_, bool>("SELECT is_primary FROM guilds WHERE guild_id = $1")
+        .bind(guild_id as i64)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        == Some(false)
 }
 
 /// Idempotent startup bootstrap for deployments upgrading from single-guild `.env`:

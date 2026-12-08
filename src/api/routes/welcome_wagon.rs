@@ -5,7 +5,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
 use poise::serenity_prelude::{GuildId, GuildMemberFlags, RoleId};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
 use super::entities::{enrich_mod_log_rows, resolve_guild_entities};
@@ -41,12 +41,22 @@ pub struct QueuedGraduationDto {
     pub added_at: String,
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct WelcomeListQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub q: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct WelcomeWagonResponse {
     pub bot_connected: bool,
     pub graduation_threshold: i64,
     pub ready_count: usize,
     pub queued_count: usize,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
     pub pending_queue: Vec<QueuedGraduationDto>,
     pub members: Vec<WelcomeWagonMemberDto>,
 }
@@ -64,6 +74,9 @@ pub struct WaitingRoomMemberDto {
 pub struct WaitingRoomResponse {
     pub bot_connected: bool,
     pub count: usize,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
     pub members: Vec<WaitingRoomMemberDto>,
 }
 
@@ -83,8 +96,17 @@ struct CachedNewMember {
 pub async fn get_new_members(
     WelcomeWagonAuth(staff): WelcomeWagonAuth,
     State(state): State<AppState>,
+    Query(query): Query<WelcomeListQuery>,
 ) -> Result<Json<WelcomeWagonResponse>, ApiError> {
     let guild_id_raw = staff.require_guild_id()?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0);
+    let search = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
     let gcfg = state.guild_config(guild_id_raw).await;
     let Some(role_id_raw) = gcfg
         .welcome_new_in_town_role_id
@@ -138,6 +160,9 @@ pub async fn get_new_members(
             graduation_threshold: threshold,
             ready_count: 0,
             queued_count: pending_queue.len(),
+            total: 0,
+            limit,
+            offset,
             pending_queue,
             members: vec![],
         }));
@@ -196,13 +221,26 @@ pub async fn get_new_members(
     });
 
     let ready_count = members.iter().filter(|m| m.ready_for_graduation).count();
+    if let Some(ref needle) = search {
+        members.retain(|m| {
+            m.display_name.to_lowercase().contains(needle)
+                || m.name.to_lowercase().contains(needle)
+                || m.id.contains(needle.as_str())
+        });
+    }
+    let total = members.len();
+    let page: Vec<WelcomeWagonMemberDto> = members.into_iter().skip(offset).take(limit).collect();
+
     Ok(Json(WelcomeWagonResponse {
         bot_connected: true,
         graduation_threshold: threshold,
         ready_count,
         queued_count: pending_queue.len(),
+        total,
+        limit,
+        offset,
         pending_queue,
-        members,
+        members: page,
     }))
 }
 
@@ -339,11 +377,24 @@ pub async fn get_graduation_history(
 pub async fn get_waiting_room_members(
     WelcomeWagonAuth(staff): WelcomeWagonAuth,
     State(state): State<AppState>,
+    Query(query): Query<WelcomeListQuery>,
 ) -> Json<WaitingRoomResponse> {
+    let limit = query.limit.unwrap_or(100).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0);
+    let search = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
     let Some(gid) = staff.guild_id_u64 else {
         return Json(WaitingRoomResponse {
             bot_connected: false,
             count: 0,
+            total: 0,
+            limit,
+            offset,
             members: vec![],
         });
     };
@@ -351,6 +402,9 @@ pub async fn get_waiting_room_members(
         return Json(WaitingRoomResponse {
             bot_connected: false,
             count: 0,
+            total: 0,
+            limit,
+            offset,
             members: vec![],
         });
     };
@@ -359,12 +413,24 @@ pub async fn get_waiting_room_members(
         return Json(WaitingRoomResponse {
             bot_connected: true,
             count: 0,
+            total: 0,
+            limit,
+            offset,
             members: vec![],
         });
     }
 
     let unapproved_role = gcfg.approval_unapproved_role_id.map(RoleId::new);
     let member_role = gcfg.approval_member_role_id.map(RoleId::new);
+    let grandfather_cutoff = if gcfg.approval_existing_member_policy == "new_joins_only" {
+        gcfg.approval_grandfathered_before
+            .as_deref()
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+    } else {
+        None
+    };
+
     let mut members: Vec<WaitingRoomMemberDto> = handle
         .cache
         .guild(GuildId::new(gid))
@@ -386,10 +452,20 @@ pub async fn get_waiting_room_members(
                     if !has_unapp && member_role.is_none() {
                         return false;
                     }
+                    if !has_unapp
+                        && let Some(cutoff) = grandfather_cutoff
+                        && let Some(joined) = m.joined_at
+                        && let Some(joined_dt) =
+                            DateTime::from_timestamp(joined.unix_timestamp(), 0)
+                        && joined_dt <= cutoff
+                    {
+                        return false;
+                    }
                     let has_restricted = m.roles.iter().any(|rid| {
-                        g.roles
-                            .get(rid)
-                            .is_some_and(|r| crate::bot::approval::is_restricted_role_name(&r.name))
+                        gcfg.restricted_role_ids.contains(&rid.get())
+                            || g.roles.get(rid).is_some_and(|r| {
+                                crate::bot::approval::is_restricted_role_name(&r.name)
+                            })
                     });
                     if has_restricted {
                         return false;
@@ -415,10 +491,23 @@ pub async fn get_waiting_room_members(
         .unwrap_or_default();
     members.sort_by(|a, b| a.joined_at.cmp(&b.joined_at));
 
+    if let Some(ref needle) = search {
+        members.retain(|m| {
+            m.display_name.to_lowercase().contains(needle)
+                || m.username.to_lowercase().contains(needle)
+                || m.id.contains(needle.as_str())
+        });
+    }
+    let total = members.len();
+    let page: Vec<WaitingRoomMemberDto> = members.into_iter().skip(offset).take(limit).collect();
+
     Json(WaitingRoomResponse {
         bot_connected: true,
-        count: members.len(),
-        members,
+        count: total,
+        total,
+        limit,
+        offset,
+        members: page,
     })
 }
 

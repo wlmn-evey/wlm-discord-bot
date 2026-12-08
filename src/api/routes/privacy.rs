@@ -172,64 +172,98 @@ fn build_export_download(
 
 // ── Public (Unauthenticated) Privacy Policy & DSR Form API ──────────────────
 
+#[derive(Debug, Deserialize, Default)]
+pub struct PublicPrivacyPolicyQuery {
+    pub guild_id: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct PublicPrivacyPolicySection {
     pub heading: &'static str,
-    pub body: &'static str,
+    pub body: String,
 }
 
 #[derive(Debug, Serialize)]
 pub struct PublicPrivacyPolicyResponse {
     pub version: &'static str,
     pub effective_date: &'static str,
-    pub organization: &'static str,
+    pub organization: String,
     pub summary: &'static str,
     pub sections: Vec<PublicPrivacyPolicySection>,
     pub opt_out_persistence_notice: &'static str,
 }
 
-pub async fn get_public_privacy_policy() -> Json<PublicPrivacyPolicyResponse> {
+pub async fn get_public_privacy_policy(
+    State(state): State<AppState>,
+    Query(query): Query<PublicPrivacyPolicyQuery>,
+) -> Json<PublicPrivacyPolicyResponse> {
+    let explicit_gid = query
+        .guild_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| parse_snowflake(s).ok().map(|nz| nz.get()));
+    let target_gid = match explicit_gid {
+        Some(gid) => Some(gid),
+        None => state.primary_guild_id().await,
+    };
+
+    let organization = match target_gid {
+        Some(gid) => state
+            .guild_config(gid)
+            .await
+            .effective_organization_name(&state.config),
+        None => state
+            .config
+            .default_organization_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| crate::config::DEFAULT_ORGANIZATION_NAME.to_string()),
+    };
+
     Json(PublicPrivacyPolicyResponse {
         version: "2.0",
         effective_date: "2026-12-07",
-        organization: "Wanna Learn More Network (WLMN)",
-        summary: "We collect only the minimum Discord activity and community data needed to run a safe, welcoming learning space, and you stay in control of your data at all times.",
+        organization: organization.clone(),
+        summary: "We collect only the minimum Discord activity and community data needed to run a safe, welcoming space, and you stay in control of your data at all times.",
         sections: vec![
             PublicPrivacyPolicySection {
                 heading: "What Data We Store",
-                body: "We store your Discord user ID alongside server participation records you create or trigger: (1) Onboarding and Welcome records (approval status, optional Onboarding Census responses, Welcome Wagon queue state, check-in DMs, and message counts); (2) Member Profiles and Birthdays (optional /profile details you enter, including display name, pronouns, bio, location, timezone, birthday month/day, avatar URL, and birthday announcement logs); (3) Levels and Games (XP totals, rolling XP ledger, level milestones, Tomato Game stats and bag inventory, and Goose Chaos tables covering arsenal, activity, rampages, and event actions); (4) Community Contributions (Community Q&A questions, answers, and votes; Suggestions and votes; and Ask a Mod private thread transcripts); (5) Givebutter Donations and Supporter Links (transaction amounts, currency, refund status, campaign code, recurring flag, one-way HMAC-SHA256 donor email hashes, masked email previews such as a***e@e***.com, donor-to-Discord links, short-lived claim challenges with hashed codes and source hashes, and claim audit events; plaintext donor emails are never stored in our database); (6) Safety and Moderation Records (warnings, moderation logs, temporary bans, appeals, channel safety flags, and safety flag abuse controls including restrictions and rate-limit telemetry); and (7) Unified Admin Audit Logs and Dashboard OAuth2 Sessions (staff configuration/moderation accountability logs retained at least 365 days, plus active web sessions storing Discord username, display name, avatar URL, browser user-agent, and manageable guild metadata).",
+                body: "We store your Discord user ID alongside server participation records you create or trigger: (1) Onboarding and Welcome records (approval status, optional Onboarding Census responses, Welcome Wagon queue state, check-in DMs, and message counts); (2) Member Profiles and Birthdays (optional /profile details you enter, including display name, pronouns, bio, location, timezone, birthday month/day, avatar URL, and birthday announcement logs); (3) Levels and Games (XP totals, rolling XP ledger, level milestones, Tomato Game stats and bag inventory, and Goose Chaos tables covering arsenal, activity, rampages, and event actions); (4) Community Contributions (Community Q&A questions, answers, and votes; Suggestions and votes; and Ask a Mod private thread transcripts); (5) Givebutter Donations and Supporter Links (transaction amounts, currency, refund status, campaign code, recurring flag, one-way HMAC-SHA256 donor email hashes, masked email previews such as a***e@e***.com, donor-to-Discord links, short-lived claim challenges with hashed codes and source hashes, and claim audit events; plaintext donor emails are never stored in our database); (6) Safety and Moderation Records (warnings, moderation logs, temporary bans, appeals, channel safety flags, and safety flag abuse controls including restrictions and rate-limit telemetry); and (7) Unified Admin Audit Logs and Dashboard OAuth2 Sessions (staff configuration/moderation accountability logs retained at least 365 days, plus active web sessions storing Discord username, display name, avatar URL, browser user-agent, and manageable guild metadata).".to_string(),
             },
             PublicPrivacyPolicySection {
                 heading: "Lawful Bases for Processing",
-                body: "We rely on clear lawful bases for each category: Consent (GDPR Art. 6(1)(a)) for optional member profiles and birthdays (profile_data), Onboarding Census responses (census_data), and explicit feature consents you grant and may withdraw at any time; Contract / Member-Requested Service (Art. 6(1)(b)) for linking verified Givebutter donations to grant Discord Supporter role perks when you initiate a claim and for maintaining your web sign-in session; Legitimate Interests (Art. 6(1)(f)) for community moderation, anti-abuse safety flag controls, onboarding support, XP/games/Q&A community features (each with opt-out controls), and administrative accountability logs; and Legal Obligation / Compliance (Art. 6(1)(c) and Art. 17(3)(b)) for hashed data-rights compliance archives, financial donation ledger integrity, and safety records.",
+                body: "We rely on clear lawful bases for each category: Consent (GDPR Art. 6(1)(a)) for optional member profiles and birthdays (profile_data), Onboarding Census responses (census_data), and explicit feature consents you grant and may withdraw at any time; Contract / Member-Requested Service (Art. 6(1)(b)) for linking verified Givebutter donations to grant Discord Supporter role perks when you initiate a claim and for maintaining your web sign-in session; Legitimate Interests (Art. 6(1)(f)) for community moderation, anti-abuse safety flag controls, onboarding support, XP/games/Q&A community features (each with opt-out controls), and administrative accountability logs; and Legal Obligation / Compliance (Art. 6(1)(c) and Art. 17(3)(b)) for hashed data-rights compliance archives, financial donation ledger integrity, and safety records.".to_string(),
             },
             PublicPrivacyPolicySection {
                 heading: "Third-Party Sub-Processors & Transfers",
-                body: "We rely on three external service providers: (1) Discord (bot gateway events, slash commands, role/channel updates, DMs, and OAuth2 authentication under Discord's Privacy Policy); (2) Givebutter (donation processing, webhooks, and REST ledger reconciliation when Supporter perks are enabled); and (3) Transactional Email Delivery (Resend or a configured custom email webhook), to which your email address is transmitted solely in transit when you request a one-time 6-digit Supporter claim verification code. We never sell personal data or share it with advertising brokers.",
+                body: "We rely on three external service providers: (1) Discord (bot gateway events, slash commands, role/channel updates, DMs, and OAuth2 authentication under Discord's Privacy Policy); (2) Givebutter (donation processing, webhooks, and REST ledger reconciliation when Supporter perks are enabled); and (3) Transactional Email Delivery (Resend or a configured custom email webhook), to which your email address is transmitted solely in transit when you request a one-time 6-digit Supporter claim verification code. We never sell personal data or share it with advertising brokers.".to_string(),
             },
             PublicPrivacyPolicySection {
                 heading: "Community Network Cross-Server Sharing",
-                body: "Servers linked together in a Community Network may optionally share Tomato Game stats/inventory, Givebutter Supporter perks (hosted on the Primary Server's donation ledger), or privacy opt-outs and consents across linked servers. When network sharing is active, Privacy Settings and /privacy info show which network applies. Single-server deletion removes local server data while retaining shared network records still used by other linked servers until you request platform-wide or network-wide erasure.",
+                body: "Servers linked together in a Community Network may optionally share Tomato Game stats/inventory, Givebutter Supporter perks (hosted on the Primary Server's donation ledger), or privacy opt-outs and consents across linked servers. When network sharing is active, Privacy Settings and /privacy info show which network applies. Single-server deletion removes local server data while retaining shared network records still used by other linked servers until you request platform-wide or network-wide erasure.".to_string(),
             },
             PublicPrivacyPolicySection {
                 heading: "How We Protect Your Identity",
-                body: "Community Q&A questions, answers, and Suggestions are anonymous publicly by default unless you choose to display your name. Public read-only APIs never expose raw Discord user IDs or internal staff notes. Donor emails are masked and hashed with keyed HMAC-SHA256, dashboard sessions use signed HttpOnly cookies, and administrative audit logs redact inline credentials and plaintext email addresses.",
+                body: "Community Q&A questions, answers, and Suggestions are anonymous publicly by default unless you choose to display your name. Public read-only APIs never expose raw Discord user IDs or internal staff notes. Donor emails are masked and hashed with keyed HMAC-SHA256, dashboard sessions use signed HttpOnly cookies, and administrative audit logs redact inline credentials and plaintext email addresses.".to_string(),
             },
             PublicPrivacyPolicySection {
                 heading: "Your Choices & Controls",
-                body: "You can pause future collection or withdraw consent at any time using /privacy opt-out, /privacy revoke-consent, /tomato-optout, or Privacy Settings on the web (covering XP tracking, Tomato & Goose games, Q&A, birthday announcements, onboarding check-in DMs, community profiles, and onboarding census responses). You can also download a full copy of your data in JSON or CSV format, request corrections, or erase your personal data.",
+                body: "You can pause future collection or withdraw consent at any time using /privacy opt-out, /privacy revoke-consent, /tomato-optout, or Privacy Settings on the web (covering XP tracking, Tomato & Goose games, Q&A, birthday announcements, onboarding check-in DMs, community profiles, and onboarding census responses). You can also download a full copy of your data in JSON or CSV format, request corrections, or erase your personal data.".to_string(),
             },
             PublicPrivacyPolicySection {
                 heading: "How Deletion Works",
-                body: "When you request deletion, we hard-delete your personal progression, member profile, census answers, game state, votes, preferences, donor links, and active sessions (preserving your current portal session only for single-server erasure so you can view your confirmation), close and lock open Ask a Mod threads, withdraw pending appeals, and redact and anonymize text in Community Q&A, Suggestions, Ask a Mod threads, and non-exempt admin audit logs. Safety warnings, moderation records, and Givebutter financial transaction records (donation_records) are retained as exempt where necessary for community safety, accounting, and legal accountability, and post-erasure self-erasure compliance entries are pseudonymized.",
+                body: "When you request deletion, we hard-delete your personal progression, member profile, census answers, game state, votes, preferences, donor links, and active sessions (preserving your current portal session only for single-server erasure so you can view your confirmation), close and lock open Ask a Mod threads, withdraw pending appeals, and redact and anonymize text in Community Q&A, Suggestions, Ask a Mod threads, and non-exempt admin audit logs. Safety warnings, moderation records, and Givebutter financial transaction records (donation_records) are retained as exempt where necessary for community safety, accounting, and legal accountability, and post-erasure self-erasure compliance entries are pseudonymized.".to_string(),
             },
             PublicPrivacyPolicySection {
                 heading: "Retention Windows & Response Times",
-                body: "We respond to all formal data rights requests within 30 days. Automated daily retention sweeps enforce category windows: Dashboard OAuth2 sessions expire after 7 days and expired/revoked sessions are pruned daily; onboarding check-in DMs, graduated/departed welcome queue entries, posted/failed scheduled messages, and Goose Chaos activity/event identifiers are pruned or anonymized after max(server retention setting, 30 days); abandoned unclosed data rights requests are scrubbed and closed after 90 days; donation claim challenges are pruned after 90 days; XP ledger entries, donation webhook/claim audit logs, and safety flag abuse telemetry are pruned after max(server retention setting, 90 days); synced revoked or expired donor links and SAM channel health history are pruned after max(server retention setting, 180 days); unified admin audit logs and finalized data-rights request archival (into one-way HMAC-SHA256 hashed compliance proofs with no plaintext user IDs) use at least 365 days; birthday announcement logs are pruned after 400 days; lifted processing restrictions and revoked consent logs are anonymized after 730 days (with staff actor IDs scrubbed after 365 days); and moderation safety records and financial donation records are retained as needed for community safety and accounting compliance.",
+                body: "We respond to all formal data rights requests within 30 days. Automated daily retention sweeps enforce category windows: Dashboard OAuth2 sessions expire after 7 days and expired/revoked sessions are pruned daily; onboarding check-in DMs, graduated/departed welcome queue entries, posted/failed scheduled messages, and Goose Chaos activity/event identifiers are pruned or anonymized after max(server retention setting, 30 days); abandoned unclosed data rights requests are scrubbed and closed after 90 days; donation claim challenges are pruned after 90 days; XP ledger entries, donation webhook/claim audit logs, and safety flag abuse telemetry are pruned after max(server retention setting, 90 days); synced revoked or expired donor links and SAM channel health history are pruned after max(server retention setting, 180 days); unified admin audit logs and finalized data-rights request archival (into one-way HMAC-SHA256 hashed compliance proofs with no plaintext user IDs) use at least 365 days; birthday announcement logs are pruned after 400 days; lifted processing restrictions and revoked consent logs are anonymized after 730 days (with staff actor IDs scrubbed after 365 days); and moderation safety records and financial donation records are retained as needed for community safety and accounting compliance.".to_string(),
             },
             PublicPrivacyPolicySection {
                 heading: "Data Controller & Contact",
-                body: "Data processing is operated by Wanna Learn More Network (WLMN) and the administrators of each participating Discord server. You can exercise your privacy rights without signing in via the public Data Rights Request form (/privacy/request), manage settings directly in /privacy on the web or in Discord, or contact server administrators through /ask-a-mod in Discord.",
+                body: format!(
+                    "Data processing is operated by {organization} and the administrators of each participating Discord server. You can exercise your privacy rights without signing in via the public Data Rights Request form (/privacy/request), manage settings directly in /privacy on the web or in Discord, or contact server administrators through /ask-a-mod in Discord."
+                ),
             },
         ],
         opt_out_persistence_notice: OPT_OUT_PERSISTENCE_NOTICE,

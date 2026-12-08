@@ -189,6 +189,13 @@ impl XpSettingsRow {
         }
     }
 
+    /// Safe opt-in defaults for newly joined non-primary guilds until an admin enables XP.
+    pub fn defaults_for_new_guild(guild_id: u64) -> Self {
+        let mut row = Self::defaults_for(guild_id);
+        row.message_xp_enabled = false;
+        row
+    }
+
     pub fn excluded_roles(&self) -> HashSet<u64> {
         serde_json::from_str::<Vec<String>>(&self.excluded_role_ids)
             .unwrap_or_default()
@@ -384,7 +391,13 @@ pub async fn get_xp_settings(pool: &PgPool, guild_id: u64) -> XpResult<XpSetting
     .bind(guild_id as i64)
     .fetch_optional(pool)
     .await?;
-    Ok(row.unwrap_or_else(|| XpSettingsRow::defaults_for(guild_id)))
+    if let Some(existing) = row {
+        return Ok(existing);
+    }
+    if crate::db::guilds::is_registered_non_primary_guild(pool, guild_id).await {
+        return Ok(XpSettingsRow::defaults_for_new_guild(guild_id));
+    }
+    Ok(XpSettingsRow::defaults_for(guild_id))
 }
 
 pub async fn upsert_xp_settings(

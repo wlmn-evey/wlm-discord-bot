@@ -567,6 +567,14 @@ pub fn build_router(state: AppState) -> Router {
             "/xp/multipliers/{role_id}",
             put(routes::upsert_xp_multiplier_api).delete(routes::delete_xp_multiplier_api),
         )
+        .route(
+            "/xp/level-rewards",
+            get(routes::list_xp_level_rewards_api).put(routes::upsert_xp_level_reward_api),
+        )
+        .route(
+            "/xp/level-rewards/{level}",
+            delete(routes::delete_xp_level_reward_api),
+        )
         .route("/xp/ledger", get(routes::list_xp_ledger_api))
         .route(
             "/xp/members/{user_id}",
@@ -697,7 +705,36 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::get_sam_channel_history),
         )
         .route("/sam/refresh", post(routes::refresh_sam_reports))
-        // Configuration, Pre-Save Testers & Admin Operations
+        // Configuration, Pre-Save Testers, Onboarding Setup & Admin Operations
+        .route(
+            "/onboarding/discovery",
+            get(routes::get_onboarding_discovery),
+        )
+        .route(
+            "/onboarding/provision/channel",
+            post(routes::provision_channel_api),
+        )
+        .route(
+            "/onboarding/provision/role",
+            post(routes::provision_role_api),
+        )
+        .route(
+            "/onboarding/grandfather/preview",
+            post(routes::preview_onboarding_grandfather_api),
+        )
+        .route(
+            "/onboarding/grandfather",
+            post(routes::execute_onboarding_grandfather_api),
+        )
+        .route(
+            "/onboarding/grandfather/{job_id}",
+            get(routes::get_onboarding_grandfather_job_api)
+                .delete(routes::cancel_onboarding_grandfather_job_api),
+        )
+        .route(
+            "/onboarding/complete",
+            post(routes::complete_onboarding_setup_api),
+        )
         .route(
             "/config",
             get(routes::get_config).put(routes::update_config),

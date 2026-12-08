@@ -7,6 +7,7 @@ use regex::Regex;
 pub const PLACEHOLDER_ID: u64 = 1_234_567_890;
 pub const DEFAULT_PRONOUN_REGEX: &str = r"\([^()]*\/[^()]*\)";
 pub const DEFAULT_BOT_NAME: &str = "WLMNOP";
+pub const DEFAULT_ORGANIZATION_NAME: &str = "this community";
 pub const MAX_BOT_NICKNAME_LEN: usize = 32;
 pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 16;
 pub const MIN_DB_MAX_CONNECTIONS: u32 = 4;
@@ -145,6 +146,8 @@ pub struct AppConfig {
     pub public_dsr_form_url: Option<String>,
     pub privacy_archive_hash_secret: Option<String>,
     pub static_frontend_dir: Option<String>,
+    /// Optional deployment-level community / organization display name (`ORGANIZATION_NAME`).
+    pub default_organization_name: Option<String>,
 
     // Dashboard Discord OAuth2 Auth
     pub discord_api_base_url: String,
@@ -159,6 +162,7 @@ pub struct AppConfig {
     pub givebutter_webhook_secret: Option<String>,
     pub givebutter_api_base_url: String,
     pub givebutter_donation_url: String,
+    pub givebutter_donation_url_configured: bool,
     pub donation_claim_hash_secret: Option<String>,
     pub supporter_role_id: Option<u64>,
     pub resend_api_key: Option<String>,
@@ -228,6 +232,11 @@ impl fmt::Debug for AppConfig {
             )
             .field("givebutter_api_base_url", &self.givebutter_api_base_url)
             .field("givebutter_donation_url", &self.givebutter_donation_url)
+            .field(
+                "givebutter_donation_url_configured",
+                &self.givebutter_donation_url_configured,
+            )
+            .field("default_organization_name", &self.default_organization_name)
             .field(
                 "donation_claim_hash_secret",
                 &self
@@ -351,6 +360,7 @@ impl AppConfig {
         let public_dsr_form_url = get("PUBLIC_DSR_FORM_URL");
         let privacy_archive_hash_secret = get("PRIVACY_ARCHIVE_HASH_SECRET");
         let static_frontend_dir = get("STATIC_FRONTEND_DIR");
+        let default_organization_name = get("ORGANIZATION_NAME");
 
         let discord_api_base_url = get("DISCORD_API_BASE_URL")
             .unwrap_or_else(|| "https://discord.com/api/v10".to_string())
@@ -371,8 +381,10 @@ impl AppConfig {
             .unwrap_or_else(|| "https://api.givebutter.com/v1".to_string())
             .trim_end_matches('/')
             .to_string();
-        let givebutter_donation_url = get("GIVEBUTTER_DONATION_URL")
-            .unwrap_or_else(|| "https://givebutter.com/wlmn".to_string());
+        let raw_donation_url = get("GIVEBUTTER_DONATION_URL");
+        let givebutter_donation_url_configured = raw_donation_url.is_some();
+        let givebutter_donation_url = raw_donation_url
+            .unwrap_or_else(|| crate::db::donations::DEFAULT_DONATION_URL.to_string());
         let donation_claim_hash_secret = get("DONATION_CLAIM_HASH_SECRET");
         let supporter_role_id = parse_valid_id(get("SUPPORTER_ROLE_ID").as_deref());
         let resend_api_key = get("RESEND_API_KEY");
@@ -416,6 +428,7 @@ impl AppConfig {
             public_dsr_form_url,
             privacy_archive_hash_secret,
             static_frontend_dir,
+            default_organization_name,
             discord_api_base_url,
             discord_client_id,
             discord_client_secret,
@@ -426,6 +439,7 @@ impl AppConfig {
             givebutter_webhook_secret,
             givebutter_api_base_url,
             givebutter_donation_url,
+            givebutter_donation_url_configured,
             donation_claim_hash_secret,
             supporter_role_id,
             resend_api_key,

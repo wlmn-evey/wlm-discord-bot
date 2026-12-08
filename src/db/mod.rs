@@ -214,6 +214,7 @@ pub const BACKUP_TABLES: &[&str] = &[
     "welcome_queue_items",
     "onboarding_checkin_settings",
     "onboarding_checkin_dms",
+    "onboarding_backfill_jobs",
     "public_leaderboard_settings",
     "safety_flag_settings",
     "safety_flag_restrictions",

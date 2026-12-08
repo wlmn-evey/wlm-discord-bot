@@ -5,7 +5,7 @@ pub mod settings;
 
 use thiserror::Error;
 
-pub const DEFAULT_DONATION_URL: &str = "https://givebutter.com/wlmn";
+pub const DEFAULT_DONATION_URL: &str = "https://givebutter.com";
 pub const DEFAULT_CODE_TTL_MINUTES: i64 = 15;
 pub const DEFAULT_MAX_VERIFY_ATTEMPTS: i64 = 5;
 pub const MIN_HASH_SECRET_LEN: usize = 32;
