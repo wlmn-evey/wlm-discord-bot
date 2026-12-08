@@ -205,6 +205,8 @@ pub(crate) async fn is_guild_admin(ctx: BotContext<'_>) -> bool {
 /// Blocks bots, pending/guest members, members holding any moderation restriction role
 /// (`Muted`, `Quarantine`, `Jailed`, `Restricted`), unapproved waiting-room holders, and
 /// stranded roleless joiners whenever `approval_enabled && approval_member_role_id.is_some()`.
+///
+/// Legacy wrapper passing `member_joined_at = None` (fails closed under `new_joins_only`).
 pub fn check_member_self_service_eligible_attrs(
     is_bot: bool,
     is_pending: bool,
@@ -212,6 +214,32 @@ pub fn check_member_self_service_eligible_attrs(
     has_restricted_role: bool,
     is_staff_or_owner: bool,
     member_roles: &[RoleId],
+    gcfg: &ResolvedGuildConfig,
+) -> Result<(), &'static str> {
+    check_member_self_service_eligible_attrs_with_join(
+        is_bot,
+        is_pending,
+        is_guest,
+        has_restricted_role,
+        is_staff_or_owner,
+        member_roles,
+        None,
+        gcfg,
+    )
+}
+
+/// Pure, unit-testable eligibility guard for `/roles` and `/census` self-service role pickers,
+/// honoring `audit_only` and explicit `new_joins_only` grandfathering cutoffs for existing
+/// server members while keeping bot/pending/guest/restricted/`@Unapproved` blocks unconditional.
+#[allow(clippy::too_many_arguments)]
+pub fn check_member_self_service_eligible_attrs_with_join(
+    is_bot: bool,
+    is_pending: bool,
+    is_guest: bool,
+    has_restricted_role: bool,
+    is_staff_or_owner: bool,
+    member_roles: &[RoleId],
+    member_joined_at: Option<chrono::DateTime<chrono::Utc>>,
     gcfg: &ResolvedGuildConfig,
 ) -> Result<(), &'static str> {
     if is_bot {
@@ -226,15 +254,16 @@ pub fn check_member_self_service_eligible_attrs(
         );
     }
     if gcfg.approval_enabled {
-        if gcfg
+        let has_unapproved = gcfg
             .approval_unapproved_role_id
-            .is_some_and(|rid| member_roles.contains(&RoleId::new(rid)))
-        {
+            .is_some_and(|rid| member_roles.contains(&RoleId::new(rid)));
+        if has_unapproved {
             return Err(
                 "Please finish waiting-room approval before picking self-assignable roles.",
             );
         }
         if !is_staff_or_owner
+            && !super::is_member_grandfathered_for_access(member_joined_at, has_unapproved, gcfg)
             && gcfg
                 .approval_member_role_id
                 .is_some_and(|rid| !member_roles.contains(&RoleId::new(rid)))
@@ -266,13 +295,21 @@ pub(crate) fn check_member_self_service_eligible(
                     g.member_permissions(member),
                 )
         });
-    check_member_self_service_eligible_attrs(
+    let joined_at = super::member_joined_at_utc(member).or_else(|| {
+        cache.guild(guild_id).and_then(|g| {
+            g.members
+                .get(&member.user.id)
+                .and_then(super::member_joined_at_utc)
+        })
+    });
+    check_member_self_service_eligible_attrs_with_join(
         member.user.bot(),
         member.pending(),
         member.flags.contains(GuildMemberFlags::IS_GUEST),
         has_restricted,
         is_staff_or_owner,
         &member.roles,
+        joined_at,
         gcfg,
     )
 }
@@ -1124,4 +1161,223 @@ pub async fn handle_self_roles_interaction(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, Utc};
+
+    use super::*;
+
+    fn approval_guild_config(
+        policy: &str,
+        grandfathered_before: Option<String>,
+        setup_completed_at: Option<String>,
+    ) -> ResolvedGuildConfig {
+        ResolvedGuildConfig {
+            guild_id: 100,
+            approval_enabled: true,
+            approval_waiting_room_channel_id: Some(500),
+            approval_unapproved_role_id: Some(200),
+            approval_member_role_id: Some(201),
+            approval_existing_member_policy: policy.to_string(),
+            approval_grandfathered_before: grandfathered_before,
+            setup_completed_at,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn self_service_gate_allows_grandfathered_and_audit_only_while_preserving_security_blocks() {
+        let cutoff = Utc::now() - Duration::days(1);
+        let cutoff_iso = cutoff.to_rfc3339();
+        let veteran_joined = Some(cutoff - Duration::days(14));
+        let newcomer_joined = Some(cutoff + Duration::minutes(10));
+        let unapproved = RoleId::new(200);
+        let vip_role = RoleId::new(999);
+
+        // Instant Cutoff (`new_joins_only` + `approval_grandfathered_before`):
+        let gcfg = approval_guild_config("new_joins_only", Some(cutoff_iso.clone()), None);
+        // Pre-cutoff veteran without @Member (roleless or holding VIP role) -> allowed!
+        assert!(
+            check_member_self_service_eligible_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                veteran_joined,
+                &gcfg,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_member_self_service_eligible_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[vip_role],
+                veteran_joined,
+                &gcfg,
+            )
+            .is_ok()
+        );
+        // Restricted role, @Unapproved, pending, guest, bot -> ALWAYS blocked!
+        assert!(
+            check_member_self_service_eligible_attrs_with_join(
+                false,
+                false,
+                false,
+                true,
+                false,
+                &[vip_role],
+                veteran_joined,
+                &gcfg,
+            )
+            .is_err()
+        );
+        assert!(
+            check_member_self_service_eligible_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[unapproved],
+                veteran_joined,
+                &gcfg,
+            )
+            .is_err()
+        );
+        assert!(
+            check_member_self_service_eligible_attrs_with_join(
+                false,
+                true,
+                false,
+                false,
+                false,
+                &[],
+                veteran_joined,
+                &gcfg,
+            )
+            .is_err()
+        );
+        assert!(
+            check_member_self_service_eligible_attrs_with_join(
+                false,
+                false,
+                true,
+                false,
+                false,
+                &[],
+                veteran_joined,
+                &gcfg,
+            )
+            .is_err()
+        );
+        // Post-cutoff newcomer and unknown joined_at -> blocked!
+        assert!(
+            check_member_self_service_eligible_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                newcomer_joined,
+                &gcfg,
+            )
+            .is_err()
+        );
+        assert!(
+            check_member_self_service_eligible_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                &gcfg,
+            )
+            .is_err()
+        );
+
+        // No cutoff (`None`) -> fails closed even for old members!
+        let gcfg_no_cutoff = approval_guild_config("new_joins_only", None, None);
+        assert!(
+            check_member_self_service_eligible_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                veteran_joined,
+                &gcfg_no_cutoff,
+            )
+            .is_err()
+        );
+
+        // `audit_only` allows missing @Member, still blocks restricted and @Unapproved!
+        let gcfg_audit = approval_guild_config("audit_only", None, None);
+        assert!(
+            check_member_self_service_eligible_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                newcomer_joined,
+                &gcfg_audit,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_member_self_service_eligible_attrs_with_join(
+                false,
+                false,
+                false,
+                true,
+                false,
+                &[],
+                veteran_joined,
+                &gcfg_audit,
+            )
+            .is_err()
+        );
+        assert!(
+            check_member_self_service_eligible_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[unapproved],
+                veteran_joined,
+                &gcfg_audit,
+            )
+            .is_err()
+        );
+
+        // `enforce_all` blocks pre-cutoff veterans without @Member!
+        let gcfg_enforce = approval_guild_config("enforce_all", Some(cutoff_iso), None);
+        assert!(
+            check_member_self_service_eligible_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                veteran_joined,
+                &gcfg_enforce,
+            )
+            .is_err()
+        );
+    }
 }

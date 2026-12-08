@@ -2037,3 +2037,444 @@ async fn guild_role_meta_staff_tag_and_member_donation_status_names_are_returned
     assert_eq!(don2["guild_name"], "Maple Creek Discord");
     assert_eq!(don2["organization_name"], "Maple Creek Mutual Aid");
 }
+
+#[tokio::test]
+async fn audit_only_skips_live_join_onboarding_and_instant_cutoff_grants_veteran_access_and_supporter_role()
+ {
+    use chrono::{Duration, Utc};
+    use serenity::model::Timestamp;
+    use serenity::model::id::GuildId;
+    use wlm_discord_bot::bot::approval::{
+        OnboardOutcome, is_member_approved_for_community, onboard_unapproved_member,
+    };
+    use wlm_discord_bot::bot::donations::roles::grant_supporter_role_and_notify;
+    use wlm_discord_bot::db::donations::DonationSettingsUpdate;
+    use wlm_discord_bot::db::settings::UpdateGuildSettings;
+
+    let pool = test_pool().await;
+    let gid = SECONDARY_GUILD_ID;
+    db::guilds::upsert_guild(&pool, gid, "Veteran Community", None, true)
+        .await
+        .unwrap();
+    db::guilds::set_primary_guild(&pool, gid).await.unwrap();
+
+    let bot_uid: u64 = 1_430_000_000_000_000_001;
+    let owner_uid: u64 = 1_430_000_000_000_000_002;
+    let veteran_uid: u64 = 1_430_000_000_000_000_010;
+    let unapproved_veteran_uid: u64 = 1_430_000_000_000_000_011;
+    let newcomer_uid: u64 = 1_430_000_000_000_000_012;
+
+    let role_bot_top: u64 = 1_430_000_000_000_000_190;
+    let role_supporter: u64 = 1_430_000_000_000_000_120;
+    let role_vip: u64 = 1_430_000_000_000_000_115;
+    let role_member: u64 = 1_430_000_000_000_000_110;
+    let role_unapproved: u64 = 1_430_000_000_000_000_105;
+    let ch_waiting_room: u64 = 1_430_000_000_000_000_201;
+
+    let now = Utc::now();
+    let cutoff = now - Duration::days(1);
+    let veteran_ts =
+        Timestamp::from_unix_timestamp((cutoff - Duration::days(30)).timestamp()).unwrap();
+    let newcomer_ts =
+        Timestamp::from_unix_timestamp((cutoff + Duration::minutes(10)).timestamp()).unwrap();
+
+    let mut veteran = mock_discord_member(gid, veteran_uid, "veteran", &[role_vip]);
+    veteran.joined_at = Some(veteran_ts);
+    let mut unapproved_veteran = mock_discord_member(
+        gid,
+        unapproved_veteran_uid,
+        "unapproved-vet",
+        &[role_unapproved],
+    );
+    unapproved_veteran.joined_at = Some(veteran_ts);
+    let mut newcomer = mock_discord_member(gid, newcomer_uid, "newcomer", &[]);
+    newcomer.joined_at = Some(newcomer_ts);
+
+    let mock = MockDiscordServer::spawn(
+        bot_uid,
+        vec![MockDiscordGuildSpec {
+            guild_id: gid,
+            name: "Veteran Community".into(),
+            owner_id: owner_uid,
+            rules_channel_id: None,
+            features: vec!["COMMUNITY".into()],
+            roles: vec![
+                mock_discord_role(gid, gid, "@everyone", 0, Permissions::empty(), false),
+                mock_discord_role(
+                    gid,
+                    role_unapproved,
+                    "Unapproved",
+                    1,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(gid, role_member, "Member", 2, Permissions::empty(), false),
+                mock_discord_role(gid, role_vip, "VIP", 3, Permissions::empty(), false),
+                mock_discord_role(
+                    gid,
+                    role_supporter,
+                    "Supporter",
+                    5,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_bot_top,
+                    "WLMNOP",
+                    50,
+                    Permissions::ADMINISTRATOR,
+                    true,
+                ),
+            ],
+            members: vec![
+                mock_discord_member(gid, bot_uid, "wlm-bot", &[role_bot_top]),
+                veteran.clone(),
+                unapproved_veteran.clone(),
+                newcomer.clone(),
+            ],
+            channels: vec![mock_discord_channel(
+                gid,
+                ch_waiting_room,
+                ChannelType::Text,
+                "waiting-room",
+                None,
+                0,
+                vec![],
+            )],
+        }],
+    )
+    .await;
+
+    let mut env = HashMap::new();
+    env.insert("PRIMARY_GUILD_ID".into(), gid.to_string());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    mock.attach_to(&state).await;
+
+    // 1. Configure Waiting Room in `audit_only` mode: live join must be Skipped with ZERO API calls.
+    db::settings::upsert_guild_settings(
+        &pool,
+        gid,
+        &UpdateGuildSettings {
+            approval_enabled: Some(true),
+            approval_waiting_room_channel_id: Some(ch_waiting_room),
+            approval_unapproved_role_id: Some(role_unapproved),
+            approval_member_role_id: Some(role_member),
+            approval_existing_member_policy: Some("audit_only".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    state.invalidate_guild_config(gid);
+    assert!(state.guild_config(gid).await.approval_ready());
+
+    let handle = mock.handle();
+    let audit_outcome = onboard_unapproved_member(
+        &handle.http,
+        &handle.cache,
+        &newcomer,
+        &state,
+        "Live join in audit_only mode",
+    )
+    .await;
+    assert_eq!(audit_outcome, OnboardOutcome::Skipped);
+    assert!(
+        mock.recorded_requests().is_empty(),
+        "audit_only must perform zero Discord API mutations on live join: {:?}",
+        mock.recorded_requests()
+    );
+
+    // 2. Switch to Instant Cutoff (`new_joins_only` + explicit `approval_grandfathered_before`):
+    db::settings::upsert_guild_settings(
+        &pool,
+        gid,
+        &UpdateGuildSettings {
+            approval_enabled: Some(true),
+            approval_waiting_room_channel_id: Some(ch_waiting_room),
+            approval_unapproved_role_id: Some(role_unapproved),
+            approval_member_role_id: Some(role_member),
+            approval_existing_member_policy: Some("new_joins_only".to_string()),
+            approval_grandfathered_before: Some(Some(cutoff.to_rfc3339())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    state.invalidate_guild_config(gid);
+    let gcfg = state.guild_config(gid).await;
+
+    // Community access gate honors grandfathering cutoff without weakening @Unapproved / post-cutoff blocks.
+    assert!(
+        is_member_approved_for_community(
+            &handle.cache,
+            GuildId::new(gid),
+            &veteran,
+            &state.config,
+            &gcfg
+        )
+        .is_ok()
+    );
+    assert!(
+        is_member_approved_for_community(
+            &handle.cache,
+            GuildId::new(gid),
+            &unapproved_veteran,
+            &state.config,
+            &gcfg,
+        )
+        .is_err()
+    );
+    assert!(
+        is_member_approved_for_community(
+            &handle.cache,
+            GuildId::new(gid),
+            &newcomer,
+            &state.config,
+            &gcfg
+        )
+        .is_err()
+    );
+
+    // @Supporter role grant succeeds for grandfathered veteran, defers @Unapproved & post-cutoff newcomer.
+    let donation_settings = db::donations::upsert_settings(
+        &pool,
+        gid,
+        &DonationSettingsUpdate {
+            enabled: Some(true),
+            donation_url: "https://givebutter.com/example".to_string(),
+            supporter_role_id: Some(role_supporter),
+            alert_channel_id: None,
+            self_service_claim_enabled: true,
+            auto_revoke_on_refund: true,
+            send_confirmation_dm: false,
+            code_ttl_minutes: 15,
+            max_verify_attempts: 5,
+        },
+    )
+    .await
+    .unwrap();
+    let hash_secret = "existing-server-onboarding-supporter-test-secret-0123456789";
+    let vet_link = db::donations::create_or_reactivate_admin_link(
+        &pool,
+        gid,
+        veteran_uid,
+        "veteran@example.org",
+        owner_uid,
+        true,
+        hash_secret,
+    )
+    .await
+    .unwrap();
+    let unapp_link = db::donations::create_or_reactivate_admin_link(
+        &pool,
+        gid,
+        unapproved_veteran_uid,
+        "unapproved-vet@example.org",
+        owner_uid,
+        true,
+        hash_secret,
+    )
+    .await
+    .unwrap();
+    let new_link = db::donations::create_or_reactivate_admin_link(
+        &pool,
+        gid,
+        newcomer_uid,
+        "newcomer@example.org",
+        owner_uid,
+        true,
+        hash_secret,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        grant_supporter_role_and_notify(
+            &state,
+            gid,
+            veteran_uid,
+            vet_link.link.id,
+            &donation_settings,
+            "Grandfathered veteran supporter grant",
+        )
+        .await
+    );
+    assert!(
+        !grant_supporter_role_and_notify(
+            &state,
+            gid,
+            unapproved_veteran_uid,
+            unapp_link.link.id,
+            &donation_settings,
+            "Unapproved veteran must stay deferred",
+        )
+        .await
+    );
+    assert!(
+        !grant_supporter_role_and_notify(
+            &state,
+            gid,
+            newcomer_uid,
+            new_link.link.id,
+            &donation_settings,
+            "Post-cutoff newcomer must stay deferred",
+        )
+        .await
+    );
+
+    // Live join onboarding in `new_joins_only` assigns @Unapproved cleanly.
+    mock.clear_requests();
+    let live_outcome = onboard_unapproved_member(
+        &handle.http,
+        &handle.cache,
+        &newcomer,
+        &state,
+        "Live join in new_joins_only mode",
+    )
+    .await;
+    assert_eq!(live_outcome, OnboardOutcome::Applied);
+    assert!(
+        mock.recorded_requests().iter().any(|r| {
+            r.method == "PUT"
+                && r.path
+                    .contains(&format!("/members/{newcomer_uid}/roles/{role_unapproved}"))
+        }),
+        "new_joins_only should assign @Unapproved on live join"
+    );
+}
+
+#[tokio::test]
+async fn claim_verification_email_uses_claiming_guild_organization_name_not_primary() {
+    use axum::Json;
+    use axum::routing::post;
+    use wlm_discord_bot::bot::donations::email::send_claim_verification_email;
+    use wlm_discord_bot::db::settings::UpdateGuildSettings;
+
+    let pool = test_pool().await;
+    db::guilds::upsert_guild(&pool, PRIMARY_GUILD_ID, "Primary HQ Server", None, true)
+        .await
+        .unwrap();
+    db::guilds::set_primary_guild(&pool, PRIMARY_GUILD_ID)
+        .await
+        .unwrap();
+    db::guilds::upsert_guild(&pool, SECONDARY_GUILD_ID, "Cedar Grove Server", None, true)
+        .await
+        .unwrap();
+
+    db::settings::upsert_guild_settings(
+        &pool,
+        PRIMARY_GUILD_ID,
+        &UpdateGuildSettings {
+            organization_name: Some(Some("Primary Network HQ".to_string())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    db::settings::upsert_guild_settings(
+        &pool,
+        SECONDARY_GUILD_ID,
+        &UpdateGuildSettings {
+            organization_name: Some(Some("Cedar Grove Mutual Aid".to_string())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let mock_resend = axum::Router::new().route(
+        "/emails",
+        post(move |Json(payload): Json<Value>| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(payload);
+                (StatusCode::OK, Json(json!({ "id": "re_guild_org_1" })))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let _mock_server = common::AbortOnDrop(tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_resend).await;
+    }));
+
+    let mut env = HashMap::new();
+    env.insert("PRIMARY_GUILD_ID".into(), PRIMARY_GUILD_ID.to_string());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+    env.insert("RESEND_API_KEY".into(), "re_test_key".into());
+    env.insert("RESEND_API_BASE_URL".into(), format!("http://{mock_addr}"));
+    env.insert(
+        "DONATION_EMAIL_FROM".into(),
+        "Supporters <supporters@example.org>".into(),
+    );
+    let mut state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    state.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Claiming from SECONDARY_GUILD_ID must use Cedar Grove Mutual Aid (never Primary Network HQ!).
+    let provider = send_claim_verification_email(
+        &state,
+        SECONDARY_GUILD_ID,
+        "member@example.org",
+        "654321",
+        15,
+    )
+    .await
+    .unwrap();
+    assert_eq!(provider, "resend");
+
+    let secondary_email = rx.recv().await.expect("secondary guild email captured");
+    let subject = secondary_email["subject"].as_str().unwrap();
+    let text = secondary_email["text"].as_str().unwrap();
+    let html = secondary_email["html"].as_str().unwrap();
+    assert!(
+        subject.contains("Cedar Grove Mutual Aid"),
+        "expected secondary org in subject, got: {subject}"
+    );
+    assert!(
+        text.contains("Cedar Grove Mutual Aid") && html.contains("Cedar Grove Mutual Aid"),
+        "expected secondary org in body: text={text}"
+    );
+    assert!(
+        !subject.contains("Primary Network HQ")
+            && !text.contains("Primary Network HQ")
+            && !html.contains("Primary Network HQ"),
+        "primary guild org leaked into secondary guild verification email: {secondary_email}"
+    );
+
+    // Claiming from PRIMARY_GUILD_ID still resolves Primary Network HQ cleanly.
+    send_claim_verification_email(
+        &state,
+        PRIMARY_GUILD_ID,
+        "primary@example.org",
+        "123456",
+        15,
+    )
+    .await
+    .unwrap();
+    let primary_email = rx.recv().await.expect("primary guild email captured");
+    assert!(
+        primary_email["subject"]
+            .as_str()
+            .unwrap()
+            .contains("Primary Network HQ")
+    );
+}

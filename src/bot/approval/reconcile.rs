@@ -106,6 +106,13 @@ pub async fn resolve_effective_grandfather_cutoff(
         .and_then(|row| parse_rfc3339_utc(Some(&row.joined_at)))
 }
 
+/// Convert a Serenity `Member`'s optional `joined_at` timestamp into a UTC `DateTime<Utc>`.
+pub fn member_joined_at_utc(member: &Member) -> Option<DateTime<Utc>> {
+    member
+        .joined_at
+        .and_then(|ts| DateTime::from_timestamp(ts.unix_timestamp(), 0))
+}
+
 /// Returns `true` when a member is grandfathered (exempt from retroactive enforcement/reconciliation)
 /// under the guild's `ExistingMemberPolicy` and grandfather cutoff.
 /// Fails SAFE (`true`) under `NewJoinsOnly` when either the member's `joined_at` or the guild's
@@ -121,6 +128,38 @@ pub fn is_member_grandfathered(
             (Some(cutoff), Some(joined)) => joined <= cutoff,
             _ => true,
         },
+    }
+}
+
+/// Returns `true` when a non-bot, non-pending, non-guest, non-restricted member missing
+/// `approval_member_role_id` is exempt from access gates (community commands, `/roles`, `/census`,
+/// `/pronouns`, and `@Supporter` grants) due to `audit_only` preview mode or an explicit
+/// `new_joins_only` grandfathering cutoff (`approval_grandfathered_before` or `setup_completed_at`).
+///
+/// Security invariants:
+/// - NEVER bypasses `@Unapproved` (returns `false` unconditionally when `has_unapproved_role` is true).
+/// - Fails CLOSED (`false`) under `NewJoinsOnly` whenever either the explicit cutoff or
+///   `member_joined_at` is `None`, preserving stranded-joiner invariants on guilds without a cutoff.
+/// - Returns `false` under `EnforceAll`.
+pub fn is_member_grandfathered_for_access(
+    member_joined_at: Option<DateTime<Utc>>,
+    has_unapproved_role: bool,
+    gcfg: &ResolvedGuildConfig,
+) -> bool {
+    if has_unapproved_role {
+        return false;
+    }
+    match ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy) {
+        ExistingMemberPolicy::AuditOnly => true,
+        ExistingMemberPolicy::NewJoinsOnly => {
+            let cutoff = parse_rfc3339_utc(gcfg.approval_grandfathered_before.as_deref())
+                .or_else(|| parse_rfc3339_utc(gcfg.setup_completed_at.as_deref()));
+            match (cutoff, member_joined_at) {
+                (Some(cutoff), Some(joined)) => joined <= cutoff,
+                _ => false,
+            }
+        }
+        ExistingMemberPolicy::EnforceAll => false,
     }
 }
 
@@ -1849,6 +1888,99 @@ mod tests {
             890,
             Some("Restricted Access"),
             &gcfg_empty
+        ));
+    }
+
+    #[test]
+    fn grandfathered_for_access_honors_audit_only_explicit_cutoff_and_fails_closed() {
+        let cutoff = Utc::now() - chrono::Duration::days(1);
+        let cutoff_iso = cutoff.to_rfc3339();
+        let before_cutoff = Some(cutoff - chrono::Duration::hours(2));
+        let at_cutoff = Some(cutoff);
+        let after_cutoff = Some(cutoff + chrono::Duration::seconds(1));
+
+        // 1. `new_joins_only` with explicit `approval_grandfathered_before`:
+        let mut gcfg = ResolvedGuildConfig {
+            approval_enabled: true,
+            approval_existing_member_policy: "new_joins_only".to_string(),
+            approval_grandfathered_before: Some(cutoff_iso.clone()),
+            ..Default::default()
+        };
+        assert!(is_member_grandfathered_for_access(
+            before_cutoff,
+            false,
+            &gcfg
+        ));
+        assert!(is_member_grandfathered_for_access(at_cutoff, false, &gcfg));
+        assert!(!is_member_grandfathered_for_access(
+            after_cutoff,
+            false,
+            &gcfg
+        ));
+        // Unknown joined_at fails closed.
+        assert!(!is_member_grandfathered_for_access(None, false, &gcfg));
+        // Holding `@Unapproved` NEVER bypasses access gates, even pre-cutoff.
+        assert!(!is_member_grandfathered_for_access(
+            before_cutoff,
+            true,
+            &gcfg
+        ));
+
+        // Explicit `approval_grandfathered_before` takes precedence over a later `setup_completed_at`.
+        gcfg.setup_completed_at = Some((cutoff + chrono::Duration::days(1)).to_rfc3339());
+        assert!(!is_member_grandfathered_for_access(
+            after_cutoff,
+            false,
+            &gcfg
+        ));
+
+        // 2. `new_joins_only` falls back to `setup_completed_at` when explicit cutoff is unset.
+        gcfg.approval_grandfathered_before = None;
+        gcfg.setup_completed_at = Some(cutoff_iso.clone());
+        assert!(is_member_grandfathered_for_access(
+            before_cutoff,
+            false,
+            &gcfg
+        ));
+        assert!(is_member_grandfathered_for_access(at_cutoff, false, &gcfg));
+        assert!(!is_member_grandfathered_for_access(
+            after_cutoff,
+            false,
+            &gcfg
+        ));
+        assert!(!is_member_grandfathered_for_access(None, false, &gcfg));
+
+        // 3. `new_joins_only` with NO explicit cutoff fails CLOSED (preserves stranded-joiner invariants).
+        gcfg.setup_completed_at = None;
+        assert!(!is_member_grandfathered_for_access(
+            before_cutoff,
+            false,
+            &gcfg
+        ));
+        assert!(!is_member_grandfathered_for_access(None, false, &gcfg));
+
+        // 4. `audit_only` exempts missing `@Member` (even without cutoff / joined_at),
+        //    but NEVER bypasses `@Unapproved`.
+        gcfg.approval_existing_member_policy = "audit_only".to_string();
+        assert!(is_member_grandfathered_for_access(
+            after_cutoff,
+            false,
+            &gcfg
+        ));
+        assert!(is_member_grandfathered_for_access(None, false, &gcfg));
+        assert!(!is_member_grandfathered_for_access(
+            before_cutoff,
+            true,
+            &gcfg
+        ));
+
+        // 5. `enforce_all` NEVER exempts missing `@Member`, even with an explicit cutoff.
+        gcfg.approval_existing_member_policy = "enforce_all".to_string();
+        gcfg.approval_grandfathered_before = Some(cutoff_iso);
+        assert!(!is_member_grandfathered_for_access(
+            before_cutoff,
+            false,
+            &gcfg
         ));
     }
 }

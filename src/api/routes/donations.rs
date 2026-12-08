@@ -992,6 +992,7 @@ pub async fn request_member_donation_claim(
 
         match send_claim_verification_email(
             &bg_state,
+            guild_id,
             &normalized_email,
             &code,
             settings.code_ttl_minutes,

@@ -61,7 +61,7 @@ pub fn evaluate_member_update_auto_approve_policy(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OnboardOutcome {
+pub enum OnboardOutcome {
     Applied,
     Skipped,
     Failed,
@@ -79,9 +79,19 @@ pub async fn on_member_join(ctx: &serenity::Context, member: &Member, state: &Ap
     .await;
 }
 
+/// Pure guard deciding whether `onboard_unapproved_member` should assign `@Unapproved` and greet
+/// a joining member in `#waiting-room`. Returns `false` whenever approval is not fully configured
+/// OR the guild's existing-member policy is `AuditOnly` (preview mode performs zero role mutations
+/// or `#waiting-room` pings).
+pub fn should_onboard_unapproved_member(gcfg: &crate::db::guilds::ResolvedGuildConfig) -> bool {
+    gcfg.approval_ready()
+        && super::ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy)
+            != super::ExistingMemberPolicy::AuditOnly
+}
+
 /// Shared, race-safe onboarding routine used by both live `GUILD_MEMBER_ADD` / screening
 /// completion events and offline/downtime join reconciliation sweeps.
-pub(super) async fn onboard_unapproved_member(
+pub async fn onboard_unapproved_member(
     http: &serenity::Http,
     cache: &serenity::Cache,
     member: &Member,
@@ -98,6 +108,14 @@ pub(super) async fn onboard_unapproved_member(
 
     let gcfg = state.guild_config(gid).await;
     if !gcfg.approval_ready() {
+        return OnboardOutcome::Skipped;
+    }
+    if !should_onboard_unapproved_member(&gcfg) {
+        info!(
+            guild_id = gid,
+            user_id = member.user.id.get(),
+            "Skipping waiting-room onboarding: guild is in audit_only mode"
+        );
         return OnboardOutcome::Skipped;
     }
 
@@ -283,6 +301,9 @@ pub async fn on_member_update(
     // unless they already set a compliant nickname/global name (in which case fall through to
     // auto-approval below). Protect pre-existing grandfathered veterans and `audit_only` guilds!
     let policy = super::ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy);
+    if policy == super::ExistingMemberPolicy::AuditOnly {
+        return;
+    }
     let grandfather_cutoff =
         super::resolve_effective_grandfather_cutoff(&state.pool, gid, &gcfg).await;
     let member_joined_at = after
@@ -292,13 +313,8 @@ pub async fn on_member_update(
         super::is_member_grandfathered(member_joined_at, policy, grandfather_cutoff);
 
     let completed_screening = before.is_some_and(|prev| prev.pending() && !after.pending())
-        || (before.is_none()
-            && !after.pending()
-            && after.roles.is_empty()
-            && policy != super::ExistingMemberPolicy::AuditOnly
-            && !is_grandfathered);
+        || (before.is_none() && !after.pending() && after.roles.is_empty() && !is_grandfathered);
     if completed_screening
-        && policy != super::ExistingMemberPolicy::AuditOnly
         && let (Some(unapproved_id), Some(member_id)) = (
             gcfg.approval_unapproved_role_id,
             gcfg.approval_member_role_id,
@@ -332,8 +348,7 @@ pub async fn on_member_update(
         // If an already-approved non-staff, non-grandfathered member removes their pronouns from
         // their nickname (and enforcement is active, not `audit_only`), send one friendly
         // grace-window DM reminder so they can fix it before the hourly check reverts them.
-        if policy != super::ExistingMemberPolicy::AuditOnly
-            && !is_grandfathered
+        if !is_grandfathered
             && let Some(prev) = before
             && prev.nick != after.nick
         {
@@ -958,5 +973,31 @@ mod tests {
         let parsed: Vec<ModalComponent> = serde_json::from_str(&submitted.to_string()).unwrap();
         let vals = ModalValues::extract(&parsed);
         assert_eq!(resolve_modal_pronouns(&vals).unwrap(), "none");
+    }
+
+    #[test]
+    fn should_onboard_unapproved_member_skips_audit_only_and_unconfigured_guilds() {
+        let mut gcfg = crate::db::guilds::ResolvedGuildConfig {
+            approval_enabled: true,
+            approval_waiting_room_channel_id: Some(500),
+            approval_unapproved_role_id: Some(200),
+            approval_member_role_id: Some(201),
+            approval_existing_member_policy: "audit_only".to_string(),
+            ..Default::default()
+        };
+        assert!(gcfg.approval_ready());
+        // `audit_only` must NEVER assign @Unapproved or greet live joins in #waiting-room.
+        assert!(!should_onboard_unapproved_member(&gcfg));
+
+        // `new_joins_only` and `enforce_all` proceed when `approval_ready()` is true.
+        gcfg.approval_existing_member_policy = "new_joins_only".to_string();
+        assert!(should_onboard_unapproved_member(&gcfg));
+
+        gcfg.approval_existing_member_policy = "enforce_all".to_string();
+        assert!(should_onboard_unapproved_member(&gcfg));
+
+        // Disabled / incomplete approval never onboards.
+        gcfg.approval_enabled = false;
+        assert!(!should_onboard_unapproved_member(&gcfg));
     }
 }

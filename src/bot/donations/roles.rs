@@ -15,13 +15,28 @@ use crate::state::{AppState, DiscordHandle};
 /// Returns `true` when the server's Pronoun Approval / Waiting Room workflow is active
 /// (`gcfg.approval_ready()`) and the member has not yet completed approval — either because
 /// they still hold `approval_unapproved_role_id` or because they do not yet hold
-/// `approval_member_role_id`.
+/// `approval_member_role_id` (and are not grandfathered under `audit_only` or an explicit
+/// `new_joins_only` cutoff).
 ///
 /// Verified donors in this state must have their Supporter role deferred until approval so
 /// `@Supporter` channel `Allow` overwrites can never bypass `#waiting-room` isolation.
+///
+/// Legacy wrapper passing `member_joined_at = None` (fails closed under `new_joins_only`).
 pub fn is_supporter_grant_deferred_by_waiting_room(
     gcfg: &ResolvedGuildConfig,
     member_roles: &[RoleId],
+) -> bool {
+    is_supporter_grant_deferred_by_waiting_room_with_join(gcfg, member_roles, None)
+}
+
+/// Join-timestamp-aware Waiting Room deferral check for `@Supporter` grants.
+/// Always defers members holding `approval_unapproved_role_id`, and defers members missing
+/// `approval_member_role_id` unless they are exempt via
+/// [`crate::bot::approval::is_member_grandfathered_for_access`].
+pub fn is_supporter_grant_deferred_by_waiting_room_with_join(
+    gcfg: &ResolvedGuildConfig,
+    member_roles: &[RoleId],
+    member_joined_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> bool {
     if !gcfg.approval_ready() {
         return false;
@@ -29,10 +44,20 @@ pub fn is_supporter_grant_deferred_by_waiting_room(
     let has_unapproved = gcfg
         .approval_unapproved_role_id
         .is_some_and(|id| member_roles.contains(&RoleId::new(id)));
+    if has_unapproved {
+        return true;
+    }
     let has_member = gcfg
         .approval_member_role_id
         .is_some_and(|id| member_roles.contains(&RoleId::new(id)));
-    has_unapproved || !has_member
+    if has_member {
+        return false;
+    }
+    !crate::bot::approval::is_member_grandfathered_for_access(
+        member_joined_at,
+        has_unapproved,
+        gcfg,
+    )
 }
 
 /// Check whether `role_id` is `@everyone`, a configured staff/onboarding role, or the
@@ -255,7 +280,11 @@ pub async fn grant_supporter_role_with_options(
                 if member.user.bot()
                     || member.pending()
                     || member.flags.contains(GuildMemberFlags::IS_GUEST)
-                    || is_supporter_grant_deferred_by_waiting_room(&gcfg, &member.roles)
+                    || is_supporter_grant_deferred_by_waiting_room_with_join(
+                        &gcfg,
+                        &member.roles,
+                        crate::bot::approval::member_joined_at_utc(&member),
+                    )
                 {
                     info!(
                         guild_id,
@@ -535,7 +564,11 @@ pub async fn grant_supporter_role_across_participating_guilds(
                     if member.user.bot()
                         || member.pending()
                         || member.flags.contains(GuildMemberFlags::IS_GUEST)
-                        || is_supporter_grant_deferred_by_waiting_room(&gcfg, &member.roles)
+                        || is_supporter_grant_deferred_by_waiting_room_with_join(
+                            &gcfg,
+                            &member.roles,
+                            crate::bot::approval::member_joined_at_utc(&member),
+                        )
                     {
                         info!(
                             guild_id = gid,
@@ -807,6 +840,7 @@ pub async fn resync_supporter_role_on_join(
         member.guild_id,
         member.user.id,
         &member.roles,
+        crate::bot::approval::member_joined_at_utc(member),
         state,
         "Re-applied verified Supporter role on server rejoin",
     )
@@ -831,18 +865,21 @@ pub async fn resync_supporter_role_for_approved_member(
         guild_id,
         user_id,
         member_roles,
+        None,
         state,
         "Applied verified Supporter role upon member approval",
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resync_supporter_role_with_handle(
     http: &serenity::Http,
     cache: &serenity::Cache,
     guild_id_obj: GuildId,
     user_id_obj: UserId,
     member_roles: &[RoleId],
+    member_joined_at: Option<chrono::DateTime<chrono::Utc>>,
     state: &AppState,
     audit_reason: &str,
 ) -> bool {
@@ -855,7 +892,8 @@ async fn resync_supporter_role_with_handle(
         return false;
     }
     let uid = user_id_obj.get();
-    if is_supporter_grant_deferred_by_waiting_room(&gcfg, member_roles) {
+    if is_supporter_grant_deferred_by_waiting_room_with_join(&gcfg, member_roles, member_joined_at)
+    {
         info!(
             guild_id,
             user_id = uid,
@@ -1243,6 +1281,98 @@ mod tests {
         assert!(!is_supporter_grant_deferred_by_waiting_room(
             &cfg,
             &[RoleId::new(201)]
+        ));
+    }
+
+    #[test]
+    fn waiting_room_gate_exempts_grandfathered_and_audit_only_veterans_without_weakening_unapproved_block()
+     {
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(1);
+        let cutoff_iso = cutoff.to_rfc3339();
+        let veteran_joined = Some(cutoff - chrono::Duration::days(60));
+        let newcomer_joined = Some(cutoff + chrono::Duration::minutes(15));
+        let unapproved = RoleId::new(202);
+        let vip_role = RoleId::new(999);
+
+        let mut cfg = sample_guild_config();
+        cfg.approval_enabled = true;
+        cfg.approval_waiting_room_channel_id = Some(500);
+        cfg.approval_unapproved_role_id = Some(202);
+        cfg.approval_member_role_id = Some(201);
+        cfg.approval_existing_member_policy = "new_joins_only".to_string();
+        cfg.approval_grandfathered_before = Some(cutoff_iso.clone());
+
+        // Grandfathered veteran without @Member (roleless or VIP) -> NOT deferred!
+        assert!(!is_supporter_grant_deferred_by_waiting_room_with_join(
+            &cfg,
+            &[],
+            veteran_joined,
+        ));
+        assert!(!is_supporter_grant_deferred_by_waiting_room_with_join(
+            &cfg,
+            &[vip_role],
+            veteran_joined,
+        ));
+        // Grandfathered veteran holding @Unapproved -> STILL deferred unconditionally!
+        assert!(is_supporter_grant_deferred_by_waiting_room_with_join(
+            &cfg,
+            &[unapproved],
+            veteran_joined,
+        ));
+        // Post-cutoff newcomer or unknown joined_at -> STILL deferred!
+        assert!(is_supporter_grant_deferred_by_waiting_room_with_join(
+            &cfg,
+            &[],
+            newcomer_joined,
+        ));
+        assert!(is_supporter_grant_deferred_by_waiting_room_with_join(
+            &cfg,
+            &[vip_role],
+            None,
+        ));
+
+        // `setup_completed_at` fallback when explicit cutoff is unset:
+        cfg.approval_grandfathered_before = None;
+        cfg.setup_completed_at = Some(cutoff_iso.clone());
+        assert!(!is_supporter_grant_deferred_by_waiting_room_with_join(
+            &cfg,
+            &[vip_role],
+            veteran_joined,
+        ));
+        assert!(is_supporter_grant_deferred_by_waiting_room_with_join(
+            &cfg,
+            &[],
+            newcomer_joined,
+        ));
+
+        // No cutoff (`None`) -> fails closed (still deferred even with old join date)!
+        cfg.setup_completed_at = None;
+        assert!(is_supporter_grant_deferred_by_waiting_room_with_join(
+            &cfg,
+            &[],
+            veteran_joined,
+        ));
+
+        // `audit_only`: exempts missing @Member, STILL defers @Unapproved!
+        cfg.approval_existing_member_policy = "audit_only".to_string();
+        assert!(!is_supporter_grant_deferred_by_waiting_room_with_join(
+            &cfg,
+            &[],
+            newcomer_joined,
+        ));
+        assert!(is_supporter_grant_deferred_by_waiting_room_with_join(
+            &cfg,
+            &[unapproved],
+            veteran_joined,
+        ));
+
+        // `enforce_all`: STILL defers pre-cutoff veterans missing @Member!
+        cfg.approval_existing_member_policy = "enforce_all".to_string();
+        cfg.approval_grandfathered_before = Some(cutoff_iso);
+        assert!(is_supporter_grant_deferred_by_waiting_room_with_join(
+            &cfg,
+            &[],
+            veteran_joined,
         ));
     }
 }
