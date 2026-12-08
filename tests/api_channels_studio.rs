@@ -1,6 +1,6 @@
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
@@ -25,7 +25,10 @@ use wlm_discord_bot::config::AppConfig;
 use wlm_discord_bot::db;
 use wlm_discord_bot::state::AppState;
 
-use common::{create_signed_session_cookie, test_pool};
+use common::{
+    MockDiscordGuildSpec, MockDiscordServer, create_signed_session_cookie, mock_discord_channel,
+    mock_discord_member, mock_discord_role, test_pool,
+};
 
 fn sample_create_req(kind: &str, name: &str) -> CreateChannelRequest {
     CreateChannelRequest {
@@ -490,17 +493,66 @@ async fn channels_studio_endpoints_enforce_rbac_csrf_validation_and_offline_fail
     assert_eq!(body["categories"], json!([]));
     assert_eq!(body["uncategorized"], json!([]));
 
-    // Moderator blocked from mutations even with CSRF.
-    let (status, _) = send_json(
-        &router,
-        Method::POST,
-        "/api/channels",
-        Some(&mod_cookie),
-        true,
-        Some(json!({ "name": "general", "kind": "text" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Moderator and unauthenticated callers blocked across ALL 7 mutating channel routes.
+    let all_mutating_routes: Vec<(Method, &str, Option<serde_json::Value>)> = vec![
+        (
+            Method::POST,
+            "/api/channels",
+            Some(json!({ "name": "general", "kind": "text" })),
+        ),
+        (
+            Method::PATCH,
+            "/api/channels/123456789012345678",
+            Some(json!({ "name": "renamed" })),
+        ),
+        (
+            Method::PUT,
+            "/api/channels/positions",
+            Some(json!({ "positions": [{ "id": "123456789012345678", "position": 0 }] })),
+        ),
+        (
+            Method::POST,
+            "/api/channels/123456789012345678/sync-permissions",
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/channels/123456789012345678/clone",
+            Some(json!({ "name": "copy" })),
+        ),
+        (
+            Method::DELETE,
+            "/api/channels/123456789012345678?confirm=true",
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/channels/bulk",
+            Some(json!({ "channel_ids": ["123456789012345678"], "action": "sync_permissions" })),
+        ),
+    ];
+    for (method, uri, body) in &all_mutating_routes {
+        let (st_anon, _) = send_json(&router, method.clone(), uri, None, true, body.clone()).await;
+        assert_eq!(
+            st_anon,
+            StatusCode::UNAUTHORIZED,
+            "Expected 401 unauthenticated for {method} {uri}"
+        );
+        let (st_mod, _) = send_json(
+            &router,
+            method.clone(),
+            uri,
+            Some(&mod_cookie),
+            true,
+            body.clone(),
+        )
+        .await;
+        assert_eq!(
+            st_mod,
+            StatusCode::FORBIDDEN,
+            "Expected 403 moderator for {method} {uri}"
+        );
+    }
 
     // 2. CSRF: All mutating endpoints reject missing X-Requested-With with 403.
     let csrf_cases: Vec<(Method, &str, Option<serde_json::Value>)> = vec![
@@ -906,4 +958,727 @@ async fn collect_guild_channel_usages_reads_bot_modules_and_isolates_guilds() {
     let usages_b = collect_guild_channel_usages(&state, gid_b, None).await;
     assert!(!usages_b.contains_key(&ch_qa));
     assert!(!usages_b.contains_key(&ch_ask_mod));
+}
+
+#[tokio::test]
+async fn channels_studio_online_mutations_enforce_rbac_ceilings_conflicts_and_emit_real_audit_logs()
+{
+    let pool = test_pool().await;
+    let guild_a: u64 = 1_382_491_029_384_756_401;
+    let guild_b: u64 = 1_382_491_029_384_756_402;
+    db::guilds::upsert_guild(&pool, guild_a, "Channels Guild A", None, true)
+        .await
+        .unwrap();
+    db::guilds::set_primary_guild(&pool, guild_a).await.unwrap();
+    db::guilds::upsert_guild(&pool, guild_b, "Channels Guild B", None, true)
+        .await
+        .unwrap();
+
+    let bot_uid: u64 = 900_000_000_000_000_400;
+    let owner_uid: u64 = 900_000_000_000_000_401;
+    let admin_uid: u64 = 900_000_000_000_000_402;
+    let mg_only_uid: u64 = 900_000_000_000_000_403;
+    let ch_only_uid: u64 = 900_000_000_000_000_404;
+    let mod_uid: u64 = 900_000_000_000_000_405;
+
+    let role_bot_top: u64 = 800_000_000_000_000_050;
+    let role_admin: u64 = 800_000_000_000_000_040;
+    let role_ch_only: u64 = 800_000_000_000_000_025;
+    let role_mg_only: u64 = 800_000_000_000_000_020;
+    let role_mod: u64 = 800_000_000_000_000_010;
+
+    let cat_community: u64 = 810_000_000_000_000_001;
+    let ch_general: u64 = 810_000_000_000_000_002;
+    let ch_lounge: u64 = 810_000_000_000_000_003;
+    let ch_flaky: u64 = 810_000_000_000_000_004;
+    let ch_private: u64 = 810_000_000_000_000_005;
+    let ch_guild_b: u64 = 810_000_000_000_000_099;
+
+    let cat_overwrites = vec![PermissionOverwrite {
+        allow: Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+        deny: Permissions::empty(),
+        kind: PermissionOverwriteType::Role(RoleId::new(guild_a)),
+    }];
+
+    let mock = MockDiscordServer::spawn(
+        bot_uid,
+        vec![
+            MockDiscordGuildSpec {
+                guild_id: guild_a,
+                name: "Channels Guild A".to_string(),
+                owner_id: owner_uid,
+                features: vec!["COMMUNITY".to_string(), "NEWS".to_string()],
+                rules_channel_id: None,
+                roles: vec![
+                    mock_discord_role(
+                        guild_a,
+                        guild_a,
+                        "@everyone",
+                        0,
+                        Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+                        false,
+                    ),
+                    mock_discord_role(
+                        guild_a,
+                        role_mod,
+                        "Moderator",
+                        10,
+                        Permissions::MODERATE_MEMBERS,
+                        false,
+                    ),
+                    mock_discord_role(
+                        guild_a,
+                        role_mg_only,
+                        "Manage Guild Only",
+                        15,
+                        Permissions::MANAGE_GUILD,
+                        false,
+                    ),
+                    mock_discord_role(
+                        guild_a,
+                        role_ch_only,
+                        "Manage Channels Only",
+                        20,
+                        Permissions::MANAGE_GUILD | Permissions::MANAGE_CHANNELS,
+                        false,
+                    ),
+                    mock_discord_role(
+                        guild_a,
+                        role_admin,
+                        "Server Admin",
+                        30,
+                        Permissions::ADMINISTRATOR,
+                        false,
+                    ),
+                    mock_discord_role(
+                        guild_a,
+                        role_bot_top,
+                        "WLM Bot",
+                        50,
+                        Permissions::ADMINISTRATOR,
+                        false,
+                    ),
+                ],
+                members: vec![
+                    mock_discord_member(guild_a, bot_uid, "wlm-test-bot", &[role_bot_top]),
+                    mock_discord_member(guild_a, owner_uid, "guild-owner", &[]),
+                    mock_discord_member(guild_a, admin_uid, "admin-a", &[role_admin]),
+                    mock_discord_member(guild_a, mg_only_uid, "mg-only", &[role_mg_only]),
+                    mock_discord_member(guild_a, ch_only_uid, "ch-only", &[role_ch_only]),
+                    mock_discord_member(guild_a, mod_uid, "mod-a", &[role_mod]),
+                ],
+                channels: vec![
+                    mock_discord_channel(
+                        guild_a,
+                        cat_community,
+                        ChannelType::Category,
+                        "Community",
+                        None,
+                        0,
+                        cat_overwrites.clone(),
+                    ),
+                    mock_discord_channel(
+                        guild_a,
+                        ch_general,
+                        ChannelType::Text,
+                        "general",
+                        Some(cat_community),
+                        0,
+                        vec![],
+                    ),
+                    mock_discord_channel(
+                        guild_a,
+                        ch_lounge,
+                        ChannelType::Text,
+                        "lounge",
+                        Some(cat_community),
+                        1,
+                        cat_overwrites.clone(),
+                    ),
+                    mock_discord_channel(
+                        guild_a,
+                        ch_flaky,
+                        ChannelType::Text,
+                        "flaky-room",
+                        Some(cat_community),
+                        2,
+                        vec![],
+                    ),
+                    mock_discord_channel(
+                        guild_a,
+                        ch_private,
+                        ChannelType::Text,
+                        "exec-only",
+                        None,
+                        3,
+                        vec![PermissionOverwrite {
+                            allow: Permissions::empty(),
+                            deny: Permissions::VIEW_CHANNEL,
+                            kind: PermissionOverwriteType::Role(RoleId::new(guild_a)),
+                        }],
+                    ),
+                ],
+            },
+            MockDiscordGuildSpec {
+                guild_id: guild_b,
+                name: "Channels Guild B".to_string(),
+                owner_id: owner_uid,
+                features: vec![],
+                rules_channel_id: None,
+                roles: vec![
+                    mock_discord_role(
+                        guild_b,
+                        guild_b,
+                        "@everyone",
+                        0,
+                        Permissions::VIEW_CHANNEL,
+                        false,
+                    ),
+                    mock_discord_role(
+                        guild_b,
+                        800_000_000_000_000_099,
+                        "WLM Bot B",
+                        50,
+                        Permissions::ADMINISTRATOR,
+                        false,
+                    ),
+                ],
+                members: vec![mock_discord_member(
+                    guild_b,
+                    bot_uid,
+                    "wlm-test-bot",
+                    &[800_000_000_000_000_099],
+                )],
+                channels: vec![mock_discord_channel(
+                    guild_b,
+                    ch_guild_b,
+                    ChannelType::Text,
+                    "guild-b-chat",
+                    None,
+                    0,
+                    vec![],
+                )],
+            },
+        ],
+    )
+    .await;
+
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), guild_a.to_string());
+    env.insert("ALLOWED_GUILD_IDS".into(), format!("{guild_a},{guild_b}"));
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-online-channels-studio-0123456789abcdef".into(),
+    );
+    env.insert("API_BIND_ADDR".into(), "127.0.0.1:8080".into());
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    mock.attach_to(&state).await;
+
+    let admin_cookie =
+        create_signed_session_cookie(&state, "adm-online-ch", admin_uid, true, true, true).await;
+    let mg_cookie =
+        create_signed_session_cookie(&state, "mg-online-ch", mg_only_uid, true, false, false).await;
+    let ch_only_cookie =
+        create_signed_session_cookie(&state, "ch-only-sess", ch_only_uid, true, false, false).await;
+    let mod_cookie =
+        create_signed_session_cookie(&state, "mod-online-ch", mod_uid, false, true, false).await;
+
+    let admin_hashed = db::sessions::hash_session_token("adm-online-ch");
+    db::sessions::upsert_session_guild_access(
+        &pool,
+        &admin_hashed,
+        guild_a,
+        true,
+        true,
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let router = api::build_router(state);
+
+    // 1. Online GET /api/channels/studio: full admin sees private channel, scoped admin hides it.
+    let (st_snap_adm, snap_adm) = send_json(
+        &router,
+        Method::GET,
+        "/api/channels/studio",
+        Some(&admin_cookie),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(st_snap_adm, StatusCode::OK, "{snap_adm}");
+    assert_eq!(snap_adm["bot_connected"], true);
+    assert_eq!(snap_adm["hidden_channel_count"], 0);
+    assert!(snap_adm.to_string().contains("exec-only"));
+
+    let (st_snap_scoped, snap_scoped) = send_json(
+        &router,
+        Method::GET,
+        "/api/channels/studio",
+        Some(&ch_only_cookie),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(st_snap_scoped, StatusCode::OK, "{snap_scoped}");
+    assert_eq!(snap_scoped["hidden_channel_count"], 1);
+    assert!(
+        !snap_scoped.to_string().contains("exec-only"),
+        "non-admin scoped user must never see private channel metadata in studio snapshot"
+    );
+
+    // 2. Cross-guild /api/guilds/{guild_b}/channels* 403 for Guild-A admin + 401/403 checks.
+    mock.clear_requests();
+    let cross_guild_routes = vec![
+        (
+            Method::GET,
+            format!("/api/guilds/{guild_b}/channels/studio"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/guilds/{guild_b}/channels"),
+            Some(json!({ "name": "intruder", "kind": "text" })),
+        ),
+        (
+            Method::PATCH,
+            format!("/api/guilds/{guild_b}/channels/{ch_guild_b}"),
+            Some(json!({ "name": "hijacked" })),
+        ),
+        (
+            Method::PUT,
+            format!("/api/guilds/{guild_b}/channels/positions"),
+            Some(json!({ "positions": [{ "id": ch_guild_b.to_string(), "position": 0 }] })),
+        ),
+        (
+            Method::POST,
+            format!("/api/guilds/{guild_b}/channels/{ch_guild_b}/sync-permissions"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/guilds/{guild_b}/channels/{ch_guild_b}/clone"),
+            Some(json!({ "name": "cloned-b" })),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/guilds/{guild_b}/channels/{ch_guild_b}?confirm=true"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/guilds/{guild_b}/channels/bulk"),
+            Some(json!({
+                "channel_ids": [ch_guild_b.to_string()],
+                "action": "set_slowmode",
+                "rate_limit_per_user": 5
+            })),
+        ),
+    ];
+    for (method, uri, body) in cross_guild_routes {
+        let (st_mod, _) = send_json(
+            &router,
+            method.clone(),
+            &uri,
+            Some(&mod_cookie),
+            true,
+            body.clone(),
+        )
+        .await;
+        assert_eq!(st_mod, StatusCode::FORBIDDEN, "mod 403 on {uri}");
+
+        let (st_cross, _) = send_json(&router, method, &uri, Some(&admin_cookie), true, body).await;
+        assert_eq!(
+            st_cross,
+            StatusCode::FORBIDDEN,
+            "Guild-A admin must get 403 on cross-guild route {uri}"
+        );
+    }
+    assert!(
+        mock.recorded_requests().iter().all(|r| r.method == "GET"),
+        "Cross-guild channel requests must never emit mutating Discord HTTP calls"
+    );
+
+    // 3. Live permission ceilings: MANAGE_GUILD-only blocked on create; MANAGE_CHANNELS-only
+    //    blocked on sync-permissions & create with sync_with_category=true (needs MANAGE_ROLES).
+    let (st_mg_create, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/channels",
+        Some(&mg_cookie),
+        true,
+        Some(json!({ "name": "blocked-no-manage-channels", "kind": "text" })),
+    )
+    .await;
+    assert_eq!(st_mg_create, StatusCode::FORBIDDEN);
+
+    let (st_sync_ceiling, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/channels/{ch_general}/sync-permissions"),
+        Some(&ch_only_cookie),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(st_sync_ceiling, StatusCode::FORBIDDEN);
+
+    let (st_create_sync_ceiling, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/channels",
+        Some(&ch_only_cookie),
+        true,
+        Some(json!({
+            "name": "blocked-sync",
+            "kind": "text",
+            "parent_id": cat_community.to_string(),
+            "sync_with_category": true
+        })),
+    )
+    .await;
+    assert_eq!(st_create_sync_ceiling, StatusCode::FORBIDDEN);
+
+    // 4. Online POST /api/channels — creates channel with sync_with_category=true & verifies payload.
+    mock.clear_requests();
+    let (st_create, create_body) = send_json(
+        &router,
+        Method::POST,
+        "/api/channels",
+        Some(&admin_cookie),
+        true,
+        Some(json!({
+            "name": "study-hall",
+            "kind": "text",
+            "parent_id": cat_community.to_string(),
+            "topic": "Quiet study chat",
+            "rate_limit_per_user": 10,
+            "sync_with_category": true
+        })),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::OK, "{create_body}");
+    assert_eq!(create_body["ok"], true);
+    assert_eq!(create_body["name"], "study-hall");
+    assert_eq!(create_body["synced_with_category"], true);
+    let created_ch_id: u64 = create_body["channel_id"].as_str().unwrap().parse().unwrap();
+
+    let create_req = mock
+        .recorded_requests()
+        .into_iter()
+        .find(|r| r.method == "POST" && r.path == format!("/api/v10/guilds/{guild_a}/channels"))
+        .expect("expected Discord POST /guilds/{id}/channels");
+    assert_eq!(create_req.body["name"], "study-hall");
+    assert_eq!(create_req.body["topic"], "Quiet study chat");
+    assert_eq!(create_req.body["parent_id"], cat_community.to_string());
+    assert_eq!(
+        create_req.body["permission_overwrites"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 5. Online PATCH /api/channels/{id} — updates name, topic, and slowmode.
+    mock.clear_requests();
+    let (st_patch, patch_body) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/channels/{created_ch_id}"),
+        Some(&admin_cookie),
+        true,
+        Some(json!({
+            "name": "study-lounge",
+            "topic": "Updated study topic",
+            "rate_limit_per_user": 30
+        })),
+    )
+    .await;
+    assert_eq!(st_patch, StatusCode::OK, "{patch_body}");
+    assert_eq!(patch_body["name"], "study-lounge");
+    let patch_fields = patch_body["changed_fields"].as_array().unwrap();
+    assert!(patch_fields.iter().any(|v| v == "name"));
+    assert!(patch_fields.iter().any(|v| v == "topic"));
+    assert!(patch_fields.iter().any(|v| v == "rate_limit_per_user"));
+    let patch_req = mock
+        .recorded_requests()
+        .into_iter()
+        .find(|r| r.method == "PATCH" && r.path == format!("/api/v10/channels/{created_ch_id}"))
+        .expect("expected Discord PATCH /channels/{id}");
+    assert_eq!(patch_req.body["name"], "study-lounge");
+    assert_eq!(patch_req.body["rate_limit_per_user"], 30);
+
+    // 6. Active /lock 409 channel_locked guard on BOTH PUT /positions (with lock_permissions=true)
+    //    and POST /sync-permissions, then unlock and succeed on both!
+    db::channel_locks::save_lock_snapshots(
+        &pool,
+        guild_a,
+        ch_general,
+        admin_uid,
+        &[db::channel_locks::NewChannelLockEntry {
+            role_id: guild_a,
+            had_overwrite: false,
+            prev_allow: 0,
+            prev_deny: 0,
+        }],
+    )
+    .await
+    .unwrap();
+
+    let (st_pos_locked, pos_locked_body) = send_json(
+        &router,
+        Method::PUT,
+        "/api/channels/positions",
+        Some(&admin_cookie),
+        true,
+        Some(json!({
+            "positions": [{
+                "id": ch_general.to_string(),
+                "position": 1,
+                "parent_id": cat_community.to_string(),
+                "lock_permissions": true
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st_pos_locked, StatusCode::CONFLICT, "{pos_locked_body}");
+    assert_eq!(pos_locked_body["code"], "channel_locked");
+
+    let (st_sync_locked, sync_locked_body) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/channels/{ch_general}/sync-permissions"),
+        Some(&admin_cookie),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(st_sync_locked, StatusCode::CONFLICT, "{sync_locked_body}");
+    assert_eq!(sync_locked_body["code"], "channel_locked");
+
+    db::channel_locks::delete_lock_snapshots(&pool, guild_a, ch_general)
+        .await
+        .unwrap();
+
+    // Online PUT /api/channels/positions
+    mock.clear_requests();
+    let (st_pos, pos_body) = send_json(
+        &router,
+        Method::PUT,
+        "/api/channels/positions",
+        Some(&admin_cookie),
+        true,
+        Some(json!({
+            "positions": [
+                { "id": ch_lounge.to_string(), "position": 0 },
+                { "id": ch_general.to_string(), "position": 1 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_pos, StatusCode::OK, "{pos_body}");
+    assert_eq!(pos_body["updated_count"], 2);
+    let pos_req = mock
+        .recorded_requests()
+        .into_iter()
+        .find(|r| r.method == "PATCH" && r.path == format!("/api/v10/guilds/{guild_a}/channels"))
+        .expect("expected Discord PATCH /guilds/{id}/channels");
+    assert_eq!(pos_req.body.as_array().unwrap().len(), 2);
+    assert!(pos_req.audit_reason.is_some());
+
+    // Online POST /api/channels/{id}/sync-permissions
+    mock.clear_requests();
+    let (st_sync, sync_body) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/channels/{ch_general}/sync-permissions"),
+        Some(&admin_cookie),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(st_sync, StatusCode::OK, "{sync_body}");
+    assert_eq!(sync_body["synced"], true);
+    assert_eq!(sync_body["overwrite_count"], 1);
+    let sync_req = mock
+        .recorded_requests()
+        .into_iter()
+        .find(|r| r.method == "PATCH" && r.path == format!("/api/v10/channels/{ch_general}"))
+        .expect("expected Discord PATCH /channels/{id} for sync");
+    assert_eq!(
+        sync_req.body["permission_overwrites"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 7. Online POST /api/channels/{id}/clone
+    mock.clear_requests();
+    let (st_clone, clone_body) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/channels/{created_ch_id}/clone"),
+        Some(&admin_cookie),
+        true,
+        Some(json!({
+            "name": "study-lounge-copy",
+            "copy_permissions": true
+        })),
+    )
+    .await;
+    assert_eq!(st_clone, StatusCode::OK, "{clone_body}");
+    assert_eq!(clone_body["name"], "study-lounge-copy");
+    assert_eq!(clone_body["source_channel_id"], created_ch_id.to_string());
+    let cloned_ch_id: u64 = clone_body["channel_id"].as_str().unwrap().parse().unwrap();
+
+    // 8. Online DELETE /api/channels/{id}: 409 channel_in_bot_use, then acknowledged delete + DB cleanup.
+    db::qa::settings::upsert_settings(
+        &pool,
+        guild_a,
+        &db::qa::settings::QaSettingsUpdate {
+            enabled: true,
+            public_web_enabled: true,
+            mod_alert_channel_id: None,
+            helper_channel_id: Some(cloned_ch_id),
+            helper_role_id: None,
+            default_forum_channel_id: None,
+            forum_sync_enabled: false,
+            forum_auto_archive_on_close: false,
+            escalation_enabled: true,
+            xp_awards_enabled: false,
+            xp_accepted_answer: 25,
+            xp_highly_voted_question: 10,
+            xp_highly_voted_answer: 15,
+            highly_voted_question_threshold: 5,
+            highly_voted_answer_threshold: 3,
+            questions_per_day: 5,
+            answers_per_day: 20,
+        },
+    )
+    .await
+    .unwrap();
+
+    mock.clear_requests();
+    let (st_del_conflict, del_conflict_body) = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/channels/{cloned_ch_id}?confirm=true&acknowledge_bot_usage=false"),
+        Some(&admin_cookie),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(st_del_conflict, StatusCode::CONFLICT, "{del_conflict_body}");
+    assert_eq!(del_conflict_body["code"], "channel_in_bot_use");
+    assert!(
+        !mock
+            .recorded_requests()
+            .iter()
+            .any(|r| r.method == "DELETE"),
+        "409 channel_in_bot_use must not issue Discord DELETE"
+    );
+
+    mock.clear_requests();
+    let (st_del, del_body) = send_json(
+        &router,
+        Method::DELETE,
+        &format!(
+            "/api/channels/{cloned_ch_id}?confirm=true&acknowledge_bot_usage=true&reason=Cleanup"
+        ),
+        Some(&admin_cookie),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK, "{del_body}");
+    assert_eq!(del_body["ok"], true);
+    assert!(
+        mock.recorded_requests()
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path == format!("/api/v10/channels/{cloned_ch_id}")),
+        "expected Discord DELETE /channels/{cloned_ch_id}"
+    );
+    let qa_after = db::qa::settings::get_settings(&pool, guild_a)
+        .await
+        .unwrap();
+    assert_eq!(
+        qa_after.helper_channel_id, None,
+        "acknowledged channel delete must clear dangling qa_settings.helper_channel_id"
+    );
+
+    // 9. Online POST /api/channels/bulk — partial success, skip (category), and injected failure.
+    mock.clear_requests();
+    mock.add_failing_route(
+        "PATCH",
+        &format!("/api/v10/channels/{ch_flaky}"),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    );
+    let (st_bulk, bulk_body) = send_json(
+        &router,
+        Method::POST,
+        "/api/channels/bulk",
+        Some(&admin_cookie),
+        true,
+        Some(json!({
+            "channel_ids": [
+                ch_lounge.to_string(),
+                cat_community.to_string(),
+                ch_flaky.to_string()
+            ],
+            "action": "set_slowmode",
+            "rate_limit_per_user": 15
+        })),
+    )
+    .await;
+    mock.clear_failing_routes();
+    assert_eq!(st_bulk, StatusCode::OK, "{bulk_body}");
+    assert_eq!(bulk_body["ok"], false);
+    assert_eq!(bulk_body["updated"], json!([ch_lounge.to_string()]));
+    assert_eq!(bulk_body["skipped"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        bulk_body["skipped"][0]["channel_id"],
+        cat_community.to_string()
+    );
+    assert_eq!(bulk_body["failed"].as_array().unwrap().len(), 1);
+    assert_eq!(bulk_body["failed"][0]["channel_id"], ch_flaky.to_string());
+
+    // 10. Verify REAL handler-emitted admin_audit_logs rows across ALL 7 Channels Studio mutations!
+    let filter = db::admin_audit::AdminAuditFilter {
+        category: Some("config"),
+        limit: 50,
+        ..Default::default()
+    };
+    let (audit_rows, _total, _has_more) = db::admin_audit::list_filtered(&pool, guild_a, &filter)
+        .await
+        .unwrap();
+    let actions: HashSet<&str> = audit_rows.iter().map(|r| r.action.as_str()).collect();
+    for expected_action in [
+        "channels.created",
+        "channels.updated",
+        "channels.positions_reordered",
+        "channels.permissions_synced",
+        "channels.cloned",
+        "channels.deleted",
+        "channels.bulk_updated",
+    ] {
+        assert!(
+            actions.contains(expected_action),
+            "missing handler-emitted Channels Studio audit action {expected_action}; got {actions:?}"
+        );
+    }
+    for row in &audit_rows {
+        assert!(
+            !row.details_json.contains("_truncated"),
+            "channel audit details unexpectedly truncated for {}",
+            row.action
+        );
+    }
 }

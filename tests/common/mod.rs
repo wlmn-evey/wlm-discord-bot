@@ -570,3 +570,870 @@ pub async fn create_signed_scoped_session_cookie(
         .unwrap();
     set_cookie.split(';').next().unwrap().to_string()
 }
+
+/// Recorded outbound Discord REST request captured by [`MockDiscordServer`].
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct RecordedDiscordRequest {
+    pub method: String,
+    pub path: String,
+    pub body: serde_json::Value,
+    pub audit_reason: Option<String>,
+}
+
+/// Guild seed specification for [`MockDiscordServer`].
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct MockDiscordGuildSpec {
+    pub guild_id: u64,
+    pub name: String,
+    pub owner_id: u64,
+    pub features: Vec<String>,
+    pub rules_channel_id: Option<u64>,
+    pub roles: Vec<serenity::model::guild::Role>,
+    pub members: Vec<serenity::model::guild::Member>,
+    pub channels: Vec<serenity::model::channel::GuildChannel>,
+}
+
+#[allow(dead_code)]
+pub fn mock_discord_role(
+    guild_id: u64,
+    id: u64,
+    name: &str,
+    position: i16,
+    permissions: serenity::model::permissions::Permissions,
+    managed: bool,
+) -> serenity::model::guild::Role {
+    let mut role = serenity::model::guild::Role::default();
+    role.id = serenity::model::id::RoleId::new(id);
+    role.guild_id = serenity::model::id::GuildId::new(guild_id);
+    role.name = name.parse().unwrap();
+    role.position = position;
+    role.permissions = permissions;
+    let mut val = serde_json::to_value(&role).unwrap();
+    val["managed"] = serde_json::json!(managed);
+    serde_json::from_value(val).unwrap()
+}
+
+#[allow(dead_code)]
+pub fn mock_discord_member(
+    guild_id: u64,
+    user_id: u64,
+    username: &str,
+    roles: &[u64],
+) -> serenity::model::guild::Member {
+    let mut user = serenity::model::user::User::default();
+    user.id = serenity::model::id::UserId::new(user_id);
+    user.name = username.parse().unwrap();
+    let mut member = serenity::model::guild::Member::default();
+    member.guild_id = serenity::model::id::GuildId::new(guild_id);
+    member.user = user;
+    let role_ids: Vec<String> = roles.iter().map(|r| r.to_string()).collect();
+    member.roles = serde_json::from_value(serde_json::json!(role_ids)).unwrap();
+    member
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn mock_discord_channel(
+    guild_id: u64,
+    id: u64,
+    kind: serenity::model::channel::ChannelType,
+    name: &str,
+    parent_id: Option<u64>,
+    position: u16,
+    overwrites: Vec<serenity::model::channel::PermissionOverwrite>,
+) -> serenity::model::channel::GuildChannel {
+    let mut ch = serenity::model::channel::GuildChannel::default();
+    ch.id = serenity::model::id::ChannelId::new(id);
+    ch.base.guild_id = serenity::model::id::GuildId::new(guild_id);
+    ch.base.kind = kind;
+    ch.base.name = name.parse().unwrap();
+    ch.parent_id = parent_id.map(serenity::model::id::ChannelId::new);
+    ch.position = position;
+    ch.permission_overwrites =
+        serde_json::from_value(serde_json::to_value(overwrites).unwrap()).unwrap();
+    ch
+}
+
+#[allow(dead_code)]
+struct MockGuildData {
+    roles: Vec<serenity::model::guild::Role>,
+    members: std::collections::HashMap<u64, serenity::model::guild::Member>,
+    channels: Vec<serenity::model::channel::GuildChannel>,
+}
+
+#[allow(dead_code)]
+struct MockDiscordInner {
+    bot_uid: u64,
+    guilds: std::collections::HashMap<u64, MockGuildData>,
+    requests: Vec<RecordedDiscordRequest>,
+    failing_routes: Vec<(String, String, StatusCode)>,
+}
+
+#[allow(dead_code)]
+struct MockDiscordShared {
+    inner: Mutex<MockDiscordInner>,
+    next_id: AtomicU64,
+}
+
+impl MockDiscordShared {
+    #[allow(dead_code)]
+    fn alloc_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    fn record_and_check_failure(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &axum::http::HeaderMap,
+        body: &serde_json::Value,
+    ) -> Option<StatusCode> {
+        let audit_reason = headers
+            .get("x-audit-log-reason")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.requests.push(RecordedDiscordRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            body: body.clone(),
+            audit_reason,
+        });
+        guard
+            .failing_routes
+            .iter()
+            .find(|(m, needle, _)| m.eq_ignore_ascii_case(method) && path.contains(needle.as_str()))
+            .map(|(_, _, st)| *st)
+    }
+}
+
+#[allow(dead_code)]
+fn apply_mock_role_patch(
+    role: &serenity::model::guild::Role,
+    body: &serde_json::Value,
+) -> serenity::model::guild::Role {
+    let mut val = serde_json::to_value(role).unwrap();
+    if let Some(name) = body.get("name") {
+        val["name"] = name.clone();
+    }
+    if let Some(color) = body.get("color") {
+        val["color"] = color.clone();
+    }
+    if let Some(hoist) = body.get("hoist") {
+        val["hoist"] = hoist.clone();
+    }
+    if let Some(mentionable) = body.get("mentionable") {
+        val["mentionable"] = mentionable.clone();
+    }
+    if let Some(perms) = body.get("permissions") {
+        val["permissions"] = perms.clone();
+    }
+    serde_json::from_value(val).expect("patched mock Role must deserialize")
+}
+
+#[allow(dead_code)]
+fn apply_mock_channel_patch(
+    ch: &serenity::model::channel::GuildChannel,
+    body: &serde_json::Value,
+    shared: &MockDiscordShared,
+) -> serenity::model::channel::GuildChannel {
+    use serde_json::{Value, json};
+    let mut val = serde_json::to_value(ch).unwrap();
+    for key in [
+        "name",
+        "type",
+        "parent_id",
+        "topic",
+        "nsfw",
+        "rate_limit_per_user",
+        "default_auto_archive_duration",
+        "default_thread_rate_limit_per_user",
+        "bitrate",
+        "user_limit",
+        "rtc_region",
+        "video_quality_mode",
+        "permission_overwrites",
+        "flags",
+        "default_sort_order",
+        "default_forum_layout",
+        "default_reaction_emoji",
+    ] {
+        if let Some(field) = body.get(key) {
+            val[key] = field.clone();
+        }
+    }
+    if let Some(tags) = body.get("available_tags").and_then(Value::as_array) {
+        let enriched: Vec<Value> = tags
+            .iter()
+            .map(|t| {
+                let mut obj = t.clone();
+                if obj.get("id").is_none_or(Value::is_null) {
+                    obj["id"] = json!(shared.alloc_id().to_string());
+                }
+                obj
+            })
+            .collect();
+        val["available_tags"] = Value::Array(enriched);
+    }
+    serde_json::from_value(val).expect("patched mock GuildChannel must deserialize")
+}
+
+/// Configurable local Axum mock Discord REST responder + populated Serenity [`Cache`]
+/// wired through `HttpBuilder::proxy(...)` with `.no_proxy()`.
+#[allow(dead_code)]
+pub struct MockDiscordServer {
+    bot_uid: u64,
+    shared: std::sync::Arc<MockDiscordShared>,
+    handle: wlm_discord_bot::state::DiscordHandle,
+    _server: AbortOnDrop,
+}
+
+impl MockDiscordServer {
+    #[allow(dead_code)]
+    pub async fn spawn(bot_uid: u64, guilds: Vec<MockDiscordGuildSpec>) -> Self {
+        use axum::extract::{Path as AxumPath, State as AxumState};
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, patch, post, put};
+        use axum::{Json, Router};
+        use serde_json::{Value, json};
+        use serenity::cache::Cache;
+        use serenity::http::HttpBuilder;
+        use serenity::model::channel::{GuildChannel, Message};
+        use serenity::model::event::{GuildCreateEvent, UserUpdateEvent};
+        use serenity::model::guild::{Guild, Role};
+        use serenity::model::id::{ChannelId, GenericChannelId, GuildId, MessageId, UserId};
+        use serenity::model::user::User;
+        use std::sync::Arc;
+
+        let cache = Arc::new(Cache::default());
+        let mut current_user_ev: UserUpdateEvent = serde_json::from_value(json!({
+            "id": bot_uid.to_string(),
+            "username": "wlm-test-bot",
+            "discriminator": "0",
+            "bot": true
+        }))
+        .unwrap();
+        cache.update(&mut current_user_ev);
+
+        let mut guild_map = std::collections::HashMap::new();
+        for spec in guilds {
+            let mut guild = Guild::default();
+            guild.id = GuildId::new(spec.guild_id);
+            guild.name = spec.name.parse().unwrap();
+            guild.owner_id = UserId::new(spec.owner_id);
+            guild.rules_channel_id = spec.rules_channel_id.map(ChannelId::new);
+
+            for r in &spec.roles {
+                guild.roles.insert(r.clone());
+            }
+            let mut members_by_id = std::collections::HashMap::new();
+            for m in &spec.members {
+                guild.members.insert(m.clone());
+                members_by_id.insert(m.user.id.get(), m.clone());
+            }
+
+            let mut guild_val = serde_json::to_value(&guild).unwrap();
+            guild_val["channels"] = serde_json::to_value(&spec.channels).unwrap();
+            guild_val["features"] = serde_json::to_value(&spec.features).unwrap();
+            guild_val["guild_scheduled_events"] = json!([]);
+            let _verified: Guild = serde_json::from_value(guild_val.clone())
+                .expect("mock Guild JSON must deserialize cleanly");
+            let mut guild_ev: GuildCreateEvent = serde_json::from_value(guild_val).unwrap();
+            cache.update(&mut guild_ev);
+            assert!(
+                cache.guild(GuildId::new(spec.guild_id)).is_some(),
+                "mock guild {} must populate serenity cache",
+                spec.guild_id
+            );
+
+            guild_map.insert(
+                spec.guild_id,
+                MockGuildData {
+                    roles: spec.roles,
+                    members: members_by_id,
+                    channels: spec.channels,
+                },
+            );
+        }
+
+        let shared = Arc::new(MockDiscordShared {
+            inner: Mutex::new(MockDiscordInner {
+                bot_uid,
+                guilds: guild_map,
+                requests: Vec::new(),
+                failing_routes: Vec::new(),
+            }),
+            next_id: AtomicU64::new(990_000_000_000_000_001),
+        });
+
+        let router = Router::new()
+            .route(
+                "/api/v10/guilds/{guild_id}/roles",
+                get(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath(gid): AxumPath<u64>,
+                     headers: HeaderMap| async move {
+                        let path = format!("/api/v10/guilds/{gid}/roles");
+                        if let Some(st) =
+                            shared.record_and_check_failure("GET", &path, &headers, &Value::Null)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.guilds.get(&gid) {
+                            Some(g) => (StatusCode::OK, Json(json!(g.roles))).into_response(),
+                            None => (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10004, "message": "Unknown Guild"})),
+                            )
+                                .into_response(),
+                        }
+                    },
+                )
+                .post(
+                    move |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                          AxumPath(gid): AxumPath<u64>,
+                          headers: HeaderMap,
+                          Json(body): Json<Value>| async move {
+                        let path = format!("/api/v10/guilds/{gid}/roles");
+                        if let Some(st) =
+                            shared.record_and_check_failure("POST", &path, &headers, &body)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let new_id = shared.alloc_id();
+                        let mut base = Role::default();
+                        base.id = serenity::model::id::RoleId::new(new_id);
+                        base.guild_id = GuildId::new(gid);
+                        base.position = 1;
+                        base.name = "new role".parse().unwrap();
+                        let created = apply_mock_role_patch(&base, &body);
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(g) = guard.guilds.get_mut(&gid) else {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10004, "message": "Unknown Guild"})),
+                            )
+                                .into_response();
+                        };
+                        g.roles.push(created.clone());
+                        (StatusCode::OK, Json(json!(created))).into_response()
+                    },
+                )
+                .patch(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath(gid): AxumPath<u64>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        let path = format!("/api/v10/guilds/{gid}/roles");
+                        if let Some(st) =
+                            shared.record_and_check_failure("PATCH", &path, &headers, &body)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(g) = guard.guilds.get_mut(&gid) else {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10004, "message": "Unknown Guild"})),
+                            )
+                                .into_response();
+                        };
+                        if let Some(items) = body.as_array() {
+                            for item in items {
+                                let rid = item
+                                    .get("id")
+                                    .and_then(|v| {
+                                        v.as_u64()
+                                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                                    })
+                                    .unwrap_or(0);
+                                let pos = item
+                                    .get("position")
+                                    .and_then(Value::as_i64)
+                                    .and_then(|p| i16::try_from(p).ok());
+                                if let Some(new_pos) = pos
+                                    && let Some(role) =
+                                        g.roles.iter_mut().find(|r| r.id.get() == rid)
+                                {
+                                    role.position = new_pos;
+                                }
+                            }
+                        }
+                        (StatusCode::OK, Json(json!(g.roles))).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/api/v10/guilds/{guild_id}/roles/{role_id}",
+                patch(
+                    move |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                          AxumPath((gid, rid)): AxumPath<(u64, u64)>,
+                          headers: HeaderMap,
+                          Json(body): Json<Value>| async move {
+                        let path = format!("/api/v10/guilds/{gid}/roles/{rid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("PATCH", &path, &headers, &body)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(g) = guard.guilds.get_mut(&gid) else {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10004, "message": "Unknown Guild"})),
+                            )
+                                .into_response();
+                        };
+                        let Some(role) = g.roles.iter_mut().find(|r| r.id.get() == rid) else {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10011, "message": "Unknown Role"})),
+                            )
+                                .into_response();
+                        };
+                        let updated = apply_mock_role_patch(role, &body);
+                        *role = updated.clone();
+                        (StatusCode::OK, Json(json!(updated))).into_response()
+                    },
+                )
+                .delete(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath((gid, rid)): AxumPath<(u64, u64)>,
+                     headers: HeaderMap| async move {
+                        let path = format!("/api/v10/guilds/{gid}/roles/{rid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("DELETE", &path, &headers, &Value::Null)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(g) = guard.guilds.get_mut(&gid) {
+                            g.roles.retain(|r| r.id.get() != rid);
+                        }
+                        StatusCode::NO_CONTENT.into_response()
+                    },
+                ),
+            )
+            .route(
+                "/api/v10/guilds/{guild_id}/members/{user_id}",
+                get(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath((gid, uid)): AxumPath<(u64, u64)>,
+                     headers: HeaderMap| async move {
+                        let path = format!("/api/v10/guilds/{gid}/members/{uid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("GET", &path, &headers, &Value::Null)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.guilds.get(&gid).and_then(|g| g.members.get(&uid)) {
+                            Some(m) => (StatusCode::OK, Json(json!(m))).into_response(),
+                            None => (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10007, "message": "Unknown Member"})),
+                            )
+                                .into_response(),
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/v10/guilds/{guild_id}/channels",
+                get(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath(gid): AxumPath<u64>,
+                     headers: HeaderMap| async move {
+                        let path = format!("/api/v10/guilds/{gid}/channels");
+                        if let Some(st) =
+                            shared.record_and_check_failure("GET", &path, &headers, &Value::Null)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.guilds.get(&gid) {
+                            Some(g) => (StatusCode::OK, Json(json!(g.channels))).into_response(),
+                            None => (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10004, "message": "Unknown Guild"})),
+                            )
+                                .into_response(),
+                        }
+                    },
+                )
+                .post(
+                    move |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                          AxumPath(gid): AxumPath<u64>,
+                          headers: HeaderMap,
+                          Json(body): Json<Value>| async move {
+                        let path = format!("/api/v10/guilds/{gid}/channels");
+                        if let Some(st) =
+                            shared.record_and_check_failure("POST", &path, &headers, &body)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let new_id = shared.alloc_id();
+                        let mut base = GuildChannel::default();
+                        base.id = ChannelId::new(new_id);
+                        base.base.guild_id = GuildId::new(gid);
+                        base.base.name = "new-channel".parse().unwrap();
+                        let created = apply_mock_channel_patch(&base, &body, &shared);
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(g) = guard.guilds.get_mut(&gid) else {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10004, "message": "Unknown Guild"})),
+                            )
+                                .into_response();
+                        };
+                        g.channels.push(created.clone());
+                        (StatusCode::CREATED, Json(json!(created))).into_response()
+                    },
+                )
+                .patch(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath(gid): AxumPath<u64>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        let path = format!("/api/v10/guilds/{gid}/channels");
+                        if let Some(st) =
+                            shared.record_and_check_failure("PATCH", &path, &headers, &body)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(g) = guard.guilds.get_mut(&gid)
+                            && let Some(items) = body.as_array()
+                        {
+                            for item in items {
+                                let cid = item
+                                    .get("id")
+                                    .and_then(|v| {
+                                        v.as_u64()
+                                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                                    })
+                                    .unwrap_or(0);
+                                let new_pos = item
+                                    .get("position")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|p| u16::try_from(p).ok());
+                                let parent_update = item.get("parent_id").map(|v| {
+                                    v.as_u64()
+                                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                                        .map(ChannelId::new)
+                                });
+                                let lock_perms = item
+                                    .get("lock_permissions")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let parent_overwrites = if lock_perms {
+                                    parent_update.flatten().and_then(|pid| {
+                                        g.channels
+                                            .iter()
+                                            .find(|c| c.id == pid)
+                                            .map(|p| p.permission_overwrites.clone())
+                                    })
+                                } else {
+                                    None
+                                };
+                                if let Some(ch) = g.channels.iter_mut().find(|c| c.id.get() == cid)
+                                {
+                                    if let Some(pos) = new_pos {
+                                        ch.position = pos;
+                                    }
+                                    if let Some(parent_opt) = parent_update {
+                                        ch.parent_id = parent_opt;
+                                    }
+                                    if let Some(ows) = parent_overwrites {
+                                        ch.permission_overwrites = ows;
+                                    }
+                                }
+                            }
+                        }
+                        StatusCode::NO_CONTENT.into_response()
+                    },
+                ),
+            )
+            .route(
+                "/api/v10/channels/{channel_id}",
+                get(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath(cid): AxumPath<u64>,
+                     headers: HeaderMap| async move {
+                        let path = format!("/api/v10/channels/{cid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("GET", &path, &headers, &Value::Null)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        for g in guard.guilds.values() {
+                            if let Some(ch) = g.channels.iter().find(|c| c.id.get() == cid) {
+                                return (StatusCode::OK, Json(json!(ch))).into_response();
+                            }
+                        }
+                        (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"code": 10003, "message": "Unknown Channel"})),
+                        )
+                            .into_response()
+                    },
+                )
+                .patch(
+                    move |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                          AxumPath(cid): AxumPath<u64>,
+                          headers: HeaderMap,
+                          Json(body): Json<Value>| async move {
+                        let path = format!("/api/v10/channels/{cid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("PATCH", &path, &headers, &body)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        for g in guard.guilds.values_mut() {
+                            if let Some(ch) = g.channels.iter_mut().find(|c| c.id.get() == cid) {
+                                let updated = apply_mock_channel_patch(ch, &body, &shared);
+                                *ch = updated.clone();
+                                return (StatusCode::OK, Json(json!(updated))).into_response();
+                            }
+                        }
+                        (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"code": 10003, "message": "Unknown Channel"})),
+                        )
+                            .into_response()
+                    },
+                )
+                .delete(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath(cid): AxumPath<u64>,
+                     headers: HeaderMap| async move {
+                        let path = format!("/api/v10/channels/{cid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("DELETE", &path, &headers, &Value::Null)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        for g in guard.guilds.values_mut() {
+                            if let Some(idx) = g.channels.iter().position(|c| c.id.get() == cid) {
+                                let removed = g.channels.remove(idx);
+                                return (StatusCode::OK, Json(json!(removed))).into_response();
+                            }
+                        }
+                        (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"code": 10003, "message": "Unknown Channel"})),
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/api/v10/channels/{channel_id}/permissions/{target_id}",
+                put(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath((cid, tid)): AxumPath<(u64, u64)>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        let path = format!("/api/v10/channels/{cid}/permissions/{tid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("PUT", &path, &headers, &body)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        StatusCode::NO_CONTENT.into_response()
+                    },
+                ),
+            )
+            .route(
+                "/api/v10/channels/{channel_id}/messages",
+                post(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath(cid): AxumPath<u64>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        let path = format!("/api/v10/channels/{cid}/messages");
+                        if let Some(st) =
+                            shared.record_and_check_failure("POST", &path, &headers, &body)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let bot_uid = {
+                            let guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.bot_uid
+                        };
+                        let mut msg = Message::default();
+                        msg.id = MessageId::new(shared.alloc_id());
+                        msg.channel_id = GenericChannelId::new(cid);
+                        msg.author.id = UserId::new(bot_uid);
+                        msg.author.name = "wlm-test-bot".parse().unwrap();
+                        (StatusCode::OK, Json(json!(msg))).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/api/v10/channels/{channel_id}/messages/{message_id}",
+                patch(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath((cid, mid)): AxumPath<(u64, u64)>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        let path = format!("/api/v10/channels/{cid}/messages/{mid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("PATCH", &path, &headers, &body)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let bot_uid = {
+                            let guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.bot_uid
+                        };
+                        let mut msg = Message::default();
+                        msg.id = MessageId::new(mid);
+                        msg.channel_id = GenericChannelId::new(cid);
+                        msg.author.id = UserId::new(bot_uid);
+                        msg.author.name = "wlm-test-bot".parse().unwrap();
+                        (StatusCode::OK, Json(json!(msg))).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/api/v10/users/@me/channels",
+                post(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        let path = "/api/v10/users/@me/channels";
+                        if let Some(st) =
+                            shared.record_and_check_failure("POST", path, &headers, &body)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let recipient_id = body
+                            .get("recipient_id")
+                            .and_then(|v| {
+                                v.as_u64()
+                                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                            })
+                            .unwrap_or(1);
+                        let mut recipient = User::default();
+                        recipient.id = UserId::new(recipient_id);
+                        recipient.name = format!("user-{recipient_id}").parse().unwrap();
+                        let dm_id = shared.alloc_id();
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": dm_id.to_string(),
+                                "type": 1,
+                                "recipients": [recipient]
+                            })),
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .with_state(shared.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        }));
+
+        let token: serenity::prelude::Token = "Bot.test-token.placeholder".parse().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http = Arc::new(
+            HttpBuilder::new(token)
+                .client(client)
+                .proxy(format!("http://{addr}"))
+                .ratelimiter_disabled(true)
+                .build(),
+        );
+        let handle = wlm_discord_bot::state::DiscordHandle { http, cache };
+
+        Self {
+            bot_uid,
+            shared,
+            handle,
+            _server: server,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn handle(&self) -> wlm_discord_bot::state::DiscordHandle {
+        self.handle.clone()
+    }
+
+    #[allow(dead_code)]
+    pub async fn attach_to(&self, state: &AppState) {
+        state
+            .mark_bot_ready(
+                "wlm-test-bot".to_string(),
+                self.bot_uid,
+                self.handle.clone(),
+            )
+            .await;
+    }
+
+    #[allow(dead_code)]
+    pub fn recorded_requests(&self) -> Vec<RecordedDiscordRequest> {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requests
+            .clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_requests(&self) {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requests
+            .clear();
+    }
+
+    #[allow(dead_code)]
+    pub fn add_failing_route(&self, method: &str, path_contains: &str, status: StatusCode) {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failing_routes
+            .push((method.to_string(), path_contains.to_string(), status));
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_failing_routes(&self) {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failing_routes
+            .clear();
+    }
+}

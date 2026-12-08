@@ -1187,4 +1187,273 @@ mod tests {
         assert!(result.stopped_on_duplicate_page);
         assert_eq!(result.transactions.len(), 1);
     }
+
+    #[test]
+    fn parse_retry_after_delay_handles_zero_integer_float_clamp_and_exponential_fallback() {
+        use reqwest::header::HeaderValue;
+
+        assert_eq!(
+            parse_retry_after_delay(Some(&HeaderValue::from_static("0")), 0),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            parse_retry_after_delay(Some(&HeaderValue::from_static("5")), 0),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            parse_retry_after_delay(Some(&HeaderValue::from_static("180")), 0),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            parse_retry_after_delay(Some(&HeaderValue::from_static("0.05")), 0),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            parse_retry_after_delay(Some(&HeaderValue::from_static("0.001")), 0),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            parse_retry_after_delay(Some(&HeaderValue::from_static("not-a-number")), 0),
+            Duration::from_secs(1)
+        );
+        assert_eq!(parse_retry_after_delay(None, 2), Duration::from_secs(4));
+        assert_eq!(parse_retry_after_delay(None, 10), Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn retries_http_429_with_retry_after_and_recovers_all_pages() {
+        use axum::extract::Query;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let page2_attempts = Arc::new(AtomicUsize::new(0));
+        let page2_attempts_bg = Arc::clone(&page2_attempts);
+        let mock = Router::new().route(
+            "/transactions",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let page2_attempts = Arc::clone(&page2_attempts_bg);
+                async move {
+                    let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                    if page == 2 {
+                        let attempt = page2_attempts.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            return (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                [(header::RETRY_AFTER, "0")],
+                                Json(json!({ "message": "Rate limit exceeded" })),
+                            )
+                                .into_response();
+                        }
+                        if attempt == 1 {
+                            return (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                [(header::RETRY_AFTER, "0.02")],
+                                Json(json!({ "message": "Rate limit exceeded" })),
+                            )
+                                .into_response();
+                        }
+                    }
+                    let next = if page < 3 {
+                        json!(format!("http://mock/transactions?page={}", page + 1))
+                    } else {
+                        Value::Null
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "data": [{
+                                "id": format!("gb_retry_ok_p{page}"),
+                                "amount": 20.0,
+                                "currency": "USD",
+                                "status": "succeeded",
+                                "created_at": "2026-12-01T10:00:00Z",
+                                "contact": { "email": format!("retry{page}@example.org") }
+                            }],
+                            "links": { "next": next },
+                            "meta": { "current_page": page, "last_page": 3, "total": 3 }
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        }));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result =
+            fetch_givebutter_transactions_with_meta(&client, &format!("http://{addr}"), "key", 10)
+                .await
+                .expect("transient 429 on page 2 must recover cleanly");
+
+        assert_eq!(page2_attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(result.pages_fetched, 3);
+        assert!(!result.truncated);
+        let ids: Vec<&str> = result
+            .transactions
+            .iter()
+            .map(|t| t.external_transaction_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["gb_retry_ok_p1", "gb_retry_ok_p2", "gb_retry_ok_p3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_http_429_exhausts_max_rate_limit_retries_and_errors() {
+        use axum::extract::Query;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let page2_attempts = Arc::new(AtomicUsize::new(0));
+        let page2_attempts_bg = Arc::clone(&page2_attempts);
+        let mock = Router::new().route(
+            "/transactions",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let page2_attempts = Arc::clone(&page2_attempts_bg);
+                async move {
+                    let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                    if page == 2 {
+                        page2_attempts.fetch_add(1, Ordering::SeqCst);
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [(header::RETRY_AFTER, "0")],
+                            Json(json!({ "message": "Still rate limited" })),
+                        )
+                            .into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "data": [{ "id": "gb_exhaust_p1", "amount": 10.0, "status": "succeeded" }],
+                            "links": { "next": "http://mock/transactions?page=2" },
+                            "meta": { "current_page": 1, "last_page": 2, "total": 2 }
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        }));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err =
+            fetch_givebutter_transactions_with_meta(&client, &format!("http://{addr}"), "key", 10)
+                .await
+                .expect_err("persistent 429 must fail after MAX_RATE_LIMIT_RETRIES");
+
+        assert_eq!(
+            page2_attempts.load(Ordering::SeqCst),
+            MAX_RATE_LIMIT_RETRIES + 1,
+            "expected 1 initial attempt + MAX_RATE_LIMIT_RETRIES retries on page 2"
+        );
+        assert!(err.contains("HTTP 429 on page 2"), "err={err}");
+        assert!(
+            err.contains(&format!("after {MAX_RATE_LIMIT_RETRIES} retries")),
+            "err={err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_pagination_http_500_and_invalid_json_abort_without_partial_success() {
+        use axum::extract::Query;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        // 1. Mid-pagination HTTP 500 on page 2 aborts cleanly with error.
+        let mock_500 = Router::new().route(
+            "/transactions",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                if page == 2 {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "upstream outage" })),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "data": [{ "id": "gb_500_p1", "amount": 15.0, "status": "succeeded" }],
+                        "links": { "next": "http://mock/transactions?page=2" },
+                        "meta": { "current_page": 1, "last_page": 3, "total": 3 }
+                    })),
+                )
+                    .into_response()
+            }),
+        );
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let _s1 = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(l1, mock_500).await;
+        }));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err_500 =
+            fetch_givebutter_transactions_with_meta(&client, &format!("http://{a1}"), "key", 10)
+                .await
+                .expect_err("mid-pagination HTTP 500 must return Err");
+        assert!(err_500.contains("HTTP 500 on page 2"), "err={err_500}");
+
+        // 2. Mid-pagination malformed JSON on page 2 aborts cleanly with parse error.
+        let mock_bad_json = Router::new().route(
+            "/transactions",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                if page == 2 {
+                    return (StatusCode::OK, "{not-valid-json").into_response();
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "data": [{ "id": "gb_badjson_p1", "amount": 15.0, "status": "succeeded" }],
+                        "links": { "next": "http://mock/transactions?page=2" },
+                        "meta": { "current_page": 1, "last_page": 2, "total": 2 }
+                    })),
+                )
+                    .into_response()
+            }),
+        );
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let _s2 = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(l2, mock_bad_json).await;
+        }));
+
+        let err_json =
+            fetch_givebutter_transactions_with_meta(&client, &format!("http://{a2}"), "key", 10)
+                .await
+                .expect_err("mid-pagination invalid JSON must return Err");
+        assert!(
+            err_json.contains("Failed to parse Givebutter API response JSON"),
+            "err={err_json}"
+        );
+    }
 }

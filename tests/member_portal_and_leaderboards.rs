@@ -316,6 +316,18 @@ async fn member_portal_aggregates_stats_and_supports_non_members() {
     assert_eq!(other_resp.status(), StatusCode::OK);
     let other_body = json_body(other_resp).await;
     assert_eq!(other_body["xp"]["total_xp"], 0);
+    let other_daily = other_body["xp"]["daily_xp_14d"].as_array().unwrap();
+    assert_eq!(other_daily.len(), 14);
+    assert!(
+        other_daily.iter().all(|b| {
+            b["total_xp"] == 0
+                && b["message_xp"] == 0
+                && b["voice_xp"] == 0
+                && b["reaction_xp"] == 0
+                && b["bonus_xp"] == 0
+        }),
+        "OTHER_GUILD_ID daily_xp_14d must be completely zeroed and isolated from TEST_GUILD_ID"
+    );
     assert_eq!(other_body["qa"]["total_questions"], 0);
     assert_eq!(other_body["profile"]["has_profile"], false);
     assert_eq!(other_body["appeals"]["total_appealable_cases"], 0);
@@ -866,4 +878,185 @@ async fn public_leaderboards_enforce_opt_in_zero_snowflakes_gdpr_and_cache_heade
         .await
         .unwrap();
     assert_eq!(tomato_still_open.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn daily_xp_14d_buckets_handle_reset_markers_cutoff_boundary_negative_xp_and_opt_out() {
+    let pool = test_pool().await;
+    let state = test_state(pool.clone());
+    db::guilds::upsert_guild(&pool, TEST_GUILD_ID, "Bucket Guild A", None, true)
+        .await
+        .unwrap();
+    db::guilds::upsert_guild(&pool, OTHER_GUILD_ID, "Bucket Guild B", None, true)
+        .await
+        .unwrap();
+
+    let app = api::build_router(state.clone());
+    let scope_key = guild_scope_key(TEST_GUILD_ID);
+
+    // Pin a deterministic midday UTC timestamp for direct bucket boundary checks so tests never
+    // flake near UTC midnight.
+    let today_naive = Utc::now().date_naive();
+    let midday_now = today_naive.and_hms_opt(12, 0, 0).unwrap().and_utc();
+    let day_minus_14_late = format!(
+        "{}T23:59:59Z",
+        (today_naive - chrono::Duration::days(14)).format("%Y-%m-%d")
+    );
+    let day_minus_13_start = format!(
+        "{}T00:00:00Z",
+        (today_naive - chrono::Duration::days(13)).format("%Y-%m-%d")
+    );
+    let day_minus_2 = format!(
+        "{}T10:00:00Z",
+        (today_naive - chrono::Duration::days(2)).format("%Y-%m-%d")
+    );
+    let day_minus_1 = format!(
+        "{}T10:00:00Z",
+        (today_naive - chrono::Duration::days(1)).format("%Y-%m-%d")
+    );
+    let day_today = format!("{}T10:00:00Z", today_naive.format("%Y-%m-%d"));
+
+    // 1. Seed pre-reset XP in TEST_GUILD_ID and active XP in OTHER_GUILD_ID.
+    sqlx::query(
+        "INSERT INTO xp_ledger (guild_id, user_id, amount, source, reason, created_at)
+         VALUES ($1, $2, 777, 'message', 'pre-reset chat', $3),
+                ($4, $2, 333, 'voice', 'other guild voice', $5)",
+    )
+    .bind(TEST_GUILD_ID as i64)
+    .bind(ALICE_UID as i64)
+    .bind(&day_minus_2)
+    .bind(OTHER_GUILD_ID as i64)
+    .bind(&day_today)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 2. Insert a guild-wide reset marker in TEST_GUILD_ID (must exclude pre-reset 777 XP in
+    //    TEST_GUILD_ID while leaving OTHER_GUILD_ID intact).
+    sqlx::query(
+        "INSERT INTO xp_ledger (guild_id, user_id, amount, source, reason, created_at)
+         VALUES ($1, 0, 0, 'reset', 'seasonal reset', $2)",
+    )
+    .bind(TEST_GUILD_ID as i64)
+    .bind(&day_minus_2)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 3. Seed post-reset rows covering:
+    //    - Day -14 (23:59:59Z): strictly outside the 14-day window -> EXCLUDED
+    //    - Day -13 (00:00:00Z): exact start of the 14-day window -> INCLUDED at index 0
+    //    - Day -1: positive message (+50) + positive admin_award (+100) + negative admin_award (-35)
+    //    - Day 0 (today): voice (+25)
+    sqlx::query(
+        "INSERT INTO xp_ledger (guild_id, user_id, amount, source, reason, created_at)
+         VALUES ($1, $2, 500, 'message', 'too old day -14', $3),
+                ($1, $2, 42, 'reaction', 'exact boundary day -13', $4),
+                ($1, $2, 50, 'message', 'day -1 chat', $5),
+                ($1, $2, 100, 'admin_award', 'day -1 bonus', $5),
+                ($1, $2, -35, 'admin_award', 'day -1 correction', $5),
+                ($1, $2, 25, 'voice', 'today voice', $6)",
+    )
+    .bind(TEST_GUILD_ID as i64)
+    .bind(ALICE_UID as i64)
+    .bind(&day_minus_14_late)
+    .bind(&day_minus_13_start)
+    .bind(&day_minus_1)
+    .bind(&day_today)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let buckets_a =
+        db::xp_ledger::list_user_daily_xp_buckets(&pool, ALICE_UID, TEST_GUILD_ID, 14, midday_now)
+            .await
+            .unwrap();
+    assert_eq!(buckets_a.len(), 14);
+
+    // Day -13 included at index 0; day -14 completely excluded.
+    assert_eq!(buckets_a[0].reaction_xp, 42);
+    assert_eq!(buckets_a[0].total_xp, 42);
+
+    // Day -2 (index 11) had 777 pre-reset XP -> completely excluded by guild reset marker!
+    assert_eq!(buckets_a[11].message_xp, 0);
+    assert_eq!(buckets_a[11].total_xp, 0);
+
+    // Day -1 (index 12) reflects negative admin_award adjustment: +100 - 35 = +65 bonus, +50 msg = 115.
+    assert_eq!(buckets_a[12].message_xp, 50);
+    assert_eq!(buckets_a[12].bonus_xp, 65);
+    assert_eq!(buckets_a[12].total_xp, 115);
+
+    // Today (index 13) includes only TEST_GUILD_ID's 25 voice XP (NOT OTHER_GUILD_ID's 333).
+    assert_eq!(buckets_a[13].voice_xp, 25);
+    assert_eq!(buckets_a[13].total_xp, 25);
+
+    // Verify net sum across all 14 buckets excludes both day -14 (500) and pre-reset (777).
+    let total_sum_a: i64 = buckets_a.iter().map(|b| b.total_xp).sum();
+    assert_eq!(total_sum_a, 42 + 115 + 25);
+
+    // Cross-guild isolation: OTHER_GUILD_ID still sees its own 333 voice XP unaffected by Guild A's reset.
+    let buckets_b =
+        db::xp_ledger::list_user_daily_xp_buckets(&pool, ALICE_UID, OTHER_GUILD_ID, 14, midday_now)
+            .await
+            .unwrap();
+    assert_eq!(buckets_b.len(), 14);
+    assert_eq!(buckets_b[13].voice_xp, 333);
+    assert_eq!(buckets_b[13].total_xp, 333);
+    assert_eq!(buckets_b.iter().map(|b| b.total_xp).sum::<i64>(), 333);
+
+    // 4. Portal HTTP endpoint reflects negative-adjusted post-reset buckets before opt-out,
+    //    and suppresses daily_xp_14d to [] once GDPR `xp_tracking` restriction is active!
+    let alice_cookie =
+        create_signed_member_session_cookie(&state, "portal-edge-alice", ALICE_UID, true).await;
+
+    let before_opt_out = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/member/portal?guild_id={TEST_GUILD_ID}"))
+                .header(header::COOKIE, &alice_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(before_opt_out.status(), StatusCode::OK);
+    let before_json = json_body(before_opt_out).await;
+    assert_eq!(before_json["xp"]["xp_opted_out"], false);
+    assert_eq!(
+        before_json["xp"]["daily_xp_14d"].as_array().unwrap().len(),
+        14
+    );
+    assert_eq!(before_json["xp"]["daily_xp_14d"][12]["bonus_xp"], 65);
+    assert_eq!(before_json["xp"]["daily_xp_14d"][12]["total_xp"], 115);
+
+    db::privacy::restrictions::add_restriction(
+        &pool,
+        &scope_key,
+        ALICE_UID,
+        "xp_tracking",
+        Some("Opt out of XP analytics"),
+    )
+    .await
+    .unwrap();
+
+    let after_opt_out = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/member/portal?guild_id={TEST_GUILD_ID}"))
+                .header(header::COOKIE, &alice_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_opt_out.status(), StatusCode::OK);
+    let after_json = json_body(after_opt_out).await;
+    assert_eq!(after_json["xp"]["xp_opted_out"], true);
+    assert_eq!(
+        after_json["xp"]["daily_xp_14d"],
+        serde_json::json!([]),
+        "GDPR xp_tracking opt-out must suppress daily_xp_14d to an empty array"
+    );
 }

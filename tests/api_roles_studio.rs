@@ -10,17 +10,20 @@ use serenity::model::permissions::Permissions;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-use common::{create_signed_session_cookie, test_pool};
+use common::{
+    MockDiscordGuildSpec, MockDiscordServer, create_signed_session_cookie, mock_discord_channel,
+    mock_discord_member, mock_discord_role, test_pool,
+};
+use serenity::model::channel::{ChannelType, PermissionOverwrite, PermissionOverwriteType};
+use serenity::model::id::RoleId;
 use wlm_discord_bot::api;
 use wlm_discord_bot::api::routes::{
     MAX_AUDIT_PERM_NAMES, MAX_DISCORD_GUILD_ROLES, bounded_permission_names,
-    collect_guild_role_usages, format_role_color_hex,
+    collect_guild_role_usages,
 };
 use wlm_discord_bot::config::AppConfig;
 use wlm_discord_bot::db;
-use wlm_discord_bot::db::admin_audit::{
-    AdminAuditFilter, AuditCategory, AuditEntry, AuditSource, AuditTargetType,
-};
+use wlm_discord_bot::db::admin_audit::AdminAuditFilter;
 use wlm_discord_bot::db::ask_mod::settings::AskModSettingsUpdate;
 use wlm_discord_bot::db::automod::AutomodRuleInput;
 use wlm_discord_bot::db::donations::DonationSettingsUpdate;
@@ -613,9 +616,13 @@ async fn collect_guild_role_usages_covers_all_15_sources_with_multi_guild_isolat
 }
 
 #[tokio::test]
-async fn role_studio_admin_audit_entries_persist_cleanly_without_truncation() {
+async fn role_studio_online_mutations_enforce_rbac_ceilings_conflicts_and_emit_real_audit_logs() {
     let pool = test_pool().await;
-    db::guilds::upsert_guild(&pool, GUILD_A, "Audit Roles Guild", None, true)
+    db::guilds::upsert_guild(&pool, GUILD_A, "Online Roles Guild A", None, true)
+        .await
+        .unwrap();
+    db::guilds::set_primary_guild(&pool, GUILD_A).await.unwrap();
+    db::guilds::upsert_guild(&pool, GUILD_B, "Online Roles Guild B", None, true)
         .await
         .unwrap();
 
@@ -623,114 +630,560 @@ async fn role_studio_admin_audit_entries_persist_cleanly_without_truncation() {
     assert_eq!(granted_count, 52);
     assert_eq!(granted_names.len(), MAX_AUDIT_PERM_NAMES);
 
-    let role_id = 888_000_000_000_000_001u64;
-    let cloned_id = 888_000_000_000_000_002u64;
+    let bot_uid: u64 = 900_000_000_000_000_700;
+    let guild_owner_uid: u64 = 900_000_000_000_000_703;
+    let manage_guild_only_uid: u64 = 900_000_000_000_000_704;
+    let scoped_admin_uid: u64 = 900_000_000_000_000_705;
 
-    let entries = [
-        AuditEntry::new(
-            GUILD_A,
-            AuditCategory::Roles,
-            "roles.role_created",
-            "Created role @StudioTest",
-        )
-        .actor(Some(ADMIN_UID), "AdminTest")
-        .source(AuditSource::Dashboard)
-        .target(AuditTargetType::Role, role_id, "@StudioTest")
-        .details(json!({
-            "name": "StudioTest",
-            "color_hex": format_role_color_hex(0x2F5233),
-            "hoist": true,
-            "mentionable": false,
-            "position": 5,
-            "permissions_bits": Permissions::all().bits().to_string(),
-            "granted_permissions": granted_names,
-            "granted_permissions_count": granted_count,
-            "position_warning": null,
-        })),
-        AuditEntry::new(
-            GUILD_A,
-            AuditCategory::Roles,
-            "roles.role_updated",
-            "Updated role @StudioTest (changed: name, permissions)",
-        )
-        .actor(Some(ADMIN_UID), "AdminTest")
-        .source(AuditSource::Dashboard)
-        .target(AuditTargetType::Role, role_id, "@StudioTest")
-        .details(json!({
-            "is_everyone": false,
-            "changed_fields": ["name", "permissions"],
-            "before": {
-                "name": "StudioTest",
-                "color_hex": "#2f5233",
-                "hoist": true,
-                "mentionable": false,
-                "permissions_bits": "1024",
+    let role_bot_top: u64 = 888_000_000_000_000_050;
+    let role_admin: u64 = 888_000_000_000_000_040;
+    let role_high: u64 = 888_000_000_000_000_030;
+    let role_scoped_admin: u64 = 888_000_000_000_000_020;
+    let role_manage_guild_only: u64 = 888_000_000_000_000_018;
+    let role_mod: u64 = 888_000_000_000_000_015;
+    let role_source: u64 = 888_000_000_000_000_010;
+    let role_guild_b_target: u64 = 888_000_000_000_000_099;
+
+    let ch_public: u64 = 889_000_000_000_000_001;
+    let ch_flaky: u64 = 889_000_000_000_000_002;
+    let ch_private: u64 = 889_000_000_000_000_003;
+
+    let mock = MockDiscordServer::spawn(
+        bot_uid,
+        vec![
+            MockDiscordGuildSpec {
+                guild_id: GUILD_A,
+                name: "Online Roles Guild A".to_string(),
+                owner_id: guild_owner_uid,
+                features: vec!["COMMUNITY".to_string()],
+                rules_channel_id: None,
+                roles: vec![
+                    mock_discord_role(
+                        GUILD_A,
+                        GUILD_A,
+                        "@everyone",
+                        0,
+                        Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+                        false,
+                    ),
+                    mock_discord_role(
+                        GUILD_A,
+                        role_source,
+                        "Community Helper",
+                        6,
+                        Permissions::SEND_MESSAGES,
+                        false,
+                    ),
+                    mock_discord_role(
+                        GUILD_A,
+                        role_mod,
+                        "Moderator",
+                        12,
+                        Permissions::MODERATE_MEMBERS,
+                        false,
+                    ),
+                    mock_discord_role(
+                        GUILD_A,
+                        role_manage_guild_only,
+                        "Guild Config Only",
+                        18,
+                        Permissions::MANAGE_GUILD,
+                        false,
+                    ),
+                    mock_discord_role(
+                        GUILD_A,
+                        role_scoped_admin,
+                        "Scoped Role Manager",
+                        20,
+                        Permissions::MANAGE_GUILD
+                            | Permissions::MANAGE_ROLES
+                            | Permissions::SEND_MESSAGES,
+                        false,
+                    ),
+                    mock_discord_role(
+                        GUILD_A,
+                        role_high,
+                        "Executive Council",
+                        25,
+                        Permissions::MANAGE_MESSAGES,
+                        false,
+                    ),
+                    mock_discord_role(
+                        GUILD_A,
+                        role_admin,
+                        "Server Admin",
+                        30,
+                        Permissions::ADMINISTRATOR,
+                        false,
+                    ),
+                    mock_discord_role(
+                        GUILD_A,
+                        role_bot_top,
+                        "WLM Bot",
+                        50,
+                        Permissions::ADMINISTRATOR,
+                        false,
+                    ),
+                ],
+                members: vec![
+                    mock_discord_member(GUILD_A, bot_uid, "wlm-test-bot", &[role_bot_top]),
+                    mock_discord_member(GUILD_A, guild_owner_uid, "guild-owner", &[]),
+                    mock_discord_member(GUILD_A, ADMIN_UID, "admin-a", &[role_admin]),
+                    mock_discord_member(
+                        GUILD_A,
+                        manage_guild_only_uid,
+                        "config-only",
+                        &[role_manage_guild_only],
+                    ),
+                    mock_discord_member(
+                        GUILD_A,
+                        scoped_admin_uid,
+                        "scoped-admin",
+                        &[role_scoped_admin],
+                    ),
+                    mock_discord_member(GUILD_A, MOD_UID, "mod-a", &[role_mod]),
+                ],
+                channels: vec![
+                    mock_discord_channel(
+                        GUILD_A,
+                        ch_public,
+                        ChannelType::Text,
+                        "general",
+                        None,
+                        0,
+                        vec![PermissionOverwrite {
+                            allow: Permissions::SEND_MESSAGES,
+                            deny: Permissions::empty(),
+                            kind: PermissionOverwriteType::Role(RoleId::new(role_source)),
+                        }],
+                    ),
+                    mock_discord_channel(
+                        GUILD_A,
+                        ch_flaky,
+                        ChannelType::Text,
+                        "announcements",
+                        None,
+                        1,
+                        vec![PermissionOverwrite {
+                            allow: Permissions::SEND_MESSAGES,
+                            deny: Permissions::empty(),
+                            kind: PermissionOverwriteType::Role(RoleId::new(role_source)),
+                        }],
+                    ),
+                    mock_discord_channel(
+                        GUILD_A,
+                        ch_private,
+                        ChannelType::Text,
+                        "secret-vault",
+                        None,
+                        2,
+                        vec![
+                            PermissionOverwrite {
+                                allow: Permissions::empty(),
+                                deny: Permissions::VIEW_CHANNEL,
+                                kind: PermissionOverwriteType::Role(RoleId::new(GUILD_A)),
+                            },
+                            PermissionOverwrite {
+                                allow: Permissions::SEND_MESSAGES,
+                                deny: Permissions::empty(),
+                                kind: PermissionOverwriteType::Role(RoleId::new(role_source)),
+                            },
+                        ],
+                    ),
+                ],
             },
-            "after": {
-                "name": "StudioTestRenamed",
-                "color_hex": "#2f5233",
-                "hoist": true,
-                "mentionable": false,
-                "permissions_bits": "3072",
+            MockDiscordGuildSpec {
+                guild_id: GUILD_B,
+                name: "Online Roles Guild B".to_string(),
+                owner_id: guild_owner_uid,
+                features: vec![],
+                rules_channel_id: None,
+                roles: vec![
+                    mock_discord_role(
+                        GUILD_B,
+                        GUILD_B,
+                        "@everyone",
+                        0,
+                        Permissions::VIEW_CHANNEL,
+                        false,
+                    ),
+                    mock_discord_role(
+                        GUILD_B,
+                        role_guild_b_target,
+                        "Guild B Role",
+                        5,
+                        Permissions::empty(),
+                        false,
+                    ),
+                    mock_discord_role(
+                        GUILD_B,
+                        888_000_000_000_000_098,
+                        "WLM Bot B",
+                        50,
+                        Permissions::ADMINISTRATOR,
+                        false,
+                    ),
+                ],
+                members: vec![mock_discord_member(
+                    GUILD_B,
+                    bot_uid,
+                    "wlm-test-bot",
+                    &[888_000_000_000_000_098],
+                )],
+                channels: vec![],
             },
-            "added_permissions": ["Send Messages"],
-            "removed_permissions": [],
-            "added_permissions_count": 1,
-            "removed_permissions_count": 0,
-        })),
-        AuditEntry::new(
-            GUILD_A,
-            AuditCategory::Roles,
-            "roles.role_cloned",
-            "Cloned role @StudioTestRenamed as @StudioTestRenamed (Copy)",
-        )
-        .actor(Some(ADMIN_UID), "AdminTest")
-        .source(AuditSource::Dashboard)
-        .target(
-            AuditTargetType::Role,
-            cloned_id,
-            "@StudioTestRenamed (Copy)",
-        )
-        .details(json!({
-            "source_role_id": role_id.to_string(),
-            "source_role_name": "StudioTestRenamed",
-            "copy_overwrites": true,
-            "overwrites_copied": 4,
-            "overwrites_skipped": 1,
-            "overwrites_failed": 0,
-            "color_hex": "#2f5233",
-            "hoist": true,
-            "mentionable": false,
-            "permissions_bits": "3072",
-            "position_warning": null,
-        })),
-        AuditEntry::new(
-            GUILD_A,
-            AuditCategory::Roles,
-            "roles.role_deleted",
-            "Deleted role @StudioTestRenamed (Copy)",
-        )
-        .actor(Some(ADMIN_UID), "AdminTest")
-        .source(AuditSource::Dashboard)
-        .target(
-            AuditTargetType::Role,
-            cloned_id,
-            "@StudioTestRenamed (Copy)",
-        )
-        .details(json!({
-            "name": "StudioTestRenamed (Copy)",
-            "color_hex": "#2f5233",
-            "position": 4,
-            "member_count": 0,
-            "had_bot_usages": false,
-            "permissions_bits": "3072",
-        })),
+        ],
+    )
+    .await;
+
+    let state = build_test_state(pool.clone());
+    mock.attach_to(&state).await;
+
+    let admin_cookie =
+        create_signed_session_cookie(&state, "adm-online-roles", ADMIN_UID, true, true, true).await;
+    let mod_cookie =
+        create_signed_session_cookie(&state, "mod-online-roles", MOD_UID, false, true, false).await;
+    let manage_guild_cookie = create_signed_session_cookie(
+        &state,
+        "mg-online-roles",
+        manage_guild_only_uid,
+        true,
+        false,
+        false,
+    )
+    .await;
+    let scoped_cookie = create_signed_session_cookie(
+        &state,
+        "scoped-online-roles",
+        scoped_admin_uid,
+        true,
+        false,
+        false,
+    )
+    .await;
+
+    let admin_hashed = db::sessions::hash_session_token("adm-online-roles");
+    db::sessions::upsert_session_guild_access(
+        &pool,
+        &admin_hashed,
+        GUILD_A,
+        true,
+        true,
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let router = api::build_router(state);
+
+    // 1. Online RBAC: unauthenticated 401, non-admin 403, and cross-guild /api/guilds/{GUILD_B} 403.
+    let cross_guild_cases = [
+        (
+            Method::POST,
+            format!("/api/guilds/{GUILD_B}/roles"),
+            Some(json!({"name": "CrossGuild"})),
+        ),
+        (
+            Method::PATCH,
+            format!("/api/guilds/{GUILD_B}/roles/{role_guild_b_target}"),
+            Some(json!({"name": "Hijacked"})),
+        ),
+        (
+            Method::POST,
+            format!("/api/guilds/{GUILD_B}/roles/{role_guild_b_target}/clone"),
+            Some(json!({"name": "ClonedB"})),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/guilds/{GUILD_B}/roles/{role_guild_b_target}?confirm=true"),
+            None,
+        ),
     ];
+    mock.clear_requests();
+    for (method, uri, body) in cross_guild_cases {
+        let (st_anon, _) = send_req(&router, method.clone(), &uri, None, true, body.clone()).await;
+        assert_eq!(st_anon, StatusCode::UNAUTHORIZED, "401 on {uri}");
 
-    for entry in entries {
-        db::admin_audit::record_strict(&pool, entry).await.unwrap();
+        let (st_mod, _) = send_req(
+            &router,
+            method.clone(),
+            &uri,
+            Some(&mod_cookie),
+            true,
+            body.clone(),
+        )
+        .await;
+        assert_eq!(st_mod, StatusCode::FORBIDDEN, "mod 403 on {uri}");
+
+        let (st_cross, _) = send_req(&router, method, &uri, Some(&admin_cookie), true, body).await;
+        assert_eq!(
+            st_cross,
+            StatusCode::FORBIDDEN,
+            "Guild-A admin must be denied cross-guild access on {uri}"
+        );
+    }
+    assert!(
+        mock.recorded_requests().iter().all(|r| r.method == "GET"),
+        "Cross-guild rejections must never issue mutating Discord REST requests"
+    );
+
+    // 2. Live Discord permission ceilings: MANAGE_GUILD-only admin rejected on all 4 mutations;
+    //    scoped admin blocked from granting unheld permissions or modifying higher roles.
+    mock.clear_requests();
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/api/roles".to_string(),
+            Some(json!({"name": "BlockedByManageRoles"})),
+        ),
+        (
+            Method::PATCH,
+            format!("/api/roles/{role_source}"),
+            Some(json!({"name": "BlockedEdit"})),
+        ),
+        (
+            Method::POST,
+            format!("/api/roles/{role_source}/clone"),
+            Some(json!({"name": "BlockedClone"})),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/roles/{role_source}?confirm=true"),
+            None,
+        ),
+    ] {
+        let (st, _) = send_req(
+            &router,
+            method,
+            &uri,
+            Some(&manage_guild_cookie),
+            true,
+            body,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "MANAGE_GUILD-only admin without MANAGE_ROLES must get 403 on {uri}"
+        );
     }
 
+    let (st_perm_ceil, _) = send_req(
+        &router,
+        Method::POST,
+        "/api/roles",
+        Some(&scoped_cookie),
+        true,
+        Some(json!({
+            "name": "EscalatedRole",
+            "permissions": Permissions::BAN_MEMBERS.bits().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_perm_ceil, StatusCode::FORBIDDEN);
+
+    let (st_rank_ceil, _) = send_req(
+        &router,
+        Method::PATCH,
+        &format!("/api/roles/{role_high}"),
+        Some(&scoped_cookie),
+        true,
+        Some(json!({"name": "AboveScopedCeiling"})),
+    )
+    .await;
+    assert_eq!(st_rank_ceil, StatusCode::FORBIDDEN);
+
+    // Scoped admin cloning role_source with copy_overwrites=true must NOT disclose #secret-vault.
+    let (st_scoped_clone, scoped_clone_body) = send_req(
+        &router,
+        Method::POST,
+        &format!("/api/roles/{role_source}/clone"),
+        Some(&scoped_cookie),
+        true,
+        Some(json!({"name": "Scoped Clone", "copy_overwrites": true})),
+    )
+    .await;
+    assert_eq!(st_scoped_clone, StatusCode::CREATED, "{scoped_clone_body}");
+    assert_eq!(scoped_clone_body["skipped_unviewable_count"], 1);
+    assert!(
+        !scoped_clone_body.to_string().contains("secret-vault"),
+        "unviewable private channel name must never leak in clone response"
+    );
+
+    // 3. Online POST /api/roles — creates role, repositions via PATCH /roles, verifies payload & audit log.
+    mock.clear_requests();
+    let create_perms = Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES;
+    let (st_create, create_body) = send_req(
+        &router,
+        Method::POST,
+        "/api/roles",
+        Some(&admin_cookie),
+        true,
+        Some(json!({
+            "name": "Studio Helpers",
+            "color": 0x2F5233u32,
+            "hoist": true,
+            "mentionable": false,
+            "permissions": create_perms.bits().to_string(),
+            "position": 5
+        })),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::CREATED, "{create_body}");
+    assert_eq!(create_body["ok"], true);
+    assert_eq!(create_body["role"]["name"], "Studio Helpers");
+    assert_eq!(create_body["role"]["color_hex"], "#2f5233");
+    assert_eq!(create_body["role"]["hoist"], true);
+    assert_eq!(create_body["role"]["position"], 5);
+    assert!(create_body["position_warning"].is_null());
+    let created_role_id = create_body["role"]["id"].as_str().unwrap().to_string();
+
+    let create_reqs = mock.recorded_requests();
+    let discord_create = create_reqs
+        .iter()
+        .find(|r| r.method == "POST" && r.path == format!("/api/v10/guilds/{GUILD_A}/roles"))
+        .expect("expected Discord POST /roles");
+    assert_eq!(discord_create.body["name"], "Studio Helpers");
+    assert_eq!(discord_create.body["color"], 0x2F5233u32);
+    assert_eq!(discord_create.body["hoist"], true);
+    assert_eq!(discord_create.body["permissions"], create_perms.bits());
+    assert!(discord_create.audit_reason.is_some());
+    assert!(
+        create_reqs
+            .iter()
+            .any(|r| r.method == "PATCH" && r.path == format!("/api/v10/guilds/{GUILD_A}/roles")),
+        "expected post-create PATCH /roles for positioning"
+    );
+
+    // 4. Online PATCH /api/roles/{role_id} — updates name, color, and permissions; verifies payload & audit log.
+    mock.clear_requests();
+    let updated_perms = create_perms | Permissions::ADD_REACTIONS;
+    let (st_patch, patch_body) = send_req(
+        &router,
+        Method::PATCH,
+        &format!("/api/roles/{created_role_id}"),
+        Some(&admin_cookie),
+        true,
+        Some(json!({
+            "name": "Studio Helpers Renamed",
+            "color": 0x1A73E8u32,
+            "permissions": updated_perms.bits().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_patch, StatusCode::OK, "{patch_body}");
+    assert_eq!(patch_body["role"]["name"], "Studio Helpers Renamed");
+    assert_eq!(patch_body["role"]["color_hex"], "#1a73e8");
+    let changed = patch_body["changed_fields"].as_array().unwrap();
+    assert!(changed.iter().any(|v| v == "name"));
+    assert!(changed.iter().any(|v| v == "color"));
+    assert!(changed.iter().any(|v| v == "permissions"));
+
+    let patch_reqs = mock.recorded_requests();
+    let discord_patch = patch_reqs
+        .iter()
+        .find(|r| {
+            r.method == "PATCH"
+                && r.path == format!("/api/v10/guilds/{GUILD_A}/roles/{created_role_id}")
+        })
+        .expect("expected Discord PATCH /roles/{id}");
+    assert_eq!(discord_patch.body["name"], "Studio Helpers Renamed");
+    assert_eq!(discord_patch.body["color"], 0x1A73E8u32);
+    assert_eq!(discord_patch.body["permissions"], updated_perms.bits());
+
+    // 5. Online POST /api/roles/{role_id}/clone — copies overwrites with injected partial failure.
+    mock.clear_requests();
+    mock.add_failing_route(
+        "PUT",
+        &format!("/api/v10/channels/{ch_flaky}/permissions/"),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    );
+    let (st_clone, clone_body) = send_req(
+        &router,
+        Method::POST,
+        &format!("/api/roles/{role_source}/clone"),
+        Some(&admin_cookie),
+        true,
+        Some(json!({
+            "name": "Community Helper (Copy)",
+            "copy_overwrites": true
+        })),
+    )
+    .await;
+    mock.clear_failing_routes();
+    assert_eq!(st_clone, StatusCode::CREATED, "{clone_body}");
+    assert_eq!(clone_body["role"]["name"], "Community Helper (Copy)");
+    assert_eq!(clone_body["overwrites_copied"], 2);
+    assert_eq!(
+        clone_body["overwrite_failures"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        clone_body["overwrite_failures"][0]["channel_id"],
+        ch_flaky.to_string()
+    );
+    let cloned_role_id: u64 = clone_body["role"]["id"].as_str().unwrap().parse().unwrap();
+
+    // 6. Online DELETE /api/roles/{role_id} — 409 role_in_bot_use guard, then acknowledged delete + cleanup.
+    db::levels::upsert_level_role_reward(&pool, GUILD_A, 15, cloned_role_id, 0)
+        .await
+        .unwrap();
+
+    mock.clear_requests();
+    let (st_conflict, conflict_body) = send_req(
+        &router,
+        Method::DELETE,
+        &format!("/api/roles/{cloned_role_id}?confirm=true&acknowledge_bot_usage=false"),
+        Some(&admin_cookie),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT, "{conflict_body}");
+    assert_eq!(conflict_body["code"], "role_in_bot_use");
+    assert!(
+        !mock
+            .recorded_requests()
+            .iter()
+            .any(|r| r.method == "DELETE"),
+        "409 conflict must prevent Discord DELETE call"
+    );
+
+    mock.clear_requests();
+    let (st_del, del_body) = send_req(
+        &router,
+        Method::DELETE,
+        &format!("/api/roles/{cloned_role_id}?confirm=true&acknowledge_bot_usage=true"),
+        Some(&admin_cookie),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK, "{del_body}");
+    assert_eq!(del_body["ok"], true);
+    assert_eq!(del_body["role_id"], cloned_role_id.to_string());
+    assert!(
+        mock.recorded_requests().iter().any(|r| {
+            r.method == "DELETE"
+                && r.path == format!("/api/v10/guilds/{GUILD_A}/roles/{cloned_role_id}")
+        }),
+        "expected Discord DELETE /roles/{cloned_role_id}"
+    );
+    let remaining_rewards: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM level_role_rewards WHERE guild_id = $1 AND role_id = $2",
+    )
+    .bind(GUILD_A as i64)
+    .bind(cloned_role_id as i64)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining_rewards, 0,
+        "acknowledged role deletion must clean up dangling bot config refs"
+    );
+
+    // 7. Verify REAL handler-emitted admin_audit_logs rows across all 4 Role Studio mutations!
     let filter = AdminAuditFilter {
         category: Some("roles"),
         target_type: Some("role"),
@@ -740,19 +1193,23 @@ async fn role_studio_admin_audit_entries_persist_cleanly_without_truncation() {
     let (rows, total, _has_more) = db::admin_audit::list_filtered(&pool, GUILD_A, &filter)
         .await
         .unwrap();
-    assert_eq!(total, 4);
-    assert_eq!(rows.len(), 4);
+    assert!(
+        total >= 4,
+        "expected at least 4 real role audit rows, got {total}"
+    );
 
     let actions: HashSet<&str> = rows.iter().map(|r| r.action.as_str()).collect();
-    assert_eq!(
-        actions,
-        HashSet::from([
-            "roles.role_created",
-            "roles.role_updated",
-            "roles.role_cloned",
-            "roles.role_deleted",
-        ])
-    );
+    for expected_action in [
+        "roles.role_created",
+        "roles.role_updated",
+        "roles.role_cloned",
+        "roles.role_deleted",
+    ] {
+        assert!(
+            actions.contains(expected_action),
+            "missing handler-emitted audit action {expected_action}; got {actions:?}"
+        );
+    }
 
     for row in &rows {
         assert_eq!(row.category, "roles");
@@ -771,11 +1228,38 @@ async fn role_studio_admin_audit_entries_persist_cleanly_without_truncation() {
         );
     }
 
-    let created = rows
+    let created_audit = rows
         .iter()
         .find(|r| r.action == "roles.role_created")
         .unwrap()
         .parsed_details();
-    assert_eq!(created["granted_permissions_count"], 52);
-    assert_eq!(created["granted_permissions"].as_array().unwrap().len(), 30);
+    assert_eq!(created_audit["name"], "Studio Helpers");
+    assert_eq!(created_audit["color_hex"], "#2f5233");
+
+    let updated_audit = rows
+        .iter()
+        .find(|r| r.action == "roles.role_updated")
+        .unwrap()
+        .parsed_details();
+    assert_eq!(updated_audit["before"]["name"], "Studio Helpers");
+    assert_eq!(updated_audit["after"]["name"], "Studio Helpers Renamed");
+
+    let cloned_role_id_str = cloned_role_id.to_string();
+    let cloned_audit = rows
+        .iter()
+        .find(|r| {
+            r.action == "roles.role_cloned"
+                && r.target_id.as_deref() == Some(cloned_role_id_str.as_str())
+        })
+        .unwrap()
+        .parsed_details();
+    assert_eq!(cloned_audit["overwrites_copied"], 2);
+    assert_eq!(cloned_audit["overwrites_failed"], 1);
+
+    let deleted_audit = rows
+        .iter()
+        .find(|r| r.action == "roles.role_deleted")
+        .unwrap()
+        .parsed_details();
+    assert_eq!(deleted_audit["had_bot_usages"], true);
 }
