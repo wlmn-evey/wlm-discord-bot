@@ -185,13 +185,9 @@ pub fn is_preexisting_member_for_welcome_enrollment(
         return true;
     }
     // On first boot without an explicit cutoff, never treat members who joined >24h ago as fresh arrivals.
-    if grandfather_cutoff.is_none()
+    grandfather_cutoff.is_none()
         && bot_joined_guild_at.is_none()
         && now.signed_duration_since(joined) > chrono::Duration::hours(FIRST_BOOT_RECENT_JOIN_HOURS)
-    {
-        return true;
-    }
-    false
 }
 
 /// Returns `true` ONLY when a non-bot, non-owner, non-pending, non-guest member genuinely has
