@@ -89,20 +89,9 @@ pub fn is_channel_excluded_from_community_games(
             || gcfg.sam_report_channel_id == Some(id)
             || gcfg.xp_excluded_channel_ids.contains(&id)
     };
-    if is_blocked_ch(channel_id) {
-        return true;
-    }
-    if let Some(pid) = parent_channel_id
-        && is_blocked_ch(pid)
-    {
-        return true;
-    }
-    if let Some(cat) = category_id
-        && gcfg.xp_excluded_category_ids.contains(&cat)
-    {
-        return true;
-    }
-    false
+    is_blocked_ch(channel_id)
+        || parent_channel_id.is_some_and(is_blocked_ch)
+        || category_id.is_some_and(|cat| gcfg.xp_excluded_category_ids.contains(&cat))
 }
 
 /// Pure check for whether a channel's role permissions and overwrites allow `@everyone` or the

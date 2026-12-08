@@ -617,10 +617,10 @@ async fn suggestions_and_ask_mod_api_rbac_csrf_and_endpoints() {
     let (st, _) = send_json(&app, "GET", "/api/ask-mod/settings", &ww_cookie, None).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // - Overview exposes pending_suggestions_count but hides active_ask_mod_count for WW
+    // - Overview hides moderation queue counts (pending_suggestions_count & active_ask_mod_count) from non-mod WW staff (`SEC-07`)
     let (st, ov_ww) = send_json(&app, "GET", "/api/overview", &ww_cookie, None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(ov_ww["pending_suggestions_count"], 1);
+    assert_eq!(ov_ww["pending_suggestions_count"], 0);
     assert_eq!(ov_ww["active_ask_mod_count"], 0);
 
     // 4. Moderator RBAC & workflows:

@@ -933,7 +933,7 @@ pub async fn modundo(
     } else if let Some(target_uid) = target_uid_opt {
         reverse_case_discord_action_for_case(
             ctx.http(),
-            state,
+            &state,
             guild_id,
             case_id,
             &voided.action,
@@ -955,7 +955,7 @@ pub async fn modundo(
             .guild(guild_id)
             .map(|g| g.name.to_string())
             .unwrap_or_else(|| "the server".to_string());
-        let privacy_url = resolve_dm_privacy_url(state, guild_id.get()).await;
+        let privacy_url = resolve_dm_privacy_url(&state, guild_id.get()).await;
         let dm_note = appeal
             .reviewer_reason
             .as_deref()
@@ -1024,7 +1024,7 @@ pub async fn modundo(
         "Void Reason",
         voided.void_reason.as_deref().unwrap_or(&reason),
     );
-    send_mod_log_v2(ctx.http(), state, guild_id, log_card).await;
+    send_mod_log_v2(ctx.http(), &state, guild_id, log_card).await;
 
     let appeal_suffix = match auto_overturned_appeal_dm {
         Some((appeal_id, true)) => format!(" · Appeal #{appeal_id} auto-overturned (DM sent)"),

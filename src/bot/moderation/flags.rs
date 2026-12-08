@@ -318,6 +318,27 @@ pub async fn flags(
                             &format!("Reopened {kind_lower} #{fid} from /flags"),
                         )
                         .await;
+                        let mut audit = crate::bot::audit_entry_for_user(
+                            &actor.user,
+                            guild_id.get(),
+                            db::admin_audit::AuditCategory::Moderation,
+                            "moderation.flag_reopened",
+                            format!("Reopened {kind_lower} #{fid} from /flags"),
+                        )
+                        .target(
+                            db::admin_audit::AuditTargetType::Flag,
+                            fid.to_string(),
+                            format!("{kind} #{fid}"),
+                        )
+                        .details(serde_json::json!({
+                            "flag_id": fid,
+                            "kind": kind_lower,
+                            "source": "flags_interactive",
+                        }));
+                        if let Some(uid) = target_uid {
+                            audit = audit.target_user_ref(uid);
+                        }
+                        db::admin_audit::record(&state.pool, audit).await;
                         let mut log_card =
                             ModLogCard::new(format!("🔁 {kind} #{fid} Reopened"), Color::ORANGE)
                                 .field("Reopened By", format!("<@{}>", actor.user.id.get()));

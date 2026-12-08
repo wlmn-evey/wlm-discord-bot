@@ -24,9 +24,14 @@ async fn parity_endpoints_enforce_rbac_validation_and_persist_state() {
     let channel_id: u64 = 1_444_555_666_777_888;
     let mut env = HashMap::new();
     env.insert("GUILD_ID".into(), guild_id.to_string());
+    env.insert("WELCOME_WAGON_ROLE_ID".into(), "1382491029384756300".into());
     env.insert(
         "WELCOME_NEW_IN_TOWN_ROLE_ID".into(),
         "1382491029384756301".into(),
+    );
+    env.insert(
+        "APPROVAL_WAITING_ROOM_CHANNEL_ID".into(),
+        "1382491029384756304".into(),
     );
     env.insert(
         "APPROVAL_UNAPPROVED_ROLE_ID".into(),

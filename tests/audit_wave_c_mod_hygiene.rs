@@ -859,7 +859,7 @@ async fn mod07_mod10_flag_abuse_failover_velocity_dedup_and_cooldown_validation(
     // 2. Velocity escalation failover + clearing `flag_channel_velocity_attempts`.
     rec.posted_messages.lock().unwrap().clear();
     let ch = GenericChannelId::new(CH_GENERAL);
-    let warn_id = warnings::add_channel_flag(
+    let warn_id = warnings::add_channel_warning(
         &pool,
         gid,
         CH_GENERAL,

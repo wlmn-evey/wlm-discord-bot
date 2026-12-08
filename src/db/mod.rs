@@ -160,6 +160,7 @@ pub const BACKUP_TABLES: &[&str] = &[
     "tomato_stats",
     "tomato_inventory",
     "tomato_splatted_states",
+    "tomato_duel_escrows",
     "goose_settings",
     "goose_rampages",
     "goose_actions",

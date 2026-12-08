@@ -532,6 +532,7 @@ pub async fn delete_my_data(
     .map_err(map_privacy_error)?;
     let summary = outcome.summary;
     let verified_donor_guilds = outcome.verified_donor_guilds;
+    let splatted_guilds = outcome.splatted_guilds;
     let closed_ask_mod_threads = outcome.closed_ask_mod_threads;
     let session_cleared = outcome.session_cleared;
 
@@ -558,6 +559,9 @@ pub async fn delete_my_data(
     // Best-effort lock & archive open Ask-a-Mod Discord threads closed during erasure (`CHAOS-06`).
     crate::bot::privacy::lock_and_archive_erased_ask_mod_threads(&state, &closed_ask_mod_threads)
         .await;
+
+    // Best-effort remove active Discord `🍅 Splatted` roles without recreating DB state (`CHAOS-05`).
+    crate::bot::tomato_game::clear_splatted_for_erased_guilds(&state, &splatted_guilds, uid).await;
 
     // Revoke Discord Supporter role if the member held any active verified donor links so
     // erasing donor_member_links cannot be used to bypass future refund revocation.
@@ -1085,6 +1089,7 @@ pub async fn execute_admin_dsr_erasure(
     .map_err(map_privacy_error)?;
     let summary = outcome.summary;
     let verified_donor_guilds = outcome.verified_donor_guilds;
+    let splatted_guilds = outcome.splatted_guilds;
     let closed_ask_mod_threads = outcome.closed_ask_mod_threads;
 
     // Evict active voice XP sessions AND pending departed voice settlements under
@@ -1095,6 +1100,9 @@ pub async fn execute_admin_dsr_erasure(
     // Best-effort lock & archive open Ask-a-Mod Discord threads closed during erasure (`CHAOS-06`).
     crate::bot::privacy::lock_and_archive_erased_ask_mod_threads(&state, &closed_ask_mod_threads)
         .await;
+
+    // Best-effort remove active Discord `🍅 Splatted` roles without recreating DB state (`CHAOS-05`).
+    crate::bot::tomato_game::clear_splatted_for_erased_guilds(&state, &splatted_guilds, uid).await;
 
     // Revoke Discord Supporter role if the member held any active verified donor links so
     // erasing donor_member_links cannot be used to bypass future refund revocation.

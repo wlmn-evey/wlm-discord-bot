@@ -918,7 +918,7 @@ pub async fn list_messages_paged(
 
     let effective_offset = match offset {
         Some(o) => o.max(0),
-        None if tail => total.saturating_sub(limit),
+        None if tail => total.saturating_sub(limit).max(0),
         None => 0,
     };
 

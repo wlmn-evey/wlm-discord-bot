@@ -336,7 +336,7 @@ pub(super) async fn handle_caprese_combo_click(
                 extend_deadline: false,
             });
         }
-        if is_target_on_caprese_cooldown(state, scope_bucket, defender.0.get()) {
+        if is_target_on_caprese_cooldown(&state, scope_bucket, defender.0.get()) {
             spawn_ephemeral_notice(
                 ctx.serenity_context().http.clone(),
                 comp,
@@ -455,7 +455,7 @@ pub(super) async fn handle_caprese_combo_click(
         });
     }
 
-    if !try_claim_target_caprese_cooldown(state, scope_bucket, defender.0.get()) {
+    if !try_claim_target_caprese_cooldown(&state, scope_bucket, defender.0.get()) {
         spawn_ephemeral_notice(
             ctx.serenity_context().http.clone(),
             comp,

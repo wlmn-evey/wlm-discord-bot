@@ -404,6 +404,9 @@ pub struct ErasureExecutionOutcome {
     pub summary: ErasureSummary,
     /// Guilds where active verified Givebutter Supporter links were deleted (for live role removal).
     pub verified_donor_guilds: Vec<u64>,
+    /// Guilds where active `tomato_splatted_states` rows were deleted during erasure so callers
+    /// can best-effort remove the Discord `🍅 Splatted` role post-commit (`CHAOS-05`).
+    pub splatted_guilds: Vec<u64>,
     /// Open/claimed Ask-a-Mod `(guild_id, thread_id)` pairs closed during erasure so callers can
     /// best-effort lock and archive the live Discord threads post-commit (`CHAOS-06`).
     pub closed_ask_mod_threads: Vec<(u64, u64)>,
@@ -828,6 +831,98 @@ async fn exec_scopes(
     Ok(affected as i64)
 }
 
+async fn count_duel_escrows(
+    pool: &PgPool,
+    uid: i64,
+    guild_filter: Option<&[i64]>,
+    tomato_scopes: Option<&[String]>,
+    retain_shared_tomato: bool,
+) -> PrivacyResult<i64> {
+    let (n,): (i64,) = match (guild_filter, tomato_scopes) {
+        (None, _) => {
+            sqlx::query_as(
+                "SELECT COUNT(*) FROM tomato_duel_escrows WHERE challenger_id = $1 OR opponent_id = $1",
+            )
+            .bind(uid)
+            .fetch_one(pool)
+            .await?
+        }
+        (Some(gids), _) if retain_shared_tomato => {
+            sqlx::query_as(
+                "SELECT COUNT(*) FROM tomato_duel_escrows WHERE (challenger_id = $1 OR opponent_id = $1) AND guild_id = ANY($2)",
+            )
+            .bind(uid)
+            .bind(gids)
+            .fetch_one(pool)
+            .await?
+        }
+        (Some(gids), Some(sks)) => {
+            sqlx::query_as(
+                "SELECT COUNT(*) FROM tomato_duel_escrows WHERE (challenger_id = $1 OR opponent_id = $1) AND (guild_id = ANY($2) OR scope_key = ANY($3))",
+            )
+            .bind(uid)
+            .bind(gids)
+            .bind(sks)
+            .fetch_one(pool)
+            .await?
+        }
+        (Some(gids), None) => {
+            sqlx::query_as(
+                "SELECT COUNT(*) FROM tomato_duel_escrows WHERE (challenger_id = $1 OR opponent_id = $1) AND guild_id = ANY($2)",
+            )
+            .bind(uid)
+            .bind(gids)
+            .fetch_one(pool)
+            .await?
+        }
+    };
+    Ok(n)
+}
+
+async fn delete_duel_escrows_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    uid: i64,
+    guild_filter: Option<&[i64]>,
+    tomato_scopes: Option<&[String]>,
+    retain_shared_tomato: bool,
+) -> PrivacyResult<i64> {
+    let affected = match (guild_filter, tomato_scopes) {
+        (None, _) => sqlx::query(
+            "DELETE FROM tomato_duel_escrows WHERE challenger_id = $1 OR opponent_id = $1",
+        )
+        .bind(uid)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected(),
+        (Some(gids), _) if retain_shared_tomato => sqlx::query(
+            "DELETE FROM tomato_duel_escrows WHERE (challenger_id = $1 OR opponent_id = $1) AND guild_id = ANY($2)",
+        )
+        .bind(uid)
+        .bind(gids)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected(),
+        (Some(gids), Some(sks)) => sqlx::query(
+            "DELETE FROM tomato_duel_escrows WHERE (challenger_id = $1 OR opponent_id = $1) AND (guild_id = ANY($2) OR scope_key = ANY($3))",
+        )
+        .bind(uid)
+        .bind(gids)
+        .bind(sks)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected(),
+        (Some(gids), None) => sqlx::query(
+            "DELETE FROM tomato_duel_escrows WHERE (challenger_id = $1 OR opponent_id = $1) AND guild_id = ANY($2)",
+        )
+        .bind(uid)
+        .bind(gids)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected(),
+    };
+    Ok(affected as i64)
+}
+
 /// Preview platform-wide row counts that `execute_member_erasure` will delete, anonymize, or keep.
 pub async fn preview_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResult<ErasureSummary> {
     preview_member_erasure_scoped(pool, user_id, &PrivacyScope::PlatformAll).await
@@ -1078,6 +1173,14 @@ pub async fn preview_member_erasure_scoped(
                 guild_filter,
             )
             .await?,
+            "Right to erasure",
+        ),
+        step(
+            "tomato_duel_escrows",
+            "Tomato Duel Wager Escrows",
+            "hard_delete",
+            count_duel_escrows(pool, uid, guild_filter, tomato_scopes, retain_shared_tomato)
+                .await?,
             "Right to erasure",
         ),
         step(
@@ -2004,14 +2107,32 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
         (inv, stats, "hard_delete", "Right to erasure")
     };
 
-    let del_splatted = exec_guilds(
-        tx,
-        "DELETE FROM tomato_splatted_states WHERE user_id = $1",
-        "DELETE FROM tomato_splatted_states WHERE user_id = $1 AND guild_id = ANY($2)",
-        uid,
-        guild_filter,
-    )
-    .await?;
+    let deleted_splatted_guilds: Vec<(i64,)> = match guild_filter {
+        Some(gids) => sqlx::query_as(
+            "DELETE FROM tomato_splatted_states WHERE user_id = $1 AND guild_id = ANY($2) RETURNING guild_id",
+        )
+        .bind(uid)
+        .bind(gids)
+        .fetch_all(&mut **tx)
+        .await?,
+        None => sqlx::query_as(
+            "DELETE FROM tomato_splatted_states WHERE user_id = $1 RETURNING guild_id",
+        )
+        .bind(uid)
+        .fetch_all(&mut **tx)
+        .await?,
+    };
+    let del_splatted = deleted_splatted_guilds.len() as i64;
+    let splatted_guilds: Vec<u64> = deleted_splatted_guilds
+        .into_iter()
+        .filter_map(|(gid,)| from_db_id(gid).map(|nz| nz.get()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let del_duel_escrows =
+        delete_duel_escrows_in_tx(tx, uid, guild_filter, tomato_scopes, retain_shared_tomato)
+            .await?;
 
     let del_goose_arsenal = exec_guilds(
         tx,
@@ -3425,6 +3546,13 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
             "Right to erasure",
         ),
         step(
+            "tomato_duel_escrows",
+            "Tomato Duel Wager Escrows",
+            "hard_delete",
+            del_duel_escrows,
+            "Right to erasure",
+        ),
+        step(
             "goose_arsenal",
             "Goose Chaos Special Ammo Arsenal",
             "hard_delete",
@@ -3716,6 +3844,7 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
     Ok(ErasureExecutionOutcome {
         summary: finalize_summary(scope.label(), false, steps),
         verified_donor_guilds,
+        splatted_guilds,
         closed_ask_mod_threads,
         session_cleared,
     })

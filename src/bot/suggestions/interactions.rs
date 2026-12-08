@@ -195,7 +195,47 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
 
     // ── Hub: Submit button -> open V2 modal immediately ─────────────────────
     if cid == HUB_BTN_SUBMIT {
-        let cfg = match suggestions::get_settings(&state.pool, gid).await {
+        let (gcfg, cfg_res) = tokio::join!(
+            state.guild_config(gid),
+            suggestions::get_settings(&state.pool, gid),
+        );
+        let approval_err = if let Some(member) = comp.member.as_deref() {
+            crate::bot::approval::is_member_approved_for_community(
+                &ctx.cache,
+                guild_id,
+                member,
+                &state.config,
+                &gcfg,
+            )
+            .err()
+        } else if let Some(member) = ctx
+            .cache
+            .guild(guild_id)
+            .and_then(|g| g.members.get(&comp.user.id).cloned())
+        {
+            crate::bot::approval::is_member_approved_for_community(
+                &ctx.cache,
+                guild_id,
+                &member,
+                &state.config,
+                &gcfg,
+            )
+            .err()
+        } else if gcfg.approval_enabled {
+            Some("Could not verify your server membership right now. Please try again in a moment.")
+        } else {
+            None
+        };
+        if let Some(msg) = approval_err {
+            reply_comp_ephemeral(
+                &ctx.http,
+                comp,
+                build_info_card(Color::GOLD, "Not Yet Available", msg),
+            )
+            .await;
+            return;
+        }
+        let cfg = match cfg_res {
             Ok(cfg) => cfg,
             Err(err) => {
                 warn!(guild_id = gid, error = %err, "Failed to load Suggestion Box settings");

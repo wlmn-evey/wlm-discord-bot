@@ -136,13 +136,34 @@ pub fn tomato_runtime_scope_bucket_from_key(scope_key: &str, fallback_guild_id: 
     fallback_guild_id
 }
 
-/// Shared channel guard (`GAME-11`) blocking Tomato Game commands inside `#waiting-room` or
-/// private Ask a Mod inquiry threads, refunding the caller's command cooldown cleanly.
+/// Shared channel & waiting-room guard (`GAME-11`, `CHAOS-14`) blocking unapproved members and
+/// Tomato Game commands inside `#waiting-room` or private Ask a Mod inquiry threads, refunding the
+/// caller's command cooldown cleanly.
 pub(super) async fn ensure_game_channel_allowed(
     ctx: BotContext<'_>,
     gid: u64,
     gcfg: &ResolvedGuildConfig,
 ) -> Result<bool, crate::bot::BotError> {
+    let state = ctx.data();
+    let guild_id = serenity::GuildId::new(gid);
+    let approval_err = match ctx.author_member().await {
+        Some(member) => crate::bot::approval::is_member_approved_for_community(
+            ctx.cache(),
+            guild_id,
+            &member,
+            &state.config,
+            gcfg,
+        )
+        .err(),
+        None if gcfg.approval_enabled => {
+            Some("Could not verify your server membership right now. Please try again in a moment.")
+        }
+        None => None,
+    };
+    if let Some(msg) = approval_err {
+        reject_with_cooldown_refund(ctx, msg).await?;
+        return Ok(false);
+    }
     let cid = ctx.channel_id().get();
     if gcfg.approval_waiting_room_channel_id == Some(cid) {
         reject_with_cooldown_refund(

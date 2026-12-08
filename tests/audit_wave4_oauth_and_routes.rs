@@ -705,7 +705,11 @@ async fn uncovered_member_privacy_deletes_owner_sessions_census_and_settings_rou
     )
     .await;
     assert_eq!(state_status, StatusCode::OK);
-    assert!(state_json["restrictions"].as_array().unwrap().is_empty());
+    // Revoking `census_data` consent also anchors a matching processing restriction so 730-day
+    // consent retention never silently lifts a live pause.
+    let restrictions = state_json["restrictions"].as_array().unwrap();
+    assert_eq!(restrictions.len(), 1);
+    assert_eq!(restrictions[0]["restriction_type"], "census_data");
     assert!(state_json["consents"].as_array().unwrap().is_empty());
 
     // ── 2. /api/owner/sessions RBAC (non-owner 403, owner 200 + global revoke) ──

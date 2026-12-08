@@ -8,7 +8,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, State as AxumState};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
-use axum::routing::{any, delete, get, patch, put};
+use axum::routing::{any, delete, get, put};
 use http_body_util::BodyExt;
 use poise::serenity_prelude as serenity;
 use serde_json::{Value, json};
@@ -267,7 +267,7 @@ async fn mock_create_channel(
         .and_then(|v| v.as_str())
         .unwrap_or("created-ch");
     let kind_num = body.get("type").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
-    let kind = ChannelType(kind_num);
+    let kind = ChannelType::Unknown(kind_num);
     let parent_id = body
         .get("parent_id")
         .and_then(|v| v.as_str())
@@ -1039,8 +1039,13 @@ async fn test_studio05_fail_closed_on_403_and_404_actor_member_fetches() {
 
 #[tokio::test]
 async fn test_studio06_and_studio20_roleless_non_owner_and_actor_ceiling_message() {
-    // Give @everyone MANAGE_ROLES so roleless non-owner has permission bits without any assigned role.
-    let fx = build_fixture(Permissions::VIEW_CHANNEL | Permissions::MANAGE_ROLES, true).await;
+    // Give @everyone MANAGE_GUILD | MANAGE_ROLES so roleless non-owner passes AdminAuth and has
+    // role-management permission bits without any assigned custom role or ADMINISTRATOR.
+    let fx = build_fixture(
+        Permissions::VIEW_CHANNEL | Permissions::MANAGE_GUILD | Permissions::MANAGE_ROLES,
+        true,
+    )
+    .await;
 
     let roleless_cookie = create_signed_session_cookie(
         &fx.state,

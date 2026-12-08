@@ -599,6 +599,7 @@ async fn welcome_wagon_offline_graduation_isolates_shared_tomato_network() {
         "SESSION_SECRET".into(),
         "wave3-ops-api-audit-secret-with-more-than-32-characters".into(),
     );
+    env.insert("WELCOME_WAGON_ROLE_ID".into(), "888000000000000076".into());
     env.insert(
         "WELCOME_NEW_IN_TOWN_ROLE_ID".into(),
         "888000000000000077".into(),

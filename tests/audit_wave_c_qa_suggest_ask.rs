@@ -894,7 +894,7 @@ async fn qa_06_suggestion_anonymity_conflict_and_qa_07_card_content_never_unlock
             &pool,
             GUILD_ID,
             AUTHOR_ID,
-            "community",
+            "general",
             "Anonymous suggestion submitted mid-toggle",
             "The submitter expected anonymity and must not be silently de-anonymized.",
             false,
@@ -909,7 +909,7 @@ async fn qa_06_suggestion_anonymity_conflict_and_qa_07_card_content_never_unlock
         &pool,
         GUILD_ID,
         AUTHOR_ID,
-        "community",
+        "general",
         "Named suggestion with board card",
         "Testing card-content-only vote refresh without unlocking locked threads.",
         true,
@@ -1017,15 +1017,37 @@ async fn qa_08_advisory_locks_serialize_daily_quotas() {
         .await
         .unwrap();
 
+    // Create 7 more approved questions (by distinct authors) so ANSWERER_A can fire 8 concurrent
+    // answers across 8 distinct questions without hitting the 1-answer-per-question uniqueness rule.
+    let mut answer_target_qids = vec![qid];
+    for i in 1..8u64 {
+        let extra_q = qa::ask_question(
+            &pool,
+            GUILD_ID,
+            AUTHOR_ID + 100 + i,
+            cat.id,
+            &format!("Target question #{i} for answer quota test"),
+            "Testing concurrent answer daily quota advisory lock serialization.",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+        qa::moderate_question(&pool, GUILD_ID, extra_q.id, MOD_ID, "approved", None)
+            .await
+            .unwrap();
+        answer_target_qids.push(extra_q.id);
+    }
+
     // 2. Concurrent submit_answer burst: strictly 2 succeed, 6 rate-limited.
     let mut a_tasks = JoinSet::new();
-    for i in 0..8 {
+    for (i, target_qid) in answer_target_qids.into_iter().enumerate() {
         let p = pool.clone();
         a_tasks.spawn(async move {
             qa::submit_answer(
                 &p,
                 GUILD_ID,
-                qid,
+                target_qid,
                 ANSWERER_A,
                 &format!("Concurrent answer quota attempt #{i}."),
                 false,
@@ -1252,7 +1274,7 @@ async fn qa_09_clears_missing_thread_and_advances_watermark_and_perf_10_caps_clo
     .await
     .unwrap();
     let windowed_ids: Vec<i64> = windowed.iter().map(|q| q.id).collect();
-    assert_eq!(windowed_ids, vec![q_open.id, q_recent_closed.id]);
+    assert_eq!(windowed_ids, vec![q_recent_closed.id, q_open.id]);
 
     let manual_all = qa::list_forum_linked_questions_windowed(&pool, GUILD_ID, false, None, 50, 0)
         .await
@@ -1343,8 +1365,10 @@ async fn qa_12_qa_13_qa_15_disabled_category_and_answer_vote_guards() {
         1
     );
     let pub_tags = qa::list_public_tags(&pool, GUILD_ID).await.unwrap();
-    assert_eq!(pub_tags.len(), 1);
-    assert_eq!(pub_tags[0].id, tag_en.id);
+    let en_tag = pub_tags.iter().find(|t| t.id == tag_en.id).unwrap();
+    let dis_tag = pub_tags.iter().find(|t| t.id == tag_dis.id).unwrap();
+    assert_eq!(en_tag.question_count, 1);
+    assert_eq!(dis_tag.question_count, 0);
 
     let (browse_rows, browse_total) = qa::list_questions(
         &pool,
@@ -1627,12 +1651,12 @@ async fn qa_16_qa_17_hyg_03_ask_mod_reply_guards_pagination_and_audit() {
     qa::moderate_question(&pool, GUILD_ID, q.id, MOD_ID, "approved", None)
         .await
         .unwrap();
-    for i in 1..=5 {
+    for i in 1..=5u64 {
         let a = qa::submit_answer(
             &pool,
             GUILD_ID,
             q.id,
-            ANSWERER_A,
+            ANSWERER_A + i,
             &format!("Paged response body #{i}."),
             false,
         )

@@ -1119,7 +1119,8 @@ async fn chaos_08_game_09_persisted_duel_escrows_recover_on_startup_and_honor_gd
         "repeat settlement of already-settled escrow must be a no-op"
     );
 
-    // 3. Mid-duel GDPR erasure deletes escrow + erased user's `tomato_stats`:
+    // 3. Mid-duel GDPR erasure deletes `tomato_duel_escrows`, `tomato_splatted_states` (capturing
+    //    `splatted_guilds` for post-commit role removal), and erased user's `tomato_stats`:
     //    settling or refunding afterward MUST NOT resurrect `tomato_stats`!
     let DuelEscrowResult::Escrowed(Some(eid3)) =
         db::tomato::escrow_duel_wager_persisted(&pool, &scope, GUILD_A, USER_A, USER_B, 100)
@@ -1128,17 +1129,56 @@ async fn chaos_08_game_09_persisted_duel_escrows_recover_on_startup_and_honor_gd
     else {
         panic!("expected third persisted escrow");
     };
-    sqlx::query("DELETE FROM tomato_duel_escrows WHERE id = $1")
-        .bind(eid3)
-        .execute(&pool)
+    let future_iso = (Utc::now() + Duration::hours(1))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    assert!(
+        db::tomato::mark_user_splatted(&pool, &scope, GUILD_A, USER_B, &future_iso)
+            .await
+            .unwrap()
+    );
+
+    let privacy_scope = db::privacy::PrivacyScope::for_guild(&pool, GUILD_A)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM tomato_stats WHERE scope_key = $1 AND user_id = $2")
-        .bind(&scope)
-        .bind(USER_B as i64)
-        .execute(&pool)
+    let preview = db::privacy::preview_member_erasure_scoped(&pool, USER_B, &privacy_scope)
         .await
         .unwrap();
+    let preview_escrow_rows = preview
+        .steps
+        .iter()
+        .find(|s| s.category == "tomato_duel_escrows")
+        .map(|s| s.row_count)
+        .unwrap_or(0);
+    assert!(
+        preview_escrow_rows >= 3,
+        "preview must count USER_B's duel escrow rows (eid1/eid2/eid3), got {preview_escrow_rows}"
+    );
+
+    let erasure_outcome = db::privacy::execute_member_erasure_scoped_with_options(
+        &pool,
+        USER_B,
+        &privacy_scope,
+        db::privacy::ErasureExecutionOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        erasure_outcome.splatted_guilds,
+        vec![GUILD_A],
+        "erasure must capture affected splatted guilds before deleting tomato_splatted_states"
+    );
+    let exec_escrow_rows = erasure_outcome
+        .summary
+        .steps
+        .iter()
+        .find(|s| s.category == "tomato_duel_escrows")
+        .map(|s| s.row_count)
+        .unwrap_or(0);
+    assert_eq!(
+        exec_escrow_rows, preview_escrow_rows,
+        "execute must delete the exact previewed tomato_duel_escrows count"
+    );
 
     assert!(
         db::tomato::settle_duel_escrow(&pool, Some(eid3), &scope, USER_B, USER_A, 100)
@@ -1216,14 +1256,20 @@ async fn game_10_admin_tomato_enforces_gdpr_restriction_and_live_membership() {
     seed_guild_cache(
         &cache,
         GUILD_A,
-        &[make_role(
-            GUILD_A,
-            GUILD_A,
-            "@everyone",
-            0,
-            Permissions::VIEW_CHANNEL,
-        )],
-        &[make_member(GUILD_A, BOT_UID, "bot", true, &[])],
+        &[
+            make_role(GUILD_A, GUILD_A, "@everyone", 0, Permissions::VIEW_CHANNEL),
+            make_role(
+                GUILD_A,
+                ROLE_BOT_TOP,
+                "Admin",
+                50,
+                Permissions::ADMINISTRATOR,
+            ),
+        ],
+        &[
+            make_member(GUILD_A, BOT_UID, "bot", true, &[ROLE_BOT_TOP]),
+            make_member(GUILD_A, ADMIN_UID, "admin", false, &[ROLE_BOT_TOP]),
+        ],
         &[],
     );
     let rest_members = vec![

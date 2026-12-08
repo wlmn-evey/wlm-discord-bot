@@ -456,7 +456,7 @@ async fn run_throw_rally(
             .is_some()
             .then(|| format!("tomato_wipe_{}_{round}", ctx.id()));
         let caprese_ok = tb_id.is_some()
-            && !is_target_on_caprese_cooldown(state, scope_bucket, defender.0.get());
+            && !is_target_on_caprese_cooldown(&state, scope_bucket, defender.0.get());
         let mozz_id = caprese_ok.then(|| format!("cap_mozz_{}_{round}", ctx.id()));
         let basil_id = caprese_ok.then(|| format!("cap_basil_{}_{round}", ctx.id()));
         let mut tb_stream = tb_id.as_ref().map(|id| {

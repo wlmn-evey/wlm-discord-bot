@@ -1746,7 +1746,7 @@ pub async fn apply_raid_mode_slowmode(
         .guild(guild_id)
         .map(|g| {
             g.viewable_channels
-                .values()
+                .iter()
                 .filter(|ch| is_public_raid_slowmode_channel(&g, ch, &gcfg, bot_uid))
                 .map(|ch| {
                     let prev = ch.base.rate_limit_per_user.map(|v| v.get()).unwrap_or(0);
@@ -1848,7 +1848,7 @@ pub async fn restore_raid_mode_slowmode(
             .guild(guild_id)
             .map(|g| {
                 g.viewable_channels
-                    .values()
+                    .iter()
                     .filter(|ch| {
                         is_public_raid_slowmode_channel(&g, ch, &gcfg, bot_uid)
                             && ch.base.rate_limit_per_user.map(|v| v.get()).unwrap_or(0)
@@ -2057,7 +2057,7 @@ pub async fn on(
     };
 
     let (slowmode_applied, slowmode_failed) =
-        apply_raid_mode_slowmode(ctx.http(), ctx.cache(), state, guild_id, slowmode).await;
+        apply_raid_mode_slowmode(ctx.http(), ctx.cache(), &state, guild_id, slowmode).await;
 
     let _ = db::moderation::record_action(
         &state.pool,
@@ -2115,7 +2115,7 @@ pub async fn on(
         "Reason",
         updated.reason.as_deref().unwrap_or("Emergency protection"),
     );
-    send_mod_log_v2(ctx.http(), state, guild_id, log_card).await;
+    send_mod_log_v2(ctx.http(), &state, guild_id, log_card).await;
 
     let slowmode_summary = if slowmode > 0 {
         format!(
@@ -2184,7 +2184,7 @@ pub async fn off(
     let (restored_channels, restore_failed) = restore_raid_mode_slowmode(
         ctx.http(),
         ctx.cache(),
-        state,
+        &state,
         guild_id,
         deact.previous_slowmode_seconds,
     )
@@ -2232,7 +2232,7 @@ pub async fn off(
         );
     }
     log_card = log_card.block("Note", note);
-    send_mod_log_v2(ctx.http(), state, guild_id, log_card).await;
+    send_mod_log_v2(ctx.http(), &state, guild_id, log_card).await;
 
     let restore_suffix = if restored_channels > 0 {
         format!(" Restored slowmode on **{restored_channels}** channel(s).")

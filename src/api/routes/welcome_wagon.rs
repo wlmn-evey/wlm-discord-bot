@@ -394,18 +394,14 @@ pub async fn get_waiting_room_members(
                     if has_restricted {
                         return false;
                     }
-                    if !has_unapp
-                        && crate::bot::approval::is_staff_member(
+                    has_unapp
+                        || !crate::bot::approval::is_staff_member(
                             &state.config,
                             &gcfg,
                             m.user.id.get(),
                             &m.roles,
                             g.member_permissions(m),
                         )
-                    {
-                        return false;
-                    }
-                    true
                 })
                 .map(|m| WaitingRoomMemberDto {
                     id: m.user.id.get().to_string(),

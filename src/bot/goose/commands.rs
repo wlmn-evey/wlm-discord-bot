@@ -46,9 +46,29 @@ async fn ensure_goose_guild(ctx: BotContext<'_>) -> Result<Option<u64>, BotError
 }
 
 async fn check_actor_game_privacy(ctx: BotContext<'_>, guild_id: u64) -> Result<bool, BotError> {
+    let state = ctx.data();
+    let gcfg = state.guild_config(guild_id).await;
+    let approval_err = match ctx.author_member().await {
+        Some(member) => crate::bot::approval::is_member_approved_for_community(
+            ctx.cache(),
+            serenity::GuildId::new(guild_id),
+            &member,
+            &state.config,
+            &gcfg,
+        )
+        .err(),
+        None if gcfg.approval_enabled => {
+            Some("Could not verify your server membership right now. Please try again in a moment.")
+        }
+        None => None,
+    };
+    if let Some(msg) = approval_err {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(false);
+    }
     let uid = ctx.author().id.get();
-    if ctx
-        .data()
+    if state
         .is_privacy_restricted(guild_id, uid, "game_participation")
         .await
     {
@@ -228,7 +248,7 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
             if rampage.harvester_id > 0 {
                 let scope_key = ctx.data().tomato_scope_key(guild_id).await;
                 if is_goose_user_publicly_hidden(
-                    ctx.data(),
+                    &ctx.data(),
                     guild_id,
                     &scope_key,
                     rampage.harvester_id as u64,
@@ -1218,7 +1238,7 @@ pub async fn history(ctx: BotContext<'_>) -> Result<(), BotError> {
             };
             let mut crowns = Vec::new();
             if let Some(nid) = r.nemesis_id.and_then(from_db_id) {
-                if is_goose_user_publicly_hidden(ctx.data(), guild_id, &scope_key, nid.get()).await
+                if is_goose_user_publicly_hidden(&ctx.data(), guild_id, &scope_key, nid.get()).await
                 {
                     crowns.push("🎯 *Private Member*".to_string());
                 } else {
@@ -1226,7 +1246,7 @@ pub async fn history(ctx: BotContext<'_>) -> Result<(), BotError> {
                 }
             }
             if let Some(cid) = r.champion_id.and_then(from_db_id) {
-                if is_goose_user_publicly_hidden(ctx.data(), guild_id, &scope_key, cid.get()).await
+                if is_goose_user_publicly_hidden(&ctx.data(), guild_id, &scope_key, cid.get()).await
                 {
                     crowns.push("🏆 *Private Member*".to_string());
                 } else {

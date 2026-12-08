@@ -744,7 +744,7 @@ fn is_valid_unicode_emoji_name(raw: &str) -> bool {
     }
     // Every valid Unicode emoji (including keycap sequences like `1️⃣` which contain U+20E3/U+FE0F)
     // contains at least one non-ASCII code point; reject plain ASCII words/digits/shortcodes.
-    raw.chars().any(|c| !c.is_ascii())
+    !raw.is_ascii()
 }
 
 fn validate_guild_forum_emoji_ownership(
@@ -3330,7 +3330,14 @@ pub async fn update_channel_api(
             })
             .collect();
         let tags_changed = {
-            let current_tags: Vec<(Option<String>, &str, bool, Option<String>, Option<&str>)> = ch
+            type TagKey<'a> = (
+                Option<String>,
+                &'a str,
+                bool,
+                Option<String>,
+                Option<&'a str>,
+            );
+            let current_tags: Vec<TagKey<'_>> = ch
                 .available_tags
                 .iter()
                 .map(|t| {
@@ -3348,19 +3355,18 @@ pub async fn update_channel_api(
                     )
                 })
                 .collect();
-            let next_tags: Vec<(Option<String>, &str, bool, Option<String>, Option<&str>)> =
-                discord_tags
-                    .iter()
-                    .map(|t| {
-                        (
-                            t.id.clone(),
-                            t.name.as_str(),
-                            t.moderated,
-                            t.emoji_id.clone(),
-                            t.emoji_name.as_deref(),
-                        )
-                    })
-                    .collect();
+            let next_tags: Vec<TagKey<'_>> = discord_tags
+                .iter()
+                .map(|t| {
+                    (
+                        t.id.clone(),
+                        t.name.as_str(),
+                        t.moderated,
+                        t.emoji_id.clone(),
+                        t.emoji_name.as_deref(),
+                    )
+                })
+                .collect();
             next_tags != current_tags
         };
         if tags_changed {
@@ -5147,12 +5153,10 @@ pub async fn bulk_update_channels_api(
                     permission_overwrites: Some(p.permission_overwrites.to_vec()),
                     ..Default::default()
                 };
-                let mut sync_calls = 0usize;
-                for (cid, cname) in same_cat_syncs {
+                for (sync_calls, (cid, cname)) in same_cat_syncs.into_iter().enumerate() {
                     if sync_calls >= 10 {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                    sync_calls += 1;
                     match ctx
                         .handle
                         .http

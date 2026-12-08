@@ -54,6 +54,43 @@ async fn is_qa_restricted(state: &AppState, guild_id: u64, user_id: u64) -> bool
         .await
 }
 
+fn check_qa_comp_approved(
+    ctx: &serenity::Context,
+    guild_id: GuildId,
+    comp: &ComponentInteraction,
+    state: &AppState,
+    gcfg: &crate::db::guilds::ResolvedGuildConfig,
+) -> Result<(), &'static str> {
+    if let Some(member) = comp.member.as_deref() {
+        return crate::bot::approval::is_member_approved_for_community(
+            &ctx.cache,
+            guild_id,
+            member,
+            &state.config,
+            gcfg,
+        );
+    }
+    if let Some(member) = ctx
+        .cache
+        .guild(guild_id)
+        .and_then(|g| g.members.get(&comp.user.id).cloned())
+    {
+        return crate::bot::approval::is_member_approved_for_community(
+            &ctx.cache,
+            guild_id,
+            &member,
+            &state.config,
+            gcfg,
+        );
+    }
+    if gcfg.approval_enabled {
+        return Err(
+            "Could not verify your server membership right now. Please try again in a moment.",
+        );
+    }
+    Ok(())
+}
+
 fn log_qa_error(context: &str, err: &qa::QaError) {
     if matches!(err, qa::QaError::Database(_)) {
         warn!(context, error = %err, "Database error during Q&A interaction");
@@ -336,12 +373,22 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
     // 1. Modal-opening interactions MUST NOT defer before create_response(Modal), so parallelize
     //    all pre-modal DB checks into a single round-trip (`QA-18`).
     if cid == HUB_BTN_ASK {
-        let (cfg_res, restricted, categories_res, tags_res) = tokio::join!(
+        let (gcfg, cfg_res, restricted, categories_res, tags_res) = tokio::join!(
+            state.guild_config(gid),
             qa::get_settings(&state.pool, gid),
             is_qa_restricted(state, gid, uid),
             qa::list_categories(&state.pool, gid, true),
             qa::list_tags(&state.pool, gid),
         );
+        if let Err(msg) = check_qa_comp_approved(ctx, guild_id, comp, state, &gcfg) {
+            reply_comp_ephemeral(
+                &ctx.http,
+                comp,
+                build_info_card(Color::GOLD, "Not Yet Available", msg),
+            )
+            .await;
+            return;
+        }
         if !ensure_qa_enabled_comp(&ctx.http, comp, cfg_res).await {
             return;
         }
@@ -384,12 +431,22 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         let Some(cat_id) = selected_string_value(comp).and_then(|v| v.parse::<i64>().ok()) else {
             return;
         };
-        let (cfg_res, restricted, cat_res, tags_res) = tokio::join!(
+        let (gcfg, cfg_res, restricted, cat_res, tags_res) = tokio::join!(
+            state.guild_config(gid),
             qa::get_settings(&state.pool, gid),
             is_qa_restricted(state, gid, uid),
             qa::get_category(&state.pool, gid, cat_id),
             qa::list_tags(&state.pool, gid),
         );
+        if let Err(msg) = check_qa_comp_approved(ctx, guild_id, comp, state, &gcfg) {
+            reply_comp_ephemeral(
+                &ctx.http,
+                comp,
+                build_info_card(Color::GOLD, "Not Yet Available", msg),
+            )
+            .await;
+            return;
+        }
         if !ensure_qa_enabled_comp(&ctx.http, comp, cfg_res).await {
             return;
         }
@@ -424,12 +481,22 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         let Ok(qid) = qid_str.parse::<i64>() else {
             return;
         };
-        let (cfg_res, restricted, q_res, enabled_cats_res) = tokio::join!(
+        let (gcfg, cfg_res, restricted, q_res, enabled_cats_res) = tokio::join!(
+            state.guild_config(gid),
             qa::get_settings(&state.pool, gid),
             is_qa_restricted(state, gid, uid),
             qa::get_question(&state.pool, gid, qid),
             qa::list_categories(&state.pool, gid, true),
         );
+        if let Err(msg) = check_qa_comp_approved(ctx, guild_id, comp, state, &gcfg) {
+            reply_comp_ephemeral(
+                &ctx.http,
+                comp,
+                build_info_card(Color::GOLD, "Not Yet Available", msg),
+            )
+            .await;
+            return;
+        }
         if !ensure_qa_enabled_comp(&ctx.http, comp, cfg_res).await {
             return;
         }
