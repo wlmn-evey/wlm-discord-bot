@@ -1,4 +1,4 @@
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 
@@ -18,6 +18,7 @@ pub const APPEALABLE_ACTIONS: &[&str] = &[
     "kick",
     "ban",
     "tempban",
+    "softban",
 ];
 
 pub const VOIDABLE_ACTIONS: &[&str] = &[
@@ -357,16 +358,111 @@ pub async fn check_case_reversal_eligibility(
     })
 }
 
+/// Result of voiding a disciplinary moderation case (`MOD-14`), carrying any pending appeal
+/// that was automatically overturned in the same transaction (so callers can DM the appellant)
+/// and any linked active `warnings` row that was automatically marked inactive.
+#[derive(Debug, Clone)]
+pub struct VoidCaseOutcome {
+    pub case: ModerationLogRow,
+    pub auto_overturned_appeal: Option<AppealRow>,
+    pub resolved_warning_id: Option<i64>,
+}
+
+/// When a `warn_yellow` or `warn_red` moderation case is voided or overturned via appeal,
+/// locate and mark the corresponding active `warnings` row inactive in the same transaction
+/// so `/warnings`, `/dossier`, and the Flags & Warnings dashboard never display an overturned
+/// or voided warning as still active (`MOD-14`).
+async fn resolve_linked_warning_for_case_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    guild_id: u64,
+    case: &ModerationLogRow,
+    resolved_by: u64,
+    resolution_note: &str,
+) -> sqlx::Result<Option<i64>> {
+    let warning_type = match case.action.as_str() {
+        "warn_yellow" => "yellow",
+        "warn_red" => "red",
+        _ => return Ok(None),
+    };
+    let Some(target_user_id) = case.target_user_id else {
+        return Ok(None);
+    };
+    let note = serde_snowflake::truncate_chars(resolution_note, 300);
+    let (window_start, window_end) = match DateTime::parse_from_rfc3339(&case.created_at) {
+        Ok(dt) => {
+            let utc = dt.with_timezone(&Utc);
+            (
+                Some(
+                    (utc - Duration::seconds(120))
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string(),
+                ),
+                Some(
+                    (utc + Duration::seconds(120))
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string(),
+                ),
+            )
+        }
+        Err(_) => (None, None),
+    };
+
+    let row: Option<(i64,)> = sqlx::query_as(
+        r#"
+        WITH candidate AS (
+            SELECT id
+            FROM warnings
+            WHERE guild_id = $1
+              AND user_id = $2
+              AND moderator_id = $3
+              AND warning_type = $4
+              AND reason = $5
+              AND channel_id IS NOT DISTINCT FROM $6
+              AND is_active = TRUE
+              AND deleted_at IS NULL
+              AND ($7::text IS NULL OR created_at >= $7)
+              AND ($8::text IS NULL OR created_at <= $8)
+            ORDER BY id DESC
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE warnings w
+        SET is_active = FALSE,
+            resolved_by = $9,
+            resolved_at = utc_now_iso(),
+            resolution_note = $10
+        FROM candidate
+        WHERE w.id = candidate.id
+        RETURNING w.id
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(target_user_id)
+    .bind(case.moderator_id)
+    .bind(warning_type)
+    .bind(&case.reason)
+    .bind(case.channel_id)
+    .bind(window_start.as_deref())
+    .bind(window_end.as_deref())
+    .bind(resolved_by as i64)
+    .bind(&note)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    Ok(row.map(|(id,)| id))
+}
+
 /// Void a disciplinary moderation case while preserving its immutable audit record.
-/// Automatically records an internal `[VOIDED]` comment, closes any pending appeal for the case,
+/// Automatically records an internal `[VOIDED]` comment, marks any linked active warning inactive,
+/// closes any pending appeal for the case (returning it so callers can DM the appellant),
 /// and records a `case_voided` audit log.
-pub async fn void_case(
+pub async fn void_case_with_outcome(
     pool: &PgPool,
     guild_id: u64,
     case_id: i64,
     actor_id: u64,
     raw_reason: &str,
-) -> ModCaseResult<ModerationLogRow> {
+) -> ModCaseResult<VoidCaseOutcome> {
     let clean_reason = sanitize_control_chars(raw_reason);
     if clean_reason.is_empty() || clean_reason.chars().count() > 500 {
         return Err(ModCaseError::Validation(
@@ -442,10 +538,20 @@ pub async fn void_case(
     .execute(&mut *tx)
     .await?;
 
+    let resolved_warning_id = resolve_linked_warning_for_case_tx(
+        &mut tx,
+        guild_id,
+        &voided,
+        actor_id,
+        &format!("Case #{case_id} voided: {clean_reason}"),
+    )
+    .await?;
+
     // Auto-close any pending appeal for this case inside the same transaction so the
-    // 72h appeal-timeout task never auto-upholds an appeal for an already-voided case.
+    // 72h appeal-timeout task never auto-upholds an appeal for an already-voided case,
+    // and return the full `AppealRow` so callers can notify the waiting appellant via DM.
     let auto_close_reason = format!("Case #{case_id} was voided by staff: {clean_reason}");
-    let closed_appeal: Option<(i64,)> = sqlx::query_as(
+    let closed_appeal: Option<AppealRow> = sqlx::query_as(
         r#"
         UPDATE moderation_appeals
         SET status = 'overturned',
@@ -456,7 +562,8 @@ pub async fn void_case(
         WHERE guild_id = $1
           AND case_id = $2
           AND status = 'pending'
-        RETURNING id
+        RETURNING id, guild_id, case_id, appellant_id, original_moderator_id, action, reason,
+                  status, reviewer_id, reviewer_reason, timeout_at, resolved_at, created_at, updated_at
         "#,
     )
     .bind(guild_id as i64)
@@ -466,7 +573,7 @@ pub async fn void_case(
     .fetch_optional(&mut *tx)
     .await?;
 
-    if let Some((appeal_id,)) = closed_appeal {
+    if let Some(ref appeal) = closed_appeal {
         sqlx::query(
             r#"
             INSERT INTO moderation_case_comments (guild_id, case_id, author_id, content)
@@ -477,7 +584,8 @@ pub async fn void_case(
         .bind(case_id)
         .bind(actor_id as i64)
         .bind(format!(
-            "[APPEAL OVERTURNED] Auto-closed Appeal #{appeal_id} because Case #{case_id} was voided: {clean_reason}"
+            "[APPEAL OVERTURNED] Auto-closed Appeal #{} because Case #{case_id} was voided: {clean_reason}",
+            appeal.id
         ))
         .execute(&mut *tx)
         .await?;
@@ -496,7 +604,26 @@ pub async fn void_case(
     )
     .await;
 
-    Ok(voided)
+    Ok(VoidCaseOutcome {
+        case: voided,
+        auto_overturned_appeal: closed_appeal,
+        resolved_warning_id,
+    })
+}
+
+/// Void a disciplinary moderation case while preserving its immutable audit record.
+/// Automatically records an internal `[VOIDED]` comment, marks any linked active warning inactive,
+/// closes any pending appeal for the case, and records a `case_voided` audit log.
+pub async fn void_case(
+    pool: &PgPool,
+    guild_id: u64,
+    case_id: i64,
+    actor_id: u64,
+    raw_reason: &str,
+) -> ModCaseResult<ModerationLogRow> {
+    void_case_with_outcome(pool, guild_id, case_id, actor_id, raw_reason)
+        .await
+        .map(|outcome| outcome.case)
 }
 
 /// List recent non-voided disciplinary cases for `/modundo` autocomplete.
@@ -892,6 +1019,40 @@ pub async fn list_user_appealable_cases(
     Ok(rows)
 }
 
+/// Return distinct guild IDs where `user_id` has at least one non-voided appealable moderation
+/// case or an existing appeal, enabling kicked/banned users in non-primary guilds to select
+/// their server on `/appeals` (`MOD-11`).
+pub async fn list_guilds_with_user_appealable_cases(
+    pool: &PgPool,
+    user_id: u64,
+) -> ModCaseResult<Vec<u64>> {
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        r#"
+        SELECT DISTINCT guild_id
+        FROM (
+            SELECT guild_id
+            FROM moderation_logs
+            WHERE target_user_id = $1
+              AND voided_at IS NULL
+              AND action = ANY($2)
+            UNION
+            SELECT guild_id
+            FROM moderation_appeals
+            WHERE appellant_id = $1
+        ) AS g
+        WHERE guild_id > 0
+        "#,
+    )
+    .bind(user_id as i64)
+    .bind(APPEALABLE_ACTIONS)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(gid,)| serde_snowflake::from_db_id(gid).map(|nz| nz.get()))
+        .collect())
+}
+
 /// List a user's non-voided, unappealed disciplinary cases for `/appeal submit` autocomplete.
 pub async fn list_user_unappealed_cases(
     pool: &PgPool,
@@ -1030,23 +1191,38 @@ pub async fn resolve_appeal(
     .execute(&mut *tx)
     .await?;
 
-    // If overturned, also mark the original case voided so it does not count against escalation.
+    // If overturned, also mark the original case voided so it does not count against escalation,
+    // and mark any linked active `warnings` row inactive in the same transaction (`MOD-14`).
     if clean_status == "overturned" {
-        sqlx::query(
+        let overturn_note = format!("Appeal #{appeal_id} overturned: {clean_reason}");
+        let voided_case: Option<ModerationLogRow> = sqlx::query_as(
             r#"
             UPDATE moderation_logs
             SET voided_at = COALESCE(voided_at, utc_now_iso()),
                 voided_by = COALESCE(voided_by, $3),
                 void_reason = COALESCE(void_reason, $4)
             WHERE guild_id = $1 AND id = $2
+            RETURNING id, guild_id, action, target_user_id, channel_id, moderator_id, reason,
+                      voided_at, voided_by, void_reason, track, severity_weight, duration_minutes, created_at
             "#,
         )
         .bind(guild_id as i64)
         .bind(resolved.case_id)
         .bind(reviewer_id as i64)
-        .bind(format!("Appeal #{appeal_id} overturned: {clean_reason}"))
-        .execute(&mut *tx)
+        .bind(&overturn_note)
+        .fetch_optional(&mut *tx)
         .await?;
+
+        if let Some(ref case_row) = voided_case {
+            resolve_linked_warning_for_case_tx(
+                &mut tx,
+                guild_id,
+                case_row,
+                reviewer_id,
+                &overturn_note,
+            )
+            .await?;
+        }
     }
 
     tx.commit().await?;

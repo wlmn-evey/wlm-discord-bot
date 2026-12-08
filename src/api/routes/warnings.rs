@@ -67,6 +67,12 @@ pub async fn create_warning(
             "You cannot issue a warning against yourself.",
         ));
     }
+    if state.config.is_bot_owner(uid_nz.get()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "You cannot issue a warning against a bot owner.",
+        ));
+    }
 
     let handle = state.discord_handle().await;
     if handle.is_none() && state.config.discord_bot_token.is_some() {
@@ -76,12 +82,26 @@ pub async fn create_warning(
         ));
     }
 
-    if let Some(ref handle) = handle
-        && staff_uid > 0
-    {
+    if let Some(ref handle) = handle {
         let target_user_id = UserId::new(uid_nz.get());
         let guild_id = GuildId::new(gid);
         let bot_id = handle.cache.current_user().id;
+        if target_user_id == bot_id {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "You cannot issue moderation warnings against bots.",
+            ));
+        }
+        if handle
+            .cache
+            .guild(guild_id)
+            .is_some_and(|guild| guild.owner_id == target_user_id)
+        {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "You can't moderate the server owner.",
+            ));
+        }
         // Fetch live member state from Discord HTTP so warnings never rely on stale cached roles.
         let resolved_member = match guild_id.member(&handle.http, target_user_id).await {
             Ok(m) => Some(m),
@@ -104,22 +124,50 @@ pub async fn create_warning(
                     "You cannot issue moderation warnings against bots.",
                 ));
             }
-            let hierarchy_check = handle.cache.guild(guild_id).map(|guild| {
-                check_member_hierarchy_in_guild_with_bot(
-                    &guild,
-                    bot_id,
-                    UserId::new(staff_uid),
-                    &target_member,
-                    &state.config.bot_owner_ids,
-                )
-            });
-            match hierarchy_check {
-                Some(Ok(())) => {}
-                Some(Err(msg)) => return Err(ApiError::new(StatusCode::FORBIDDEN, msg)),
-                None => {
+            if staff_uid > 0 {
+                let hierarchy_check = handle.cache.guild(guild_id).map(|guild| {
+                    check_member_hierarchy_in_guild_with_bot(
+                        &guild,
+                        bot_id,
+                        UserId::new(staff_uid),
+                        &target_member,
+                        &state.config.bot_owner_ids,
+                    )
+                });
+                match hierarchy_check {
+                    Some(Ok(())) => {}
+                    Some(Err(msg)) => return Err(ApiError::new(StatusCode::FORBIDDEN, msg)),
+                    None => {
+                        return Err(ApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Server role hierarchy cache is temporarily unavailable.",
+                        ));
+                    }
+                }
+            }
+        } else {
+            // Target is not currently in the guild: still verify via Discord Users API that the
+            // snowflake refers to a real non-bot user (`MOD-18`).
+            match handle.http.get_user(target_user_id).await {
+                Ok(user) if user.bot() => {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "You cannot issue moderation warnings against bots.",
+                    ));
+                }
+                Ok(_) => {}
+                Err(serenity::Error::Http(ref e))
+                    if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+                {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "That Discord user ID does not exist.",
+                    ));
+                }
+                Err(_) => {
                     return Err(ApiError::new(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        "Server role hierarchy cache is temporarily unavailable.",
+                        "Could not verify target Discord user with Discord; please try again.",
                     ));
                 }
             }
@@ -202,18 +250,23 @@ pub async fn create_warning(
         } else {
             "Couldn't DM (DMs off)"
         };
-        let log_card = ModLogCard::new(format!("⚠️ Member Warned (#{warn_id} · Dashboard)"), color)
-            .field("Member", format!("<@{}>", uid_nz.get()))
-            .field("Severity", flag_type.as_str().to_uppercase())
-            .field(
-                "Moderator",
-                format_staff_actor(&staff.display_name, staff_uid),
-            )
-            .field("DM Notice", dm_status)
-            .field(
-                "Warning History",
-                format!("{active_user_warnings} active · {total_user_warnings} total"),
-            )
+        let mut log_card =
+            ModLogCard::new(format!("⚠️ Member Warned (#{warn_id} · Dashboard)"), color)
+                .field("Member", format!("<@{}>", uid_nz.get()))
+                .field("Severity", flag_type.as_str().to_uppercase())
+                .field(
+                    "Moderator",
+                    format_staff_actor(&staff.display_name, staff_uid),
+                )
+                .field("DM Notice", dm_status)
+                .field(
+                    "Warning History",
+                    format!("{active_user_warnings} active · {total_user_warnings} total"),
+                );
+        if let Some(cid) = case_id {
+            log_card = log_card.field("Case", format!("#{cid}"));
+        }
+        log_card = log_card
             .block("Reason", &safe_reason)
             .button(resolve_item_button(warn_id, true));
         if let Some((ch_id, msg_id)) =

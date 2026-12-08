@@ -4,20 +4,24 @@ use chrono::{Duration, Utc};
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, ChannelType, Color, ComponentInteractionCollector, CreateAllowedMentions,
-    CreateButton, EditChannel, EditThread, GenericChannelId, GetMessages, MessageType, User,
+    ButtonStyle, ChannelId, ChannelType, Color, ComponentInteractionCollector,
+    CreateAllowedMentions, CreateButton, EditChannel, EditThread, GenericChannelId, GetMessages,
+    MessageType, Permissions, User,
 };
 use tracing::{error, info, warn};
 
 use crate::bot::ui::{
-    button_row, container, divider, edit_v2_deferred, safe_v2_text, send_v2_deferred,
-    spawn_ephemeral_click_notice, text, update_v2_component,
+    button_row, container, divider, edit_v2_deferred, revoked_access_card, safe_v2_text,
+    send_v2_deferred, spawn_ephemeral_click_notice, text, update_v2_component,
 };
 use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditTargetType};
-use crate::serde_snowflake::normalize_reason;
+use crate::serde_snowflake::{
+    DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES, normalize_reason, truncate_discord_audit_reason,
+};
 
+use super::auth::resolve_live_member;
 use super::channel_ops::{ChannelPermTarget, check_channel_permissions};
 use super::mod_log::{ModLogCard, send_mod_log_v2};
 
@@ -47,6 +51,8 @@ pub async fn slowmode(
         .as_deref()
         .map(|r| normalize_reason(r, 400))
         .unwrap_or_else(|| "Slowmode updated by staff".to_string());
+    let audit_reason =
+        truncate_discord_audit_reason(&safe_reason, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES);
     let rate_limit =
         ::serenity::nonmax::NonMaxU16::new(seconds).unwrap_or(::serenity::nonmax::NonMaxU16::ZERO);
 
@@ -70,7 +76,7 @@ pub async fn slowmode(
                     ctx.http(),
                     EditChannel::new()
                         .rate_limit_per_user(rate_limit)
-                        .audit_log_reason(&safe_reason),
+                        .audit_log_reason(&audit_reason),
                 )
                 .await
             {
@@ -94,7 +100,7 @@ pub async fn slowmode(
                     ctx.http(),
                     EditThread::new()
                         .rate_limit_per_user(rate_limit)
-                        .audit_log_reason(&safe_reason),
+                        .audit_log_reason(&audit_reason),
                 )
                 .await
             {
@@ -479,7 +485,46 @@ pub async fn purge(
             break Some(comp);
         };
 
-        if confirmed_comp.is_none() {
+        if let Some(ref comp) = confirmed_comp {
+            // Re-verify live Manage Messages permission at confirmation click time so a mod
+            // whose roles were revoked during the 30-second prompt cannot bulk-delete messages.
+            let live_actor =
+                resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref()).await;
+            let still_allowed = state.config.is_bot_owner(caller_id.get())
+                || live_actor.is_some_and(|actor| {
+                    ctx.cache().guild(guild_id).is_some_and(|g| {
+                        if g.owner_id == caller_id || g.member_permissions(&actor).administrator() {
+                            return true;
+                        }
+                        if let Some(gc) = g.viewable_channels.get(&ChannelId::new(channel_id.get()))
+                        {
+                            return g
+                                .user_permissions_in(gc, &actor)
+                                .contains(Permissions::MANAGE_MESSAGES);
+                        }
+                        if let Some(th) = g.threads.iter().find(|t| t.id.get() == channel_id.get())
+                            && let Some(parent) = g.viewable_channels.get(&th.parent_id)
+                        {
+                            return g
+                                .user_permissions_in(parent, &actor)
+                                .contains(Permissions::MANAGE_MESSAGES);
+                        }
+                        g.member_permissions(&actor)
+                            .contains(Permissions::MANAGE_MESSAGES)
+                    })
+                });
+            if !still_allowed {
+                edit_v2_deferred(
+                    ctx,
+                    revoked_access_card(
+                        "Your Manage Messages permission changed before confirmation — no messages were deleted.",
+                    ),
+                    CreateAllowedMentions::new(),
+                )
+                .await;
+                return Ok(());
+            }
+        } else {
             let expired = vec![container(
                 Color::DARK_GREY,
                 vec![text(
@@ -491,14 +536,16 @@ pub async fn purge(
         }
     }
 
+    let audit_reason =
+        truncate_discord_audit_reason(&safe_reason, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES);
     let delete_res = if deleted_count == 1 {
         ctx.http()
-            .delete_message(channel_id, to_delete[0], Some(&safe_reason))
+            .delete_message(channel_id, to_delete[0], Some(&audit_reason))
             .await
     } else {
         let payload = serde_json::json!({ "messages": to_delete });
         ctx.http()
-            .delete_messages(channel_id, &payload, Some(&safe_reason))
+            .delete_messages(channel_id, &payload, Some(&audit_reason))
             .await
     };
     if let Err(err) = delete_res {

@@ -13,7 +13,10 @@ use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::channel_locks::NewChannelLockEntry;
-use crate::serde_snowflake::{normalize_reason, parse_snowflake};
+use crate::serde_snowflake::{
+    DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES, normalize_reason, parse_snowflake,
+    truncate_discord_audit_reason,
+};
 
 use super::channel_ops::{
     ChannelPermTarget, LOCK_PERM_MASK, UnlockChannelError, apply_role_overwrite,
@@ -166,13 +169,15 @@ pub async fn lock(
                 .await?;
                 return Ok(());
             };
+            let audit_reason =
+                truncate_discord_audit_reason(&safe_reason, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES);
             if let Err(err) = thread
                 .id
                 .edit(
                     ctx.http(),
                     EditThread::new()
                         .locked(true)
-                        .audit_log_reason(&safe_reason),
+                        .audit_log_reason(&audit_reason),
                 )
                 .await
             {
@@ -293,6 +298,8 @@ pub async fn lock(
                 return Ok(());
             };
 
+            let audit_reason =
+                truncate_discord_audit_reason(&safe_reason, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES);
             let lock_bits = LOCK_PERM_MASK;
             let mut applied: Vec<NewChannelLockEntry> = Vec::new();
             for entry in &snapshots {
@@ -309,7 +316,7 @@ pub async fn lock(
                     true,
                     allow,
                     deny,
-                    &safe_reason,
+                    &audit_reason,
                 )
                 .await
                 {
@@ -577,7 +584,12 @@ pub async fn unlock(
         .as_deref()
         .map(str::trim)
         .filter(|r| !r.is_empty())
-        .map(|r| normalize_reason(r, 400));
+        .map(|r| {
+            truncate_discord_audit_reason(
+                &normalize_reason(r, 400),
+                DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES,
+            )
+        });
 
     match unlock_channel_with_handle(
         ctx.http(),

@@ -138,8 +138,21 @@ pub async fn action_sync_commands(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "your server".to_string());
 
-    // Clear any legacy per-guild command overrides so global slash commands never duplicate.
-    let _ = GuildId::new(gid).set_commands(&handle.http, &[]).await;
+    // Clear any legacy per-guild command overrides so global slash commands never duplicate (`HYG-08`).
+    GuildId::new(gid)
+        .set_commands(&handle.http, &[])
+        .await
+        .map_err(|err| {
+            error!(
+                guild_id = gid,
+                error = %err,
+                "Failed to clear legacy guild slash command overrides via API"
+            );
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "Discord rejected clearing legacy guild slash command overrides.",
+            )
+        })?;
 
     if staff.is_bot_owner {
         poise::builtins::register_globally(&handle.http, &commands)

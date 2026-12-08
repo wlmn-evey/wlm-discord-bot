@@ -21,7 +21,10 @@ use crate::bot::{BotContext, BotError, audit_entry_for_user};
 use crate::db;
 use crate::db::admin_audit::AuditCategory;
 use crate::db::warnings::FlagType;
-use crate::serde_snowflake::{normalize_reason, truncate_chars};
+use crate::serde_snowflake::{
+    DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES, normalize_reason, truncate_chars,
+    truncate_discord_audit_reason,
+};
 
 const CTX_MODAL_WAIT_SECS: u64 = 120;
 const FIELD_MSG_WARN_SEV: &str = "msg_warn_severity";
@@ -84,21 +87,13 @@ pub async fn ctx_check_rank(ctx: BotContext<'_>, user: User) -> Result<(), BotEr
 }
 
 /// Right-click a member -> Apps -> 📋 Staff Dossier.
-#[poise::command(
-    context_menu_command = "📋 Staff Dossier",
-    guild_only,
-    default_member_permissions = "MODERATE_MEMBERS"
-)]
+#[poise::command(context_menu_command = "📋 Staff Dossier", guild_only)]
 pub async fn ctx_staff_dossier(ctx: BotContext<'_>, user: User) -> Result<(), BotError> {
     open_dossier_workstation(ctx, user).await
 }
 
 /// Right-click a member -> Apps -> ⚠️ Quick Warn.
-#[poise::command(
-    context_menu_command = "⚠️ Quick Warn",
-    guild_only,
-    default_member_permissions = "MODERATE_MEMBERS"
-)]
+#[poise::command(context_menu_command = "⚠️ Quick Warn", guild_only)]
 pub async fn ctx_quick_warn(ctx: BotContext<'_>, user: User) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
@@ -188,11 +183,7 @@ pub async fn ctx_quick_warn(ctx: BotContext<'_>, user: User) -> Result<(), BotEr
 }
 
 /// Right-click a member -> Apps -> 📝 Add Staff Note.
-#[poise::command(
-    context_menu_command = "📝 Add Staff Note",
-    guild_only,
-    default_member_permissions = "MODERATE_MEMBERS"
-)]
+#[poise::command(context_menu_command = "📝 Add Staff Note", guild_only)]
 pub async fn ctx_add_staff_note(ctx: BotContext<'_>, user: User) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
@@ -260,11 +251,7 @@ pub async fn ctx_add_staff_note(ctx: BotContext<'_>, user: User) -> Result<(), B
 }
 
 /// Right-click a message -> Apps -> 🚨 Warn & Log Message.
-#[poise::command(
-    context_menu_command = "🚨 Warn & Log Message",
-    guild_only,
-    default_member_permissions = "MODERATE_MEMBERS"
-)]
+#[poise::command(context_menu_command = "🚨 Warn & Log Message", guild_only)]
 pub async fn ctx_warn_message(ctx: BotContext<'_>, msg: Message) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
@@ -535,17 +522,17 @@ pub async fn ctx_warn_message(ctx: BotContext<'_>, msg: Message) -> Result<(), B
         }
         if !can_del.unwrap_or(false) {
             deleted_status = "Skipped (you need Manage Messages in this channel)";
-        } else if let Err(err) = msg
-            .delete(
-                ctx.http(),
-                Some(&format!("Warning #{warn_id}: {safe_reason}")),
-            )
-            .await
-        {
-            warn!(message_id = msg.id.get(), error = %err, "Failed to delete warned message");
-            deleted_status = "Could not delete (check bot permissions)";
         } else {
-            deleted_status = "Deleted";
+            let delete_audit_reason = truncate_discord_audit_reason(
+                &format!("Warning #{warn_id}: {safe_reason}"),
+                DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES,
+            );
+            if let Err(err) = msg.delete(ctx.http(), Some(&delete_audit_reason)).await {
+                warn!(message_id = msg.id.get(), error = %err, "Failed to delete warned message");
+                deleted_status = "Could not delete (check bot permissions)";
+            } else {
+                deleted_status = "Deleted";
+            }
         }
     }
 

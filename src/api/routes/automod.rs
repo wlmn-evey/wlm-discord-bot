@@ -966,8 +966,65 @@ pub async fn get_raid_mode_api(
     State(state): State<AppState>,
 ) -> Result<Json<RaidModeRow>, ApiError> {
     let gid = staff.require_guild_id()?;
-    // Opportunistically expire if overdue before returning live state.
-    let _ = automod::expire_raid_mode_if_due(&state.pool, gid).await;
+    // Opportunistically expire if overdue before returning live state, restoring slowmode & logging.
+    if let Ok(Some(prev)) = automod::expire_raid_mode_if_due(&state.pool, gid).await {
+        crate::bot::automod::clear_raid_alert_tracker(gid);
+        let mut restored_channels = 0usize;
+        let mut restore_failed = 0usize;
+        let handle_opt = state.discord_handle().await;
+        if let Some(ref handle) = handle_opt {
+            (restored_channels, restore_failed) = crate::bot::automod::restore_raid_mode_slowmode(
+                &handle.http,
+                &handle.cache,
+                &state,
+                GuildId::new(gid),
+                prev.slowmode_seconds,
+            )
+            .await;
+        }
+        let _ = db::moderation::record_action(
+            &state.pool,
+            gid,
+            "raid_mode_off",
+            None,
+            None,
+            0,
+            "Raid Mode expired automatically",
+        )
+        .await;
+        db::admin_audit::record(
+            &state.pool,
+            db::admin_audit::AuditEntry::new(
+                gid,
+                db::admin_audit::AuditCategory::Automod,
+                "automod.raid_mode_expired",
+                "Raid Mode expired automatically",
+            )
+            .system_actor()
+            .target(db::admin_audit::AuditTargetType::Guild, gid, "Raid Mode")
+            .details(serde_json::json!({
+                "previous_reason": prev.reason.as_deref().unwrap_or("Emergency protection"),
+                "previous_slowmode_seconds": prev.slowmode_seconds,
+                "slowmode_channels_restored": restored_channels,
+                "slowmode_channels_restore_failed": restore_failed,
+            })),
+        )
+        .await;
+        if let Some(handle) = handle_opt {
+            let mut card = ModLogCard::new("⏳ Raid Mode Expired Automatically", Color::DARK_GREEN);
+            if restored_channels > 0 {
+                card = card.field(
+                    "Slowmode Restored",
+                    format!("{restored_channels} channel(s)"),
+                );
+            }
+            card = card.block(
+                "Previous Reason",
+                prev.reason.as_deref().unwrap_or("Emergency protection"),
+            );
+            send_mod_log_v2(&handle.http, &state, GuildId::new(gid), card).await;
+        }
+    }
     let row = automod::get_raid_mode(&state.pool, gid)
         .await
         .map_err(map_automod_error)?;
@@ -992,6 +1049,20 @@ pub async fn activate_raid_mode_api(
     )
     .await
     .map_err(map_automod_error)?;
+
+    let handle_opt = state.discord_handle().await;
+    let (slowmode_applied, slowmode_failed) = if let Some(ref handle) = handle_opt {
+        crate::bot::automod::apply_raid_mode_slowmode(
+            &handle.http,
+            &handle.cache,
+            &state,
+            GuildId::new(gid),
+            updated.slowmode_seconds,
+        )
+        .await
+    } else {
+        (0, 0)
+    };
 
     let _ = db::moderation::record_action(
         &state.pool,
@@ -1022,14 +1093,16 @@ pub async fn activate_raid_mode_api(
         .target(db::admin_audit::AuditTargetType::Guild, gid, "Raid Mode")
         .details(serde_json::json!({
             "duration_minutes": payload.duration_minutes,
-            "slowmode_seconds": payload.slowmode_seconds,
+            "slowmode_seconds": updated.slowmode_seconds,
+            "slowmode_channels_updated": slowmode_applied,
+            "slowmode_channels_failed": slowmode_failed,
             "alert_on_join": updated.alert_on_join,
         })),
     )
     .await;
 
-    if let Some(handle) = state.discord_handle().await {
-        let card = ModLogCard::new("🚨 Raid Mode ACTIVATED (Dashboard)", Color::DARK_RED)
+    if let Some(handle) = handle_opt {
+        let mut card = ModLogCard::new("🚨 Raid Mode ACTIVATED (Dashboard)", Color::DARK_RED)
             .field(
                 "Activated By",
                 format_staff_actor(&staff.display_name, staff_uid),
@@ -1042,11 +1115,20 @@ pub async fn activate_raid_mode_api(
                 } else {
                     "Disabled"
                 },
-            )
-            .block(
-                "Reason",
-                updated.reason.as_deref().unwrap_or("Emergency protection"),
             );
+        if updated.slowmode_seconds > 0 {
+            card = card.field(
+                "Public Slowmode",
+                format!(
+                    "{}s ({slowmode_applied} channel(s) updated)",
+                    updated.slowmode_seconds
+                ),
+            );
+        }
+        card = card.block(
+            "Reason",
+            updated.reason.as_deref().unwrap_or("Emergency protection"),
+        );
         send_mod_log_v2(&handle.http, &state, GuildId::new(gid), card).await;
     }
 
@@ -1067,9 +1149,28 @@ pub async fn deactivate_raid_mode_api(
 
     let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
-    let updated = automod::deactivate_raid_mode(&state.pool, gid)
+    let deact = automod::deactivate_raid_mode(&state.pool, gid)
         .await
         .map_err(map_automod_error)?;
+    crate::bot::automod::clear_raid_alert_tracker(gid);
+    if !deact.was_active {
+        return Ok(Json(deact.row));
+    }
+
+    let handle_opt = state.discord_handle().await;
+    let (restored_channels, restore_failed) = if let Some(ref handle) = handle_opt {
+        crate::bot::automod::restore_raid_mode_slowmode(
+            &handle.http,
+            &handle.cache,
+            &state,
+            GuildId::new(gid),
+            deact.previous_slowmode_seconds,
+        )
+        .await
+    } else {
+        (0, 0)
+    };
+
     let note = payload
         .reason
         .as_deref()
@@ -1098,21 +1199,31 @@ pub async fn deactivate_raid_mode_api(
             "Deactivated Raid Mode",
         )
         .target(db::admin_audit::AuditTargetType::Guild, gid, "Raid Mode")
-        .details(serde_json::json!({ "reason": note })),
+        .details(serde_json::json!({
+            "reason": note,
+            "slowmode_channels_restored": restored_channels,
+            "slowmode_channels_restore_failed": restore_failed,
+        })),
     )
     .await;
 
-    if let Some(handle) = state.discord_handle().await {
-        let card = ModLogCard::new("✅ Raid Mode Deactivated (Dashboard)", Color::DARK_GREEN)
+    if let Some(handle) = handle_opt {
+        let mut card = ModLogCard::new("✅ Raid Mode Deactivated (Dashboard)", Color::DARK_GREEN)
             .field(
                 "Deactivated By",
                 format_staff_actor(&staff.display_name, staff_uid),
-            )
-            .block("Note", &note);
+            );
+        if restored_channels > 0 {
+            card = card.field(
+                "Slowmode Restored",
+                format!("{restored_channels} channel(s)"),
+            );
+        }
+        card = card.block("Note", &note);
         send_mod_log_v2(&handle.http, &state, GuildId::new(gid), card).await;
     }
 
-    Ok(Json(updated))
+    Ok(Json(deact.row))
 }
 
 // ── Staff Automod Rule & Promotion Proposals Queue (Decision 6B) ────────────

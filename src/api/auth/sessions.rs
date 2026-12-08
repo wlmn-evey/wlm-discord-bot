@@ -96,6 +96,8 @@ pub struct MemberGuildSummary {
     pub name: String,
     pub icon_url: Option<String>,
     pub is_primary: bool,
+    pub is_member: bool,
+    pub has_appealable_cases: bool,
     pub network_name: Option<String>,
     pub share_tomato_economy: bool,
     pub share_privacy_preferences: bool,
@@ -383,28 +385,51 @@ pub async fn list_member_guilds(
         None => (HashSet::new(), HashSet::new()),
     };
 
+    let appealable_guilds: HashSet<u64> = if let Some(uid_val) = uid {
+        db::moderation_cases::list_guilds_with_user_appealable_cases(&state.pool, uid_val)
+            .await
+            .unwrap_or_else(|err| {
+                warn!(
+                    user_id = uid_val,
+                    error = %err,
+                    "Failed to load guilds with appealable cases for member guild listing"
+                );
+                Vec::new()
+            })
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
     let candidate_ids: Vec<u64> = if member.is_bot_owner {
         active_ids
     } else {
         active_ids
             .into_iter()
-            .filter(|gid| !revoked_guilds.contains(gid))
+            .filter(|gid| !revoked_guilds.contains(gid) || appealable_guilds.contains(gid))
             .collect()
     };
 
     let state_ref = &state;
     let session_grants_ref = &session_grants;
+    let revoked_guilds_ref = &revoked_guilds;
+    let appealable_guilds_ref = &appealable_guilds;
     let handle_ref = &handle;
     let member_ref = &member;
 
     let guilds: Vec<MemberGuildSummary> = stream::iter(candidate_ids)
         .map(|gid| async move {
-            let has_grant_for_guild = session_grants_ref.contains(&gid)
-                || (session_grants_ref.is_empty()
-                    && primary_gid == Some(gid)
-                    && member_ref.is_guild_member);
+            let is_revoked = !member_ref.is_bot_owner && revoked_guilds_ref.contains(&gid);
+            let has_grant_for_guild = !is_revoked
+                && (session_grants_ref.contains(&gid)
+                    || (session_grants_ref.is_empty()
+                        && primary_gid == Some(gid)
+                        && member_ref.is_guild_member));
 
-            let is_member = if member_ref.is_bot_owner || is_local_bypass {
+            let is_member = if is_revoked {
+                false
+            } else if member_ref.is_bot_owner || is_local_bypass {
                 true
             } else if let Some(uid_val) = uid {
                 if let Some((_, in_guild)) = lookup_live_member_status_for_listing(
@@ -425,7 +450,8 @@ pub async fn list_member_guilds(
                 false
             };
 
-            if !is_member {
+            let has_appealable_cases = appealable_guilds_ref.contains(&gid);
+            if !is_member && !has_appealable_cases {
                 return None;
             }
 
@@ -448,10 +474,16 @@ pub async fn list_member_guilds(
                 name,
                 icon_url,
                 is_primary: gcfg.is_primary || primary_gid == Some(gid),
-                network_name: gcfg.network_name.clone(),
-                share_tomato_economy: gcfg.share_tomato_economy,
-                share_privacy_preferences: gcfg.share_privacy_preferences,
-                share_givebutter_supporters: gcfg.share_givebutter_supporters,
+                is_member,
+                has_appealable_cases,
+                network_name: if is_member {
+                    gcfg.network_name.clone()
+                } else {
+                    None
+                },
+                share_tomato_economy: is_member && gcfg.share_tomato_economy,
+                share_privacy_preferences: is_member && gcfg.share_privacy_preferences,
+                share_givebutter_supporters: is_member && gcfg.share_givebutter_supporters,
             })
         })
         .buffered(GUILD_LISTING_CONCURRENCY)
@@ -476,8 +508,10 @@ pub async fn logout(
     signed_jar: SignedCookieJar,
     plain_jar: CookieJar,
 ) -> (CookieJar, StatusCode) {
-    if let Some(cookie) = signed_jar.get(SESSION_COOKIE_NAME) {
-        let _ = db::sessions::revoke_session(&state.pool, cookie.value()).await;
+    if let Some(cookie) = signed_jar.get(SESSION_COOKIE_NAME)
+        && let Err(err) = db::sessions::revoke_session(&state.pool, cookie.value()).await
+    {
+        warn!(error = %err, "Failed to revoke session row during logout");
     }
     let secure_cookie = state
         .config

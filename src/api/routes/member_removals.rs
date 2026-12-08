@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -18,7 +20,10 @@ use crate::bot::moderation::{
     send_kick_dm_v2, send_mod_log_v2,
 };
 use crate::db;
-use crate::serde_snowflake::{normalize_reason, parse_snowflake, strip_nul_bytes};
+use crate::serde_snowflake::{
+    DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES, normalize_reason, parse_snowflake, strip_nul_bytes,
+    truncate_discord_audit_reason,
+};
 use crate::state::{AppState, DiscordHandle};
 
 const MAX_PURGE_SECONDS: u32 = 604_800; // 7 days
@@ -255,8 +260,10 @@ pub async fn kick_member(
         "Couldn't DM (DMs off)"
     };
 
+    let discord_audit_reason =
+        truncate_discord_audit_reason(&safe_reason, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES);
     guild_id
-        .kick(&handle.http, target_id, Some(&safe_reason))
+        .kick(&handle.http, target_id, Some(&discord_audit_reason))
         .await
         .map_err(|err| {
             error!(user_id = target_id.get(), error = %err, "Failed to kick member via dashboard");
@@ -268,13 +275,17 @@ pub async fn kick_member(
 
     // Revoke active dashboard/member access for THIS guild immediately after kicking the member.
     let gcfg = state.guild_config(gid).await;
-    let _ = db::sessions::revoke_guild_user_sessions(
-        &state.pool,
-        gid,
-        gcfg.is_primary,
-        target_id.get(),
-    )
-    .await;
+    if let Err(err) =
+        db::sessions::revoke_guild_user_sessions(&state.pool, gid, gcfg.is_primary, target_id.get())
+            .await
+    {
+        error!(
+            guild_id = gid,
+            user_id = target_id.get(),
+            error = %err,
+            "Failed to revoke web sessions after dashboard kick"
+        );
+    }
 
     let audit_reason = format!("{safe_reason} (Dashboard)");
     let case_id = match reserved_case_id {
@@ -518,13 +529,15 @@ pub async fn ban_member(
         "Couldn't DM (DMs off)"
     };
 
+    let discord_audit_reason =
+        truncate_discord_audit_reason(&safe_reason, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES);
     mark_bot_ban_event(&state, gid, target_id.get(), true);
     if let Err(err) = guild_id
         .ban(
             &handle.http,
             target_id,
             payload.delete_message_seconds,
-            Some(&safe_reason),
+            Some(&discord_audit_reason),
         )
         .await
     {
@@ -553,16 +566,18 @@ pub async fn ban_member(
             unban_failed = true;
         }
     }
-    // Revoke active dashboard/member access for THIS guild whenever the user remains banned.
-    if !payload.softban || unban_failed {
-        let gcfg = state.guild_config(gid).await;
-        let _ = db::sessions::revoke_guild_user_sessions(
-            &state.pool,
-            gid,
-            gcfg.is_primary,
-            target_id.get(),
-        )
-        .await;
+    // Revoke active dashboard/member access for THIS guild across ban, tempban, and softban (`HYG-08`/`HYG-11`).
+    let gcfg = state.guild_config(gid).await;
+    if let Err(err) =
+        db::sessions::revoke_guild_user_sessions(&state.pool, gid, gcfg.is_primary, target_id.get())
+            .await
+    {
+        error!(
+            guild_id = gid,
+            user_id = target_id.get(),
+            error = %err,
+            "Failed to revoke web sessions after dashboard ban"
+        );
     }
 
     let purge_label = format_purge_window(payload.delete_message_seconds);
@@ -654,14 +669,37 @@ pub async fn ban_member(
         }
     } else {
         if !payload.softban || unban_failed {
-            // Supersede any stale active temp ban so auto-unban never lifts this permanent ban later.
-            let _ = db::moderation_cases::mark_temp_ban_lifted(
+            // Supersede any stale active temp ban so auto-unban never lifts this permanent ban later (`HYG-08`).
+            if let Err(first_err) = db::moderation_cases::mark_temp_ban_lifted(
                 &state.pool,
                 gid,
                 target_id.get(),
                 "Superseded by permanent ban via dashboard",
             )
-            .await;
+            .await
+            {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if let Err(retry_err) = db::moderation_cases::mark_temp_ban_lifted(
+                    &state.pool,
+                    gid,
+                    target_id.get(),
+                    "Superseded by permanent ban via dashboard",
+                )
+                .await
+                {
+                    error!(
+                        guild_id = gid,
+                        user_id = target_id.get(),
+                        first_error = %first_err,
+                        retry_error = %retry_err,
+                        "Dashboard permanent ban succeeded but superseding stale temp_bans row failed"
+                    );
+                    temp_ban_warning = Some(
+                        "User was permanently banned in Discord, but clearing an earlier active temporary ban record failed in the database. Verify no stale temp-ban remains active."
+                            .to_string(),
+                    );
+                }
+            }
         }
         None
     };
@@ -691,9 +729,14 @@ pub async fn ban_member(
     )
     .await;
 
-    let (title, color) = if temp_ban_warning.is_some() {
+    let (title, color) = if temp_ban_warning.is_some() && payload.duration_minutes.is_some() {
         (
             "⚠️ Temp Ban Executed — Auto-Unban Schedule FAILED (Dashboard)",
+            Color::RED,
+        )
+    } else if temp_ban_warning.is_some() {
+        (
+            "⚠️ Ban Executed — Stale Temp-Ban Supersede FAILED (Dashboard)",
             Color::RED,
         )
     } else if payload.softban && !unban_failed {
@@ -781,10 +824,12 @@ pub async fn unban_member(
         .map(|s| normalize_reason(s, 450))
         .unwrap_or_else(|| "Unbanned via Web Dashboard".to_string());
 
+    let discord_audit_reason =
+        truncate_discord_audit_reason(&safe_reason, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES);
     mark_bot_ban_event(&state, gid, target_id.get(), false);
     if let Err(err) = handle
         .http
-        .remove_ban(guild_id, target_id, Some(&safe_reason))
+        .remove_ban(guild_id, target_id, Some(&discord_audit_reason))
         .await
     {
         clear_bot_ban_event(&state, gid, target_id.get(), false);
@@ -804,13 +849,33 @@ pub async fn unban_member(
         ));
     }
 
-    let _ = db::moderation_cases::mark_temp_ban_lifted(
+    let lifted_reason = format!("Unbanned via dashboard: {safe_reason}");
+    if let Err(first_err) = db::moderation_cases::mark_temp_ban_lifted(
         &state.pool,
         gid,
         target_id.get(),
-        &format!("Unbanned via dashboard: {safe_reason}"),
+        &lifted_reason,
     )
-    .await;
+    .await
+    {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if let Err(retry_err) = db::moderation_cases::mark_temp_ban_lifted(
+            &state.pool,
+            gid,
+            target_id.get(),
+            &lifted_reason,
+        )
+        .await
+        {
+            error!(
+                guild_id = gid,
+                user_id = target_id.get(),
+                first_error = %first_err,
+                retry_error = %retry_err,
+                "Dashboard unban succeeded but marking active temp_bans row lifted failed"
+            );
+        }
+    }
 
     let _ = db::moderation::record_action(
         &state.pool,

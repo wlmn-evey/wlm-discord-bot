@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use poise::serenity_prelude as serenity;
 use serenity::{
     Color, CreateModal, CreateRadioGroupOption, GuildId, InputTextStyle, Member, ModalInteraction,
@@ -9,7 +11,9 @@ use crate::bot::ui::{ModalValues, modal_checkbox, modal_note, modal_radio, modal
 use crate::bot::{BotContext, audit_entry_for_user};
 use crate::db;
 use crate::db::admin_audit::AuditCategory;
-use crate::serde_snowflake::normalize_reason;
+use crate::serde_snowflake::{
+    DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES, normalize_reason, truncate_discord_audit_reason,
+};
 
 use super::auth::check_hierarchy_for_actor;
 use super::ban_events::{clear_bot_ban_event, mark_bot_ban_event};
@@ -252,14 +256,34 @@ pub(super) async fn execute_kick(
         "Couldn't DM (DMs off)"
     };
 
+    let discord_audit_reason =
+        truncate_discord_audit_reason(&safe_reason, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES);
     if let Err(err) = guild_id
-        .kick(ctx.http(), live_target.user.id, Some(&safe_reason))
+        .kick(ctx.http(), live_target.user.id, Some(&discord_audit_reason))
         .await
     {
         error!(user_id = live_target.user.id.get(), error = %err, "Failed to kick member");
         return Err(
             "Couldn't kick them. Make sure I have Kick Members permission and a higher role."
                 .into(),
+        );
+    }
+
+    // Revoke active web sessions for this guild synchronously so kicked members lose access immediately (`HYG-11`).
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    if let Err(err) = db::sessions::revoke_guild_user_sessions(
+        &ctx.data().pool,
+        guild_id.get(),
+        gcfg.is_primary,
+        live_target.user.id.get(),
+    )
+    .await
+    {
+        warn!(
+            guild_id = guild_id.get(),
+            user_id = live_target.user.id.get(),
+            error = %err,
+            "Failed to revoke web sessions after /kick"
         );
     }
 
@@ -456,9 +480,16 @@ pub(super) async fn execute_ban(
         "Couldn't DM (DMs off)"
     };
 
+    let discord_audit_reason =
+        truncate_discord_audit_reason(&safe_reason, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES);
     mark_bot_ban_event(&ctx.data(), guild_id.get(), user.id.get(), true);
     if let Err(err) = guild_id
-        .ban(ctx.http(), user.id, delete_secs, Some(&safe_reason))
+        .ban(
+            ctx.http(),
+            user.id,
+            delete_secs,
+            Some(&discord_audit_reason),
+        )
         .await
     {
         clear_bot_ban_event(&ctx.data(), guild_id.get(), user.id.get(), true);
@@ -485,13 +516,22 @@ pub(super) async fn execute_ban(
             unban_failed = true;
         }
     }
-    if !softban || unban_failed {
-        let _ = db::sessions::revoke_user_guild_membership(
-            &ctx.data().pool,
-            user.id.get(),
-            guild_id.get(),
-        )
-        .await;
+    // Revoke active web sessions for this guild synchronously across ban, tempban, and softban (`HYG-11`).
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    if let Err(err) = db::sessions::revoke_guild_user_sessions(
+        &ctx.data().pool,
+        guild_id.get(),
+        gcfg.is_primary,
+        user.id.get(),
+    )
+    .await
+    {
+        warn!(
+            guild_id = guild_id.get(),
+            user_id = user.id.get(),
+            error = %err,
+            "Failed to revoke web sessions after /ban"
+        );
     }
 
     let purge_label = format_purge_window(delete_secs);
@@ -540,6 +580,7 @@ pub(super) async fn execute_ban(
     };
 
     let mut temp_ban_db_failed = false;
+    let mut temp_ban_supersede_failed = false;
     if let Some(mins) = duration_minutes {
         if let Err(err) = db::moderation_cases::create_temp_ban(
             &ctx.data().pool,
@@ -561,14 +602,34 @@ pub(super) async fn execute_ban(
             temp_ban_db_failed = true;
         }
     } else if !softban || unban_failed {
-        // Supersede any stale active temp ban so auto-unban never lifts this permanent ban later.
-        let _ = db::moderation_cases::mark_temp_ban_lifted(
+        // Supersede any stale active temp ban so auto-unban never lifts this permanent ban later (`HYG-08`).
+        if let Err(first_err) = db::moderation_cases::mark_temp_ban_lifted(
             &ctx.data().pool,
             guild_id.get(),
             user.id.get(),
             "Superseded by permanent /ban",
         )
-        .await;
+        .await
+        {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if let Err(retry_err) = db::moderation_cases::mark_temp_ban_lifted(
+                &ctx.data().pool,
+                guild_id.get(),
+                user.id.get(),
+                "Superseded by permanent /ban",
+            )
+            .await
+            {
+                error!(
+                    guild_id = guild_id.get(),
+                    user_id = user.id.get(),
+                    first_error = %first_err,
+                    retry_error = %retry_err,
+                    "Discord permanent /ban succeeded but superseding stale temp_bans row failed"
+                );
+                temp_ban_supersede_failed = true;
+            }
+        }
     }
 
     let audit_action = if softban && !unban_failed {
@@ -625,6 +686,11 @@ pub(super) async fn execute_ban(
             "Auto-Unban Warning",
             "Database write failed — user is banned in Discord without an automatic expiry job. Unban manually when due.",
         );
+    } else if temp_ban_supersede_failed {
+        log_card = log_card.field(
+            "Temp-Ban Warning",
+            "Failed to clear an earlier temporary ban record in the database. Verify in the dashboard that no stale temp-ban remains active.",
+        );
     }
     if let Some(ref lbl) = purge_label {
         log_card = log_card.field("Message Purge", lbl);
@@ -638,6 +704,11 @@ pub(super) async fn execute_ban(
     if temp_ban_db_failed {
         Ok(format!(
             "⚠️ Banned **{display_name}** (`{}`){purge_note}, **but saving the automatic unban schedule failed!** Please note the expiry and unban manually or re-apply.",
+            user.id.get()
+        ))
+    } else if temp_ban_supersede_failed {
+        Ok(format!(
+            "⚠️ Permanently banned **{display_name}** (`{}`){purge_note} · {dm_status}, **but clearing an earlier temporary ban record failed!** Check the dashboard to confirm no stale temp-ban remains.",
             user.id.get()
         ))
     } else if softban && unban_failed {

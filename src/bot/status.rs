@@ -9,11 +9,7 @@ use crate::db;
 use crate::serde_snowflake::format_discord_timestamp;
 
 /// Check bot health, permissions, configured channels, role order, and active staff queues.
-#[poise::command(
-    slash_command,
-    guild_only,
-    default_member_permissions = "MODERATE_MEMBERS"
-)]
+#[poise::command(slash_command, guild_only)]
 pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
