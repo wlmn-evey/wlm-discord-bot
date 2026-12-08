@@ -4,13 +4,14 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serenity::all::Color;
-use serenity::model::id::GuildId;
+use serenity::model::id::{GuildId, UserId};
 
 use super::entities::{WarningDto, enrich_warning_rows};
 use super::{internal_db_error, parse_optional_snowflake};
-use crate::api::auth::{ApiError, ModeratorAuth};
+use crate::api::auth::{ApiError, ModeratorAuth, StaffSession};
 use crate::bot::moderation::{
-    ModLogCard, resolve_item_button, send_mod_log_v2, sync_resolved_mod_log_button,
+    ModLogCard, WarningAction, WarningActionAuthError, resolve_item_button, send_mod_log_v2,
+    sync_resolved_mod_log_button, verify_actor_warning_action_for_user,
 };
 use crate::db;
 use crate::db::warnings::WarningFilter;
@@ -139,38 +140,109 @@ pub async fn get_flags(
     }))
 }
 
-async fn ensure_not_self_warning(
+/// Fail-closed authority verification for Web API flag/warning resolve, reopen, and delete.
+/// Enforces exact parity with Discord's `verify_actor_warning_action`:
+/// - Local dev bypass and Bot Owners are always permitted.
+/// - Self-warnings are rejected (except Guild Owner / Bot Owner).
+/// - Personal warnings require actor to strictly outrank the warned target (blocking Guild Owner,
+///   Bot Owners, and equal/higher-ranked members; failing closed on uncached/error).
+/// - Deleting any warning/flag or resolving/reopening another staff member's personal warning
+///   blocks overriding Guild Owner / Bot Owner and requires live Discord `ADMINISTRATOR` or a
+///   strictly higher role than `existing.moderator_id`.
+/// - When `DISCORD_BOT_TOKEN` is configured and the Discord handle or guild cache is unavailable,
+///   fails closed with `503 Service Unavailable`.
+async fn verify_web_warning_action_authority(
     state: &AppState,
     gid: u64,
+    staff: &StaffSession,
     staff_uid: u64,
     existing: &db::warnings::WarningRow,
-    action_verb: &str,
+    action: WarningAction,
 ) -> Result<(), ApiError> {
-    if staff_uid == 0 || existing.user_id != Some(staff_uid as i64) {
+    let is_local_bypass =
+        staff.session_id.is_none() && state.config.local_unauthenticated_bypass_enabled();
+    let is_bot_owner =
+        staff.is_bot_owner || (staff_uid > 0 && state.config.bot_owner_ids.contains(&staff_uid));
+
+    if is_local_bypass || is_bot_owner {
         return Ok(());
     }
-    if state.config.bot_owner_ids.contains(&staff_uid) {
-        return Ok(());
+
+    if staff_uid == 0 {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Could not verify your Discord identity for this moderation action.",
+        ));
     }
-    let is_guild_owner = state
-        .discord_handle()
-        .await
-        .and_then(|h| {
-            h.cache
-                .guild(GuildId::new(gid))
-                .map(|g| g.owner_id.get() == staff_uid)
-        })
-        .unwrap_or(false);
-    if is_guild_owner {
+
+    let target_uid = existing.user_id.and_then(from_db_id).map(|n| n.get());
+    let issuing_mod_uid = from_db_id(existing.moderator_id).map(|n| n.get());
+    let require_issuing_mod_rank = matches!(action, WarningAction::Delete) || target_uid.is_some();
+
+    let Some(handle) = state.discord_handle().await else {
+        if target_uid == Some(staff_uid) {
+            let action_verb = match action {
+                WarningAction::Resolve => "resolve",
+                WarningAction::Reopen => "reopen",
+                WarningAction::Delete => "delete",
+            };
+            return Err(ApiError::with_code(
+                StatusCode::FORBIDDEN,
+                "self_warning_forbidden",
+                format!(
+                    "You cannot {action_verb} your own warning. Ask another moderator or admin to review it."
+                ),
+            ));
+        }
+        if state.config.discord_bot_token.is_some() {
+            return Err(ApiError::with_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "bot_offline",
+                "Discord bot is temporarily disconnected; staff role hierarchy cannot be verified right now.",
+            ));
+        }
+        if target_uid.is_some_and(|tid| state.config.bot_owner_ids.contains(&tid)) {
+            return Err(ApiError::with_code(
+                StatusCode::FORBIDDEN,
+                "hierarchy_forbidden",
+                "You can't modify a warning targeting a bot owner.",
+            ));
+        }
+        if require_issuing_mod_rank
+            && issuing_mod_uid
+                .is_some_and(|uid| uid != staff_uid && state.config.bot_owner_ids.contains(&uid))
+        {
+            return Err(ApiError::with_code(
+                StatusCode::FORBIDDEN,
+                "hierarchy_forbidden",
+                "Only the server owner or a bot owner can override a warning or flag issued by a bot owner.",
+            ));
+        }
         return Ok(());
-    }
-    Err(ApiError::with_code(
-        StatusCode::FORBIDDEN,
-        "self_warning_forbidden",
-        format!(
-            "You cannot {action_verb} your own warning. Ask another moderator or admin to review it."
-        ),
-    ))
+    };
+
+    verify_actor_warning_action_for_user(
+        &handle.http,
+        &handle.cache,
+        state,
+        GuildId::new(gid),
+        UserId::new(staff_uid),
+        existing,
+        action,
+    )
+    .await
+    .map_err(|err| match err {
+        WarningActionAuthError::SelfWarning(msg) => {
+            ApiError::with_code(StatusCode::FORBIDDEN, "self_warning_forbidden", msg)
+        }
+        WarningActionAuthError::Forbidden(msg) => {
+            ApiError::with_code(StatusCode::FORBIDDEN, "hierarchy_forbidden", msg)
+        }
+        WarningActionAuthError::Unavailable(msg) => {
+            ApiError::with_code(StatusCode::SERVICE_UNAVAILABLE, "discord_unavailable", msg)
+        }
+    })
 }
 
 pub async fn resolve_flag(
@@ -194,7 +266,15 @@ pub async fn resolve_flag(
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Flag or warning not found."))?;
 
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
-    ensure_not_self_warning(&state, gid, staff_uid, &existing, "resolve").await?;
+    verify_web_warning_action_authority(
+        &state,
+        gid,
+        &staff,
+        staff_uid,
+        &existing,
+        WarningAction::Resolve,
+    )
+    .await?;
 
     if !existing.is_active {
         return Err(ApiError::with_code(
@@ -349,6 +429,17 @@ pub async fn reopen_flag(
         .map_err(|err| internal_db_error("get_warning_by_id", err))?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Flag or warning not found."))?;
 
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    verify_web_warning_action_authority(
+        &state,
+        gid,
+        &staff,
+        staff_uid,
+        &existing,
+        WarningAction::Reopen,
+    )
+    .await?;
+
     if existing.is_active {
         return Err(ApiError::with_code(
             StatusCode::CONFLICT,
@@ -356,9 +447,6 @@ pub async fn reopen_flag(
             "Flag or warning is already active.",
         ));
     }
-
-    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
-    ensure_not_self_warning(&state, gid, staff_uid, &existing, "reopen").await?;
     let updated = db::warnings::reopen_warning(&state.pool, gid, flag_id)
         .await
         .map_err(|err| internal_db_error("reopen_warning", err))?;
@@ -453,7 +541,15 @@ pub async fn delete_flag(
         .map_err(|err| internal_db_error("get_warning_by_id", err))?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Flag or warning not found."))?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
-    ensure_not_self_warning(&state, gid, staff_uid, &existing, "delete").await?;
+    verify_web_warning_action_authority(
+        &state,
+        gid,
+        &staff,
+        staff_uid,
+        &existing,
+        WarningAction::Delete,
+    )
+    .await?;
 
     let deleted = db::warnings::soft_delete_warning(&state.pool, gid, flag_id)
         .await

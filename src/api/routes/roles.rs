@@ -1046,6 +1046,11 @@ pub async fn get_roles_matrix(
                 Some("@everyone always stays at the bottom".to_string())
             } else if !actor_can_edit {
                 Some("Admin permissions required to reorder roles".to_string())
+            } else if !actor_access.actor_can_manage_roles {
+                Some(
+                    "Your Discord account needs Manage Roles or Administrator in this server"
+                        .to_string(),
+                )
             } else if !bot_can_manage_roles {
                 Some("Grant Manage Roles to the bot in Discord first".to_string())
             } else if bot_top_rank.is_none_or(|b| b <= role_rank) {
@@ -1240,12 +1245,46 @@ pub async fn update_role_positions(
     let is_local_bypass =
         actor.session_id.is_none() && state.config.local_unauthenticated_bypass_enabled();
     let actor_uid = parse_actor_uid(&actor);
-    let actor_is_bot_owner =
-        is_local_bypass || actor_uid.is_some_and(|uid| state.config.bot_owner_ids.contains(&uid));
+    let is_bot_owner = actor_uid.is_some_and(|uid| state.config.bot_owner_ids.contains(&uid));
 
-    let (live_roles_res, live_bot_member_res) = tokio::join!(
+    let (guild_owner_id, cached_bot_roles) = handle
+        .cache
+        .guild(guild_id)
+        .map(|g| {
+            let b_roles: Vec<RoleId> = g
+                .members
+                .get(&bot_uid)
+                .map(|bm| bm.roles.iter().copied().collect())
+                .unwrap_or_default();
+            (g.owner_id, b_roles)
+        })
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Guild metadata is still syncing. Try again in a moment.",
+            )
+        })?;
+
+    let is_guild_owner = actor_uid.is_some_and(|uid| UserId::new(uid) == guild_owner_id);
+    let actor_is_privileged_owner = is_local_bypass || is_bot_owner || is_guild_owner;
+    if !actor_is_privileged_owner && actor_uid.is_none() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Could not verify your Discord identity to reorder roles.",
+        ));
+    }
+
+    let (live_roles_res, live_bot_member_res, live_actor_member_res) = tokio::join!(
         guild_id.roles(&handle.http),
         guild_id.member(&handle.http, bot_uid),
+        async {
+            if actor_is_privileged_owner {
+                None
+            } else {
+                let uid = actor_uid?;
+                Some(guild_id.member(&handle.http, UserId::new(uid)).await)
+            }
+        },
     );
     let live_roles = live_roles_res.map_err(|err| {
         warn!(guild_id = gid, error = %err, "Failed to fetch live guild roles before reordering");
@@ -1256,33 +1295,39 @@ pub async fn update_role_positions(
     })?;
     let live_bot_member = live_bot_member_res.ok();
 
-    let (guild_owner_id, cached_bot_roles, actor_unrestricted, actor_role_ids) = handle
-        .cache
-        .guild(guild_id)
-        .map(|g| {
-            let b_roles: Vec<RoleId> = g
-                .members
-                .get(&bot_uid)
-                .map(|bm| bm.roles.iter().copied().collect())
-                .unwrap_or_default();
-            let unrestricted =
-                actor_is_bot_owner || actor_uid.is_some_and(|uid| UserId::new(uid) == g.owner_id);
-            let a_roles: Vec<RoleId> = if unrestricted {
-                vec![]
-            } else {
-                actor_uid
-                    .and_then(|uid| g.members.get(&UserId::new(uid)))
-                    .map(|m| m.roles.iter().copied().collect())
-                    .unwrap_or_default()
-            };
-            (g.owner_id, b_roles, unrestricted, a_roles)
-        })
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Guild metadata is still syncing. Try again in a moment.",
-            )
-        })?;
+    let actor_role_ids: Option<Vec<RoleId>> = if actor_is_privileged_owner {
+        None
+    } else {
+        match live_actor_member_res {
+            Some(Ok(member)) => Some(member.roles.iter().copied().collect()),
+            Some(Err(serenity::Error::Http(ref err)))
+                if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+            {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Could not verify your live Discord membership in this server.",
+                ));
+            }
+            Some(Err(err)) => {
+                warn!(
+                    guild_id = gid,
+                    actor_uid = ?actor_uid,
+                    error = %err,
+                    "Failed to fetch live acting member before reordering roles"
+                );
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Could not verify your live Discord permissions right now. Please try again.",
+                ));
+            }
+            None => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Could not verify your Discord identity to reorder roles.",
+                ));
+            }
+        }
+    };
 
     let bot_role_ids: Vec<RoleId> = match live_bot_member {
         Some(bm) => bm.roles.iter().copied().collect(),
@@ -1292,6 +1337,37 @@ pub async fn update_role_positions(
         .get(&RoleId::new(gid))
         .map(|r| r.permissions)
         .unwrap_or_else(Permissions::empty);
+    let (actor_raw_perms, raw_actor_top_rank) = match actor_role_ids.as_deref() {
+        Some(ids) => {
+            let mut perms = everyone_perms;
+            let mut top_rank: Option<(i16, Reverse<u64>)> = None;
+            for rid in ids {
+                if let Some(r) = live_roles.get(rid) {
+                    perms |= r.permissions;
+                    let rank = (r.position, Reverse(r.id.get()));
+                    if top_rank.is_none_or(|cur| rank > cur) {
+                        top_rank = Some(rank);
+                    }
+                }
+            }
+            (Some(perms), top_rank)
+        }
+        None => (None, None),
+    };
+    let actor_access = evaluate_actor_role_access(
+        is_local_bypass,
+        is_bot_owner,
+        is_guild_owner,
+        actor_raw_perms,
+        raw_actor_top_rank,
+    );
+    if !actor_access.actor_can_manage_roles {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Your Discord account needs Manage Roles or Administrator in this server to reorder roles.",
+        ));
+    }
+
     let mut bot_perms = everyone_perms;
     for rid in &bot_role_ids {
         if let Some(r) = live_roles.get(rid) {
@@ -1327,25 +1403,15 @@ pub async fn update_role_positions(
                 "Could not verify the bot's role hierarchy in Discord.",
             )
         })?;
-    let actor_top_rank = if actor_unrestricted {
+    let actor_top_rank = if actor_access.actor_unrestricted {
         None
     } else {
-        Some(
-            actor_role_ids
-                .iter()
-                .filter_map(|rid| {
-                    live_roles
-                        .get(rid)
-                        .map(|r| (r.position, Reverse(r.id.get())))
-                })
-                .max()
-                .ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        "Could not verify your Discord roles right now.",
-                    )
-                })?,
-        )
+        Some(actor_access.actor_top_rank.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Could not verify your Discord roles right now.",
+            )
+        })?)
     };
 
     validate_role_position_updates(
