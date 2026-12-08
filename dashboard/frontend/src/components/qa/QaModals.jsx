@@ -14,6 +14,7 @@ import {
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import TimeDisplay from '../TimeDisplay';
+import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { safeHttpsUrl } from '../../utils/format';
@@ -57,12 +58,13 @@ export function RejectFeedbackModal({ target, busy, onCancel, onSubmit }) {
   const hasForumMsg = !isQuestion && Boolean(target.item?.forum_message_id);
 
   return (
-    <div
-      className="fixed inset-0 z-[62] flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="qa-reject-modal-title"
-    >
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-[62] flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="qa-reject-modal-title"
+      >
       <div
         className="fixed inset-0 backdrop-blur-[2px]"
         style={{ backgroundColor: 'var(--scrim)' }}
@@ -147,7 +149,8 @@ export function RejectFeedbackModal({ target, busy, onCancel, onSubmit }) {
           </button>
         </div>
       </div>
-    </div>
+      </div>
+    </ModalPortal>
   );
 }
 
@@ -167,12 +170,13 @@ export function CloseQuestionModal({ question, busy, onCancel, onSubmit }) {
   if (!question) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-[62] flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="qa-close-modal-title"
-    >
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-[62] flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="qa-close-modal-title"
+      >
       <div
         className="fixed inset-0 backdrop-blur-[2px]"
         style={{ backgroundColor: 'var(--scrim)' }}
@@ -254,7 +258,8 @@ export function CloseQuestionModal({ question, busy, onCancel, onSubmit }) {
           </button>
         </div>
       </div>
-    </div>
+      </div>
+    </ModalPortal>
   );
 }
 
@@ -311,12 +316,13 @@ export function QuestionDetailModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-[60] flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Question details"
-    >
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-[60] flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Question details"
+      >
       <div
         className="fixed inset-0 backdrop-blur-[2px]"
         style={{ backgroundColor: 'var(--scrim)' }}
@@ -772,6 +778,7 @@ export function QuestionDetailModal({
           </div>
         )}
       </div>
-    </div>
+      </div>
+    </ModalPortal>
   );
 }

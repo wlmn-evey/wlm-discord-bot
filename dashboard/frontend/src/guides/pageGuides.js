@@ -299,17 +299,18 @@ export const PAGE_GUIDES = {
   },
   automod: {
     title: 'How Automod & Raid Shield Work',
-    tagline: 'Test anti-evasion automod rules safely in shadow mode, tune advisory escalation ladders, and activate timed Raid Mode.',
+    tagline: 'Test anti-evasion automod rules safely in shadow mode, queue rule suggestions for admin review, tune advisory escalation ladders, and activate timed Raid Mode.',
     whatYouCanDo: [
-      'Create keyword, linear-time regex, spam-rate, mention-limit, or link-domain rules with per-rule channel and role exemptions.',
-      'Start every new rule in Shadow mode (logs hits to #mod-log without deleting messages), test sample text in Live Rule Tester, then promote step-by-step to Soft (delete + DM) or Enforce.',
+      'Moderators can create, edit, and test Shadow (log-only) rules directly, and both Moderators and Welcome Wagon staff can suggest new Soft or Enforce rules or promotions for Admin review.',
+      'Administrators review pending Rule Suggestions to approve and enact live Soft (delete + DM) or Enforce rules, or reject them with feedback.',
       'Define Content (90-day decay) and Conduct (180-day decay) escalation ladders that surface non-overriding recommendations right inside Member Dossiers.',
       'Turn on timed Raid Mode during spam raids to alert staff on new joins and automatically expire after your chosen window.',
     ],
     safetyNotes: [
       'Server staff, administrators, and bot owners are automatically exempt from automod enforcement.',
+      'Live Soft and Enforce rule changes require Administrator approval. Enforcing timeout, kick, or ban rules also requires matching Discord permissions.',
       'Regex rules run on Rust’s linear-time finite-automaton engine with a 200-character limit so regexes can never hang the bot.',
-      'Escalation scores are advisory only — voided cases are excluded, and moderators always make the final call.',
+      'Escalation scores are advisory only. Voided cases are excluded, and moderators always make the final call.',
     ],
     discordCommands: [
       { cmd: '/raidmode on [duration_minutes] [reason]', desc: 'Activate timed emergency Raid Mode with join alerts' },

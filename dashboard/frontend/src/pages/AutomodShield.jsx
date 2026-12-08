@@ -4,12 +4,22 @@ import {
   ArrowTrendingUpIcon,
   BeakerIcon,
   ExclamationTriangleIcon,
+  LightBulbIcon,
+  LockClosedIcon,
   PencilSquareIcon,
   PlusIcon,
   ShieldExclamationIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, isAbortError } from '../api';
+import {
+  apiFetch,
+  approveAutomodProposal,
+  createAutomodProposal,
+  getAutomodProposals,
+  isAbortError,
+  rejectAutomodProposal,
+  withdrawAutomodProposal,
+} from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { handleRovingKeyDown } from '../utils/a11y';
 import { formatNumber } from '../utils/format';
@@ -19,55 +29,16 @@ import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import TimeDisplay from '../components/TimeDisplay';
 import ConfirmDialog from '../components/ConfirmDialog';
-
-const RULE_TYPE_LABELS = {
-  keyword: 'Keyword / Phrase',
-  regex: 'Regex',
-  spam_rate: 'Spam Rate',
-  mention_limit: 'Mention Limit',
-  link_filter: 'Link Filter',
-};
-
-function formatRuleSummary(rule) {
-  if (rule.rule_type === 'spam_rate') {
-    const max = rule.config?.max_messages ?? '?';
-    const win = rule.config?.window_seconds ?? '?';
-    return `More than ${max} messages within ${win}s`;
-  }
-  if (rule.rule_type === 'mention_limit') {
-    const max = rule.config?.max_mentions ?? '?';
-    return `More than ${max} mentions in a single message`;
-  }
-  if (rule.rule_type === 'link_filter') {
-    const mode = rule.config?.mode === 'allowlist' ? 'Allowlist only' : 'Blocklist';
-    return `${mode}: ${rule.pattern || '(none)'}`;
-  }
-  return rule.pattern || 'Custom rule';
-}
-
-const TIER_BADGES = {
-  shadow: 'bg-inset text-ink-secondary border-line-strong',
-  soft: 'bg-ochre-bg text-ochre-ink border-ochre-border',
-  enforce: 'bg-clay-bg text-clay-ink border-clay-border',
-};
-
-const EMPTY_RULE = {
-  id: null,
-  name: '',
-  rule_type: 'keyword',
-  pattern: '',
-  tier: 'shadow',
-  action: 'warn',
-  action_duration_minutes: '10',
-  track: 'content',
-  max_messages: '5',
-  window_seconds: '10',
-  max_mentions: '5',
-  link_mode: 'blocklist',
-  exempt_channel_ids: [],
-  exempt_role_ids: [],
-  enabled: true,
-};
+import AutomodProposalsTab from '../components/automod/AutomodProposalsTab';
+import AutomodProposalModal from '../components/automod/AutomodProposalModal';
+import {
+  EMPTY_RULE,
+  RULE_TYPE_LABELS,
+  TIER_BADGES,
+  buildRulePayloadFromForm,
+  enforcePermissionHint,
+  formatRuleSummary,
+} from '../components/automod/automodConstants';
 
 const EMPTY_TIER = {
   id: null,
@@ -79,11 +50,17 @@ const EMPTY_TIER = {
   label: '',
 };
 
-export default function AutomodShield() {
+export default function AutomodShield({ user = null }) {
   const toast = useToast();
   const { textChannels, roles } = useGuildMetadata();
 
-  const [tab, setTab] = useState('rules');
+  const caps = user?.capabilities;
+  const isAdmin = Boolean(user?.is_bot_owner || caps?.is_admin);
+  const canModerate = Boolean(isAdmin || caps?.is_moderator);
+  const isWelcomeWagonOnly = Boolean(!canModerate && caps?.is_welcome_wagon);
+  const currentUserId = user?.id ? String(user.id) : null;
+
+  const [tab, setTab] = useState(() => (canModerate ? 'rules' : 'proposals'));
   const [raidMode, setRaidMode] = useState(null);
   const [raidDuration, setRaidDuration] = useState('30');
   const [raidReason, setRaidReason] = useState('');
@@ -94,6 +71,20 @@ export default function AutomodShield() {
 
   const [tiers, setTiers] = useState([]);
   const [tierForm, setTierForm] = useState(EMPTY_TIER);
+
+  // Decision 6B staff suggestion queue
+  const [proposals, setProposals] = useState([]);
+  const [eligibleRules, setEligibleRules] = useState([]);
+  const [proposalStatus, setProposalStatus] = useState('pending');
+  const proposalStatusRef = useRef('pending');
+  const [pendingProposalCount, setPendingProposalCount] = useState(0);
+  const [proposalsLoading, setProposalsLoading] = useState(false);
+  const [proposalModal, setProposalModal] = useState({
+    open: false,
+    mode: 'create_rule',
+    targetRule: null,
+    draft: null,
+  });
 
   // Live Rule Tester
   const [testContent, setTestContent] = useState('');
@@ -113,34 +104,199 @@ export default function AutomodShield() {
   const tabRefs = useRef([]);
   const raidSectionRef = useRef(null);
   const loadGuard = useAbortableRequest();
+  const proposalGuard = useAbortableRequest();
+
+  useEffect(() => {
+    if (!canModerate && tab !== 'proposals') {
+      setTab('proposals');
+    }
+  }, [canModerate, tab]);
+
+  const applyProposalsPayload = useCallback((res, statusUsed, fallbackRules = null) => {
+    const list = Array.isArray(res?.proposals) ? res.proposals : [];
+    setProposals(list);
+    if (Array.isArray(res?.eligible_rules)) {
+      setEligibleRules(res.eligible_rules);
+    } else if (Array.isArray(fallbackRules)) {
+      setEligibleRules(fallbackRules);
+    }
+    if (statusUsed === 'pending') {
+      setPendingProposalCount(list.length);
+    } else if (statusUsed === 'all') {
+      setPendingProposalCount(list.filter((p) => p.status === 'pending').length);
+    }
+  }, []);
+
+  const loadProposals = useCallback(
+    async (statusToLoad) => {
+      const { signal, isCurrent } = proposalGuard.begin();
+      setProposalsLoading(true);
+      try {
+        const res = await getAutomodProposals(statusToLoad, { signal });
+        if (!isCurrent()) return;
+        applyProposalsPayload(res, statusToLoad);
+      } catch (err) {
+        if (isAbortError(err) || !isCurrent()) return;
+        toast.error(err.message || 'Failed to load rule suggestions.');
+      } finally {
+        if (isCurrent()) setProposalsLoading(false);
+      }
+    },
+    [applyProposalsPayload, proposalGuard, toast]
+  );
 
   const loadAll = useCallback(async () => {
     const { signal, isCurrent } = loadGuard.begin();
+    const activeProposalStatus = proposalStatusRef.current;
     setLoading(true);
     try {
-      const [raidRes, rulesRes, tiersRes] = await Promise.all([
-        apiFetch('/api/moderation/raid-mode', { signal }),
-        apiFetch('/api/automod/rules', { signal }),
-        apiFetch('/api/moderation/escalation', { signal }),
-      ]);
-      if (!isCurrent()) return;
-      setRaidMode(raidRes);
-      setRules(rulesRes.rules || []);
-      setTiers(tiersRes.tiers || []);
+      if (canModerate) {
+        const [raidRes, rulesRes, tiersRes, proposalsRes] = await Promise.all([
+          apiFetch('/api/moderation/raid-mode', { signal }),
+          apiFetch('/api/automod/rules', { signal }),
+          apiFetch('/api/moderation/escalation', { signal }),
+          getAutomodProposals(activeProposalStatus, { signal }),
+        ]);
+        if (!isCurrent()) return;
+        const loadedRules = rulesRes.rules || [];
+        setRaidMode(raidRes);
+        setRules(loadedRules);
+        setTiers(tiersRes.tiers || []);
+        applyProposalsPayload(proposalsRes, activeProposalStatus, loadedRules);
+      } else {
+        const proposalsRes = await getAutomodProposals(activeProposalStatus, { signal });
+        if (!isCurrent()) return;
+        applyProposalsPayload(proposalsRes, activeProposalStatus);
+      }
     } catch (err) {
       if (isAbortError(err) || !isCurrent()) return;
       toast.error(err.message || 'Failed to load Automod & Raid Shield data.');
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [toast, loadGuard]);
+  }, [applyProposalsPayload, canModerate, loadGuard, toast]);
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
 
+  const handleProposalStatusChange = (nextStatus) => {
+    proposalStatusRef.current = nextStatus;
+    setProposalStatus(nextStatus);
+    loadProposals(nextStatus);
+  };
+
+  const openSuggestCreateModal = (draft = null) => {
+    setProposalModal({
+      open: true,
+      mode: 'create_rule',
+      targetRule: null,
+      draft,
+    });
+  };
+
+  const openSuggestPromoteModal = (targetRule = null) => {
+    setProposalModal({
+      open: true,
+      mode: 'promote_rule',
+      targetRule,
+      draft: null,
+    });
+  };
+
+  const closeProposalModal = () => {
+    setProposalModal((prev) => ({ ...prev, open: false }));
+  };
+
+  const handleCreateProposal = async (payload) => {
+    if (busy) return false;
+    setBusy(true);
+    try {
+      await createAutomodProposal(payload);
+      toast.success(
+        payload.proposal_kind === 'promote_rule'
+          ? 'Promotion suggestion submitted for Admin review.'
+          : 'Rule suggestion submitted for Admin review.'
+      );
+      if (proposalStatusRef.current !== 'pending' && proposalStatusRef.current !== 'all') {
+        setPendingProposalCount((c) => c + 1);
+      }
+      await loadAll();
+      return true;
+    } catch (err) {
+      toast.error(err.message || 'Could not submit rule suggestion.');
+      throw err;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleApproveProposal = async (proposalId, reviewNote) => {
+    if (busy) return false;
+    setBusy(true);
+    try {
+      const res = await approveAutomodProposal(proposalId, reviewNote);
+      const enactedName = res?.rule?.name || `Suggestion #${proposalId}`;
+      const enactedTier = res?.rule?.tier || res?.proposal?.proposed_tier || '';
+      toast.success(
+        enactedTier
+          ? `Approved and enacted "${enactedName}" (${enactedTier} tier).`
+          : `Approved suggestion #${proposalId}.`
+      );
+      if (proposalStatusRef.current !== 'pending' && proposalStatusRef.current !== 'all') {
+        setPendingProposalCount((c) => Math.max(0, c - 1));
+      }
+      await loadAll();
+      return true;
+    } catch (err) {
+      toast.error(err.message || 'Could not approve suggestion.');
+      throw err;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRejectProposal = async (proposalId, reviewNote) => {
+    if (busy) return false;
+    setBusy(true);
+    try {
+      await rejectAutomodProposal(proposalId, reviewNote);
+      toast.success(`Rejected suggestion #${proposalId}.`);
+      if (proposalStatusRef.current !== 'pending' && proposalStatusRef.current !== 'all') {
+        setPendingProposalCount((c) => Math.max(0, c - 1));
+      }
+      await loadAll();
+      return true;
+    } catch (err) {
+      toast.error(err.message || 'Could not reject suggestion.');
+      throw err;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleWithdrawProposal = async (proposalId) => {
+    if (busy) return false;
+    setBusy(true);
+    try {
+      await withdrawAutomodProposal(proposalId);
+      toast.success(`Withdrew suggestion #${proposalId}.`);
+      if (proposalStatusRef.current !== 'pending' && proposalStatusRef.current !== 'all') {
+        setPendingProposalCount((c) => Math.max(0, c - 1));
+      }
+      await loadAll();
+      return true;
+    } catch (err) {
+      toast.error(err.message || 'Could not withdraw suggestion.');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleActivateRaid = async (e) => {
     e.preventDefault();
+    if (busy || !canModerate) return;
     setBusy(true);
     try {
       const res = await apiFetch('/api/moderation/raid-mode/activate', {
@@ -162,6 +318,7 @@ export default function AutomodShield() {
   };
 
   const handleDeactivateRaid = async () => {
+    if (busy || !canModerate) return;
     setBusy(true);
     try {
       const res = await apiFetch('/api/moderation/raid-mode/deactivate', {
@@ -177,41 +334,12 @@ export default function AutomodShield() {
     }
   };
 
-  const buildRulePayload = () => {
-    let config = {};
-    if (ruleForm.rule_type === 'spam_rate') {
-      config = {
-        max_messages: Number(ruleForm.max_messages),
-        window_seconds: Number(ruleForm.window_seconds),
-      };
-    } else if (ruleForm.rule_type === 'mention_limit') {
-      config = { max_mentions: Number(ruleForm.max_mentions) };
-    } else if (ruleForm.rule_type === 'link_filter') {
-      config = { mode: ruleForm.link_mode };
-    }
-    return {
-      name: ruleForm.name.trim(),
-      rule_type: ruleForm.rule_type,
-      pattern: ruleForm.pattern.trim(),
-      config,
-      tier: ruleForm.tier,
-      action: ruleForm.action,
-      action_duration_minutes:
-        ruleForm.action === 'timeout' && ruleForm.action_duration_minutes
-          ? Number(ruleForm.action_duration_minutes)
-          : null,
-      track: ruleForm.track,
-      exempt_channel_ids: ruleForm.exempt_channel_ids,
-      exempt_role_ids: ruleForm.exempt_role_ids,
-      enabled: ruleForm.enabled,
-    };
-  };
-
   const handleSaveRule = async (e) => {
     e.preventDefault();
+    if (busy || !canModerate) return;
     setBusy(true);
     try {
-      const payload = buildRulePayload();
+      const payload = buildRulePayloadFromForm(ruleForm, isAdmin ? null : 'shadow');
       if (ruleForm.id) {
         await apiFetch(`/api/automod/rules/${ruleForm.id}`, {
           method: 'PUT',
@@ -235,7 +363,7 @@ export default function AutomodShield() {
   };
 
   const executePromoteRule = async () => {
-    if (!promoteTarget || busy) return;
+    if (!promoteTarget || busy || !isAdmin) return;
     const rule = promoteTarget;
     setBusy(true);
     try {
@@ -251,7 +379,8 @@ export default function AutomodShield() {
   };
 
   const executeDeleteRule = async () => {
-    if (!deleteRuleTarget || busy) return;
+    if (!deleteRuleTarget || busy || !canModerate) return;
+    if (!isAdmin && deleteRuleTarget.tier !== 'shadow') return;
     const rule = deleteRuleTarget;
     setBusy(true);
     try {
@@ -269,6 +398,7 @@ export default function AutomodShield() {
 
   const handleRunTest = async (e) => {
     e.preventDefault();
+    if (busy || !canModerate) return;
     setBusy(true);
     try {
       const res = await apiFetch('/api/automod/test', {
@@ -290,6 +420,7 @@ export default function AutomodShield() {
 
   const handleSaveTier = async (e) => {
     e.preventDefault();
+    if (busy || !canModerate) return;
     setBusy(true);
     try {
       const payload = {
@@ -323,7 +454,7 @@ export default function AutomodShield() {
   };
 
   const executeDeleteTier = async () => {
-    if (!deleteTierTarget || busy) return;
+    if (!deleteTierTarget || busy || !canModerate) return;
     const tier = deleteTierTarget;
     setBusy(true);
     try {
@@ -339,7 +470,11 @@ export default function AutomodShield() {
     }
   };
 
-  const raidActive = Boolean(raidMode?.active);
+  const raidActive = Boolean(canModerate && raidMode?.active);
+  const promotableEligibleRules = useMemo(
+    () => (eligibleRules.length > 0 ? eligibleRules : rules).filter((r) => r.tier !== 'enforce'),
+    [eligibleRules, rules]
+  );
 
   const stats = useMemo(() => {
     let enabledCount = 0;
@@ -358,11 +493,28 @@ export default function AutomodShield() {
       enforceCount,
       totalHits,
       totalTiers: tiers.length,
+      promotableCount: promotableEligibleRules.length,
     };
-  }, [rules, tiers]);
+  }, [rules, tiers, promotableEligibleRules.length]);
 
-  const ribbonMetrics = useMemo(
-    () => [
+  const ribbonMetrics = useMemo(() => {
+    if (!canModerate) {
+      return [
+        {
+          id: 'proposals',
+          label: 'Pending Suggestions',
+          value: formatNumber(pendingProposalCount),
+          tone: pendingProposalCount > 0 ? 'warning' : 'neutral',
+        },
+        {
+          id: 'promotable',
+          label: 'Promotable Rules',
+          value: formatNumber(stats.promotableCount),
+          tone: stats.promotableCount > 0 ? 'accent' : 'neutral',
+        },
+      ];
+    }
+    return [
       {
         id: 'raid',
         label: 'Raid Mode',
@@ -376,10 +528,10 @@ export default function AutomodShield() {
         tone: stats.enabledCount > 0 ? 'accent' : 'neutral',
       },
       {
-        id: 'enforce',
-        label: 'Enforce',
-        value: formatNumber(stats.enforceCount),
-        tone: stats.enforceCount > 0 ? 'warning' : 'neutral',
+        id: 'proposals',
+        label: 'Pending Suggestions',
+        value: formatNumber(pendingProposalCount),
+        tone: pendingProposalCount > 0 ? 'warning' : 'neutral',
       },
       {
         id: 'tiers',
@@ -387,18 +539,37 @@ export default function AutomodShield() {
         value: formatNumber(stats.totalTiers),
         tone: 'neutral',
       },
-    ],
-    [raidActive, stats]
-  );
+    ];
+  }, [canModerate, pendingProposalCount, raidActive, stats]);
 
-  const automodTabs = useMemo(
-    () => [
+  const automodTabs = useMemo(() => {
+    if (!canModerate) {
+      return [
+        {
+          id: 'proposals',
+          label: 'Rule Suggestions',
+          count: pendingProposalCount,
+          urgent: false,
+        },
+      ];
+    }
+    return [
       { id: 'rules', label: 'Automod Rules', count: rules.length, urgent: false },
+      {
+        id: 'proposals',
+        label: 'Rule Suggestions',
+        count: pendingProposalCount,
+        urgent: isAdmin && pendingProposalCount > 0,
+      },
       { id: 'tester', label: 'Live Rule Tester', count: null, urgent: false },
       { id: 'escalation', label: 'Escalation Ladder', count: tiers.length, urgent: false },
-    ],
-    [rules.length, tiers.length]
-  );
+    ];
+  }, [canModerate, isAdmin, pendingProposalCount, rules.length, tiers.length]);
+
+  const builderEnforceHint =
+    isAdmin && ruleForm.tier === 'enforce' ? enforcePermissionHint(ruleForm.action) : null;
+  const promoteEnforceHint =
+    promoteTarget?.tier === 'soft' ? enforcePermissionHint(promoteTarget?.action) : null;
 
   const focusRaidControls = () => {
     raidSectionRef.current?.scrollIntoView({ behavior: 'auto', block: 'nearest' });
@@ -462,80 +633,132 @@ export default function AutomodShield() {
                   Automod &amp; Raid Shield
                 </h1>
                 <p className="text-sm text-ink-secondary mt-1 max-w-md leading-relaxed">
-                  Configure anti-evasion automod rules with shadow, soft, and enforce rollout, advisory escalation ladders, and timed Raid Mode.
+                  {canModerate
+                    ? 'Configure anti-evasion automod rules with shadow, soft, and enforce rollout, review staff rule suggestions, tune escalation ladders, and activate timed Raid Mode.'
+                    : 'Suggest new Automod rules or tier promotions for Administrators to review and enact.'}
                 </p>
               </div>
             </div>
 
-            <div className="lg:col-span-7 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
-              {[
-                {
-                  id: 'raid',
-                  label: 'Raid Shield',
-                  value: raidActive ? 'ACTIVE' : 'Clear',
-                  hint: raidActive ? 'Emergency active' : 'Normal ops',
-                  toneClass: raidActive ? 'text-clay-ink' : 'text-sage-ink',
-                  active: raidActive,
-                  onClick: focusRaidControls,
-                },
-                {
-                  id: 'rules',
-                  label: 'Automod Rules',
-                  value: formatNumber(stats.totalRules),
-                  hint: `${formatNumber(stats.enabledCount)} enabled`,
-                  toneClass: stats.enforceCount > 0 ? 'text-accent-ink' : 'text-ink-muted',
-                  active: tab === 'rules',
-                  onClick: () => setTab('rules'),
-                },
-                {
-                  id: 'tester',
-                  label: 'Rule Hits',
-                  value: formatNumber(stats.totalHits),
-                  hint: 'Open dry-run',
-                  toneClass: stats.totalHits > 0 ? 'text-ochre-ink' : 'text-ink-muted',
-                  active: tab === 'tester',
-                  onClick: () => setTab('tester'),
-                },
-                {
-                  id: 'escalation',
-                  label: 'Escalation Tiers',
-                  value: formatNumber(stats.totalTiers),
-                  hint: 'Content & Conduct',
-                  toneClass: stats.totalTiers > 0 ? 'text-sage-ink' : 'text-ink-muted',
-                  active: tab === 'escalation',
-                  onClick: () => setTab('escalation'),
-                },
-              ].map((cell) => (
-                <button
-                  key={cell.id}
-                  type="button"
-                  onClick={cell.onClick}
-                  className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
-                    cell.active
-                      ? cell.id === 'raid' && raidActive
-                        ? 'bg-clay-bg'
-                        : 'bg-accent-soft/75'
-                      : 'hover:bg-hover/70'
-                  }`}
-                >
-                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
-                    {cell.label}
-                  </span>
-                  <span className="font-mono text-2xl font-bold text-ink tabular-nums">
-                    {cell.value}
-                  </span>
-                  <span className={`text-xs font-medium ${cell.toneClass}`}>{cell.hint}</span>
-                </button>
-              ))}
-            </div>
+            {canModerate ? (
+              <div className="lg:col-span-7 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+                {[
+                  {
+                    id: 'raid',
+                    label: 'Raid Shield',
+                    value: raidActive ? 'ACTIVE' : 'Clear',
+                    hint: raidActive ? 'Emergency active' : 'Normal ops',
+                    toneClass: raidActive ? 'text-clay-ink' : 'text-sage-ink',
+                    active: raidActive,
+                    onClick: focusRaidControls,
+                  },
+                  {
+                    id: 'rules',
+                    label: 'Automod Rules',
+                    value: formatNumber(stats.totalRules),
+                    hint: `${formatNumber(stats.enabledCount)} enabled`,
+                    toneClass: stats.enforceCount > 0 ? 'text-accent-ink' : 'text-ink-muted',
+                    active: tab === 'rules',
+                    onClick: () => setTab('rules'),
+                  },
+                  {
+                    id: 'proposals',
+                    label: 'Rule Suggestions',
+                    value: formatNumber(pendingProposalCount),
+                    hint: isAdmin ? 'Pending review' : 'Admin queue',
+                    toneClass: pendingProposalCount > 0 ? 'text-ochre-ink' : 'text-ink-muted',
+                    active: tab === 'proposals',
+                    onClick: () => setTab('proposals'),
+                  },
+                  {
+                    id: 'escalation',
+                    label: 'Escalation Tiers',
+                    value: formatNumber(stats.totalTiers),
+                    hint: 'Content & Conduct',
+                    toneClass: stats.totalTiers > 0 ? 'text-sage-ink' : 'text-ink-muted',
+                    active: tab === 'escalation',
+                    onClick: () => setTab('escalation'),
+                  },
+                ].map((cell) => (
+                  <button
+                    key={cell.id}
+                    type="button"
+                    onClick={cell.onClick}
+                    className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
+                      cell.active
+                        ? cell.id === 'raid' && raidActive
+                          ? 'bg-clay-bg'
+                          : 'bg-accent-soft/75'
+                        : 'hover:bg-hover/70'
+                    }`}
+                  >
+                    <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                      {cell.label}
+                    </span>
+                    <span className="font-mono text-2xl font-bold text-ink tabular-nums">
+                      {cell.value}
+                    </span>
+                    <span className={`text-xs font-medium ${cell.toneClass}`}>{cell.hint}</span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="lg:col-span-7 grid grid-cols-2 divide-x divide-line bg-inset/25">
+                {[
+                  {
+                    id: 'proposals',
+                    label: 'Pending Suggestions',
+                    value: formatNumber(pendingProposalCount),
+                    hint: 'In Admin review queue',
+                    toneClass: pendingProposalCount > 0 ? 'text-ochre-ink' : 'text-ink-muted',
+                    active: true,
+                    onClick: () => setTab('proposals'),
+                  },
+                  {
+                    id: 'promotable',
+                    label: 'Promotable Rules',
+                    value: formatNumber(stats.promotableCount),
+                    hint:
+                      stats.promotableCount > 0
+                        ? 'Suggest promotion'
+                        : 'No shadow or soft rules',
+                    toneClass: stats.promotableCount > 0 ? 'text-accent-ink' : 'text-ink-muted',
+                    active: false,
+                    onClick: () => {
+                      if (stats.promotableCount > 0) {
+                        openSuggestPromoteModal(null);
+                      }
+                    },
+                  },
+                ].map((cell) => (
+                  <button
+                    key={cell.id}
+                    type="button"
+                    onClick={cell.onClick}
+                    className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
+                      cell.active ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
+                    }`}
+                  >
+                    <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                      {cell.label}
+                    </span>
+                    <span className="font-mono text-2xl font-bold text-ink tabular-nums">
+                      {cell.value}
+                    </span>
+                    <span className={`text-xs font-medium ${cell.toneClass}`}>{cell.hint}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </section>
 
-          {/* Raid Mode Banner & Controls */}
-          <section
-            ref={raidSectionRef}
-            aria-label="Raid Mode controls"
-            className={`p-5 space-y-4 ${raidActive ? 'bg-clay-bg' : 'bg-inset/35'}`}
-          >
+          {/* Raid Mode Banner & Controls (Moderators & Admins only) */}
+          {canModerate && (
+            <section
+              ref={raidSectionRef}
+              aria-label="Raid Mode controls"
+              className={`p-5 space-y-4 ${raidActive ? 'bg-clay-bg' : 'bg-inset/35'}`}
+            >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
                 <ShieldExclamationIcon
@@ -631,7 +854,8 @@ export default function AutomodShield() {
                 </div>
               </form>
             )}
-          </section>
+            </section>
+          )}
         </div>
 
         {/* Architectural Hairline Tab Strip */}
@@ -668,9 +892,11 @@ export default function AutomodShield() {
                 {t.count !== null && (
                   <span
                     className={`font-mono text-[11px] px-1.5 py-0.5 rounded tabular-nums ${
-                      selected
-                        ? 'bg-accent-soft text-accent-ink'
-                        : 'bg-inset text-ink-muted'
+                      t.urgent
+                        ? 'bg-ochre-bg text-ochre-ink border border-ochre-border'
+                        : selected
+                          ? 'bg-accent-soft text-accent-ink'
+                          : 'bg-inset text-ink-muted'
                     }`}
                   >
                     {formatNumber(t.count)}
@@ -681,8 +907,8 @@ export default function AutomodShield() {
           })}
         </div>
 
-        {/* Tab 1: Automod Rules */}
-        {tab === 'rules' && (
+        {/* Tab 1: Automod Rules (Moderators & Admins only) */}
+        {canModerate && tab === 'rules' && (
           <div
             id={`${fieldId}-panel-rules`}
             role="tabpanel"
@@ -699,8 +925,18 @@ export default function AutomodShield() {
                 </p>
                 <h3 className="font-display text-sm font-bold text-ink flex items-center gap-1.5 mt-0.5">
                   <PlusIcon className="h-4 w-4 text-accent-ink" aria-hidden="true" />
-                  {ruleForm.id ? `Edit Rule #${ruleForm.id}` : 'Create Automod Rule'}
+                  {ruleForm.id
+                    ? `Edit Rule #${ruleForm.id}`
+                    : isAdmin
+                      ? 'Create Automod Rule'
+                      : 'Create Shadow Rule'}
                 </h3>
+                {!isAdmin && (
+                  <p className="text-xs text-ink-muted mt-1 leading-relaxed">
+                    Moderators manage Shadow (log-only) rules directly. To propose a Soft or Enforce
+                    rule, use Suggest Rule for Admins.
+                  </p>
+                )}
               </div>
 
               <div>
@@ -743,13 +979,14 @@ export default function AutomodShield() {
                   </label>
                   <select
                     id={`${fieldId}-rule-tier`}
-                    value={ruleForm.tier}
+                    value={isAdmin ? ruleForm.tier : 'shadow'}
+                    disabled={!isAdmin}
                     onChange={(e) => setRuleForm((p) => ({ ...p, tier: e.target.value }))}
-                    className="w-full rounded-lg bg-canvas border border-line px-2.5 py-2 text-xs text-ink"
+                    className="w-full rounded-lg bg-canvas border border-line px-2.5 py-2 text-xs text-ink disabled:opacity-75"
                   >
                     <option value="shadow">Shadow (log only)</option>
-                    <option value="soft">Soft (delete + DM)</option>
-                    <option value="enforce">Enforce (delete + action)</option>
+                    {isAdmin && <option value="soft">Soft (delete + DM)</option>}
+                    {isAdmin && <option value="enforce">Enforce (delete + action)</option>}
                   </select>
                 </div>
               </div>
@@ -971,14 +1208,38 @@ export default function AutomodShield() {
                 Rule enabled
               </label>
 
-              <div className="flex gap-2 pt-1">
+              {builderEnforceHint && (
+                <div className="rounded-xl bg-ochre-bg border border-ochre-border px-3 py-2 text-xs text-ochre-ink flex items-start gap-2">
+                  <ExclamationTriangleIcon className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{builderEnforceHint}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2 pt-1">
                 <button
                   type="submit"
                   disabled={busy}
                   className="wlm-pressable rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-50 px-4 py-2 text-xs font-semibold text-on-accent"
                 >
-                  {busy ? 'Saving...' : ruleForm.id ? 'Update Rule' : 'Create Rule'}
+                  {busy
+                    ? 'Saving...'
+                    : ruleForm.id
+                      ? 'Update Rule'
+                      : isAdmin
+                        ? 'Create Rule'
+                        : 'Create Shadow Rule'}
                 </button>
+                {!isAdmin && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => openSuggestCreateModal(ruleForm)}
+                    className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg bg-canvas hover:bg-hover border border-line disabled:opacity-50 px-3 py-2 text-xs font-semibold text-ink"
+                  >
+                    <LightBulbIcon className="h-3.5 w-3.5 text-accent-ink" aria-hidden="true" />
+                    Suggest Rule for Admins
+                  </button>
+                )}
                 {ruleForm.id && (
                   <button
                     type="button"
@@ -992,129 +1253,183 @@ export default function AutomodShield() {
             </form>
 
             <div className="lg:col-span-7 bg-card flex flex-col">
-              <div className="px-5 py-3.5 bg-inset/40 border-b border-line flex items-center justify-between gap-2">
+              <div className="px-5 py-3.5 bg-inset/40 border-b border-line flex flex-wrap items-center justify-between gap-2">
                 <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
                   Configured Automod Rules
                 </span>
-                <span className="font-mono text-xs text-ink-muted tabular-nums">
-                  {formatNumber(stats.enabledCount)} active / {formatNumber(rules.length)} total
-                </span>
+                <div className="flex items-center gap-2.5">
+                  <span className="font-mono text-xs text-ink-muted tabular-nums">
+                    {formatNumber(stats.enabledCount)} active / {formatNumber(rules.length)} total
+                  </span>
+                </div>
               </div>
 
               {rules.length === 0 ? (
                 <p className="p-8 text-center text-sm text-ink-muted">
                   No automod rules yet. Start new rules in <strong className="text-ink">Shadow</strong> mode, verify hits in{' '}
-                  <code className="font-mono text-accent-ink">#mod-log</code>, and promote to Soft or Enforce when confident.
+                  <code className="font-mono text-accent-ink">#mod-log</code>, and{' '}
+                  {isAdmin
+                    ? 'promote to Soft or Enforce when confident.'
+                    : 'suggest a promotion for Admins when confident.'}
                 </p>
               ) : (
                 <div className="divide-y divide-line">
-                  {rules.map((r) => (
-                    <div
-                      key={r.id}
-                      className="px-5 py-4 flex flex-wrap items-start justify-between gap-3 hover:bg-hover/50 transition-colors"
-                    >
-                      <div className="space-y-1 min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-sm font-semibold text-ink">{r.name}</p>
-                          <span
-                            className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold uppercase tracking-wide ${
-                              TIER_BADGES[r.tier] || 'bg-inset text-ink-secondary border-line'
+                  {rules.map((r) => {
+                    const canDirectEdit = isAdmin || r.tier === 'shadow';
+                    return (
+                      <div
+                        key={r.id}
+                        className="px-5 py-4 flex flex-wrap items-start justify-between gap-3 hover:bg-hover/50 transition-colors"
+                      >
+                        <div className="space-y-1 min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-semibold text-ink">{r.name}</p>
+                            <span
+                              className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold uppercase tracking-wide ${
+                                TIER_BADGES[r.tier] || 'bg-inset text-ink-secondary border-line'
+                              }`}
+                            >
+                              {r.tier}
+                            </span>
+                            <span className="rounded-md bg-inset border border-line px-2 py-0.5 font-mono text-[11px] text-ink-secondary">
+                              {RULE_TYPE_LABELS[r.rule_type] || r.rule_type}
+                            </span>
+                            {!r.enabled && (
+                              <span className="rounded-md bg-canvas border border-line px-2 py-0.5 font-mono text-[11px] text-ink-muted">
+                                Paused
+                              </span>
+                            )}
+                          </div>
+                          <p
+                            className={`text-xs text-ink-secondary break-all ${
+                              r.rule_type === 'regex' || r.rule_type === 'keyword' ? 'font-mono' : ''
                             }`}
                           >
-                            {r.tier}
-                          </span>
-                          <span className="rounded-md bg-inset border border-line px-2 py-0.5 font-mono text-[11px] text-ink-secondary">
-                            {RULE_TYPE_LABELS[r.rule_type] || r.rule_type}
-                          </span>
-                          {!r.enabled && (
-                            <span className="rounded-md bg-canvas border border-line px-2 py-0.5 font-mono text-[11px] text-ink-muted">
-                              Paused
+                            {formatRuleSummary(r)}
+                          </p>
+                          <p className="text-xs text-ink-muted">
+                            Action: <strong className="text-ink">{r.action}</strong>
+                            {r.action_duration_minutes ? ` (${r.action_duration_minutes}m)` : ''} · Track:{' '}
+                            <span className="capitalize">{r.track}</span> · Hits:{' '}
+                            <strong className="font-mono text-ink tabular-nums">{formatNumber(r.hit_count)}</strong>
+                            {r.last_triggered_at && (
+                              <>
+                                {' '}
+                                (last <TimeDisplay value={r.last_triggered_at} />)
+                              </>
+                            )}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          {r.tier !== 'enforce' && isAdmin && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => setPromoteTarget(r)}
+                              title={`Promote from ${r.tier} to ${r.tier === 'shadow' ? 'soft' : 'enforce'}`}
+                              className="wlm-pressable inline-flex items-center gap-1 rounded-lg bg-ochre-fill hover:opacity-90 disabled:opacity-50 px-2.5 py-1.5 text-xs font-semibold text-on-accent"
+                            >
+                              <ArrowTrendingUpIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                              Promote
+                            </button>
+                          )}
+                          {r.tier !== 'enforce' && !isAdmin && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => openSuggestPromoteModal(r)}
+                              title={`Suggest promoting ${r.name} for Admin review`}
+                              className="wlm-pressable inline-flex items-center gap-1 rounded-lg bg-accent-soft hover:bg-accent-soft-hover border border-accent-border disabled:opacity-50 px-2.5 py-1.5 text-xs font-semibold text-accent-ink"
+                            >
+                              <ArrowTrendingUpIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                              Suggest Promotion
+                            </button>
+                          )}
+                          {canDirectEdit ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setRuleForm({
+                                    id: r.id,
+                                    name: r.name,
+                                    rule_type: r.rule_type,
+                                    pattern: r.pattern || '',
+                                    tier: r.tier,
+                                    action: r.action,
+                                    action_duration_minutes: r.action_duration_minutes
+                                      ? String(r.action_duration_minutes)
+                                      : '10',
+                                    track: r.track,
+                                    max_messages: String(r.config?.max_messages ?? 5),
+                                    window_seconds: String(r.config?.window_seconds ?? 10),
+                                    max_mentions: String(r.config?.max_mentions ?? 5),
+                                    link_mode: r.config?.mode || 'blocklist',
+                                    exempt_channel_ids: r.exempt_channel_ids || [],
+                                    exempt_role_ids: r.exempt_role_ids || [],
+                                    enabled: r.enabled,
+                                  })
+                                }
+                                className="wlm-pressable p-1.5 rounded-lg bg-canvas hover:bg-hover border border-line text-ink-secondary hover:text-ink"
+                                title="Edit rule"
+                                aria-label={`Edit rule ${r.name}`}
+                              >
+                                <PencilSquareIcon className="h-4 w-4" aria-hidden="true" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => setDeleteRuleTarget(r)}
+                                className="wlm-pressable p-1.5 rounded-lg bg-clay-bg hover:opacity-90 border border-clay-border text-clay-ink disabled:opacity-50"
+                                title="Delete rule"
+                                aria-label={`Delete rule ${r.name}`}
+                              >
+                                <TrashIcon className="h-4 w-4" aria-hidden="true" />
+                              </button>
+                            </>
+                          ) : (
+                            <span
+                              className="inline-flex items-center gap-1 rounded-md bg-inset border border-line px-2 py-1 font-mono text-[11px] text-ink-muted"
+                              title="Only Administrators can edit or delete Soft and Enforce rules."
+                            >
+                              <LockClosedIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                              Admin only
                             </span>
                           )}
                         </div>
-                        <p
-                          className={`text-xs text-ink-secondary break-all ${
-                            r.rule_type === 'regex' || r.rule_type === 'keyword' ? 'font-mono' : ''
-                          }`}
-                        >
-                          {formatRuleSummary(r)}
-                        </p>
-                        <p className="text-xs text-ink-muted">
-                          Action: <strong className="text-ink">{r.action}</strong>
-                          {r.action_duration_minutes ? ` (${r.action_duration_minutes}m)` : ''} · Track:{' '}
-                          <span className="capitalize">{r.track}</span> · Hits:{' '}
-                          <strong className="font-mono text-ink tabular-nums">{formatNumber(r.hit_count)}</strong>
-                          {r.last_triggered_at && (
-                            <>
-                              {' '}
-                              (last <TimeDisplay value={r.last_triggered_at} />)
-                            </>
-                          )}
-                        </p>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {r.tier !== 'enforce' && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => setPromoteTarget(r)}
-                            title={`Promote from ${r.tier} to ${r.tier === 'shadow' ? 'soft' : 'enforce'}`}
-                            className="wlm-pressable inline-flex items-center gap-1 rounded-lg bg-ochre-fill hover:opacity-90 disabled:opacity-50 px-2.5 py-1.5 text-xs font-semibold text-on-accent"
-                          >
-                            <ArrowTrendingUpIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                            Promote
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setRuleForm({
-                              id: r.id,
-                              name: r.name,
-                              rule_type: r.rule_type,
-                              pattern: r.pattern || '',
-                              tier: r.tier,
-                              action: r.action,
-                              action_duration_minutes: r.action_duration_minutes
-                                ? String(r.action_duration_minutes)
-                                : '10',
-                              track: r.track,
-                              max_messages: String(r.config?.max_messages ?? 5),
-                              window_seconds: String(r.config?.window_seconds ?? 10),
-                              max_mentions: String(r.config?.max_mentions ?? 5),
-                              link_mode: r.config?.mode || 'blocklist',
-                              exempt_channel_ids: r.exempt_channel_ids || [],
-                              exempt_role_ids: r.exempt_role_ids || [],
-                              enabled: r.enabled,
-                            })
-                          }
-                          className="wlm-pressable p-1.5 rounded-lg bg-canvas hover:bg-hover border border-line text-ink-secondary hover:text-ink"
-                          title="Edit rule"
-                          aria-label={`Edit rule ${r.name}`}
-                        >
-                          <PencilSquareIcon className="h-4 w-4" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => setDeleteRuleTarget(r)}
-                          className="wlm-pressable p-1.5 rounded-lg bg-clay-bg hover:opacity-90 border border-clay-border text-clay-ink disabled:opacity-50"
-                          title="Delete rule"
-                          aria-label={`Delete rule ${r.name}`}
-                        >
-                          <TrashIcon className="h-4 w-4" aria-hidden="true" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
           </div>
         )}
 
-        {/* Tab 2: Live Dry-Run Tester */}
-        {tab === 'tester' && (
+        {/* Rule Suggestions Tab (Welcome Wagon, Moderators, & Admins) */}
+        {tab === 'proposals' && (
+          <AutomodProposalsTab
+            panelId={`${fieldId}-panel-proposals`}
+            labelledBy={`${fieldId}-tab-proposals`}
+            proposals={proposals}
+            eligibleRules={eligibleRules.length > 0 ? eligibleRules : rules}
+            statusFilter={proposalStatus}
+            onStatusFilterChange={handleProposalStatusChange}
+            isAdmin={isAdmin}
+            isWelcomeWagonOnly={isWelcomeWagonOnly}
+            currentUserId={currentUserId}
+            busy={busy}
+            loading={loading || proposalsLoading}
+            onOpenSuggestCreate={() => openSuggestCreateModal(null)}
+            onOpenSuggestPromote={openSuggestPromoteModal}
+            onApprove={handleApproveProposal}
+            onReject={handleRejectProposal}
+            onWithdraw={handleWithdrawProposal}
+          />
+        )}
+
+        {/* Tab 2: Live Dry-Run Tester (Moderators & Admins only) */}
+        {canModerate && tab === 'tester' && (
           <div
             id={`${fieldId}-panel-tester`}
             role="tabpanel"
@@ -1243,8 +1558,8 @@ export default function AutomodShield() {
           </div>
         )}
 
-        {/* Tab 3: Advisory Escalation Ladder */}
-        {tab === 'escalation' && (
+        {/* Tab 3: Advisory Escalation Ladder (Moderators & Admins only) */}
+        {canModerate && tab === 'escalation' && (
           <div
             id={`${fieldId}-panel-escalation`}
             role="tabpanel"
@@ -1482,6 +1797,20 @@ export default function AutomodShield() {
         )}
       </div>
 
+      <AutomodProposalModal
+        open={proposalModal.open}
+        initialMode={proposalModal.mode}
+        initialTargetRule={proposalModal.targetRule}
+        initialDraft={proposalModal.draft}
+        eligibleRules={eligibleRules.length > 0 ? eligibleRules : rules}
+        textChannels={textChannels}
+        roles={roles}
+        allowShadowTier={isWelcomeWagonOnly}
+        busy={busy}
+        onClose={closeProposalModal}
+        onSubmit={handleCreateProposal}
+      />
+
       <ConfirmDialog
         open={Boolean(promoteTarget)}
         variant="warning"
@@ -1489,7 +1818,9 @@ export default function AutomodShield() {
         description={
           promoteTarget?.tier === 'shadow'
             ? 'Promoting this rule from Shadow to Soft means matching messages will immediately be deleted and members will receive a gentle DM notice.'
-            : `Promoting this rule from Soft to Enforce means matching messages will be deleted and the live "${promoteTarget?.action}" moderation action will execute automatically.`
+            : `Promoting this rule from Soft to Enforce means matching messages will be deleted and the live "${promoteTarget?.action}" moderation action will execute automatically.${
+                promoteEnforceHint ? ` ${promoteEnforceHint}` : ''
+              }`
         }
         confirmLabel={`Promote to ${promoteTarget?.tier === 'shadow' ? 'Soft' : 'Enforce'}`}
         busy={busy}

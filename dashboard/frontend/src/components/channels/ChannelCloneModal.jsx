@@ -4,6 +4,7 @@ import { LockClosedIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { usePreferences } from '../../context/PreferencesContext';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { useModalEscape } from '../modalStack';
+import ModalPortal from '../ModalPortal';
 
 function ChannelCloneModal({
   open,
@@ -54,8 +55,9 @@ function ChannelCloneModal({
   };
 
   return (
-    <AnimatePresence>
-      {open && sourceChannel && (
+    <ModalPortal>
+      <AnimatePresence>
+        {open && sourceChannel && (
         <div
           className="fixed inset-0 z-[60] flex items-center justify-center p-4"
           role="dialog"
@@ -198,7 +200,8 @@ function ChannelCloneModal({
           </motion.div>
         </div>
       )}
-    </AnimatePresence>
+      </AnimatePresence>
+    </ModalPortal>
   );
 }
 

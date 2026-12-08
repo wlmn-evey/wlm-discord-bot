@@ -12,6 +12,7 @@ import { useToast } from '../../context/ToastContext';
 import { actionBadgeClasses, formatNumber, humanizeAction } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
 import ConfirmDialog from '../ConfirmDialog';
+import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
 
 const APPEAL_BADGES = {
@@ -246,12 +247,13 @@ export function AppealsQueueTab({
       )}
 
       {activeAppeal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Review Appeal #${activeAppeal.id}`}
-        >
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Review Appeal #${activeAppeal.id}`}
+          >
           <div
             className="fixed inset-0 backdrop-blur-xs"
             style={{ backgroundColor: 'var(--scrim)' }}
@@ -358,7 +360,8 @@ export function AppealsQueueTab({
               </form>
             )}
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
     </div>
   );

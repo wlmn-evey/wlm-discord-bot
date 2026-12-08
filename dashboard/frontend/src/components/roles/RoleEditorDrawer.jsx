@@ -10,6 +10,7 @@ import {
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import ConfirmDialog from '../ConfirmDialog';
+import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import {
@@ -354,8 +355,9 @@ export default function RoleEditorDrawer({
 
   return (
     <>
-      <AnimatePresence>
-        {open && (
+      <ModalPortal>
+        <AnimatePresence>
+          {open && (
           <div
             className="fixed inset-0 z-50 flex justify-end"
             role="dialog"
@@ -873,7 +875,8 @@ export default function RoleEditorDrawer({
             </motion.aside>
           </div>
         )}
-      </AnimatePresence>
+        </AnimatePresence>
+      </ModalPortal>
 
       {/* Newly Granting ADMINISTRATOR Confirmation */}
       <ConfirmDialog

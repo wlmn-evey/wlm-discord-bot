@@ -299,3 +299,61 @@ export async function apiDownload(path, options = {}) {
   }
   return filename;
 }
+
+/**
+ * List Automod rule creation and promotion proposals for the active server.
+ * Accessible to Welcome Wagon, Moderators, and Admins.
+ */
+export function getAutomodProposals(status = 'pending', options = {}) {
+  const params = new URLSearchParams();
+  if (status) {
+    params.set('status', status);
+  }
+  const qs = params.toString();
+  return apiFetch(`/api/automod/proposals${qs ? `?${qs}` : ''}`, options);
+}
+
+/**
+ * Submit a new Automod rule or tier-promotion suggestion for Admin review.
+ */
+export function createAutomodProposal(payload, options = {}) {
+  return apiFetch('/api/automod/proposals', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    ...options,
+  });
+}
+
+/**
+ * Approve and enact a pending Automod proposal (Admin only).
+ */
+export function approveAutomodProposal(proposalId, review_note = null, options = {}) {
+  const note = typeof review_note === 'string' && review_note.trim() ? review_note.trim() : null;
+  return apiFetch(`/api/automod/proposals/${encodeURIComponent(proposalId)}/approve`, {
+    method: 'POST',
+    body: JSON.stringify({ review_note: note }),
+    ...options,
+  });
+}
+
+/**
+ * Reject a pending Automod proposal with an optional review note (Admin only).
+ */
+export function rejectAutomodProposal(proposalId, review_note = null, options = {}) {
+  const note = typeof review_note === 'string' && review_note.trim() ? review_note.trim() : null;
+  return apiFetch(`/api/automod/proposals/${encodeURIComponent(proposalId)}/reject`, {
+    method: 'POST',
+    body: JSON.stringify({ review_note: note }),
+    ...options,
+  });
+}
+
+/**
+ * Withdraw a pending Automod proposal (proposer or Admin).
+ */
+export function withdrawAutomodProposal(proposalId, options = {}) {
+  return apiFetch(`/api/automod/proposals/${encodeURIComponent(proposalId)}`, {
+    method: 'DELETE',
+    ...options,
+  });
+}

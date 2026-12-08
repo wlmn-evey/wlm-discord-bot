@@ -12,6 +12,7 @@ import {
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import TimeDisplay from '../TimeDisplay';
+import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { safeHttpsUrl } from '../../utils/format';
@@ -57,12 +58,13 @@ export function AskModCloseModal({ inquiry, busy, onCancel, onSubmit }) {
   if (!inquiry) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="askmod-close-title"
-    >
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="askmod-close-title"
+      >
       <div
         className="fixed inset-0 backdrop-blur-[2px]"
         style={{ backgroundColor: 'var(--scrim)' }}
@@ -159,7 +161,8 @@ export function AskModCloseModal({ inquiry, busy, onCancel, onSubmit }) {
           </button>
         </div>
       </div>
-    </div>
+      </div>
+    </ModalPortal>
   );
 }
 
@@ -214,12 +217,13 @@ export function AskModDetailModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="askmod-detail-title"
-    >
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="askmod-detail-title"
+      >
       <div
         className="fixed inset-0 backdrop-blur-[2px]"
         style={{ backgroundColor: 'var(--scrim)' }}
@@ -486,6 +490,7 @@ export function AskModDetailModal({
           </div>
         </div>
       </div>
-    </div>
+      </div>
+    </ModalPortal>
   );
 }

@@ -10,6 +10,7 @@ import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { actionBadgeClasses, humanizeAction } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
 import ConfirmDialog from '../ConfirmDialog';
+import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
 
 export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
@@ -114,12 +115,13 @@ export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
 
   return (
     <>
-      <div
-        className="fixed inset-0 z-50 flex items-center justify-center p-4"
-        role="dialog"
-        aria-modal="true"
-        aria-label={`Moderation case #${caseId}`}
-      >
+      <ModalPortal>
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Moderation case #${caseId}`}
+        >
         <div
           className="fixed inset-0 backdrop-blur-[2px]"
           style={{ backgroundColor: 'var(--scrim)' }}
@@ -310,7 +312,8 @@ export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
             </>
           )}
         </div>
-      </div>
+        </div>
+      </ModalPortal>
 
       <ConfirmDialog
         open={confirmVoid}

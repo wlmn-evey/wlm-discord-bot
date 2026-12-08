@@ -5,6 +5,7 @@ import { BrandBadge } from './BrandLogo';
 import { NAV_GROUPS, findNavMeta } from '../navigation';
 import { useModalEscape } from './modalStack';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import ModalPortal from './ModalPortal';
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -618,8 +619,9 @@ function Sidebar({
           layoutScope="desktop"
         />
       </div>
-      <AnimatePresence>
-        {mobileOpen && (
+      <ModalPortal>
+        <AnimatePresence>
+          {mobileOpen && (
           <div
             className="fixed inset-0 z-50 flex md:hidden"
             role="dialog"
@@ -661,7 +663,8 @@ function Sidebar({
             </motion.div>
           </div>
         )}
-      </AnimatePresence>
+        </AnimatePresence>
+      </ModalPortal>
     </>
   );
 }

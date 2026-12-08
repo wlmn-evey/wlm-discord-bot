@@ -323,7 +323,7 @@ export default function MemberProfile() {
 
   return (
     <div className="min-h-screen wlm-atelier-bg text-ink py-8 sm:py-10 px-4 sm:px-6">
-      <div className="max-w-3xl mx-auto space-y-6 wlm-page-enter">
+      <div className="max-w-3xl mx-auto space-y-6">
         <MemberPortalHeader activePortal="profile" selectedGuildId={selectedGuildId} />
 
         <MemberServerPicker

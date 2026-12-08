@@ -20,6 +20,7 @@ import ConfirmDialog from './ConfirmDialog';
 import { SkeletonLine } from './Skeleton';
 import { useModalEscape } from './modalStack';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import ModalPortal from './ModalPortal';
 import { DossierRolesTab } from './dossier/DossierRolesTab';
 import { DossierTomatoXpTab } from './dossier/DossierTomatoXpTab';
 import { DossierModerationTab } from './dossier/DossierModerationTab';
@@ -174,8 +175,9 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
 
   return (
     <>
-      <AnimatePresence>
-        {isOpen && (
+      <ModalPortal>
+        <AnimatePresence>
+          {isOpen && (
           <div
             className="fixed inset-0 z-50 flex justify-end"
             role="dialog"
@@ -678,7 +680,8 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
             </motion.div>
           </div>
         )}
-      </AnimatePresence>
+        </AnimatePresence>
+      </ModalPortal>
 
       <ConfirmDialog
         open={Boolean(deleteNoteTarget)}

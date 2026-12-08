@@ -16,6 +16,7 @@ import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import ConfirmDialog from '../components/ConfirmDialog';
+import ModalPortal from '../components/ModalPortal';
 import TimeDisplay from '../components/TimeDisplay';
 import { useModalEscape } from '../components/modalStack';
 import { handleRovingKeyDown } from '../utils/a11y';
@@ -996,16 +997,17 @@ export default function PrivacyAdmin() {
 
       {/* DSR Detail Modal */}
       {selectedDsr && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-[2px]"
-          style={{ backgroundColor: 'var(--scrim)' }}
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="privacy-dsr-modal-title"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closeDsrModal();
-          }}
-        >
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-[2px]"
+            style={{ backgroundColor: 'var(--scrim)' }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="privacy-dsr-modal-title"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) closeDsrModal();
+            }}
+          >
           <div
             ref={modalRef}
             tabIndex={-1}
@@ -1246,7 +1248,8 @@ export default function PrivacyAdmin() {
               </div>
             </div>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       <ConfirmDialog

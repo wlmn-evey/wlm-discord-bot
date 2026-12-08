@@ -17,6 +17,7 @@ import { guildPath } from '../../api';
 import { usePreferences } from '../../context/PreferencesContext';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { useModalEscape } from '../modalStack';
+import ModalPortal from '../ModalPortal';
 import ForumTagsEditor from './ForumTagsEditor';
 import {
   AUTO_ARCHIVE_OPTIONS,
@@ -1024,8 +1025,9 @@ function ChannelInspectorPane({
   }
 
   return (
-    <AnimatePresence>
-      {showMobileDrawer && (
+    <ModalPortal>
+      <AnimatePresence>
+        {showMobileDrawer && (
         <div
           className="fixed inset-0 z-50 flex justify-end"
           role="dialog"
@@ -1055,7 +1057,8 @@ function ChannelInspectorPane({
           </motion.div>
         </div>
       )}
-    </AnimatePresence>
+      </AnimatePresence>
+    </ModalPortal>
   );
 }
 

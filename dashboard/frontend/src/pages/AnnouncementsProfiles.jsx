@@ -21,6 +21,7 @@ import { handleRovingKeyDown } from '../utils/a11y';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import ConfirmDialog from '../components/ConfirmDialog';
+import ModalPortal from '../components/ModalPortal';
 import TimeDisplay from '../components/TimeDisplay';
 import { useModalEscape } from '../components/modalStack';
 
@@ -1405,12 +1406,13 @@ export default function AnnouncementsProfiles({ user }) {
 
       {/* Compose / Edit Scheduled Announcement Modal */}
       {composerOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label={editingMsg ? 'Edit scheduled announcement' : 'Schedule announcement'}
-        >
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingMsg ? 'Edit scheduled announcement' : 'Schedule announcement'}
+          >
           <div
             className="fixed inset-0 backdrop-blur-[2px]"
             style={{ backgroundColor: 'var(--scrim)' }}
@@ -1557,17 +1559,19 @@ export default function AnnouncementsProfiles({ user }) {
               </button>
             </div>
           </form>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* Full Profile Detail Modal (PII Visible to Staff) */}
       {selectedProfile && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Member profile details"
-        >
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Member profile details"
+          >
           <div
             className="fixed inset-0 backdrop-blur-[2px]"
             style={{ backgroundColor: 'var(--scrim)' }}
@@ -1673,7 +1677,8 @@ export default function AnnouncementsProfiles({ user }) {
               </button>
             </div>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       <ConfirmDialog
