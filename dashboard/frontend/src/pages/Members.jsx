@@ -31,7 +31,7 @@ function defaultDirForSort(sortKey) {
 function Members({ user }) {
   const toast = useToast();
   const { openDossier, refreshTick, notifyMutation } = useDossier();
-  const { roles, getRole } = useGuildMetadata();
+  const { guildId, roles, getRole } = useGuildMetadata();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const caps = user?.capabilities;
@@ -62,6 +62,8 @@ function Members({ user }) {
 
   // Selection & modal state
   const [selectedIds, setSelectedIds] = useState([]);
+  const selectedIdsRef = useRef([]);
+  selectedIdsRef.current = selectedIds;
   const [selectedCache, setSelectedCache] = useState({});
   const [bulkRoleOpen, setBulkRoleOpen] = useState(false);
   const [gradModalMembers, setGradModalMembers] = useState([]);
@@ -163,9 +165,12 @@ function Members({ user }) {
         return;
       }
       setDirectory(data);
-      // Cache loaded member summaries so bulk actions know onboarding state across pages
+      // Keep only active cross-page selections plus the current page in cache so memory stays bounded
       setSelectedCache((prev) => {
-        const next = { ...prev };
+        const next = {};
+        for (const id of selectedIdsRef.current) {
+          if (prev[id]) next[id] = prev[id];
+        }
         for (const m of data.members || []) {
           next[m.id] = m;
         }
@@ -178,6 +183,32 @@ function Members({ user }) {
       if (isCurrent()) setLoadingDir(false);
     }
   }, [buildFilterParams, offset, pageSize, dirGuard]);
+
+  // Clear cross-page selection cache when switching guilds
+  useEffect(() => {
+    setSelectedIds([]);
+    setSelectedCache({});
+  }, [guildId]);
+
+  // Prune unselected historical page entries whenever selection or current page changes
+  useEffect(() => {
+    const activeSet = new Set(selectedIds);
+    const pageIds = new Set((directory?.members || []).map((m) => m.id));
+    setSelectedCache((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let pruned = false;
+      const next = {};
+      for (const key of keys) {
+        if (activeSet.has(key) || pageIds.has(key)) {
+          next[key] = prev[key];
+        } else {
+          pruned = true;
+        }
+      }
+      return pruned ? next : prev;
+    });
+  }, [selectedIds, directory]);
 
   // Load stats on mount & after mutations
   useEffect(() => {
@@ -518,6 +549,19 @@ function Members({ user }) {
       )}
     >
       <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+        <section
+          aria-label="Member directory overview"
+          className="bg-card px-5 sm:px-6 py-5"
+        >
+          <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
+            Member Directory
+          </h1>
+          <p className="text-sm text-ink-secondary mt-1.5 max-w-2xl leading-relaxed">
+            Search server members, inspect onboarding progress, filter by role or presence, and run
+            bulk role or graduation actions.
+          </p>
+        </section>
+
         <MemberStatsSection
           stats={stats}
           activeStatus={status}

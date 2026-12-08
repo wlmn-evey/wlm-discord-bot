@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   ArrowPathIcon,
@@ -15,6 +15,7 @@ import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import { formatNumber } from '../utils/format';
+import { handleRovingKeyDown } from '../utils/a11y';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import TimeDisplay from '../components/TimeDisplay';
@@ -80,6 +81,9 @@ function Moderation({ user }) {
   const tab = VALID_TABS.has(urlTab) ? urlTab : 'flags';
   const [activeRestrictionsCount, setActiveRestrictionsCount] = useState(0);
   const [flagControlsTick, setFlagControlsTick] = useState(0);
+  const tabPrefix = useId();
+  const primaryTabRefs = useRef([]);
+  const subTabRefs = useRef([]);
 
   const setTab = useCallback(
     (nextTab) => {
@@ -559,24 +563,93 @@ function Moderation({ user }) {
     [openFlagsCount, activeRestrictionsCount, pendingAppealsCount, tempBans.length, activeLocksCount]
   );
 
-  const tabItems = useMemo(
+  const primaryTabGroups = useMemo(
     () => [
-      { id: 'flags', label: 'Flags & Warnings', count: openFlagsCount, urgent: openFlagsCount > 0 },
       {
-        id: 'flag_controls',
-        label: 'Flag Controls',
-        count: activeRestrictionsCount,
-        urgent: activeRestrictionsCount > 0,
+        id: 'flags_group',
+        label: 'Flags & Warnings',
+        defaultTab: 'flags',
+        count: openFlagsCount + activeRestrictionsCount,
+        urgent: openFlagsCount > 0 || activeRestrictionsCount > 0,
+        subTabs: [
+          { id: 'flags', label: 'Queue & Warnings', count: openFlagsCount, urgent: openFlagsCount > 0 },
+          {
+            id: 'flag_controls',
+            label: 'Flag Controls',
+            count: activeRestrictionsCount,
+            urgent: activeRestrictionsCount > 0,
+          },
+        ],
       },
-      { id: 'appeals', label: 'Appeals', count: pendingAppealsCount, urgent: pendingAppealsCount > 0 },
-      { id: 'tempbans', label: 'Temp Bans', count: tempBans.length, urgent: false },
-      { id: 'locks', label: 'Channel Locks', count: activeLocksCount, urgent: activeLocksCount > 0 },
-      { id: 'logs', label: 'Moderation Log', count: null, urgent: false },
-      { id: 'members', label: 'Member Lookup', count: null, urgent: false },
-      { id: 'bans', label: 'Bans', count: null, urgent: false },
-      { id: 'templates', label: 'Templates', count: null, urgent: false },
+      {
+        id: 'appeals_group',
+        label: 'Appeals',
+        defaultTab: 'appeals',
+        count: pendingAppealsCount,
+        urgent: pendingAppealsCount > 0,
+        subTabs: null,
+      },
+      {
+        id: 'restrictions_group',
+        label: 'Active Restrictions',
+        defaultTab: 'tempbans',
+        count: tempBans.length + activeLocksCount,
+        urgent: activeLocksCount > 0,
+        subTabs: [
+          { id: 'tempbans', label: 'Temp Bans', count: tempBans.length, urgent: false },
+          { id: 'locks', label: 'Channel Locks', count: activeLocksCount, urgent: activeLocksCount > 0 },
+          { id: 'bans', label: 'Bans', count: null, urgent: false },
+        ],
+      },
+      {
+        id: 'logs_group',
+        label: 'Moderation Log',
+        defaultTab: 'logs',
+        count: null,
+        urgent: false,
+        subTabs: null,
+      },
+      {
+        id: 'tools_group',
+        label: 'Lookup & Templates',
+        defaultTab: 'members',
+        count: null,
+        urgent: false,
+        subTabs: [
+          { id: 'members', label: 'Member Lookup', count: null, urgent: false },
+          { id: 'templates', label: 'Templates', count: null, urgent: false },
+        ],
+      },
     ],
     [openFlagsCount, activeRestrictionsCount, pendingAppealsCount, tempBans.length, activeLocksCount]
+  );
+
+  const primaryGroupIds = useMemo(
+    () => primaryTabGroups.map((g) => g.id),
+    [primaryTabGroups]
+  );
+
+  const activeGroup = useMemo(
+    () =>
+      primaryTabGroups.find((g) =>
+        g.subTabs ? g.subTabs.some((st) => st.id === tab) : g.defaultTab === tab
+      ) || primaryTabGroups[0],
+    [primaryTabGroups, tab]
+  );
+
+  const activeSubTabIds = useMemo(
+    () => (activeGroup?.subTabs ? activeGroup.subTabs.map((st) => st.id) : []),
+    [activeGroup]
+  );
+
+  const handleSelectGroup = useCallback(
+    (groupId) => {
+      const target = primaryTabGroups.find((g) => g.id === groupId);
+      if (!target) return;
+      if (target.id === activeGroup.id) return;
+      setTab(target.defaultTab);
+    },
+    [primaryTabGroups, activeGroup.id, setTab]
   );
 
   return (
@@ -621,21 +694,18 @@ function Moderation({ user }) {
           aria-label="Moderation queue summary"
           className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-line bg-card"
         >
-          <div className="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-2">
+          <div className="lg:col-span-4 p-5 sm:p-6 flex flex-col justify-between gap-2">
             <div>
-              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                STAFF OPERATIONS / MODERATION DESK
-              </p>
-              <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+              <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                 Flags &amp; Moderation
               </h1>
-              <p className="text-sm text-ink-secondary mt-1 max-w-md leading-relaxed">
-                Triage active warnings, member appeals, temporary bans, channel locks, case history, and canned response templates.
+              <p className="text-sm text-ink-secondary mt-1.5 max-w-md leading-relaxed">
+                Triage active warnings, flag abuse controls, member appeals, temporary bans, channel locks, case history, and canned response templates.
               </p>
             </div>
           </div>
 
-          <div className="lg:col-span-7 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+          <div className="lg:col-span-8 grid grid-cols-2 sm:grid-cols-5 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
             {[
               {
                 id: 'flags',
@@ -643,6 +713,13 @@ function Moderation({ user }) {
                 value: formatNumber(openFlagsCount),
                 hint: openFlagsCount > 0 ? 'Needs review' : 'Queue clear',
                 toneClass: openFlagsCount > 0 ? 'text-ochre-ink' : 'text-sage-ink',
+              },
+              {
+                id: 'flag_controls',
+                label: 'Flag Restrictions',
+                value: formatNumber(activeRestrictionsCount),
+                hint: activeRestrictionsCount > 0 ? 'Active pauses' : 'None active',
+                toneClass: activeRestrictionsCount > 0 ? 'text-clay-ink' : 'text-sage-ink',
               },
               {
                 id: 'appeals',
@@ -689,45 +766,116 @@ function Moderation({ user }) {
           </div>
         </section>
 
-        {/* Architectural Hairline Tab Strip */}
+        {/* Architectural Hairline Tab Strip (5 primary groups with roving keyboard navigation) */}
         <div
           className="bg-card px-4 sm:px-5 flex items-center gap-1 overflow-x-auto wlm-no-scrollbar"
           role="tablist"
           aria-label="Moderation sections"
         >
-          {tabItems.map((t) => {
-            const active = tab === t.id;
+          {primaryTabGroups.map((group, idx) => {
+            const active = activeGroup.id === group.id;
             return (
               <button
-                key={t.id}
+                key={group.id}
+                id={`${tabPrefix}-group-${group.id}`}
+                ref={(el) => {
+                  primaryTabRefs.current[idx] = el;
+                }}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setTab(t.id)}
+                aria-controls={`${tabPrefix}-panel-${group.id}`}
+                tabIndex={active ? 0 : -1}
+                onKeyDown={(e) =>
+                  handleRovingKeyDown(e, primaryGroupIds, idx, handleSelectGroup, primaryTabRefs)
+                }
+                onClick={() => handleSelectGroup(group.id)}
                 className={`inline-flex items-center gap-2 px-3 py-3 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
                   active
                     ? 'border-accent text-accent-ink'
                     : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
                 }`}
               >
-                <span>{t.label}</span>
-                {t.count !== null && (
+                <span>{group.label}</span>
+                {group.count !== null && (
                   <span
                     className={`font-mono text-[11px] px-1.5 py-0.5 rounded tabular-nums ${
-                      t.urgent
+                      group.urgent
                         ? 'bg-ochre-bg text-ochre-ink border border-ochre-border'
                         : active
                           ? 'bg-accent-soft text-accent-ink'
                           : 'bg-inset text-ink-muted'
                     }`}
                   >
-                    {formatNumber(t.count)}
+                    {formatNumber(group.count)}
                   </span>
                 )}
               </button>
             );
           })}
         </div>
+
+        <div
+          id={`${tabPrefix}-panel-${activeGroup.id}`}
+          role="tabpanel"
+          aria-labelledby={`${tabPrefix}-group-${activeGroup.id}`}
+          className="divide-y divide-line"
+        >
+          {activeGroup.subTabs && (
+            <div
+              className="bg-inset/35 px-4 sm:px-5 py-2.5 flex flex-wrap items-center gap-1.5"
+              role="tablist"
+              aria-label={`${activeGroup.label} views`}
+            >
+              {activeGroup.subTabs.map((st, subIdx) => {
+                const subActive = tab === st.id;
+                return (
+                  <button
+                    key={st.id}
+                    id={`${tabPrefix}-subtab-${st.id}`}
+                    ref={(el) => {
+                      subTabRefs.current[subIdx] = el;
+                    }}
+                    type="button"
+                    role="tab"
+                    aria-selected={subActive}
+                    aria-controls={`${tabPrefix}-subpanel-${st.id}`}
+                    tabIndex={subActive ? 0 : -1}
+                    onKeyDown={(e) =>
+                      handleRovingKeyDown(e, activeSubTabIds, subIdx, setTab, subTabRefs)
+                    }
+                    onClick={() => setTab(st.id)}
+                    className={`wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                      subActive
+                        ? 'bg-card text-accent-ink border-accent-border'
+                        : 'bg-transparent text-ink-secondary border-transparent hover:bg-hover hover:text-ink'
+                    }`}
+                  >
+                    <span>{st.label}</span>
+                    {st.count !== null && (
+                      <span
+                        className={`font-mono text-[11px] px-1.5 py-0.5 rounded tabular-nums ${
+                          st.urgent
+                            ? 'bg-ochre-bg text-ochre-ink border border-ochre-border'
+                            : subActive
+                              ? 'bg-accent-soft text-accent-ink'
+                              : 'bg-inset text-ink-muted'
+                        }`}
+                      >
+                        {formatNumber(st.count)}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div
+            id={activeGroup.subTabs ? `${tabPrefix}-subpanel-${tab}` : undefined}
+            role={activeGroup.subTabs ? 'tabpanel' : undefined}
+            aria-labelledby={activeGroup.subTabs ? `${tabPrefix}-subtab-${tab}` : undefined}
+          >
 
         {/* Tab 1: Flags & Warnings */}
         {tab === 'flags' && (
@@ -799,7 +947,15 @@ function Moderation({ user }) {
                 </p>
               ) : (
                 <div className="divide-y divide-line">
-                  {flagData.warnings.map((w) => (
+                  {flagData.warnings.map((w) => {
+                    const isSelfWarning =
+                      Boolean(w.user_id) &&
+                      Boolean(currentUserId) &&
+                      String(currentUserId) !== '0' &&
+                      String(currentUserId) === String(w.user_id);
+                    const selfLockTitle =
+                      'You cannot resolve, reopen, or delete your own warning. Ask another moderator or admin to review it.';
+                    return (
                     <div
                       key={w.id}
                       className="px-4 sm:px-5 py-4 flex flex-wrap items-start justify-between gap-4 hover:bg-hover/60 transition-colors"
@@ -838,6 +994,14 @@ function Moderation({ user }) {
                           >
                             · {w.is_active ? 'Open' : 'Resolved'}
                           </span>
+                          {isSelfWarning && (
+                            <span
+                              title={selfLockTitle}
+                              className="inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold bg-ochre-bg text-ochre-ink border-ochre-border"
+                            >
+                              Self-Locked
+                            </span>
+                          )}
                           {!w.is_active && w.resolution_outcome && OUTCOME_BADGE_META[w.resolution_outcome] && (() => {
                             const meta = OUTCOME_BADGE_META[w.resolution_outcome];
                             const OutcomeIcon = meta.icon;
@@ -866,8 +1030,10 @@ function Moderation({ user }) {
                         {w.is_active ? (
                           <button
                             type="button"
-                            onClick={() => setResolveTarget(w)}
-                            className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-sage-fill text-on-accent"
+                            disabled={isSelfWarning}
+                            title={isSelfWarning ? selfLockTitle : `Resolve flag #${w.id}`}
+                            onClick={() => !isSelfWarning && setResolveTarget(w)}
+                            className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-sage-fill text-on-accent disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             <CheckIcon className="h-3.5 w-3.5" aria-hidden="true" />
                             Resolve
@@ -875,24 +1041,28 @@ function Moderation({ user }) {
                         ) : (
                           <button
                             type="button"
-                            disabled={reopeningId !== null}
-                            onClick={() => handleReopenFlag(w.id)}
-                            className="wlm-pressable px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line disabled:opacity-50"
+                            disabled={isSelfWarning || reopeningId !== null}
+                            title={isSelfWarning ? selfLockTitle : `Reopen flag #${w.id}`}
+                            onClick={() => !isSelfWarning && handleReopenFlag(w.id)}
+                            className="wlm-pressable px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             {reopeningId === w.id ? 'Reopening...' : 'Reopen'}
                           </button>
                         )}
                         <button
                           type="button"
-                          onClick={() => setDeleteTarget(w)}
-                          className="p-1.5 rounded-lg text-ink-muted hover:text-clay-ink hover:bg-clay-bg transition-colors"
+                          disabled={isSelfWarning}
+                          title={isSelfWarning ? selfLockTitle : `Delete flag #${w.id}`}
+                          onClick={() => !isSelfWarning && setDeleteTarget(w)}
+                          className="p-1.5 rounded-lg text-ink-muted hover:text-clay-ink hover:bg-clay-bg transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                           aria-label={`Delete flag #${w.id}`}
                         >
                           <TrashIcon className="h-4 w-4" aria-hidden="true" />
                         </button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1024,6 +1194,8 @@ function Moderation({ user }) {
             onUnban={setUnbanTarget}
           />
         )}
+          </div>
+        </div>
       </div>
 
       <IssueWarningModal

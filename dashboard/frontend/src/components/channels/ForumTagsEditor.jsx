@@ -118,6 +118,7 @@ function ForumTagsEditor({
                   ? 'unicode'
                   : 'none';
             const normalizedName = (tag.name || '').trim().toLowerCase();
+            const isOverLength = Array.from((tag.name || '').trim()).length > MAX_TAG_NAME;
             const isDuplicateName =
               Boolean(normalizedName) &&
               tags.some(
@@ -137,7 +138,7 @@ function ForumTagsEditor({
                   <input
                     type="text"
                     value={tag.name}
-                    maxLength={MAX_TAG_NAME}
+                    maxLength={MAX_TAG_NAME * 2}
                     disabled={disabled}
                     aria-label={`Tag ${idx + 1} name`}
                     onChange={(e) => handleUpdateTag(idx, { name: e.target.value })}
@@ -164,6 +165,12 @@ function ForumTagsEditor({
                     <TrashIcon className="h-4 w-4" aria-hidden="true" />
                   </button>
                 </div>
+
+                {isOverLength && (
+                  <p className="text-[11px] text-clay-ink">
+                    Tag names cannot exceed {MAX_TAG_NAME} characters.
+                  </p>
+                )}
 
                 {isDuplicateName && (
                   <p className="text-[11px] text-clay-ink">
@@ -265,7 +272,7 @@ function ForumTagsEditor({
             <input
               type="text"
               value={newName}
-              maxLength={MAX_TAG_NAME}
+              maxLength={MAX_TAG_NAME * 2}
               placeholder="New tag name (max 20 chars)"
               aria-label="New forum tag name"
               onChange={(e) => {

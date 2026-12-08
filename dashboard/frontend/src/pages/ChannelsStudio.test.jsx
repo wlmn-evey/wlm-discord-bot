@@ -607,7 +607,7 @@ describe('ChannelsStudio', { timeout: 15000 }, () => {
     expect(within(inspector).getByRole('button', { name: 'Delete' })).toBeDisabled();
 
     // 2. Create channel modal submits POST /api/channels.
-    await user.click(screen.getByRole('button', { name: '+ New Channel' }));
+    await user.click(screen.getByRole('button', { name: 'New Channel' }));
     const createDialog = await screen.findByRole('dialog');
     await user.type(within(createDialog).getByLabelText('Channel Name'), 'events-chat');
     await user.selectOptions(
@@ -732,8 +732,8 @@ describe('ChannelsStudio', { timeout: 15000 }, () => {
     renderStudio();
 
     expect(await screen.findByText('Read-only mode active')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '+ New Category' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '+ New Channel' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'New Category' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'New Channel' })).toBeDisabled();
   });
 
   it('guards unsaved edits when closing the <xl mobile inspector drawer and clears dirty state on discard', async () => {
@@ -828,5 +828,175 @@ describe('ChannelsStudio', { timeout: 15000 }, () => {
 
     const guideText = JSON.stringify(PAGE_GUIDES.channels);
     expect(guideText).not.toMatch(dashRegex);
+  });
+
+  it('disables Create and Clone at the 500-channel server cap and gates unmanageable rows + announces reorders', async () => {
+    const base = makeStudioSnapshot({
+      total_channel_count: 500,
+      max_guild_channels: 500,
+    });
+    const unmanageableOther = {
+      id: '200000000000000077',
+      name: 'legacy-media',
+      kind: 'other',
+      discord_type: 16,
+      parent_id: '300000000000000001',
+      position: 5,
+      topic: null,
+      nsfw: false,
+      rate_limit_per_user: 0,
+      default_auto_archive_duration: null,
+      default_thread_rate_limit_per_user: null,
+      bitrate: null,
+      user_limit: null,
+      rtc_region: null,
+      video_quality_mode: null,
+      default_sort_order: null,
+      default_forum_layout: null,
+      require_tag: false,
+      default_reaction_emoji_id: null,
+      default_reaction_emoji_name: null,
+      available_tags: [],
+      permission_sync_state: 'unknown',
+      bot_can_manage: false,
+      actor_can_manage: true,
+      lock_status: null,
+      protected_kind: null,
+      usages: [],
+    };
+    base.categories[0].channels.push(unmanageableOther);
+    apiFetchSpy.mockResolvedValueOnce(base);
+
+    const user = userEvent.setup();
+    renderStudio();
+
+    await screen.findByText('legacy-media');
+
+    // 500-channel cap disables top Create buttons & quick-create button
+    expect(screen.getByRole('button', { name: 'New Category' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'New Channel' })).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: 'Add channel inside Community Hub' })
+    ).toBeDisabled();
+
+    // Unmanageable row is not draggable
+    const legacyRow = screen.getByRole('button', { name: 'legacy-media' }).closest('[draggable]');
+    expect(legacyRow).toHaveAttribute('draggable', 'false');
+
+    // Clone disabled on unmanageable/other channel
+    await user.click(screen.getByRole('button', { name: 'legacy-media' }));
+    const inspector = screen.getByLabelText('Channel inspector');
+    expect(within(inspector).getByRole('button', { name: 'Clone' })).toBeDisabled();
+
+    // Moving a manageable channel announces via aria-live polite region
+    await user.click(screen.getByRole('button', { name: 'Move #general-chat down' }));
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(/Moved #general-chat down/i);
+    });
+  });
+
+  it('flags legacy over-cap voice bitrate with 1-click Reset to server max and validates forum require_tag with 0 tags', async () => {
+    const base = makeStudioSnapshot({
+      guild_max_bitrate: 96000,
+    });
+    const overCapVoice = {
+      id: '200000000000000088',
+      name: 'boosted-voice',
+      kind: 'voice',
+      discord_type: 2,
+      parent_id: '300000000000000001',
+      position: 4,
+      topic: null,
+      nsfw: false,
+      rate_limit_per_user: 0,
+      default_auto_archive_duration: null,
+      default_thread_rate_limit_per_user: null,
+      bitrate: 128000,
+      user_limit: 5,
+      rtc_region: null,
+      video_quality_mode: 1,
+      default_sort_order: null,
+      default_forum_layout: null,
+      require_tag: false,
+      default_reaction_emoji_id: null,
+      default_reaction_emoji_name: null,
+      available_tags: [],
+      permission_sync_state: 'synced',
+      bot_can_manage: true,
+      actor_can_manage: true,
+      lock_status: null,
+      protected_kind: null,
+      usages: [],
+    };
+    const emptyForum = {
+      id: '200000000000000089',
+      name: 'empty-forum',
+      kind: 'forum',
+      discord_type: 15,
+      parent_id: '300000000000000001',
+      position: 5,
+      topic: 'Ask anything',
+      nsfw: false,
+      rate_limit_per_user: 0,
+      default_auto_archive_duration: 1440,
+      default_thread_rate_limit_per_user: 0,
+      bitrate: null,
+      user_limit: null,
+      rtc_region: null,
+      video_quality_mode: null,
+      default_sort_order: 0,
+      default_forum_layout: 1,
+      require_tag: false,
+      default_reaction_emoji_id: null,
+      default_reaction_emoji_name: null,
+      available_tags: [],
+      permission_sync_state: 'synced',
+      bot_can_manage: true,
+      actor_can_manage: true,
+      lock_status: null,
+      protected_kind: null,
+      usages: [],
+    };
+    base.categories[0].channels.push(overCapVoice, emptyForum);
+    apiFetchSpy.mockResolvedValueOnce(base);
+    apiFetchSpy.mockResolvedValueOnce({ ok: true, channel_id: overCapVoice.id, updated_fields: ['bitrate'] });
+    apiFetchSpy.mockResolvedValueOnce(base);
+
+    const user = userEvent.setup();
+    renderStudio();
+
+    await screen.findByText('boosted-voice');
+    await user.click(screen.getByRole('button', { name: 'boosted-voice' }));
+    const inspector = screen.getByLabelText('Channel inspector');
+
+    // Legacy over-cap notice & 1-click Reset to server max (96 kbps)
+    expect(
+      within(inspector).getByText(
+        /retains a legacy 128 kbps bitrate above the current server cap \(96 kbps\)/i
+      )
+    ).toBeInTheDocument();
+    await user.click(within(inspector).getByRole('button', { name: 'Reset to server max' }));
+    await user.click(within(inspector).getByRole('button', { name: 'Save Changes' }));
+
+    await waitFor(() => {
+      const patchCall = apiFetchSpy.mock.calls.find(
+        ([p, opts]) => p === '/api/channels/200000000000000088' && opts?.method === 'PATCH'
+      );
+      expect(patchCall).toBeDefined();
+      expect(JSON.parse(patchCall[1].body)).toEqual({ bitrate: 96000 });
+    });
+
+    // Forum require_tag validation with 0 tags blocks PATCH
+    await user.click(screen.getByRole('button', { name: 'empty-forum' }));
+    const requireTagCheckbox = within(inspector).getByRole('checkbox', {
+      name: /Require tag on new posts/i,
+    });
+    await user.click(requireTagCheckbox);
+    await user.click(within(inspector).getByRole('button', { name: 'Save Changes' }));
+    expect(
+      within(inspector).getByText(
+        /Add at least one forum tag before requiring tags on new posts/i
+      )
+    ).toBeInTheDocument();
   });
 });

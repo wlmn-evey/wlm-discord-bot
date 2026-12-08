@@ -24,7 +24,7 @@ function defaultCloneRoleName(sourceName) {
   if (!clean) return 'Role (Copy)';
   const suffix = ' (Copy)';
   const maxBase = 100 - suffix.length;
-  return `${clean.slice(0, maxBase).trimEnd()}${suffix}`;
+  return `${Array.from(clean).slice(0, maxBase).join('').trimEnd()}${suffix}`;
 }
 
 function buildPositionOptions(roles, botTopPosition, actorTopPosition, actorUnrestricted) {
@@ -96,8 +96,8 @@ export default function RoleCloneModal({
     setResultReport(null);
   }, [open, sourceRole]);
 
-  useFocusTrap(dialogRef, open && !confirmAdminOpen);
-  useModalEscape(open && !confirmAdminOpen, onClose, saving);
+  useFocusTrap(dialogRef, open);
+  useModalEscape(open, onClose, saving);
 
   const positionOptions = useMemo(
     () => buildPositionOptions(roles, botTopPosition, actorTopPosition, actorUnrestricted),
@@ -118,7 +118,7 @@ export default function RoleCloneModal({
       setError('Enter a name for the cloned role.');
       return null;
     }
-    if (trimmed.length > 100) {
+    if (Array.from(trimmed).length > 100) {
       setError('Role name must be 100 characters or fewer.');
       return null;
     }
@@ -315,7 +315,7 @@ export default function RoleCloneModal({
                       id="clone-role-name"
                       type="text"
                       value={name}
-                      maxLength={100}
+                      maxLength={200}
                       onChange={(e) => {
                         setName(e.target.value);
                         if (error) setError(null);

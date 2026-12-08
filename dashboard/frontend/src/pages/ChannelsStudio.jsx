@@ -190,6 +190,10 @@ function ChannelsStudio({ user, onDirtyChange }) {
   const canSyncPermissions = Boolean(
     canEdit && snapshot?.actor_can_sync_permissions && snapshot?.bot_can_manage_roles
   );
+  const maxGuildChannels = snapshot?.max_guild_channels || 500;
+  const atChannelLimit = Boolean(
+    snapshot && (snapshot.total_channel_count ?? 0) >= maxGuildChannels
+  );
 
   const ribbonMetrics = useMemo(() => {
     const metrics = [
@@ -537,7 +541,6 @@ function ChannelsStudio({ user, onDirtyChange }) {
   return (
     <PageGuideLayout
       pageKey="channels"
-      flush
       topSlot={({ guideButton }) => (
         <TelescopingRibbon
           title="Channels & Categories"
@@ -553,7 +556,7 @@ function ChannelsStudio({ user, onDirtyChange }) {
                     loadStudio({ keepSelection: true })
                   )
                 }
-                className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-inset hover:bg-hover text-ink border border-line disabled:opacity-50"
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
               >
                 <ArrowPathIcon
                   className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
@@ -563,29 +566,39 @@ function ChannelsStudio({ user, onDirtyChange }) {
               </button>
               <button
                 type="button"
-                disabled={!canEdit}
+                disabled={!canEdit || atChannelLimit}
+                title={
+                  atChannelLimit
+                    ? `Discord server channel limit reached (${maxGuildChannels} channels).`
+                    : 'Create a new Discord category'
+                }
                 onClick={() =>
                   runWithReorderGuard('creating a category', () =>
                     setCreateModal({ open: true, kind: 'category', parentId: '' })
                   )
                 }
-                className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-accent-soft hover:bg-accent-soft-hover text-accent-ink border border-accent-border disabled:opacity-45"
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent-soft hover:bg-accent-soft-hover text-accent-ink border border-accent-border disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 <FolderPlusIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                + New Category
+                New Category
               </button>
               <button
                 type="button"
-                disabled={!canEdit}
+                disabled={!canEdit || atChannelLimit}
+                title={
+                  atChannelLimit
+                    ? `Discord server channel limit reached (${maxGuildChannels} channels).`
+                    : 'Create a new Discord channel'
+                }
                 onClick={() =>
                   runWithReorderGuard('creating a channel', () =>
                     setCreateModal({ open: true, kind: 'text', parentId: '' })
                   )
                 }
-                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-45"
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 <PlusIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                + New Channel
+                New Channel
               </button>
               {guideButton}
             </div>
@@ -593,64 +606,75 @@ function ChannelsStudio({ user, onDirtyChange }) {
         />
       )}
     >
-      <div
-        className="max-w-[1520px] mx-auto space-y-5 pb-24"
-        style={{ padding: 'var(--wlm-page-pad)' }}
-      >
-        {/* Departure Board Header */}
+      <div className={`space-y-5 ${selectedBulkChannels.length > 0 ? 'pb-28' : ''}`}>
+        {/* Clean Eyebrow-Free Dispatch Ledger Header */}
         <header className="space-y-3">
-          <div>
-            <h1 className="font-display text-2xl font-extrabold text-ink tracking-tight">
-              Channels &amp; Categories Studio
-            </h1>
-            <p className="text-sm text-ink-muted mt-1 max-w-[70ch] leading-relaxed">
-              Organize server categories, edit channel topics, slowmode, voice limits, and forum tags, sync category permissions, and run safe bulk updates.
-            </p>
-          </div>
+          <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+            <section
+              aria-label="Channels and categories overview"
+              className="grid grid-cols-1 xl:grid-cols-12 divide-y xl:divide-y-0 xl:divide-x divide-line bg-card"
+            >
+              <div className="xl:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-2">
+                <div>
+                  <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold text-ink tracking-tight">
+                    Channels &amp; Categories Studio
+                  </h1>
+                  <p className="text-sm text-ink-secondary mt-1 max-w-[65ch] leading-relaxed">
+                    Organize server categories, edit channel topics, slowmode, voice limits, and forum tags, sync category permissions, and run safe bulk updates.
+                  </p>
+                </div>
+              </div>
 
-          {/* Compact wlm-ledger Summary Strip */}
-          {snapshot && (
-            <div className="wlm-ledger rounded-2xl px-4 py-3 grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-line gap-y-2">
-              <div className="lg:pr-4">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
-                  Server Capacity
-                </p>
-                <p className="text-sm font-mono font-bold text-ink tabular-nums mt-0.5">
-                  {snapshot.total_channel_count} / {snapshot.max_guild_channels} channels
-                </p>
-              </div>
-              <div className="lg:px-4">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
-                  Permission Sync
-                </p>
-                <p className="text-sm font-mono font-bold text-ink tabular-nums mt-0.5">
-                  {stats.syncedCount} synced / {stats.customCount} custom
-                </p>
-              </div>
-              <div className="lg:px-4 pt-2 lg:pt-0">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
-                  Voice Bitrate Cap
-                </p>
-                <p className="text-sm font-mono font-bold text-ink tabular-nums mt-0.5">
-                  {formatBitrateKbps(snapshot.guild_max_bitrate)} (Tier {snapshot.premium_tier})
-                </p>
-              </div>
-              <div className="lg:pl-4 pt-2 lg:pt-0">
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
-                  Community Server
-                </p>
-                <p className="text-sm font-semibold text-ink mt-0.5">
-                  {snapshot.has_community ? 'Enabled (Forum & Stage ready)' : 'Standard Server'}
-                </p>
-              </div>
-            </div>
-          )}
+              {snapshot && (
+                <div className="xl:col-span-7 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+                  <div className="px-4 py-4 flex flex-col justify-between gap-1">
+                    <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                      Server Capacity
+                    </span>
+                    <span className="text-sm font-mono font-bold text-ink tabular-nums">
+                      {snapshot.total_channel_count} / {snapshot.max_guild_channels} channels
+                    </span>
+                    <span className="text-[11px] text-ink-muted">
+                      {atChannelLimit ? 'Limit reached' : `${stats.categoriesCount} categories`}
+                    </span>
+                  </div>
+                  <div className="px-4 py-4 flex flex-col justify-between gap-1">
+                    <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                      Permission Sync
+                    </span>
+                    <span className="text-sm font-mono font-bold text-ink tabular-nums">
+                      {stats.syncedCount} synced / {stats.customCount} custom
+                    </span>
+                    <span className="text-[11px] text-ink-muted">Category inheritance</span>
+                  </div>
+                  <div className="px-4 py-4 flex flex-col justify-between gap-1">
+                    <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                      Voice Bitrate Cap
+                    </span>
+                    <span className="text-sm font-mono font-bold text-ink tabular-nums">
+                      {formatBitrateKbps(snapshot.guild_max_bitrate)} (Tier {snapshot.premium_tier})
+                    </span>
+                    <span className="text-[11px] text-ink-muted">Server boost ceiling</span>
+                  </div>
+                  <div className="px-4 py-4 flex flex-col justify-between gap-1">
+                    <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                      Community Server
+                    </span>
+                    <span className="text-sm font-semibold text-ink">
+                      {snapshot.has_community ? 'Enabled (Forum & Stage ready)' : 'Standard Server'}
+                    </span>
+                    <span className="text-[11px] text-ink-muted">Channel capabilities</span>
+                  </div>
+                </div>
+              )}
+            </section>
+          </div>
 
           {/* Contextual Warning Banners */}
           {loadError && (
             <div
               role="alert"
-              className="rounded-2xl bg-clay-bg border border-clay-border px-4 py-3 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-2"
+              className="rounded-xl bg-clay-bg border border-clay-border px-4 py-3 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-2"
             >
               <span>{loadError}</span>
               <button
@@ -666,7 +690,7 @@ function ChannelsStudio({ user, onDirtyChange }) {
           {bulkResultSummary && (
             <div
               role="status"
-              className={`rounded-2xl border px-4 py-3 text-xs space-y-2 ${
+              className={`rounded-xl border px-4 py-3 text-xs space-y-2 ${
                 bulkResultSummary.failed.length > 0
                   ? 'bg-clay-bg border-clay-border text-clay-ink'
                   : 'bg-ochre-bg border-ochre-border text-ochre-ink'
@@ -716,7 +740,7 @@ function ChannelsStudio({ user, onDirtyChange }) {
           {snapshot && !snapshot.bot_connected && (
             <div
               role="status"
-              className="rounded-2xl bg-ochre-bg border border-ochre-border px-4 py-3 text-sm text-ochre-ink flex items-start gap-2.5"
+              className="rounded-xl bg-ochre-bg border border-ochre-border px-4 py-3 text-sm text-ochre-ink flex items-start gap-2.5"
             >
               <ExclamationTriangleIcon className="h-5 w-5 shrink-0 mt-0.5" aria-hidden="true" />
               <div>
@@ -729,14 +753,14 @@ function ChannelsStudio({ user, onDirtyChange }) {
           )}
 
           {snapshot?.bot_connected && snapshot.hidden_channel_count > 0 && (
-            <div className="rounded-2xl bg-sky-bg border border-sky-border px-4 py-2.5 text-xs text-sky-ink">
+            <div className="rounded-xl bg-sky-bg border border-sky-border px-4 py-2.5 text-xs text-sky-ink">
               {snapshot.hidden_channel_count} private channel
               {snapshot.hidden_channel_count === 1 ? ' is' : 's are'} hidden from the bot and omitted from this tree.
             </div>
           )}
 
           {snapshot?.bot_connected && (!snapshot.bot_can_manage_channels || !snapshot.actor_can_manage_channels) && (
-            <div className="rounded-2xl bg-ochre-bg border border-ochre-border px-4 py-3 text-xs text-ochre-ink flex items-start gap-2.5">
+            <div className="rounded-xl bg-ochre-bg border border-ochre-border px-4 py-3 text-xs text-ochre-ink flex items-start gap-2.5">
               <ShieldExclamationIcon className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
               <div>
                 <p className="font-semibold">Read-only mode active</p>
@@ -753,13 +777,13 @@ function ChannelsStudio({ user, onDirtyChange }) {
         {/* Loading Skeleton */}
         {loading && !snapshot ? (
           <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,3fr)_minmax(360px,2fr)] gap-5">
-            <div className="wlm-ledger rounded-2xl p-5 space-y-3">
+            <div className="wlm-ledger rounded-xl p-5 space-y-3">
               <div className="wlm-skeleton h-10 w-full" />
               <div className="wlm-skeleton h-12 w-full" />
               <div className="wlm-skeleton h-12 w-full" />
               <div className="wlm-skeleton h-12 w-full" />
             </div>
-            <div className="wlm-ledger rounded-2xl p-5 space-y-3">
+            <div className="wlm-ledger rounded-xl p-5 space-y-3">
               <div className="wlm-skeleton h-8 w-2/3" />
               <div className="wlm-skeleton h-20 w-full" />
               <div className="wlm-skeleton h-32 w-full" />
@@ -774,6 +798,7 @@ function ChannelsStudio({ user, onDirtyChange }) {
               selectedBulkIds={selectedBulkIds}
               canEdit={canEdit}
               canSyncPermissions={canSyncPermissions}
+              atChannelLimit={atChannelLimit}
               maxCategoryChildren={snapshot.max_category_children || 50}
               positionDiff={positionDiff}
               syncOnMoveMap={syncOnMoveMap}
@@ -804,6 +829,7 @@ function ChannelsStudio({ user, onDirtyChange }) {
               stageMaxBitrate={snapshot.stage_max_bitrate || 64000}
               hasNewsFeature={Boolean(snapshot.has_news_feature)}
               canEdit={canEdit}
+              atChannelLimit={atChannelLimit}
               saving={savingInspector}
               syncing={syncingChannel}
               mobileOpen={mobileInspectorOpen}

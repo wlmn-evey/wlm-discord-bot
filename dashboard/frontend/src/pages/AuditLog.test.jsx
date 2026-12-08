@@ -1,4 +1,5 @@
 import React from 'react';
+import { MemoryRouter } from 'react-router-dom';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -104,6 +105,7 @@ function renderAuditLog({
   user = { id: '222222222222222222', is_bot_owner: false, capabilities: { is_admin: true } },
   activeGuild = { guild_id: '111111111111111111', name: 'WLMN Main' },
   openDossier = vi.fn(),
+  initialEntry = `${window.location.pathname}${window.location.search}`,
 } = {}) {
   const dossierValue = {
     target: null,
@@ -116,13 +118,15 @@ function renderAuditLog({
   return {
     openDossier,
     ...render(
-      <PreferencesProvider>
-        <ToastProvider>
-          <DossierContext.Provider value={dossierValue}>
-            <AuditLog user={user} activeGuild={activeGuild} />
-          </DossierContext.Provider>
-        </ToastProvider>
-      </PreferencesProvider>
+      <MemoryRouter initialEntries={[initialEntry]}>
+        <PreferencesProvider>
+          <ToastProvider>
+            <DossierContext.Provider value={dossierValue}>
+              <AuditLog user={user} activeGuild={activeGuild} />
+            </DossierContext.Provider>
+          </ToastProvider>
+        </PreferencesProvider>
+      </MemoryRouter>
     ),
   };
 }
@@ -510,6 +514,76 @@ describe('AuditLog page', () => {
     expect(fromInput).toHaveAttribute('aria-invalid', 'true');
     expect(toInput).toHaveAttribute('aria-invalid', 'true');
     expect(screen.getByText(/Start date must be on or before end date/i)).toBeInTheDocument();
+  });
+
+  it('forwards valid date range, action dropdown, per-page/pagination, suppresses row click on drag-selection, and shows load/deep-link errors', async () => {
+    const user = userEvent.setup();
+    fetchSpy.mockResolvedValue(
+      makeResponse({
+        total_count: 120,
+        limit: 50,
+        offset: 0,
+      })
+    );
+
+    renderAuditLog();
+    await waitFor(() => {
+      expect(screen.getByText('Updated server settings (mod_log_channel_id)')).toBeInTheDocument();
+    });
+
+    // Valid UTC date range & Action dropdown forward query params
+    await user.type(screen.getByLabelText('From (UTC)'), '2026-12-01');
+    await user.type(screen.getByLabelText('To (UTC)'), '2026-12-07');
+    await user.selectOptions(screen.getByLabelText('Action'), 'config.settings_updated');
+
+    await waitFor(() => {
+      const lastUrl = fetchSpy.mock.calls.at(-1)?.[0] || '';
+      expect(lastUrl).toContain('from=2026-12-01');
+      expect(lastUrl).toContain('to=2026-12-07');
+      expect(lastUrl).toContain('action=config.settings_updated');
+    });
+
+    // Per-page selector & Next page pagination
+    await user.selectOptions(screen.getByLabelText('Rows per page'), '25');
+    await waitFor(() => {
+      expect(fetchSpy.mock.calls.at(-1)?.[0]).toContain('limit=25');
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => {
+      expect(fetchSpy.mock.calls.at(-1)?.[0]).toContain('offset=25');
+    });
+
+    // Drag-selection suppresses row click so copying summary text does not open drawer
+    const getSelectionSpy = vi.spyOn(window, 'getSelection').mockReturnValue({
+      toString: () => 'mod_log_channel_id',
+    });
+    await user.click(screen.getByText('Updated server settings (mod_log_channel_id)'));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    getSelectionSpy.mockRestore();
+
+    // Error state on failed refresh shows alert banner with Retry
+    fetchSpy.mockRejectedValueOnce(new Error('Audit database unavailable'));
+    await user.click(screen.getByRole('button', { name: /Refresh/i }));
+    const retryBtn = await screen.findByRole('button', { name: 'Retry' });
+    const banner = retryBtn.closest('[role="alert"]');
+    expect(banner).toHaveTextContent('Audit database unavailable');
+  });
+
+  it('surfaces error toast when ?entry=<id> deep-link returns 404', async () => {
+    fetchSpy.mockImplementation(async (path) => {
+      if (path === '/api/audit-log/9999') {
+        throw new Error('Audit entry #9999 was not found.');
+      }
+      return makeResponse();
+    });
+
+    renderAuditLog({ initialEntry: '/g/111111111111111111/audit-log?entry=9999' });
+
+    expect(
+      await screen.findByText('Audit entry #9999 was not found.')
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 });
 

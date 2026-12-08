@@ -225,7 +225,7 @@ export default function RoleStudioTab({
             onClick={() => onChangeStudioMode?.('inventory')}
             className={`wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
               studioMode === 'inventory'
-                ? 'bg-card text-accent-ink border border-accent-border shadow-xs'
+                ? 'bg-card text-accent-ink border border-accent-border'
                 : 'text-ink-secondary hover:text-ink border border-transparent'
             }`}
           >
@@ -238,7 +238,7 @@ export default function RoleStudioTab({
             onClick={() => onChangeStudioMode?.('reorder')}
             className={`wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
               studioMode === 'reorder'
-                ? 'bg-card text-accent-ink border border-accent-border shadow-xs'
+                ? 'bg-card text-accent-ink border border-accent-border'
                 : 'text-ink-secondary hover:text-ink border border-transparent'
             }`}
           >
@@ -246,7 +246,7 @@ export default function RoleStudioTab({
             Reorder &amp; Priority
             {priorityAlertBadge && (
               <span
-                className={`font-mono px-1.5 py-0.5 rounded text-[10px] font-bold border ${priorityAlertBadge.cls}`}
+                className={`font-mono px-1.5 py-0.5 rounded text-[11px] font-bold border ${priorityAlertBadge.cls}`}
               >
                 {priorityAlertBadge.label}
               </span>
@@ -330,7 +330,7 @@ export default function RoleStudioTab({
                     }`}
                   >
                     <span>{opt.label}</span>
-                    <span className="font-mono text-[10px] opacity-80 tabular-nums">
+                    <span className="font-mono text-[11px] opacity-80 tabular-nums">
                       {formatNumber(filterCounts[opt.id] || 0)}
                     </span>
                   </button>
@@ -394,41 +394,41 @@ export default function RoleStudioTab({
                               />
                               <div className="min-w-0 space-y-1">
                                 <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="font-mono text-[10px] text-ink-muted tabular-nums">
+                                  <span className="font-mono text-[11px] text-ink-muted tabular-nums">
                                     {role.is_everyone ? 'Base' : `#${role.position}`}
                                   </span>
                                   <span className="text-sm font-semibold text-ink">
                                     {role.is_everyone ? '@everyone' : role.name}
                                   </span>
                                   {hex && (
-                                    <span className="font-mono text-[10px] text-ink-muted tabular-nums">
+                                    <span className="font-mono text-[11px] text-ink-muted tabular-nums">
                                       {hex}
                                     </span>
                                   )}
                                 </div>
                                 <div className="flex flex-wrap items-center gap-1">
                                   <span
-                                    className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold ${kindMeta.badgeClass}`}
+                                    className={`px-1.5 py-0.5 rounded border font-mono text-[11px] font-semibold ${kindMeta.badgeClass}`}
                                   >
                                     {kindMeta.label}
                                   </span>
                                   {role.is_bot_top_role && (
-                                    <span className="px-1.5 py-0.5 rounded border bg-accent-soft text-accent-ink border-accent-border font-mono text-[10px] font-semibold">
+                                    <span className="px-1.5 py-0.5 rounded border bg-accent-soft text-accent-ink border-accent-border font-mono text-[11px] font-semibold">
                                       Bot Top
                                     </span>
                                   )}
                                   {role.hoist && (
-                                    <span className="px-1.5 py-0.5 rounded border bg-inset text-ink-secondary border-line font-mono text-[10px]">
+                                    <span className="px-1.5 py-0.5 rounded border bg-inset text-ink-secondary border-line font-mono text-[11px]">
                                       Hoisted
                                     </span>
                                   )}
                                   {role.mentionable && (
-                                    <span className="px-1.5 py-0.5 rounded border bg-inset text-ink-secondary border-line font-mono text-[10px]">
+                                    <span className="px-1.5 py-0.5 rounded border bg-inset text-ink-secondary border-line font-mono text-[11px]">
                                       Mentionable
                                     </span>
                                   )}
                                   {role.managed && (
-                                    <span className="px-1.5 py-0.5 rounded border bg-sky-bg text-sky-ink border-sky-border font-mono text-[10px]">
+                                    <span className="px-1.5 py-0.5 rounded border bg-sky-bg text-sky-ink border-sky-border font-mono text-[11px]">
                                       {MANAGED_SOURCE_LABELS[role.managed_source] || 'Managed'}
                                     </span>
                                   )}
@@ -462,7 +462,7 @@ export default function RoleStudioTab({
                                     title={dangerous
                                       .map((k) => DANGEROUS_SHORT_LABELS[k] || k)
                                       .join(', ')}
-                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-clay-bg text-clay-ink border border-clay-border font-mono text-[10px] font-semibold"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-clay-bg text-clay-ink border border-clay-border font-mono text-[11px] font-semibold"
                                   >
                                     <ShieldExclamationIcon
                                       className="h-3 w-3"
@@ -477,7 +477,7 @@ export default function RoleStudioTab({
                                   {activeGroups.map((g) => (
                                     <span
                                       key={g.group}
-                                      className="px-1.5 py-0.5 rounded bg-inset text-ink-secondary border border-line font-mono text-[10px] tabular-nums"
+                                      className="px-1.5 py-0.5 rounded bg-inset text-ink-secondary border border-line font-mono text-[11px] tabular-nums"
                                     >
                                       {GROUP_SHORT_LABELS[g.group] || g.group} {g.count}
                                     </span>
@@ -524,7 +524,7 @@ export default function RoleStudioTab({
                                       .slice(3)
                                       .map((u) => `${u.module}: ${u.label}`)
                                       .join(', ')}
-                                    className="px-1.5 py-0.5 rounded-md bg-inset text-ink-secondary border border-line font-mono text-[10px] font-semibold"
+                                    className="px-1.5 py-0.5 rounded-md bg-inset text-ink-secondary border border-line font-mono text-[11px] font-semibold"
                                   >
                                     +{usages.length - 3} more
                                   </span>
@@ -632,7 +632,7 @@ export default function RoleStudioTab({
           <div className="space-y-3 text-xs">
             <div className="grid grid-cols-2 gap-2">
               <div className="rounded-lg bg-inset px-3 py-2 border border-line">
-                <span className="block font-mono text-[10px] uppercase text-ink-muted">
+                <span className="block font-mono text-[11px] uppercase text-ink-muted">
                   Members Affected
                 </span>
                 <span className="font-mono text-sm font-bold text-ink tabular-nums">
@@ -640,7 +640,7 @@ export default function RoleStudioTab({
                 </span>
               </div>
               <div className="rounded-lg bg-inset px-3 py-2 border border-line">
-                <span className="block font-mono text-[10px] uppercase text-ink-muted">
+                <span className="block font-mono text-[11px] uppercase text-ink-muted">
                   Channel Overwrites
                 </span>
                 <span className="font-mono text-sm font-bold text-ink tabular-nums">

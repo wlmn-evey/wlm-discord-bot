@@ -227,18 +227,19 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
   let fetchMock;
 
   beforeEach(() => {
+    api.setActiveGuildId('111111111111111111');
     fetchMock = vi.fn(async (url, init = {}) => {
       const method = (init.method || 'GET').toUpperCase();
-      if (url.includes('/api/moderation/raid-mode')) {
+      if (url.includes('/moderation/raid-mode')) {
         return { ok: true, status: 200, json: async () => ({ active: false }) };
       }
-      if (url.includes('/api/automod/rules') && method === 'GET') {
+      if (url.includes('/automod/rules') && method === 'GET') {
         return { ok: true, status: 200, json: async () => ({ rules: MOCK_RULES }) };
       }
-      if (url.includes('/api/moderation/escalation') && method === 'GET') {
+      if (url.includes('/moderation/escalation') && method === 'GET') {
         return { ok: true, status: 200, json: async () => ({ tiers: [] }) };
       }
-      if (url.includes('/api/automod/proposals') && method === 'GET') {
+      if (url.includes('/automod/proposals') && method === 'GET') {
         return {
           ok: true,
           status: 200,
@@ -248,7 +249,7 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
           }),
         };
       }
-      if (url.includes('/api/automod/proposals') && method === 'POST' && !url.includes('/approve') && !url.includes('/reject')) {
+      if (url.includes('/automod/proposals') && method === 'POST' && !url.includes('/approve') && !url.includes('/reject')) {
         return {
           ok: true,
           status: 201,
@@ -278,7 +279,7 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
           }),
         };
       }
-      if (url.includes('/api/automod/proposals/') && method === 'DELETE') {
+      if (url.includes('/automod/proposals/') && method === 'DELETE') {
         return {
           ok: true,
           status: 200,
@@ -293,6 +294,7 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
   });
 
   afterEach(() => {
+    api.setActiveGuildId(null);
     vi.restoreAllMocks();
   });
 
@@ -310,9 +312,9 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
 
     // Must NOT call moderator-only endpoints
     const fetchedUrls = fetchMock.mock.calls.map(([u]) => u);
-    expect(fetchedUrls.some((u) => u.includes('/api/automod/rules'))).toBe(false);
-    expect(fetchedUrls.some((u) => u.includes('/api/moderation/raid-mode'))).toBe(false);
-    expect(fetchedUrls.some((u) => u.includes('/api/moderation/escalation'))).toBe(false);
+    expect(fetchedUrls.some((u) => u.includes('/automod/rules'))).toBe(false);
+    expect(fetchedUrls.some((u) => u.includes('/moderation/raid-mode'))).toBe(false);
+    expect(fetchedUrls.some((u) => u.includes('/moderation/escalation'))).toBe(false);
 
     // Must NOT expose Raid Mode, Live Rule Builder, Escalation, or Admin approve/reject buttons
     expect(screen.queryByRole('tab', { name: /Automod Rules/i })).not.toBeInTheDocument();
@@ -332,7 +334,7 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        '/api/automod/proposals/201',
+        '/api/guilds/111111111111111111/automod/proposals/201',
         expect.objectContaining({ method: 'DELETE' })
       );
     });
@@ -353,7 +355,7 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
 
     await waitFor(() => {
       const postCall = fetchMock.mock.calls.find(
-        ([u, init]) => u.includes('/api/automod/proposals') && init?.method === 'POST'
+        ([u, init]) => u.includes('/automod/proposals') && init?.method === 'POST'
       );
       expect(postCall).toBeDefined();
       const body = JSON.parse(postCall[1].body);
@@ -420,7 +422,7 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
 
     await waitFor(() => {
       const postCall = fetchMock.mock.calls.find(
-        ([u, init]) => u.includes('/api/automod/proposals') && init?.method === 'POST'
+        ([u, init]) => u.includes('/automod/proposals') && init?.method === 'POST'
       );
       expect(postCall).toBeDefined();
       const body = JSON.parse(postCall[1].body);
@@ -445,7 +447,7 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        '/api/automod/proposals/202',
+        '/api/guilds/111111111111111111/automod/proposals/202',
         expect.objectContaining({ method: 'DELETE' })
       );
     });
@@ -527,7 +529,7 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        '/api/automod/proposals/202/approve',
+        '/api/guilds/111111111111111111/automod/proposals/202/approve',
         expect.objectContaining({
           method: 'POST',
           body: JSON.stringify({ review_note: 'Approved after review' }),
@@ -544,7 +546,7 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        '/api/automod/proposals/201/reject',
+        '/api/guilds/111111111111111111/automod/proposals/201/reject',
         expect.objectContaining({
           method: 'POST',
           body: JSON.stringify({ review_note: 'Start in shadow first' }),
@@ -579,7 +581,7 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
     const baseImpl = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (url, init = {}) => {
       const method = (init.method || 'GET').toUpperCase();
-      if (url.includes('/api/automod/proposals') && method === 'GET') {
+      if (url.includes('/automod/proposals') && method === 'GET') {
         return {
           ok: true,
           status: 200,
@@ -589,7 +591,7 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
           }),
         };
       }
-      if (url.includes('/api/automod/proposals/205/reject') && method === 'POST') {
+      if (url.includes('/automod/proposals/205/reject') && method === 'POST') {
         return {
           ok: true,
           status: 200,
@@ -635,7 +637,7 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
     await user.click(within(rejectDialog).getByRole('button', { name: 'Reject Suggestion' }));
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        '/api/automod/proposals/205/reject',
+        '/api/guilds/111111111111111111/automod/proposals/205/reject',
         expect.objectContaining({ method: 'POST' })
       );
     });

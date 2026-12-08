@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowDownTrayIcon,
@@ -288,6 +289,14 @@ function SourceBadge({ sourceId }) {
 
 function CopyButton({ value, label, copiedLabel = 'Copied' }) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    },
+    []
+  );
 
   const handleCopy = async () => {
     if (!value) return;
@@ -297,7 +306,8 @@ function CopyButton({ value, label, copiedLabel = 'Copied' }) {
     try {
       await navigator.clipboard.writeText(String(value));
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
     } catch {
       // Clipboard API unavailable in restricted contexts
     }
@@ -333,6 +343,7 @@ function AuditDetailDrawer({
   const toast = useToast();
   const drawerRef = useRef(null);
   const closeBtnRef = useRef(null);
+  const copyJsonTimerRef = useRef(null);
   const titleId = useId();
   const [copiedJson, setCopiedJson] = useState(false);
 
@@ -342,7 +353,18 @@ function AuditDetailDrawer({
 
   useEffect(() => {
     setCopiedJson(false);
+    if (copyJsonTimerRef.current) {
+      window.clearTimeout(copyJsonTimerRef.current);
+      copyJsonTimerRef.current = null;
+    }
   }, [entry?.id]);
+
+  useEffect(
+    () => () => {
+      if (copyJsonTimerRef.current) window.clearTimeout(copyJsonTimerRef.current);
+    },
+    []
+  );
 
   const handleCopyEventJson = async () => {
     if (!entry) return;
@@ -353,7 +375,8 @@ function AuditDetailDrawer({
       await navigator.clipboard.writeText(JSON.stringify(entry, null, 2));
       setCopiedJson(true);
       toast.success(`Copied event #${entry.id} JSON to clipboard.`);
-      window.setTimeout(() => setCopiedJson(false), 1800);
+      if (copyJsonTimerRef.current) window.clearTimeout(copyJsonTimerRef.current);
+      copyJsonTimerRef.current = window.setTimeout(() => setCopiedJson(false), 1800);
     } catch {
       toast.error('Clipboard access is unavailable in this browser context.');
     }
@@ -586,7 +609,7 @@ function AuditDetailDrawer({
                           : entry.target_user_id
                             ? `Member ID ${entry.target_user_id}`
                             : isGlobalEvent(entry)
-                              ? 'Platform Global (Guild 0)'
+                              ? 'Platform-wide (All Servers)'
                               : `Guild ${entry.guild_id}`}
                       </p>
                     </div>
@@ -733,9 +756,11 @@ export default function AuditLog({ user = null, activeGuild = null }) {
   const toast = useToast();
   const { openDossier, refreshTick } = useDossier();
   const { isCalmMotion } = usePreferences();
+  const [searchParams, setSearchParams] = useSearchParams();
   const fieldId = useId();
   const listGuard = useAbortableRequest();
   const deepLinkGuard = useAbortableRequest();
+  const entryParam = searchParams.get('entry');
 
   const isBotOwner = Boolean(user?.is_bot_owner || user?.capabilities?.is_bot_owner);
 
@@ -895,22 +920,35 @@ export default function AuditLog({ user = null, activeGuild = null }) {
     loadAuditLog();
   }, [loadAuditLog, refreshTick]);
 
-  // Support optional deep-link ?entry=<id> via GET /api/audit-log/{id}
+  // Support reactive deep-link ?entry=<id> via GET /api/audit-log/{id}
   useEffect(() => {
-    const rawEntry = new URLSearchParams(window.location.search).get('entry');
-    if (!rawEntry || !/^\d+$/.test(rawEntry.trim())) return undefined;
+    if (!entryParam || !/^\d+$/.test(entryParam.trim())) return undefined;
     const { signal, isCurrent } = deepLinkGuard.begin();
-    apiFetch(`/api/audit-log/${encodeURIComponent(rawEntry.trim())}`, { signal })
+    apiFetch(`/api/audit-log/${encodeURIComponent(entryParam.trim())}`, { signal })
       .then((res) => {
         if (!isCurrent() || !res?.entry) return;
         setSelectedEntry(res.entry);
       })
       .catch((err) => {
         if (isAbortError(err) || !isCurrent()) return;
-        toast.error(err?.message || `Could not open audit event #${rawEntry}.`);
+        toast.error(err?.message || `Could not open audit event #${entryParam}.`);
       });
     return () => deepLinkGuard.abort();
-  }, [deepLinkGuard, toast]);
+  }, [entryParam, deepLinkGuard, toast]);
+
+  const handleCloseDetailDrawer = useCallback(() => {
+    setSelectedEntry(null);
+    if (searchParams.has('entry')) {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete('entry');
+          return next;
+        },
+        { replace: true }
+      );
+    }
+  }, [searchParams, setSearchParams]);
 
   const handleClearFilters = useCallback(() => {
     setCategory('');
@@ -983,14 +1021,14 @@ export default function AuditLog({ user = null, activeGuild = null }) {
     setDebouncedActorId(clean);
     setActorFilterLabel(actorName || '');
     setOffset(0);
-    setSelectedEntry(null);
-  }, []);
+    handleCloseDetailDrawer();
+  }, [handleCloseDetailDrawer]);
 
   const handlePivotByAction = useCallback((actionName) => {
     setAction(actionName);
     setOffset(0);
-    setSelectedEntry(null);
-  }, []);
+    handleCloseDetailDrawer();
+  }, [handleCloseDetailDrawer]);
 
   const handlePivotByTargetUser = useCallback((targetUserId, targetLabel) => {
     const clean = String(targetUserId).trim();
@@ -998,8 +1036,8 @@ export default function AuditLog({ user = null, activeGuild = null }) {
     setDebouncedTargetUserId(clean);
     setTargetFilterLabel(targetLabel || '');
     setOffset(0);
-    setSelectedEntry(null);
-  }, []);
+    handleCloseDetailDrawer();
+  }, [handleCloseDetailDrawer]);
 
   const summary = useMemo(
     () => ({
@@ -1081,7 +1119,6 @@ export default function AuditLog({ user = null, activeGuild = null }) {
   return (
     <PageGuideLayout
       pageKey="auditLog"
-      flush
       topSlot={({ guideButton }) => (
         <TelescopingRibbon
           title="Admin Audit Log"
@@ -1116,25 +1153,23 @@ export default function AuditLog({ user = null, activeGuild = null }) {
         />
       )}
     >
-      <div className="w-full divide-y divide-line">
+      <div className="space-y-4">
         {/* Dispatch Header & Asymmetric Telemetry Strip */}
         <section
           aria-label="Admin audit log overview"
-          className="bg-card border-b border-line"
+          className="wlm-ledger rounded-xl overflow-hidden bg-card"
         >
-          <div className="max-w-[1520px] mx-auto grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-line">
-            <div className="lg:col-span-5 px-5 lg:px-7 py-5 flex flex-col justify-between gap-2">
+          <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-line">
+            <div className="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-2">
               <div>
-                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                  SERVER ADMIN / ACCOUNTABILITY LEDGER
-                  {activeGuild?.name ? ` / ${activeGuild.name}` : ''}
-                </p>
-                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                   Admin Audit Log
                 </h1>
-                <p className="text-sm text-ink-secondary mt-1 max-w-lg leading-relaxed">
-                  Review every administrative change across server settings, roles, XP, privacy,
-                  donations, moderation, and automation in one append-only ledger.
+                <p className="text-sm text-ink-secondary mt-1.5 max-w-lg leading-relaxed">
+                  Review every administrative change
+                  {activeGuild?.name ? ` for ${activeGuild.name}` : ''} across server settings,
+                  roles, XP, privacy, donations, moderation, and automation in one append-only
+                  ledger.
                 </p>
               </div>
             </div>
@@ -1203,12 +1238,7 @@ export default function AuditLog({ user = null, activeGuild = null }) {
           </div>
         </section>
 
-        {/* Main Flush Workspace */}
-        <div
-          className="max-w-[1520px] mx-auto space-y-4"
-          style={{ padding: 'var(--wlm-page-pad)' }}
-        >
-          {/* Category Strip & Hairline Filter Bar */}
+        {/* Category Strip & Hairline Filter Bar */}
           <section
             aria-label="Audit log filters"
             className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line bg-card"
@@ -1679,7 +1709,10 @@ export default function AuditLog({ user = null, activeGuild = null }) {
                   return (
                     <li
                       key={entry.id}
-                      onClick={() => setSelectedEntry(entry)}
+                      onClick={() => {
+                        if (window.getSelection?.()?.toString().trim()) return;
+                        setSelectedEntry(entry);
+                      }}
                       className={`grid grid-cols-1 lg:grid-cols-12 gap-2.5 lg:gap-4 items-start px-4 sm:px-5 py-3.5 cursor-pointer transition-colors ${
                         isSelected ? 'bg-accent-soft/45' : 'hover:bg-hover/60'
                       }`}
@@ -1703,7 +1736,7 @@ export default function AuditLog({ user = null, activeGuild = null }) {
                             label={categoryLabels[entry.category]}
                           />
                           {isGlobalEvent(entry) && (
-                            <span className="inline-flex items-center gap-1 rounded-md border border-ochre-border bg-ochre-bg px-1.5 py-0.5 text-[10px] font-semibold text-ochre-ink">
+                            <span className="inline-flex items-center gap-1 rounded-md border border-ochre-border bg-ochre-bg px-1.5 py-0.5 text-[11px] font-semibold text-ochre-ink">
                               <GlobeAltIcon className="h-3 w-3 shrink-0" aria-hidden="true" />
                               Global
                             </span>
@@ -1768,7 +1801,7 @@ export default function AuditLog({ user = null, activeGuild = null }) {
                       {/* Target */}
                       <div className="lg:col-span-2 space-y-1 min-w-0">
                         {targetTypeLabel && (
-                          <span className="inline-block font-mono text-[10px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
+                          <span className="inline-block font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
                             {targetTypeLabel}
                           </span>
                         )}
@@ -1889,14 +1922,13 @@ export default function AuditLog({ user = null, activeGuild = null }) {
               </div>
             )}
           </section>
-        </div>
       </div>
 
       {/* Keyboard-Accessible Event Detail Drawer */}
       <AuditDetailDrawer
         entry={selectedEntry}
         categoryLabels={categoryLabels}
-        onClose={() => setSelectedEntry(null)}
+        onClose={handleCloseDetailDrawer}
         onOpenDossier={(userId, fallbackName) => openDossier(userId, fallbackName)}
         onFilterByActor={handlePivotByActor}
         onFilterByAction={handlePivotByAction}

@@ -162,7 +162,7 @@ function BulkChannelActionBar({
               animate={isCalmMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
               exit={isCalmMotion ? { opacity: 0 } : { opacity: 0, y: 16 }}
               transition={{ duration: isCalmMotion ? 0.06 : 0.2 }}
-              className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[45] w-[calc(100%-2rem)] max-w-5xl wlm-popover rounded-2xl p-3.5"
+              className="fixed bottom-4 left-4 right-4 md:left-[18rem] md:right-6 z-[45] mx-auto max-w-5xl wlm-popover rounded-xl p-3.5"
             >
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-line">
               <div className="flex items-center gap-2">

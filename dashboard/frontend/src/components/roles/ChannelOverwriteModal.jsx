@@ -3,6 +3,7 @@ import {
   ArrowPathIcon,
   ArrowsRightLeftIcon,
   ExclamationTriangleIcon,
+  LockClosedIcon,
   ShieldExclamationIcon,
   WrenchScrewdriverIcon,
   XMarkIcon,
@@ -33,6 +34,7 @@ export default function ChannelOverwriteModal({
   roles = [],
   access,
   suggestedFix = null,
+  lockStatus = null,
   canEdit,
   onClose,
   onSave,
@@ -119,7 +121,8 @@ export default function ChannelOverwriteModal({
 
   const hex = roleColorHex(role.color);
   const isAdminRole = access.level === 'admin';
-  const editable = Boolean(canEdit && channel.bot_can_manage && !isAdminRole);
+  const activeLock = lockStatus || channel.lock_status || (channel.is_locked ? {} : null);
+  const editable = Boolean(canEdit && channel.bot_can_manage && !isAdminRole && !activeLock);
   const isDirty = allowBits !== initialAllow || denyBits !== initialDeny;
 
   const effectiveSummary = liveCascade?.summary || {
@@ -314,7 +317,7 @@ export default function ChannelOverwriteModal({
                     bits {liveEffectiveBits.toString()}
                   </span>
                   {isDirty && (
-                    <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-ochre-bg text-ochre-ink border border-ochre-border font-semibold">
+                    <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-ochre-bg text-ochre-ink border border-ochre-border font-semibold">
                       Previewing changes
                     </span>
                   )}
@@ -404,6 +407,24 @@ export default function ChannelOverwriteModal({
                 </div>
               )}
 
+            {activeLock && (
+              <div
+                role="alert"
+                className="rounded-xl bg-ochre-bg border border-ochre-border p-3.5 text-xs text-ochre-ink flex items-start gap-2.5"
+              >
+                <LockClosedIcon className="h-5 w-5 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <p className="font-semibold">Channel Locked via /lock</p>
+                  <p className="mt-0.5 opacity-95">
+                    This channel currently has an active moderation lock
+                    {activeLock.locked_by_name ? ` by ${activeLock.locked_by_name}` : ''}
+                    {activeLock.reason ? ` (${activeLock.reason})` : ''}. Overwrite edits are
+                    disabled until the channel is unlocked so the saved /lock snapshot is preserved.
+                  </p>
+                </div>
+              </div>
+            )}
+
             {isAdminRole && (
               <div className="rounded-xl bg-accent-soft border border-accent-border p-3.5 text-xs text-ink flex items-start gap-2.5">
                 <ShieldExclamationIcon
@@ -458,7 +479,7 @@ export default function ChannelOverwriteModal({
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-semibold text-ink">{perm.label}</span>
                           <span
-                            className={`font-mono text-[10px] px-1.5 py-0.5 rounded border font-semibold ${
+                            className={`font-mono text-[11px] px-1.5 py-0.5 rounded border font-semibold ${
                               trace?.prereqBlock
                                 ? 'bg-ochre-bg text-ochre-ink border-ochre-border'
                                 : currentlyGranted
