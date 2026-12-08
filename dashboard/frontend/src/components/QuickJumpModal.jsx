@@ -16,6 +16,7 @@ import { NAV_GROUPS } from '../navigation';
 import { usePreferences } from '../context/PreferencesContext';
 import { useModalEscape } from './modalStack';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import ModalPortal from './ModalPortal';
 
 const HIGHLIGHT_SPRING = { type: 'spring', stiffness: 520, damping: 36, mass: 0.65 };
 
@@ -201,8 +202,9 @@ export default function QuickJumpModal({
   };
 
   return (
-    <AnimatePresence>
-      {open && (
+    <ModalPortal>
+      <AnimatePresence>
+        {open && (
         <div
           className="fixed inset-0 z-[65] flex items-start justify-center px-4 pt-[12vh]"
           role="dialog"
@@ -336,6 +338,7 @@ export default function QuickJumpModal({
           </motion.div>
         </div>
       )}
-    </AnimatePresence>
+      </AnimatePresence>
+    </ModalPortal>
   );
 }

@@ -10,6 +10,7 @@ import { apiFetch } from '../../api';
 import { useToast } from '../../context/ToastContext';
 import { useModalEscape } from '../modalStack';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
+import ModalPortal from '../ModalPortal';
 
 const TIMEOUT_PRESETS = [
   { label: '10 min', minutes: 10 },
@@ -294,12 +295,13 @@ export default function QaResponseModerationModal({
   if (!headerConfig) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-[62] flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="qa-response-mod-title"
-    >
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-[62] flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="qa-response-mod-title"
+      >
       <div
         className="fixed inset-0 backdrop-blur-[2px]"
         style={{ backgroundColor: 'var(--scrim)' }}
@@ -671,6 +673,7 @@ export default function QaResponseModerationModal({
           )}
         </div>
       </div>
-    </div>
+      </div>
+    </ModalPortal>
   );
 }

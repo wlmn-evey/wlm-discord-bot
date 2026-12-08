@@ -168,10 +168,14 @@ async fn resolve_accessible_guilds_for_staff(
     let has_explicit_grants = !session_grants.is_empty();
     let primary_gid = state.primary_guild_id().await;
 
-    let candidate_ids: Vec<u64> = active_ids
-        .into_iter()
-        .filter(|gid| !revoked_guilds.contains(gid))
-        .collect();
+    let candidate_ids: Vec<u64> = if session.is_bot_owner {
+        active_ids
+    } else {
+        active_ids
+            .into_iter()
+            .filter(|gid| !revoked_guilds.contains(gid))
+            .collect()
+    };
 
     let session_grants_ref = &session_grants;
     let handle_ref = &handle;
@@ -379,10 +383,14 @@ pub async fn list_member_guilds(
         None => (HashSet::new(), HashSet::new()),
     };
 
-    let candidate_ids: Vec<u64> = active_ids
-        .into_iter()
-        .filter(|gid| !revoked_guilds.contains(gid))
-        .collect();
+    let candidate_ids: Vec<u64> = if member.is_bot_owner {
+        active_ids
+    } else {
+        active_ids
+            .into_iter()
+            .filter(|gid| !revoked_guilds.contains(gid))
+            .collect()
+    };
 
     let state_ref = &state;
     let session_grants_ref = &session_grants;
@@ -601,6 +609,13 @@ pub async fn revoke_admin_user_sessions(
     let is_primary = state.primary_guild_id().await == Some(gid);
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
+    if state.config.is_bot_owner(uid_nz.get()) && !admin.is_bot_owner {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "cannot_revoke_bot_owner",
+            "Only a Bot Owner can revoke a Bot Owner's sessions.",
+        ));
+    }
     let revoked_count =
         db::sessions::revoke_guild_user_sessions(&state.pool, gid, is_primary, uid_nz.get())
             .await
@@ -630,10 +645,7 @@ pub async fn revoke_admin_user_sessions(
             gid,
             db::admin_audit::AuditCategory::Security,
             "security.sessions_revoked",
-            format!(
-                "Revoked {revoked_count} dashboard session(s) for user {}",
-                uid_nz.get()
-            ),
+            format!("Revoked {revoked_count} dashboard session(s) for member"),
         )
         .target(
             db::admin_audit::AuditTargetType::Session,
@@ -689,10 +701,7 @@ pub async fn revoke_owner_user_sessions(
             0,
             db::admin_audit::AuditCategory::Security,
             "security.sessions_revoked_global",
-            format!(
-                "Revoked {revoked_count} global session(s) for user {}",
-                uid_nz.get()
-            ),
+            format!("Revoked {revoked_count} global session(s) for member"),
         )
         .target(
             db::admin_audit::AuditTargetType::Session,

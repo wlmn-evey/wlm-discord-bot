@@ -35,9 +35,10 @@ use std::time::Duration;
 
 use anyhow::Context;
 use chrono::Utc;
+use futures_util::TryStreamExt;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use url::Url;
 
 /// Escape SQL `LIKE` / `ILIKE` pattern metacharacters (`\`, `%`, `_`) using `\` as the escape char.
@@ -69,10 +70,48 @@ pub fn redact_database_url(raw: &str) -> String {
     }
 }
 
+pub const POOL_MIN_CONNECTIONS: u32 = 1;
+pub const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+pub const POOL_MAX_LIFETIME: Duration = Duration::from_secs(1800);
+
+/// Build the standard PostgreSQL pool options with `test_before_acquire(false)`,
+/// `max_lifetime(1800s)`, and `max_connections` clamped to `4..=40`.
+pub fn build_pool_options(max_connections: u32) -> PgPoolOptions {
+    let clamped_max = max_connections.clamp(
+        crate::config::MIN_DB_MAX_CONNECTIONS,
+        crate::config::MAX_DB_MAX_CONNECTIONS,
+    );
+    PgPoolOptions::new()
+        .max_connections(clamped_max)
+        .min_connections(POOL_MIN_CONNECTIONS)
+        .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
+        .idle_timeout(POOL_IDLE_TIMEOUT)
+        .max_lifetime(POOL_MAX_LIFETIME)
+        .test_before_acquire(false)
+}
+
 /// Initialize the PostgreSQL connection pool and run embedded migrations.
+/// Honors `DB_MAX_CONNECTIONS` from the environment (default `16`, validated `4..=40`).
 /// Supports both local/Docker connections (`sslmode=disable` / `prefer`) and managed cloud
 /// PostgreSQL (`sslmode=require` / `verify-full`) automatically via `DATABASE_URL`.
 pub async fn init_pool(database_url: &str) -> anyhow::Result<PgPool> {
+    let max_connections = crate::config::resolve_db_max_connections_from_env();
+    init_pool_with_max_connections(database_url, max_connections).await
+}
+
+/// Initialize the PostgreSQL connection pool using `AppConfig`'s `database_url` and
+/// validated `db_max_connections`, then run embedded migrations.
+pub async fn init_pool_for_config(config: &crate::config::AppConfig) -> anyhow::Result<PgPool> {
+    init_pool_with_max_connections(&config.database_url, config.db_max_connections).await
+}
+
+/// Initialize the PostgreSQL connection pool with an explicit `max_connections` bound
+/// (clamped to `4..=40`) and run embedded migrations.
+pub async fn init_pool_with_max_connections(
+    database_url: &str,
+    max_connections: u32,
+) -> anyhow::Result<PgPool> {
     let options = PgConnectOptions::from_str(database_url)
         .with_context(|| {
             format!(
@@ -82,12 +121,7 @@ pub async fn init_pool(database_url: &str) -> anyhow::Result<PgPool> {
         })?
         .application_name("wlm-discord-bot");
 
-    let pool = PgPoolOptions::new()
-        .max_connections(16)
-        .min_connections(1)
-        .acquire_timeout(Duration::from_secs(10))
-        .idle_timeout(Duration::from_secs(300))
-        .test_before_acquire(true)
+    let pool = build_pool_options(max_connections)
         .connect_with(options)
         .await
         .context("failed to connect to PostgreSQL database")?;
@@ -118,6 +152,7 @@ pub const BACKUP_TABLES: &[&str] = &[
     "temp_bans",
     "moderation_templates",
     "automod_rules",
+    "automod_rule_proposals",
     "escalation_tiers",
     "raid_mode_state",
     "member_notes",
@@ -203,38 +238,11 @@ pub const BACKUP_EXCLUDED_TABLES: &[&str] = &[
     "xp_guild_reset_tokens",
 ];
 
+/// Stream a consistent logical JSON backup of all [`BACKUP_TABLES`] directly to `dest_path`
+/// inside a single `REPEATABLE READ` read-only PostgreSQL transaction.
+/// Rows are streamed row-by-row via `row_to_json(t)::text` into a 64 KiB `BufWriter` backed by
+/// an atomic `0o600` sibling staging file so peak Rust heap usage remains O(single row).
 pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Result<()> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await
-        .context("failed to start repeatable-read backup transaction")?;
-
-    let mut tables = serde_json::Map::new();
-    for &table in BACKUP_TABLES {
-        // Every table name comes from the static allowlist `BACKUP_TABLES` above.
-        let sql = format!(
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM \"{table}\" t"
-        );
-        let raw_json: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .fetch_one(&mut *tx)
-            .await
-            .with_context(|| format!("failed to export table `{table}`"))?;
-        let parsed: serde_json::Value = serde_json::from_str(&raw_json)
-            .with_context(|| format!("failed to parse JSON export for table `{table}`"))?;
-        tables.insert(table.to_string(), parsed);
-    }
-
-    tx.commit().await?;
-
-    let payload = serde_json::json!({
-        "format": "wlm-discord-bot-postgres-backup-v1",
-        "exported_at": Utc::now().to_rfc3339(),
-        "sessions_excluded": true,
-        "tables": tables,
-    });
-    let bytes = serde_json::to_vec_pretty(&payload)?;
-
     // Write atomically to a sibling temp file created directly with 0o600 permissions so
     // PII-containing snapshots are never world-readable even briefly (no chmod TOCTOU).
     let parent_dir = dest_path
@@ -258,7 +266,7 @@ pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Re
         {
             opts.mode(0o600);
         }
-        let mut file = opts
+        let file = opts
             .open(&tmp_path)
             .await
             .with_context(|| format!("failed to create backup temp file {:?}", tmp_path))?;
@@ -271,12 +279,84 @@ pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Re
                 .with_context(|| format!("failed to enforce 0600 permissions on {:?}", tmp_path))?;
         }
 
-        file.write_all(&bytes)
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
             .await
-            .with_context(|| format!("failed to write backup data to {:?}", tmp_path))?;
+            .context("failed to start repeatable-read backup transaction")?;
+
+        let exported_at_json = serde_json::to_string(&Utc::now().to_rfc3339())?;
+        let header = format!(
+            "{{\"format\":\"wlm-discord-bot-postgres-backup-v1\",\"exported_at\":{exported_at_json},\"sessions_excluded\":true,\"tables\":{{"
+        );
+        writer
+            .write_all(header.as_bytes())
+            .await
+            .with_context(|| format!("failed to write backup header to {:?}", tmp_path))?;
+
+        for (table_idx, &table) in BACKUP_TABLES.iter().enumerate() {
+            if table_idx > 0 {
+                writer.write_all(b",").await.with_context(|| {
+                    format!("failed to write table separator to {:?}", tmp_path)
+                })?;
+            }
+            // Every table name comes from the static allowlist `BACKUP_TABLES` above.
+            let table_key = serde_json::to_string(table)?;
+            writer.write_all(table_key.as_bytes()).await.with_context(|| {
+                format!("failed to write table key `{table}` to {:?}", tmp_path)
+            })?;
+            writer.write_all(b":[").await.with_context(|| {
+                format!("failed to write table start for `{table}` to {:?}", tmp_path)
+            })?;
+
+            let sql = format!("SELECT row_to_json(t)::text FROM \"{table}\" t");
+            {
+                let mut rows = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+                    .persistent(false)
+                    .fetch(&mut *tx);
+                let mut first_row = true;
+                while let Some(row_json) = rows
+                    .try_next()
+                    .await
+                    .with_context(|| format!("failed to export table `{table}`"))?
+                {
+                    if !first_row {
+                        writer.write_all(b",").await.with_context(|| {
+                            format!(
+                                "failed to write row separator for table `{table}` to {:?}",
+                                tmp_path
+                            )
+                        })?;
+                    }
+                    first_row = false;
+                    writer.write_all(row_json.as_bytes()).await.with_context(|| {
+                        format!("failed to write row for table `{table}` to {:?}", tmp_path)
+                    })?;
+                }
+            }
+
+            writer.write_all(b"]").await.with_context(|| {
+                format!("failed to write table end for `{table}` to {:?}", tmp_path)
+            })?;
+        }
+
+        // Release the REPEATABLE READ snapshot and database connection before syncing disk.
+        tx.commit().await?;
+
+        writer
+            .write_all(b"}}")
+            .await
+            .with_context(|| format!("failed to write backup footer to {:?}", tmp_path))?;
+        writer
+            .flush()
+            .await
+            .with_context(|| format!("failed to flush backup writer for {:?}", tmp_path))?;
+        let file = writer.into_inner();
         file.sync_all()
             .await
-            .with_context(|| format!("failed to flush backup temp file {:?}", tmp_path))?;
+            .with_context(|| format!("failed to sync backup temp file {:?}", tmp_path))?;
         drop(file);
 
         tokio::fs::rename(&tmp_path, dest_path)
@@ -301,12 +381,40 @@ pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Re
 
 #[cfg(test)]
 mod tests {
-    use super::escape_like_pattern;
+    use super::{
+        POOL_ACQUIRE_TIMEOUT, POOL_IDLE_TIMEOUT, POOL_MAX_LIFETIME, POOL_MIN_CONNECTIONS,
+        build_pool_options, escape_like_pattern,
+    };
+    use crate::config::{MAX_DB_MAX_CONNECTIONS, MIN_DB_MAX_CONNECTIONS};
 
     #[test]
     fn escape_like_pattern_neutralizes_wildcards_and_escape_char() {
         assert_eq!(escape_like_pattern("plain"), "plain");
         assert_eq!(escape_like_pattern(r"100%_a\b"), r"100\%\_a\\b");
         assert_eq!(escape_like_pattern("%the%"), r"\%the\%");
+    }
+
+    #[test]
+    fn build_pool_options_disables_test_before_acquire_sets_lifetime_and_clamps_max() {
+        let opts = build_pool_options(24);
+        assert_eq!(opts.get_max_connections(), 24);
+        assert_eq!(opts.get_min_connections(), POOL_MIN_CONNECTIONS);
+        assert_eq!(opts.get_acquire_timeout(), POOL_ACQUIRE_TIMEOUT);
+        assert_eq!(opts.get_idle_timeout(), Some(POOL_IDLE_TIMEOUT));
+        assert_eq!(opts.get_max_lifetime(), Some(POOL_MAX_LIFETIME));
+        assert!(!opts.get_test_before_acquire());
+
+        assert_eq!(
+            build_pool_options(0).get_max_connections(),
+            MIN_DB_MAX_CONNECTIONS
+        );
+        assert_eq!(
+            build_pool_options(3).get_max_connections(),
+            MIN_DB_MAX_CONNECTIONS
+        );
+        assert_eq!(
+            build_pool_options(99).get_max_connections(),
+            MAX_DB_MAX_CONNECTIONS
+        );
     }
 }

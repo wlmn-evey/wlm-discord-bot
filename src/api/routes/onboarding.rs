@@ -1338,7 +1338,7 @@ pub async fn claim_welcome_queue_item_api(
             gid,
             AuditCategory::Onboarding,
             "onboarding.welcome_queue_claimed",
-            format!("Claimed welcome queue member {target_uid}"),
+            "Claimed welcome queue member",
         )
         .target_member(target_uid, format!("User {target_uid}"))
         .details(serde_json::json!({ "force": force })),
@@ -1373,7 +1373,7 @@ pub async fn unclaim_welcome_queue_item_api(
             gid,
             AuditCategory::Onboarding,
             "onboarding.welcome_queue_unclaimed",
-            format!("Unclaimed welcome queue member {target_uid}"),
+            "Unclaimed welcome queue member",
         )
         .target_member(target_uid, format!("User {target_uid}")),
     )
@@ -1401,7 +1401,7 @@ pub async fn engage_welcome_queue_item_api(
             gid,
             AuditCategory::Onboarding,
             "onboarding.welcome_queue_engaged",
-            format!("Marked welcome queue member {target_uid} as engaged"),
+            "Marked welcome queue member as engaged",
         )
         .target_member(target_uid, format!("User {target_uid}")),
     )
@@ -1428,7 +1428,7 @@ pub async fn revert_welcome_queue_item_api(
             gid,
             AuditCategory::Onboarding,
             "onboarding.welcome_queue_reverted",
-            format!("Reverted welcome queue engaged state for member {target_uid}"),
+            "Reverted welcome queue engaged state for member",
         )
         .target_member(target_uid, format!("User {target_uid}")),
     )
@@ -1474,7 +1474,7 @@ pub async fn escalate_welcome_queue_item_api(
             gid,
             AuditCategory::Onboarding,
             "onboarding.welcome_queue_escalated",
-            format!("Escalated welcome queue member {target_uid}"),
+            "Escalated welcome queue member",
         )
         .target_member(target_uid, format!("User {target_uid}"))
         .details(serde_json::json!({ "reason": payload.reason.trim() })),
@@ -1534,10 +1534,7 @@ pub async fn resolve_welcome_escalation_api(
             gid,
             AuditCategory::Onboarding,
             "onboarding.welcome_queue_resolved",
-            format!(
-                "Resolved welcome queue escalation for member {target_uid} -> {}",
-                row.status
-            ),
+            format!("Resolved welcome queue escalation -> {}", row.status),
         )
         .target_member(target_uid, format!("User {target_uid}"))
         .details(serde_json::json!({ "next_status": row.status })),
@@ -1568,7 +1565,7 @@ pub async fn update_welcome_queue_note_api(
             gid,
             AuditCategory::Onboarding,
             "onboarding.welcome_queue_note_updated",
-            format!("Updated welcome queue note for member {target_uid}"),
+            "Updated welcome queue note for member",
         )
         .target_member(target_uid, format!("User {target_uid}"))
         .details(serde_json::json!({

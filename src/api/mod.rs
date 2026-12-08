@@ -467,6 +467,22 @@ pub fn build_router(state: AppState) -> Router {
             "/automod/rules/{id}/promote",
             post(routes::promote_automod_rule),
         )
+        .route(
+            "/automod/proposals",
+            get(routes::list_automod_proposals).post(routes::create_automod_proposal),
+        )
+        .route(
+            "/automod/proposals/{id}",
+            delete(routes::withdraw_automod_proposal),
+        )
+        .route(
+            "/automod/proposals/{id}/approve",
+            post(routes::approve_automod_proposal),
+        )
+        .route(
+            "/automod/proposals/{id}/reject",
+            post(routes::reject_automod_proposal),
+        )
         .route("/automod/test", post(routes::test_automod_rules))
         .route(
             "/moderation/escalation",

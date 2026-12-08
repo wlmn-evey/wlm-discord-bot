@@ -543,7 +543,7 @@ pub async fn manage_member_tomato(
             gid,
             AuditCategory::Community,
             "community.tomato_adjusted",
-            format!("Adjusted Tomato Game state for member {uid}: {summary}"),
+            format!("Adjusted Tomato Game state: {summary}"),
         )
         .target_member(uid, format!("User {uid}"))
         .details(serde_json::json!({

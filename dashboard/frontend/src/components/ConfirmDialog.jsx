@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { ExclamationTriangleIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { useModalEscape } from './modalStack';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import ModalPortal from './ModalPortal';
 
 const MODAL_SPRING = { type: 'spring', stiffness: 480, damping: 35, mass: 0.75 };
 
@@ -35,8 +36,9 @@ function ConfirmDialog({
           : 'bg-accent hover:bg-accent-hover text-on-accent';
 
   return (
-    <AnimatePresence>
-      {open && (
+    <ModalPortal>
+      <AnimatePresence>
+        {open && (
         <div
           className="fixed inset-0 z-[60] flex items-center justify-center p-4"
           role="dialog"
@@ -116,7 +118,8 @@ function ConfirmDialog({
           </motion.div>
         </div>
       )}
-    </AnimatePresence>
+      </AnimatePresence>
+    </ModalPortal>
   );
 }
 

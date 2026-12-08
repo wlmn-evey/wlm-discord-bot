@@ -639,30 +639,8 @@ pub async fn execute_owner_network_privacy_erasure(
     )
     .await;
 
-    db::admin_audit::record(
-        &state.pool,
-        staff_audit_entry(
-            &owner,
-            0,
-            AuditCategory::Owner,
-            "owner.network_erasure_executed",
-            format!("Executed network #{network_id} GDPR erasure across {guild_count} server(s)"),
-        )
-        .target(
-            AuditTargetType::Network,
-            network_id,
-            format!("Network #{network_id}"),
-        )
-        .target_user_ref(uid)
-        .details(serde_json::json!({
-            "network_id": network_id,
-            "guild_count": guild_count,
-            "deleted": summary.total_deleted,
-            "anonymized": summary.total_anonymized,
-            "exempt": summary.total_exempt,
-        })),
-    )
-    .await;
+    // Note: `db::privacy::execute_network_member_erasure` already atomically writes the
+    // canonical `privacy.network_erasure_executed` entry under `AuditCategory::Privacy`.
 
     info!(
         by = %owner.username,

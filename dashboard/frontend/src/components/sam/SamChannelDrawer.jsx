@@ -8,6 +8,7 @@ import {
 import { apiFetch } from '../../api';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import TimeDisplay from '../TimeDisplay';
+import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
 
 function SamChannelDrawer({ report, onClose }) {
@@ -78,12 +79,13 @@ function SamChannelDrawer({ report, onClose }) {
   ];
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex justify-end"
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Channel health details for #${report.channel_name}`}
-    >
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-50 flex justify-end"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Channel health details for #${report.channel_name}`}
+      >
       <div
         className="fixed inset-0 backdrop-blur-[2px]"
         style={{ backgroundColor: 'var(--scrim)' }}
@@ -236,7 +238,8 @@ function SamChannelDrawer({ report, onClose }) {
           </section>
         </div>
       </div>
-    </div>
+      </div>
+    </ModalPortal>
   );
 }
 

@@ -883,12 +883,41 @@ pub async fn export_admin_dsr_data(
         )
     })?;
 
+    let gcfg = state.guild_config(guild_id).await;
+    let is_primary_or_owner = gcfg.is_primary || admin.is_bot_owner;
+    let subject_is_live_guild_member = if is_primary_or_owner {
+        true
+    } else if let Some(handle) = state.discord_handle().await {
+        let gid = serenity::model::id::GuildId::new(guild_id);
+        let target_uid = serenity::model::id::UserId::new(uid);
+        let in_cache = handle
+            .cache
+            .guild(gid)
+            .is_some_and(|g| g.members.contains_key(&target_uid));
+        if in_cache {
+            true
+        } else {
+            gid.member(&handle.http, target_uid).await.is_ok()
+        }
+    } else {
+        false
+    };
+
     let scope = PrivacyScope::for_guild(&state.pool, guild_id)
         .await
         .map_err(map_privacy_error)?;
-    let export = privacy::export_member_data_scoped(&state.pool, uid, &scope)
-        .await
-        .map_err(map_privacy_error)?;
+    let export = privacy::export::export_member_data_scoped_with_options(
+        &state.pool,
+        uid,
+        &scope,
+        privacy::export::ExportOptions {
+            include_shared_givebutter_ledger: is_primary_or_owner,
+            restrict_shared_network_to_local_presence: !is_primary_or_owner,
+            subject_is_live_guild_member,
+        },
+    )
+    .await
+    .map_err(map_privacy_error)?;
     build_export_download(&export, fmt, &format!("wlm-dsr-{dsr_id}-export"))
 }
 

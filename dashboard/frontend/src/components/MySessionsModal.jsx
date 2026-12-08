@@ -8,6 +8,7 @@ import ConfirmDialog from './ConfirmDialog';
 import { SkeletonLine } from './Skeleton';
 import { useModalEscape } from './modalStack';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import ModalPortal from './ModalPortal';
 
 const MODAL_SPRING = { type: 'spring', stiffness: 480, damping: 35, mass: 0.75 };
 
@@ -71,8 +72,9 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
 
   return (
     <>
-      <AnimatePresence>
-        {open && (
+      <ModalPortal>
+        <AnimatePresence>
+          {open && (
           <div
             className="fixed inset-0 z-50 flex items-center justify-center p-4"
             role="dialog"
@@ -191,7 +193,8 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
             </motion.div>
           </div>
         )}
-      </AnimatePresence>
+        </AnimatePresence>
+      </ModalPortal>
 
       <ConfirmDialog
         open={confirmAll}

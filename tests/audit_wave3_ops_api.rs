@@ -464,12 +464,22 @@ async fn automod_blocks_non_admin_enforce_bypass_on_put_and_promote() {
     .await;
     assert_eq!(s_put_direct, StatusCode::FORBIDDEN, "{b_put_direct}");
 
-    // Moderator can promote shadow -> soft
-    let (s_soft, _, b_soft) = send_json(
+    // Decision 6B: non-admin moderator cannot promote shadow -> soft (403); Admin succeeds.
+    let (s_soft_mod, _, b_soft_mod) = send_json(
         &app,
         Method::POST,
         &format!("/api/automod/rules/{rule_id}/promote"),
         Some(&mod_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(s_soft_mod, StatusCode::FORBIDDEN, "{b_soft_mod}");
+
+    let (s_soft, _, b_soft) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/automod/rules/{rule_id}/promote"),
+        Some(&admin_cookie),
         None,
     )
     .await;

@@ -54,6 +54,9 @@ pub use flag_resolve_modal::{
     MODAL_RESOLVE_FLAG_PREFIX, handle_resolve_flag_button, handle_resolve_flag_modal,
     sync_resolved_mod_log_button,
 };
+pub(crate) use flag_resolve_modal::{
+    WarningAction, WarningActionAuthError, verify_actor_warning_action_for_user,
+};
 pub use flags::{FlagScopeFilter, FlagStatusFilter, flags};
 pub use locks::{
     BTN_UNLOCK_CHANNEL_PREFIX, handle_unlock_channel_button, locks, spawn_auto_unlock_task,

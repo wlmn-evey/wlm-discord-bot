@@ -4,6 +4,7 @@ import {
   ExclamationTriangleIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
+import ModalPortal from './ModalPortal';
 
 const DEFAULT_DESCRIPTIONS = {
   page: 'An unexpected error interrupted this page. Try again or reload to get back to work.',
@@ -166,25 +167,27 @@ class ErrorBoundary extends React.Component {
 
     if (variant === 'drawer') {
       return (
-        <div
-          className="fixed inset-0 z-50 flex justify-end"
-          role="dialog"
-          aria-modal="true"
-          aria-label={heading}
-        >
+        <ModalPortal>
           <div
-            className="fixed inset-0 backdrop-blur-[2px]"
-            style={{ backgroundColor: 'var(--scrim)' }}
-            onClick={this.handleDismiss}
-            aria-hidden="true"
-          />
-          <div
-            role="alert"
-            className="relative z-10 w-full max-w-md bg-card border-l border-line shadow-2xl h-full flex flex-col justify-center p-6 sm:p-8"
+            className="fixed inset-0 z-50 flex justify-end"
+            role="dialog"
+            aria-modal="true"
+            aria-label={heading}
           >
-            {cardBody}
+            <div
+              className="fixed inset-0 backdrop-blur-[2px]"
+              style={{ backgroundColor: 'var(--scrim)' }}
+              onClick={this.handleDismiss}
+              aria-hidden="true"
+            />
+            <div
+              role="alert"
+              className="relative z-10 w-full max-w-md bg-card border-l border-line shadow-2xl h-full flex flex-col justify-center p-6 sm:p-8"
+            >
+              {cardBody}
+            </div>
           </div>
-        </div>
+        </ModalPortal>
       );
     }
 

@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -21,6 +20,7 @@ use crate::bot::donations::email::send_claim_verification_email;
 use crate::bot::donations::givebutter::{
     is_supported_donation_webhook_event, parse_webhook_payload,
 };
+use crate::bot::donations::reconcile::maybe_run_claim_freshness_sync;
 use crate::bot::donations::{
     grant_supporter_role_across_participating_guilds, grant_supporter_role_and_notify,
     is_reserved_supporter_role, revoke_supporter_role_across_participating_guilds,
@@ -887,33 +887,20 @@ pub async fn request_member_donation_claim(
             }
         };
 
-        // If not in ledger yet and Givebutter API is configured, perform a cooldown-guarded
-        // on-demand sync (at most once per 60s per guild) using atomic DashMap entry locking.
-        if !has_qualifying && bg_state.config.givebutter_api_key.is_some() {
-            let should_sync = match bg_state.donation_live_sync_cooldowns.entry(ledger_guild_id) {
-                dashmap::mapref::entry::Entry::Occupied(mut occ) => {
-                    if occ.get().elapsed() >= Duration::from_secs(60) {
-                        occ.insert(Instant::now());
-                        true
-                    } else {
-                        false
-                    }
-                }
-                dashmap::mapref::entry::Entry::Vacant(vac) => {
-                    vac.insert(Instant::now());
-                    true
-                }
-            };
-            if should_sync {
-                let _ = run_donation_reconciliation(&bg_state, ledger_guild_id, "claim_sync").await;
-                has_qualifying = db::donations::email_hash_has_qualifying_donation(
-                    &bg_state.pool,
-                    ledger_guild_id,
-                    &email_hash,
-                )
-                .await
-                .unwrap_or(false);
-            }
+        // If not in ledger yet and Givebutter API is configured, perform a bounded,
+        // single-flight freshness sync (at most CLAIM_REFRESH_MAX_PAGES recent pages,
+        // guild-wide CLAIM_REFRESH_COOLDOWN_SECS cooldown, zero #mod-log alert spam).
+        if !has_qualifying
+            && bg_state.config.givebutter_api_key.is_some()
+            && maybe_run_claim_freshness_sync(&bg_state, ledger_guild_id).await
+        {
+            has_qualifying = db::donations::email_hash_has_qualifying_donation(
+                &bg_state.pool,
+                ledger_guild_id,
+                &email_hash,
+            )
+            .await
+            .unwrap_or(false);
         }
 
         if !has_qualifying {

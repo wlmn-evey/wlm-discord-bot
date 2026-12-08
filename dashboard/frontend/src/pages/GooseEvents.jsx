@@ -20,6 +20,7 @@ import { handleRovingKeyDown } from '../utils/a11y';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import ConfirmDialog from '../components/ConfirmDialog';
+import ModalPortal from '../components/ModalPortal';
 import TimeDisplay from '../components/TimeDisplay';
 import { useModalEscape } from '../components/modalStack';
 
@@ -1424,12 +1425,13 @@ function GooseEvents({ user }) {
 
       {/* Rampage Action Log Drilldown Modal */}
       {detailRampageId != null && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Rampage Action Log"
-        >
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Rampage Action Log"
+          >
           <div
             className="fixed inset-0 backdrop-blur-[2px]"
             style={{ backgroundColor: 'var(--scrim)' }}
@@ -1527,7 +1529,8 @@ function GooseEvents({ user }) {
               </div>
             )}
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* Force Spawn Dialog */}

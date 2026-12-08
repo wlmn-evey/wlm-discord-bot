@@ -16,6 +16,7 @@ import {
 } from './permissionDefs';
 import { evaluateChannelCascade } from './permissionCascade';
 import ConfirmDialog from '../ConfirmDialog';
+import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 
@@ -193,12 +194,13 @@ export default function ChannelOverwriteModal({
 
   return (
     <>
-      <div
-        className="fixed inset-0 z-50 flex items-center justify-center p-4"
-        role="dialog"
-        aria-modal="true"
-        aria-label={`Permissions for ${role.name} in ${channel.name}`}
-      >
+      <ModalPortal>
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Permissions for ${role.name} in ${channel.name}`}
+        >
         <div
           className="fixed inset-0 backdrop-blur-[2px]"
           style={{ backgroundColor: 'var(--scrim)' }}
@@ -560,7 +562,8 @@ export default function ChannelOverwriteModal({
             </div>
           </div>
         </div>
-      </div>
+        </div>
+      </ModalPortal>
 
       <ConfirmDialog
         open={confirmReset}

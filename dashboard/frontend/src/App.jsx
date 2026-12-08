@@ -233,9 +233,7 @@ function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentS
             title="This view ran into a snag"
             description="An unexpected display error occurred in this view. Your session is safe — try again or choose another section from the sidebar."
           >
-            <div className="wlm-page-enter">
-              <Suspense fallback={<SectionRouteFallback />}>{children}</Suspense>
-            </div>
+            <Suspense fallback={<SectionRouteFallback />}>{children}</Suspense>
           </ErrorBoundary>
         </main>
       </div>
@@ -354,6 +352,9 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
   const caps = effectiveUser?.capabilities;
   const canManageWelcomeWagon = Boolean(caps && (caps.is_admin || caps.is_welcome_wagon));
   const canModerate = Boolean(caps && (caps.is_admin || caps.is_moderator));
+  const canAccessAutomod = Boolean(
+    caps && (caps.is_admin || caps.is_moderator || caps.is_welcome_wagon)
+  );
   const isAdmin = Boolean(caps && caps.is_admin);
   const donationsEnabled = Boolean(!activeGuild || activeGuild.share_givebutter_supporters);
 
@@ -441,7 +442,6 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
             title="This section ran into a snag"
             description="An unexpected display error occurred on this page. Your navigation and other tools are unaffected — try again or switch sections."
           >
-            <div className="wlm-page-enter">
               <Suspense fallback={<SectionRouteFallback />}>
                 <Routes>
               <Route path="/" element={<Dashboard user={effectiveUser} activeGuild={activeGuild} />} />
@@ -469,7 +469,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
               <Route
                 path="/automod"
                 element={
-                  canModerate ? (
+                  canAccessAutomod ? (
                     <AutomodShield user={effectiveUser} />
                   ) : (
                     <Navigate to={guildHome} replace />
@@ -564,7 +564,6 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
                 <Route path="*" element={<Navigate to={guildHome} replace />} />
                 </Routes>
               </Suspense>
-            </div>
           </ErrorBoundary>
         </main>
       </div>

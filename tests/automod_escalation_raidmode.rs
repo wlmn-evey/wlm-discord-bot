@@ -18,11 +18,13 @@ use wlm_discord_bot::state::AppState;
 const GUILD_ID: u64 = 777_000_000_000_000_001;
 const MEMBER_ID: u64 = 777_000_000_000_000_101;
 const MOD_ID: u64 = 777_000_000_000_000_201;
+const BOT_OWNER_ID: u64 = 777_000_000_000_000_299;
 
 async fn test_state() -> AppState {
     let pool = test_pool().await;
     let mut env = HashMap::new();
     env.insert("GUILD_ID".into(), GUILD_ID.to_string());
+    env.insert("BOT_OWNER_IDS".into(), BOT_OWNER_ID.to_string());
     env.insert(
         "SESSION_SECRET".into(),
         "automod-test-session-secret-0123456789abcdef".into(),
@@ -67,6 +69,9 @@ async fn automod_rules_crud_staged_promotion_and_live_anti_evasion_tester_work()
         create_signed_session_cookie(&state, "mod-automod-1", MOD_ID, false, true, false).await;
     let admin_cookie =
         create_signed_session_cookie(&state, "admin-automod-1", MOD_ID + 1, true, true, true).await;
+    let owner_cookie =
+        create_signed_session_cookie(&state, "owner-automod-1", BOT_OWNER_ID, true, true, true)
+            .await;
 
     // Create a keyword rule in shadow mode with an exempt channel
     let (status, body) = send_req(
@@ -91,13 +96,25 @@ async fn automod_rules_crud_staged_promotion_and_live_anti_evasion_tester_work()
     let rule_id = created["id"].as_i64().unwrap();
     assert_eq!(created["tier"], "shadow");
 
-    // Staged promotion: shadow -> soft allowed for mods; soft -> enforce for destructive action
-    // requires Admin (or live Discord perm), so non-admin mod gets 403 while Admin succeeds
-    let (s1, b1) = send_req(
+    // Staged promotion (Decision 6B + SEC-02):
+    // - Non-admin moderators cannot promote shadow -> soft (403); Admins can.
+    // - Promoting soft -> enforce for destructive actions (`timeout`) requires live Discord
+    //   MODERATE_MEMBERS/ADMINISTRATOR perms or Bot Owner (fails closed with 403 when offline).
+    let (s1_mod, b1_mod) = send_req(
         &app,
         Method::POST,
         &format!("/api/automod/rules/{rule_id}/promote"),
         Some(&mod_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(s1_mod, StatusCode::FORBIDDEN, "{b1_mod}");
+
+    let (s1, b1) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/automod/rules/{rule_id}/promote"),
+        Some(&admin_cookie),
         None,
     )
     .await;
@@ -114,11 +131,22 @@ async fn automod_rules_crud_staged_promotion_and_live_anti_evasion_tester_work()
     .await;
     assert_eq!(s2_mod, StatusCode::FORBIDDEN, "{b2_mod}");
 
-    let (s2, b2) = send_req(
+    // Offline non-owner Admin fails closed (403) because live Discord perms cannot be verified.
+    let (s2_adm_offline, b2_adm_offline) = send_req(
         &app,
         Method::POST,
         &format!("/api/automod/rules/{rule_id}/promote"),
         Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(s2_adm_offline, StatusCode::FORBIDDEN, "{b2_adm_offline}");
+
+    let (s2, b2) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/automod/rules/{rule_id}/promote"),
+        Some(&owner_cookie),
         None,
     )
     .await;
@@ -132,7 +160,7 @@ async fn automod_rules_crud_staged_promotion_and_live_anti_evasion_tester_work()
         &app,
         Method::POST,
         &format!("/api/automod/rules/{rule_id}/promote"),
-        Some(&admin_cookie),
+        Some(&owner_cookie),
         None,
     )
     .await;

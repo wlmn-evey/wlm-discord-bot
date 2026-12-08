@@ -10,6 +10,7 @@ import {
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import TimeDisplay from '../TimeDisplay';
+import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { safeHttpsUrl } from '../../utils/format';
@@ -59,12 +60,13 @@ export function SuggestionRejectModal({ suggestion, busy, onCancel, onSubmit }) 
   if (!suggestion) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="sug-reject-title"
-    >
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="sug-reject-title"
+      >
       <div
         className="fixed inset-0 backdrop-blur-[2px]"
         style={{ backgroundColor: 'var(--scrim)' }}
@@ -129,7 +131,8 @@ export function SuggestionRejectModal({ suggestion, busy, onCancel, onSubmit }) 
           </button>
         </div>
       </div>
-    </div>
+      </div>
+    </ModalPortal>
   );
 }
 
@@ -180,12 +183,13 @@ export function SuggestionDetailModal({
   const safeBoardUrl = safeHttpsUrl(suggestion.board_url);
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="sug-detail-title"
-    >
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="sug-detail-title"
+      >
       <div
         className="fixed inset-0 backdrop-blur-[2px]"
         style={{ backgroundColor: 'var(--scrim)' }}
@@ -494,6 +498,7 @@ export function SuggestionDetailModal({
           </button>
         </div>
       </div>
-    </div>
+      </div>
+    </ModalPortal>
   );
 }

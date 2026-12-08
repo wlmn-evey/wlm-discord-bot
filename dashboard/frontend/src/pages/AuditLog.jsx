@@ -40,6 +40,7 @@ import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import TimeDisplay from '../components/TimeDisplay';
+import ModalPortal from '../components/ModalPortal';
 import { useModalEscape } from '../components/modalStack';
 import {
   formatLocalDateTime,
@@ -401,8 +402,9 @@ function AuditDetailDrawer({
       };
 
   return (
-    <AnimatePresence>
-      {isOpen && (
+    <ModalPortal>
+      <AnimatePresence>
+        {isOpen && (
         <div
           className="fixed inset-0 z-50 flex justify-end"
           role="dialog"
@@ -722,7 +724,8 @@ function AuditDetailDrawer({
           </motion.div>
         </div>
       )}
-    </AnimatePresence>
+      </AnimatePresence>
+    </ModalPortal>
   );
 }
 

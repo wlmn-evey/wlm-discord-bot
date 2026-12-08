@@ -33,7 +33,7 @@ export default function PublicPrivacyPolicy() {
 
   return (
     <div className="min-h-screen wlm-atelier-bg text-ink py-8 sm:py-10 px-4 sm:px-6">
-      <div className="max-w-3xl mx-auto space-y-6 wlm-page-enter">
+      <div className="max-w-3xl mx-auto space-y-6">
         <MemberPortalHeader activePortal="policy" />
 
         <article className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">

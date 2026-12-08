@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use poise::serenity_prelude as serenity;
 use serenity::{ChannelId, Color, CreateAllowedMentions};
@@ -18,7 +18,16 @@ use crate::state::AppState;
 const RECONCILE_INTERVAL_SECS: u64 = 3600;
 const RECONCILE_STARTUP_DELAY_SECS: u64 = 45;
 pub const RECONCILE_MAX_PAGES: usize = 250;
+/// Maximum Givebutter pages fetched by a member-triggered claim freshness sync (newest 300 txns).
+/// Older transactions and full refund sweeps are handled by the hourly scheduler and webhooks.
+pub const CLAIM_REFRESH_MAX_PAGES: usize = 3;
+/// Minimum guild-wide interval between member-triggered Givebutter freshness syncs (10 minutes).
+pub const CLAIM_REFRESH_COOLDOWN_SECS: u64 = 600;
 pub const TRUNCATION_ALERT_COOLDOWN_HOURS: i64 = 24;
+
+fn is_member_claim_trigger(trigger: &str) -> bool {
+    matches!(trigger, "claim_refresh" | "claim_sync")
+}
 
 /// Format a structured warning when Givebutter transaction pagination stops early (either because
 /// it hit the configured page ceiling or aborted on a repeated duplicate page while more pages
@@ -60,11 +69,16 @@ pub fn format_truncation_warning(
 
 /// Decide whether a completed reconciliation run should post a Discord alert card to `#mod-log`.
 ///
-/// - Always alerts when `status == "failed"`, `roles_revoked > 0`, or
-///   `(status == "drift_detected" && refunds_processed > 0)`.
-/// - When `truncated` is the only alertable condition (`roles_revoked == 0 && refunds_processed == 0`),
-///   non-scheduler triggers (e.g., `"manual"`) always alert, while `"scheduler"` suppresses
-///   duplicate alerts when another truncation warning was already recorded within the cooldown window.
+/// - Member-triggered freshness syncs (`"claim_refresh"` / `"claim_sync"`) NEVER post
+///   unprivileged failure or truncation alerts to `#mod-log` (preventing member-driven spam or
+///   bypassing the 24h truncation alert cooldown); they only notify if a real refund or Supporter
+///   role revocation occurred.
+/// - For full admin/scheduled reconciliations:
+///   - Always alerts when `status == "failed"`, `roles_revoked > 0`, or
+///     `(status == "drift_detected" && refunds_processed > 0)`.
+///   - When `truncated` is the only alertable condition (`roles_revoked == 0 && refunds_processed == 0`),
+///     ONLY explicit admin `"manual"` triggers bypass the 24h cooldown; `"scheduler"` and any
+///     other non-manual trigger suppress duplicate alerts when `recent_truncation_alert` is true.
 pub fn should_notify_reconciliation_alert(
     trigger: &str,
     status: &str,
@@ -73,16 +87,144 @@ pub fn should_notify_reconciliation_alert(
     roles_revoked: i64,
     recent_truncation_alert: bool,
 ) -> bool {
-    if status == "failed"
-        || roles_revoked > 0
-        || (status == "drift_detected" && refunds_processed > 0)
-    {
+    let member_claim = is_member_claim_trigger(trigger);
+    if roles_revoked > 0 || (status == "drift_detected" && refunds_processed > 0) {
         return true;
     }
+    if status == "failed" {
+        return !member_claim;
+    }
     if truncated {
-        return trigger != "scheduler" || !recent_truncation_alert;
+        if member_claim {
+            return false;
+        }
+        return trigger == "manual" || !recent_truncation_alert;
     }
     false
+}
+
+/// Bounded, single-flight Givebutter freshness sync for self-service member claim requests.
+///
+/// - Enforces a guild-wide shared cooldown (`CLAIM_REFRESH_COOLDOWN_SECS` = 600s) so unprivileged
+///   members cannot abuse claim requests to exhaust Givebutter API quotas.
+/// - Coalesces concurrent member claims behind `state.donation_reconcile_lock`: if another sync
+///   is already in flight, concurrent callers wait for it to finish without issuing duplicate
+///   Givebutter HTTP requests, then return `true` so they re-query the freshly updated ledger.
+/// - Fetches at most `CLAIM_REFRESH_MAX_PAGES` (3) recent pages and never posts truncation or
+///   failure alerts to `#mod-log` or pollutes full reconciliation history.
+///
+/// Returns `true` if the local ledger may have been freshly updated (either by this call or by
+/// an in-flight sync it coalesced behind), or `false` if skipped due to cooldown or config.
+pub async fn maybe_run_claim_freshness_sync(state: &AppState, guild_id: u64) -> bool {
+    if state.config.givebutter_api_key.is_none()
+        || state.config.valid_donation_hash_secret().is_none()
+    {
+        return false;
+    }
+    let cooldown = Duration::from_secs(CLAIM_REFRESH_COOLDOWN_SECS);
+
+    let recent_elapsed = state
+        .donation_live_sync_cooldowns
+        .get(&guild_id)
+        .map(|ts| ts.elapsed());
+    if let Some(elapsed) = recent_elapsed
+        && elapsed < cooldown
+    {
+        if let Ok(_probe) = state.donation_reconcile_lock.try_lock() {
+            // If another sync literally just finished while this caller was running its initial
+            // DB lookup, return `true` so the caller re-reads the freshly populated ledger
+            // without issuing any Givebutter HTTP request.
+            return elapsed < Duration::from_secs(5);
+        }
+        // A sync is currently holding the lock; wait for it to finish and re-check the ledger.
+        let _waited = state.donation_reconcile_lock.lock().await;
+        return true;
+    }
+
+    let _guard = state.donation_reconcile_lock.lock().await;
+    let already_refreshed = state
+        .donation_live_sync_cooldowns
+        .get(&guild_id)
+        .is_some_and(|ts| ts.elapsed() < cooldown);
+    if already_refreshed {
+        return true;
+    }
+
+    state
+        .donation_live_sync_cooldowns
+        .insert(guild_id, Instant::now());
+
+    let res = run_claim_freshness_sync_locked(state, guild_id).await;
+    state
+        .donation_live_sync_cooldowns
+        .insert(guild_id, Instant::now());
+
+    res.is_ok()
+}
+
+async fn run_claim_freshness_sync_locked(state: &AppState, guild_id: u64) -> Result<i64, String> {
+    let Some(api_key) = state.config.givebutter_api_key.as_deref() else {
+        return Ok(0);
+    };
+    let Some(hash_secret) = state.config.valid_donation_hash_secret() else {
+        return Ok(0);
+    };
+
+    let fetch_result = fetch_givebutter_transactions_with_meta(
+        &state.http_client,
+        &state.config.givebutter_api_base_url,
+        api_key,
+        CLAIM_REFRESH_MAX_PAGES,
+    )
+    .await
+    .map_err(|err| {
+        warn!(
+            guild_id,
+            trigger = "claim_refresh",
+            error = %err,
+            "Givebutter claim freshness sync failed"
+        );
+        err
+    })?;
+
+    let pages_fetched = fetch_result.pages_fetched;
+    let provider_count = fetch_result.transactions.len() as i64;
+    let mut records_upserted = 0i64;
+
+    for tx in fetch_result.transactions {
+        let input = match tx.into_upsert_input(guild_id, "reconciliation", hash_secret) {
+            Ok(inp) => inp,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Skipping Givebutter transaction due to hashing error during claim refresh"
+                );
+                continue;
+            }
+        };
+        match db::donations::upsert_donation_record(&state.pool, &input).await {
+            Ok(_) => records_upserted += 1,
+            Err(err) => {
+                warn!(
+                    tx_id = %input.external_transaction_id,
+                    error = %err,
+                    "Failed to upsert Givebutter donation record during claim refresh"
+                );
+            }
+        }
+    }
+
+    info!(
+        guild_id,
+        trigger = "claim_refresh",
+        pages_fetched,
+        max_pages = CLAIM_REFRESH_MAX_PAGES,
+        provider_count,
+        records_upserted,
+        "Givebutter claim freshness sync finished"
+    );
+
+    Ok(records_upserted)
 }
 
 /// Mark a started reconciliation run as `"failed"` so no error path after `create_reconciliation_run`
@@ -128,10 +270,16 @@ pub async fn run_donation_reconciliation(
         .await
         .map_err(|e| format!("Failed to read donation ledger count: {e}"))?;
 
+    let db_trigger = if trigger == "claim_refresh" {
+        "claim_sync"
+    } else {
+        trigger
+    };
+
     let run = db::donations::create_reconciliation_run(
         &state.pool,
         guild_id,
-        trigger,
+        db_trigger,
         initial_ledger_count,
     )
     .await
@@ -214,11 +362,17 @@ pub async fn run_donation_reconciliation(
         }
     };
 
+    let max_pages = if is_member_claim_trigger(trigger) {
+        CLAIM_REFRESH_MAX_PAGES
+    } else {
+        RECONCILE_MAX_PAGES
+    };
+
     let fetch_result = match fetch_givebutter_transactions_with_meta(
         &state.http_client,
         &state.config.givebutter_api_base_url,
         api_key,
-        RECONCILE_MAX_PAGES,
+        max_pages,
     )
     .await
     {
@@ -398,7 +552,7 @@ pub async fn run_donation_reconciliation(
     let truncation_warning = if truncated {
         Some(format_truncation_warning(
             pages_fetched,
-            RECONCILE_MAX_PAGES,
+            max_pages,
             provider_count,
             last_page,
             total_transactions,
@@ -453,26 +607,30 @@ pub async fn run_donation_reconciliation(
         "Givebutter donation reconciliation finished"
     );
 
-    let recent_truncation_alert =
-        if truncated && trigger == "scheduler" && roles_revoked == 0 && refunds_processed == 0 {
-            db::donations::has_recent_truncation_alert(
-                &state.pool,
+    let recent_truncation_alert = if truncated
+        && trigger != "manual"
+        && !is_member_claim_trigger(trigger)
+        && roles_revoked == 0
+        && refunds_processed == 0
+    {
+        db::donations::has_recent_truncation_alert(
+            &state.pool,
+            guild_id,
+            TRUNCATION_ALERT_COOLDOWN_HOURS,
+        )
+        .await
+        .unwrap_or_else(|err| {
+            warn!(
                 guild_id,
-                TRUNCATION_ALERT_COOLDOWN_HOURS,
-            )
-            .await
-            .unwrap_or_else(|err| {
-                warn!(
-                    guild_id,
-                    run_id = completed.id,
-                    error = %err,
-                    "Failed to check recent truncation alert watermark; defaulting to sending alert"
-                );
-                false
-            })
-        } else {
+                run_id = completed.id,
+                error = %err,
+                "Failed to check recent truncation alert watermark; defaulting to sending alert"
+            );
             false
-        };
+        })
+    } else {
+        false
+    };
 
     if should_notify_reconciliation_alert(
         trigger,
@@ -495,7 +653,7 @@ pub async fn run_donation_reconciliation(
                 "Failed to record Givebutter truncation alert watermark"
             );
         }
-    } else if truncated && trigger == "scheduler" {
+    } else if truncated && trigger != "manual" && !is_member_claim_trigger(trigger) {
         info!(
             guild_id,
             run_id = completed.id,
@@ -713,7 +871,7 @@ mod tests {
             true
         ));
 
-        // - Non-scheduler triggers (manual, claim_sync) always alert even during cooldown.
+        // - ONLY explicit admin "manual" triggers bypass truncation cooldown.
         assert!(should_notify_reconciliation_alert(
             "manual",
             "drift_detected",
@@ -722,13 +880,66 @@ mod tests {
             0,
             true
         ));
-        assert!(should_notify_reconciliation_alert(
-            "claim_sync",
+        // - Member-triggered claim syncs NEVER spam #mod-log on truncation or failure
+        //   (whether or not a recent truncation alert exists), though real refund/revocations alert.
+        for claim_trigger in ["claim_refresh", "claim_sync"] {
+            assert!(!should_notify_reconciliation_alert(
+                claim_trigger,
+                "drift_detected",
+                true,
+                0,
+                0,
+                false
+            ));
+            assert!(!should_notify_reconciliation_alert(
+                claim_trigger,
+                "drift_detected",
+                true,
+                0,
+                0,
+                true
+            ));
+            assert!(!should_notify_reconciliation_alert(
+                claim_trigger,
+                "failed",
+                false,
+                0,
+                0,
+                false
+            ));
+            assert!(should_notify_reconciliation_alert(
+                claim_trigger,
+                "drift_detected",
+                true,
+                1,
+                0,
+                true
+            ));
+            assert!(should_notify_reconciliation_alert(
+                claim_trigger,
+                "ok",
+                false,
+                0,
+                1,
+                true
+            ));
+        }
+        // - Unknown/non-manual automated triggers respect the 24h truncation cooldown.
+        assert!(!should_notify_reconciliation_alert(
+            "background_catchup",
             "drift_detected",
             true,
             0,
             0,
             true
+        ));
+        assert!(should_notify_reconciliation_alert(
+            "background_catchup",
+            "drift_detected",
+            true,
+            0,
+            0,
+            false
         ));
 
         // Non-truncated runs without refunds/revocations/failure do not notify.

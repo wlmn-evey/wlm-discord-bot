@@ -8,6 +8,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { usePreferences } from '../../context/PreferencesContext';
 import ConfirmDialog from '../ConfirmDialog';
+import ModalPortal from '../ModalPortal';
 import {
   AUTO_ARCHIVE_OPTIONS,
   SLOWMODE_PRESETS,
@@ -151,17 +152,18 @@ function BulkChannelActionBar({
 
   return (
     <>
-      <AnimatePresence>
-        {count > 0 && (
-          <motion.div
-            role="region"
-            aria-label="Bulk channel actions"
-            initial={isCalmMotion ? { opacity: 0 } : { opacity: 0, y: 20 }}
-            animate={isCalmMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
-            exit={isCalmMotion ? { opacity: 0 } : { opacity: 0, y: 16 }}
-            transition={{ duration: isCalmMotion ? 0.06 : 0.2 }}
-            className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-5xl wlm-popover rounded-2xl p-3.5"
-          >
+      <ModalPortal>
+        <AnimatePresence>
+          {count > 0 && (
+            <motion.div
+              role="region"
+              aria-label="Bulk channel actions"
+              initial={isCalmMotion ? { opacity: 0 } : { opacity: 0, y: 20 }}
+              animate={isCalmMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
+              exit={isCalmMotion ? { opacity: 0 } : { opacity: 0, y: 16 }}
+              transition={{ duration: isCalmMotion ? 0.06 : 0.2 }}
+              className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[45] w-[calc(100%-2rem)] max-w-5xl wlm-popover rounded-2xl p-3.5"
+            >
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-line">
               <div className="flex items-center gap-2">
                 <AdjustmentsHorizontalIcon className="h-4 w-4 text-accent-ink shrink-0" aria-hidden="true" />
@@ -331,7 +333,8 @@ function BulkChannelActionBar({
             </div>
           </motion.div>
         )}
-      </AnimatePresence>
+        </AnimatePresence>
+      </ModalPortal>
 
       {/* Preview ConfirmDialog */}
       <ConfirmDialog

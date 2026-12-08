@@ -14,6 +14,7 @@ import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
 import { useModalEscape } from '../modalStack';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
+import ModalPortal from '../ModalPortal';
 import TimeDisplay from '../TimeDisplay';
 
 const STATUS_BADGE = {
@@ -484,16 +485,17 @@ export default function WelcomeQueueTab({
 
       {/* Escalate Modal */}
       {escalateTarget && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-[2px]"
-          style={{ backgroundColor: 'var(--scrim)' }}
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="escalate-modal-title"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closeEscalateModal();
-          }}
-        >
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-[2px]"
+            style={{ backgroundColor: 'var(--scrim)' }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="escalate-modal-title"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) closeEscalateModal();
+            }}
+          >
           <form
             ref={escalateModalRef}
             tabIndex={-1}
@@ -542,7 +544,8 @@ export default function WelcomeQueueTab({
               </button>
             </div>
           </form>
-        </div>
+          </div>
+        </ModalPortal>
       )}
     </div>
   );

@@ -7,6 +7,7 @@ import {
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import ConfirmDialog from '../ConfirmDialog';
+import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import {
@@ -182,8 +183,9 @@ export default function RoleCloneModal({
 
   return (
     <>
-      <AnimatePresence>
-        {open && sourceRole && (
+      <ModalPortal>
+        <AnimatePresence>
+          {open && sourceRole && (
           <div
             className="fixed inset-0 z-50 flex items-center justify-center p-4"
             role="dialog"
@@ -464,7 +466,8 @@ export default function RoleCloneModal({
             </motion.div>
           </div>
         )}
-      </AnimatePresence>
+        </AnimatePresence>
+      </ModalPortal>
 
       <ConfirmDialog
         open={confirmAdminOpen}

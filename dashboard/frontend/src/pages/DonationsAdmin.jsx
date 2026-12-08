@@ -26,6 +26,7 @@ import { handleRovingKeyDown } from '../utils/a11y';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import ConfirmDialog from '../components/ConfirmDialog';
+import ModalPortal from '../components/ModalPortal';
 import TimeDisplay from '../components/TimeDisplay';
 import { useModalEscape } from '../components/modalStack';
 
@@ -1897,12 +1898,13 @@ export default function DonationsAdmin() {
 
       {/* Create Manual Donor Link Modal */}
       {createOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Create Donor Link"
-        >
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Create Donor Link"
+          >
           <div
             className="fixed inset-0 backdrop-blur-[2px]"
             style={{ backgroundColor: 'var(--scrim)' }}
@@ -2034,7 +2036,8 @@ export default function DonationsAdmin() {
               </button>
             </div>
           </form>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* Confirm Verify Pending Link */}

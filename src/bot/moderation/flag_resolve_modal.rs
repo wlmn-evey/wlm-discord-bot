@@ -24,10 +24,25 @@ const FIELD_OUTCOME: &str = "resolve_outcome";
 const FIELD_NOTE: &str = "resolve_note";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WarningAction {
+pub(crate) enum WarningAction {
     Resolve,
     Reopen,
     Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WarningActionAuthError {
+    SelfWarning(&'static str),
+    Forbidden(&'static str),
+    Unavailable(&'static str),
+}
+
+impl WarningActionAuthError {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::SelfWarning(msg) | Self::Forbidden(msg) | Self::Unavailable(msg) => msg,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +72,7 @@ struct WarningActionAuthorityInput {
     actor_is_live_admin: bool,
     actor_top_rank: Option<RoleRank>,
     target_uid: Option<u64>,
+    target_is_bot_owner: bool,
     target_lookup: TargetRankLookup,
     issuing_mod_uid: Option<u64>,
     issuing_mod_is_bot_owner: bool,
@@ -69,19 +85,21 @@ struct WarningActionAuthorityInput {
 /// Enforces:
 /// - Guild Owner & Bot Owners are always permitted.
 /// - Non-owners cannot resolve/reopen/delete their own personal warning.
-/// - For personal warnings, actor must strictly outrank the warned target (fails closed if uncached).
-/// - For `/delwarn` and personal-warning resolve/reopen when issued by another moderator,
-///   blocks overriding the server owner or a bot owner, and requires live Discord `ADMINISTRATOR`
-///   or a strictly higher role than `existing.moderator_id` (fails closed if uncached / departed).
+/// - For personal warnings, actor must strictly outrank the warned target (blocks Guild Owner,
+///   Bot Owners, and equal/higher-ranked members; fails closed if uncached).
+/// - For `/delwarn` / `DELETE /api/flags/{id}` and personal-warning resolve/reopen when issued by
+///   another moderator, blocks overriding the server owner or a bot owner, and requires live Discord
+///   `ADMINISTRATOR` or a strictly higher role than `existing.moderator_id` (fails closed if
+///   uncached / departed).
 fn evaluate_warning_action_authority(
     input: &WarningActionAuthorityInput,
-) -> Result<(), &'static str> {
+) -> Result<(), WarningActionAuthError> {
     if input.actor_is_bot_owner || input.actor_id == input.guild_owner_id {
         return Ok(());
     }
 
     if input.target_uid == Some(input.actor_id) {
-        return Err(match input.action {
+        return Err(WarningActionAuthError::SelfWarning(match input.action {
             WarningAction::Resolve => {
                 "You can't resolve your own warning. Ask another moderator to review it."
             }
@@ -91,26 +109,33 @@ fn evaluate_warning_action_authority(
             WarningAction::Delete => {
                 "You can't delete your own warning. Ask another moderator or admin to review it."
             }
-        });
+        }));
     }
 
     if let Some(tid) = input.target_uid {
         if tid == input.guild_owner_id {
-            return Err("You can't modify a warning targeting the server owner.");
+            return Err(WarningActionAuthError::Forbidden(
+                "You can't modify a warning targeting the server owner.",
+            ));
+        }
+        if input.target_is_bot_owner {
+            return Err(WarningActionAuthError::Forbidden(
+                "You can't modify a warning targeting a bot owner.",
+            ));
         }
         match input.target_lookup {
             TargetRankLookup::Present(target_rank) => {
                 if input.actor_top_rank <= target_rank {
-                    return Err(
+                    return Err(WarningActionAuthError::Forbidden(
                         "You can't modify a warning for someone with an equal or higher role.",
-                    );
+                    ));
                 }
             }
             TargetRankLookup::NotInGuild => {}
             TargetRankLookup::Unavailable | TargetRankLookup::NotApplicable => {
-                return Err(
+                return Err(WarningActionAuthError::Unavailable(
                     "Couldn't verify the warned member's server roles right now. Try again in a moment.",
-                );
+                ));
             }
         }
     }
@@ -120,35 +145,38 @@ fn evaluate_warning_action_authority(
         && orig_uid != input.actor_id
     {
         if orig_uid == input.guild_owner_id {
-            return Err(
+            return Err(WarningActionAuthError::Forbidden(
                 "Only the server owner can override a warning or flag issued by the server owner.",
-            );
+            ));
         }
         if input.issuing_mod_is_bot_owner {
-            return Err(
+            return Err(WarningActionAuthError::Forbidden(
                 "Only the server owner or a bot owner can override a warning or flag issued by a bot owner.",
-            );
+            ));
         }
         if !input.actor_is_live_admin {
             match input.issuing_mod_lookup {
                 IssuingModRankLookup::Present { is_admin, top_rank } => {
                     if is_admin {
-                        return Err(
+                        return Err(WarningActionAuthError::Forbidden(
                             "Server Administrator permissions are required to override a warning or flag issued by an Administrator.",
-                        );
+                        ));
                     }
                     if input.actor_top_rank <= top_rank {
-                        return Err(
+                        return Err(WarningActionAuthError::Forbidden(
                             "Only a server Administrator or a staff member with a higher role than the issuing moderator can do that.",
-                        );
+                        ));
                     }
                 }
-                IssuingModRankLookup::NotInGuild
-                | IssuingModRankLookup::Unavailable
-                | IssuingModRankLookup::NotApplicable => {
-                    return Err(
-                        "Only a server Administrator can override a warning or flag when the issuing moderator's role hierarchy cannot be verified.",
-                    );
+                IssuingModRankLookup::NotInGuild => {
+                    return Err(WarningActionAuthError::Forbidden(
+                        "Only a server Administrator can override a warning or flag when the issuing moderator is no longer in the server.",
+                    ));
+                }
+                IssuingModRankLookup::Unavailable | IssuingModRankLookup::NotApplicable => {
+                    return Err(WarningActionAuthError::Unavailable(
+                        "Couldn't verify the issuing moderator's role hierarchy right now. Try again in a moment.",
+                    ));
                 }
             }
         }
@@ -157,9 +185,9 @@ fn evaluate_warning_action_authority(
     Ok(())
 }
 
-/// Async fail-closed hierarchy & issuing-moderator authority check with Discord REST fallback on
-/// cache miss for `/delwarn`, `/resolve-flag`, `/reopen-flag`, `/flags`, and resolve buttons/modals.
-pub(super) async fn verify_actor_warning_action(
+/// Detailed async fail-closed hierarchy & issuing-moderator authority check with Discord REST
+/// fallback on cache miss. Shared between Discord handlers and Web API routes (`flags.rs`).
+pub(crate) async fn verify_actor_warning_action_detailed(
     http: &serenity::Http,
     cache: &serenity::Cache,
     state: &AppState,
@@ -167,7 +195,7 @@ pub(super) async fn verify_actor_warning_action(
     actor: &serenity::Member,
     existing: &WarningRow,
     action: WarningAction,
-) -> Result<(), &'static str> {
+) -> Result<(), WarningActionAuthError> {
     let actor_id = actor.user.id;
     let actor_is_bot_owner = state.config.bot_owner_ids.contains(&actor_id.get());
     if actor_is_bot_owner {
@@ -178,7 +206,9 @@ pub(super) async fn verify_actor_warning_action(
         .guild(guild_id)
         .map(|g| (g.owner_id, g.member_permissions(actor).administrator()))
     else {
-        return Err("Couldn't verify server role hierarchy right now. Try again in a moment.");
+        return Err(WarningActionAuthError::Unavailable(
+            "Couldn't verify server role hierarchy right now. Try again in a moment.",
+        ));
     };
 
     if guild_owner_id == actor_id {
@@ -186,6 +216,8 @@ pub(super) async fn verify_actor_warning_action(
     }
 
     let target_uid = existing.user_id.and_then(from_db_id).map(|n| n.get());
+    let target_is_bot_owner =
+        target_uid.is_some_and(|tid| state.config.bot_owner_ids.contains(&tid));
     let issuing_mod_uid = from_db_id(existing.moderator_id).map(|n| n.get());
     let require_issuing_mod_rank = matches!(action, WarningAction::Delete) || target_uid.is_some();
 
@@ -199,6 +231,7 @@ pub(super) async fn verify_actor_warning_action(
     let fetched_target = if let Some(tid) = target_uid
         && tid != actor_id.get()
         && tid != guild_owner_id.get()
+        && !target_is_bot_owner
     {
         let target_user_id = UserId::new(tid);
         if let Some(cached) = cache
@@ -250,7 +283,9 @@ pub(super) async fn verify_actor_warning_action(
     };
 
     let Some(guild) = cache.guild(guild_id) else {
-        return Err("Couldn't verify server role hierarchy right now. Try again in a moment.");
+        return Err(WarningActionAuthError::Unavailable(
+            "Couldn't verify server role hierarchy right now. Try again in a moment.",
+        ));
     };
 
     let actor_is_live_admin = guild.member_permissions(actor).administrator();
@@ -278,6 +313,7 @@ pub(super) async fn verify_actor_warning_action(
         actor_is_live_admin,
         actor_top_rank,
         target_uid,
+        target_is_bot_owner,
         target_lookup,
         issuing_mod_uid,
         issuing_mod_is_bot_owner: issuing_mod_uid
@@ -286,6 +322,95 @@ pub(super) async fn verify_actor_warning_action(
         require_issuing_mod_rank,
         action,
     })
+}
+
+/// Async fail-closed hierarchy & issuing-moderator authority check when only `actor_id` is known
+/// (used by Web API flag/warning mutation handlers in `src/api/routes/flags.rs`).
+pub(crate) async fn verify_actor_warning_action_for_user(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+    guild_id: GuildId,
+    actor_id: UserId,
+    existing: &WarningRow,
+    action: WarningAction,
+) -> Result<(), WarningActionAuthError> {
+    if state.config.bot_owner_ids.contains(&actor_id.get()) {
+        return Ok(());
+    }
+
+    let (guild_owner_id, cached_actor) = match cache.guild(guild_id) {
+        Some(g) => (g.owner_id, g.members.get(&actor_id).cloned()),
+        None => {
+            return Err(WarningActionAuthError::Unavailable(
+                "Server role hierarchy cache is temporarily unavailable. Please try again in a moment.",
+            ));
+        }
+    };
+
+    if guild_owner_id == actor_id {
+        return Ok(());
+    }
+
+    if existing.user_id.and_then(from_db_id).map(|n| n.get()) == Some(actor_id.get()) {
+        return Err(WarningActionAuthError::SelfWarning(match action {
+            WarningAction::Resolve => {
+                "You can't resolve your own warning. Ask another moderator to review it."
+            }
+            WarningAction::Reopen => {
+                "You can't reopen your own warning. Ask another moderator to review it."
+            }
+            WarningAction::Delete => {
+                "You can't delete your own warning. Ask another moderator or admin to review it."
+            }
+        }));
+    }
+
+    let actor_member = match cached_actor {
+        Some(member) => member,
+        None => match guild_id.member(http, actor_id).await {
+            Ok(member) => member,
+            Err(serenity::Error::Http(ref e))
+                if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+            {
+                return Err(WarningActionAuthError::Forbidden(
+                    "Could not verify your live server membership right now.",
+                ));
+            }
+            Err(_) => {
+                return Err(WarningActionAuthError::Unavailable(
+                    "Could not verify your server role hierarchy with Discord right now; please try again.",
+                ));
+            }
+        },
+    };
+
+    verify_actor_warning_action_detailed(
+        http,
+        cache,
+        state,
+        guild_id,
+        &actor_member,
+        existing,
+        action,
+    )
+    .await
+}
+
+/// Async fail-closed hierarchy & issuing-moderator authority check with Discord REST fallback on
+/// cache miss for `/delwarn`, `/resolve-flag`, `/reopen-flag`, `/flags`, and resolve buttons/modals.
+pub(super) async fn verify_actor_warning_action(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+    guild_id: GuildId,
+    actor: &serenity::Member,
+    existing: &WarningRow,
+    action: WarningAction,
+) -> Result<(), &'static str> {
+    verify_actor_warning_action_detailed(http, cache, state, guild_id, actor, existing, action)
+        .await
+        .map_err(WarningActionAuthError::message)
 }
 
 /// Synchronous cache-only authority check for rendering/filtering resolvable warning controls.
@@ -341,6 +466,8 @@ pub(super) fn can_actor_resolve_warning(
         actor_is_live_admin: guild.member_permissions(actor_member).administrator(),
         actor_top_rank: top_role_rank(&guild, &actor_member.roles),
         target_uid,
+        target_is_bot_owner: target_uid
+            .is_some_and(|tid| state.config.bot_owner_ids.contains(&tid)),
         target_lookup,
         issuing_mod_uid,
         issuing_mod_is_bot_owner: issuing_mod_uid
@@ -1005,6 +1132,7 @@ mod tests {
             actor_is_live_admin: false,
             actor_top_rank: Some((10, Reverse(200))),
             target_uid: Some(50),
+            target_is_bot_owner: false,
             target_lookup: TargetRankLookup::Present(Some((2, Reverse(500)))),
             issuing_mod_uid: Some(30),
             issuing_mod_is_bot_owner: false,
@@ -1044,12 +1172,27 @@ mod tests {
         let mut owner_target = base_personal_warning_input();
         owner_target.actor_is_live_admin = true;
         owner_target.target_uid = Some(1);
-        assert!(evaluate_warning_action_authority(&owner_target).is_err());
+        assert!(matches!(
+            evaluate_warning_action_authority(&owner_target),
+            Err(WarningActionAuthError::Forbidden(_))
+        ));
 
-        // 4. Uncached target fails closed; departed target (NotInGuild) succeeds.
+        let mut bot_owner_target = base_personal_warning_input();
+        bot_owner_target.actor_is_live_admin = true;
+        bot_owner_target.target_is_bot_owner = true;
+        bot_owner_target.target_lookup = TargetRankLookup::Present(None);
+        assert!(matches!(
+            evaluate_warning_action_authority(&bot_owner_target),
+            Err(WarningActionAuthError::Forbidden(_))
+        ));
+
+        // 4. Uncached target fails closed as Unavailable; departed target (NotInGuild) succeeds.
         let mut uncached_target = base_personal_warning_input();
         uncached_target.target_lookup = TargetRankLookup::Unavailable;
-        assert!(evaluate_warning_action_authority(&uncached_target).is_err());
+        assert!(matches!(
+            evaluate_warning_action_authority(&uncached_target),
+            Err(WarningActionAuthError::Unavailable(_))
+        ));
 
         let mut left_target = base_personal_warning_input();
         left_target.target_lookup = TargetRankLookup::NotInGuild;

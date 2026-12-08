@@ -22,6 +22,9 @@ pub enum PrivacyScope {
     PlatformAll,
     Guild {
         guild_id: u64,
+        /// True when this guild is the primary guild (or legacy single-guild deployment with no
+        /// `guilds` table rows).
+        is_primary_guild: bool,
         tomato_scope_key: String,
         privacy_scope_key: String,
         /// True when `tomato_scope_key` belongs exclusively to this guild (not shared with another active guild).
@@ -37,6 +40,7 @@ pub enum PrivacyScope {
     Network {
         network_id: i64,
         guild_ids: Vec<u64>,
+        includes_primary_guild: bool,
         tomato_scope_key: Option<String>,
         privacy_scope_key: Option<String>,
         /// `Some(primary_guild_id)` when this network owns or shares the primary guild's Givebutter ledger.
@@ -87,6 +91,7 @@ impl PrivacyScope {
         .fetch_optional(&mut **tx)
         .await?;
 
+        let guild_row_exists = row.is_some();
         let (is_primary, network_id, share_tomato, share_privacy, share_givebutter) = match row {
             Some(GuildNetworkScopeRow {
                 is_primary,
@@ -171,8 +176,11 @@ impl PrivacyScope {
             _ => networks::guild_scope_key(guild_id),
         };
 
+        let is_primary_guild = is_primary || (!guild_row_exists && primary_row.is_none());
+
         Ok(Self::Guild {
             guild_id,
+            is_primary_guild,
             tomato_scope_key,
             privacy_scope_key,
             erase_tomato_scope: !(share_tomato && other_active_peers),
@@ -251,6 +259,7 @@ impl PrivacyScope {
         Ok(Self::Network {
             network_id,
             guild_ids,
+            includes_primary_guild: primary_in_network.is_some(),
             tomato_scope_key: share_tomato.then(|| networks::network_scope_key(network_id)),
             privacy_scope_key: share_privacy.then(|| networks::network_scope_key(network_id)),
             donation_ledger_guild_id,
@@ -320,6 +329,19 @@ impl PrivacyScope {
         }
     }
 
+    pub(crate) fn includes_primary_guild(&self) -> bool {
+        match self {
+            Self::PlatformAll => true,
+            Self::Guild {
+                is_primary_guild, ..
+            } => *is_primary_guild,
+            Self::Network {
+                includes_primary_guild,
+                ..
+            } => *includes_primary_guild,
+        }
+    }
+
     pub(crate) fn donation_guild_filter_i64(&self) -> Option<Vec<i64>> {
         match self {
             Self::PlatformAll => None,
@@ -362,6 +384,24 @@ pub struct ErasureSummary {
     pub total_exempt: i64,
     pub total_retained_shared: i64,
     pub steps: Vec<ErasureStepResult>,
+}
+
+fn has_remaining_manageable_guilds_outside(
+    raw_json: Option<&str>,
+    excluded_guild_ids: &[String],
+) -> bool {
+    let Some(raw) = raw_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
+        return false;
+    };
+    items.into_iter().any(|item| {
+        item.get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|id| !id.is_empty() && !excluded_guild_ids.iter().any(|ex| ex == id))
+    })
 }
 
 fn step(
@@ -645,6 +685,9 @@ pub async fn preview_member_erasure_scoped(
 
     let sessions_cnt = match guild_filter {
         Some(gids) => {
+            // Only count sessions that actually hold access grants for the erased guild(s).
+            // Never count unrelated zero-grant member-portal or invitable-guild sessions
+            // (prevents cross-guild session presence oracles and unintended destruction).
             let (access_n,): (i64,) = sqlx::query_as(
                 r#"
                 SELECT COUNT(*)
@@ -657,18 +700,7 @@ pub async fn preview_member_erasure_scoped(
             .bind(gids)
             .fetch_one(pool)
             .await?;
-            let (orphan_n,): (i64,) = sqlx::query_as(
-                r#"
-                SELECT COUNT(*)
-                FROM sessions s
-                WHERE s.user_id = $1
-                  AND NOT EXISTS (SELECT 1 FROM session_guild_access g WHERE g.session_id = s.id)
-                "#,
-            )
-            .bind(uid)
-            .fetch_one(pool)
-            .await?;
-            access_n + orphan_n
+            access_n
         }
         None => {
             let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
@@ -1141,6 +1173,14 @@ pub async fn preview_member_erasure_scoped(
                     pool,
                     "SELECT COUNT(*) FROM safety_flag_restrictions WHERE moderator_id = $1 OR lifted_by = $1",
                     "SELECT COUNT(*) FROM safety_flag_restrictions WHERE (moderator_id = $1 OR lifted_by = $1) AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM automod_rule_proposals WHERE proposed_by = $1 OR reviewed_by = $1",
+                    "SELECT COUNT(*) FROM automod_rule_proposals WHERE (proposed_by = $1 OR reviewed_by = $1) AND guild_id = ANY($2)",
                     uid,
                     guild_filter,
                 )
@@ -1776,52 +1816,89 @@ pub(crate) async fn execute_member_erasure_in_tx(
 
     let del_sessions = match guild_filter {
         Some(gids) => {
-            let removed_access = sqlx::query(
+            let touched_session_ids: Vec<String> = sqlx::query_scalar(
                 r#"
                 DELETE FROM session_guild_access
                 WHERE guild_id = ANY($2)
                   AND session_id IN (SELECT id FROM sessions WHERE user_id = $1)
+                RETURNING session_id
                 "#,
             )
             .bind(uid)
             .bind(gids)
-            .execute(&mut **tx)
-            .await?
-            .rows_affected() as i64;
-
-            // Delete orphaned `sessions` rows carrying user PII once zero guild access rows remain
-            // (ON DELETE CASCADE also cleans up `session_guild_revocations` for deleted sessions).
-            let removed_orphan_sessions = sqlx::query(
-                r#"
-                DELETE FROM sessions s
-                WHERE s.user_id = $1
-                  AND NOT EXISTS (SELECT 1 FROM session_guild_access g WHERE g.session_id = s.id)
-                "#,
-            )
-            .bind(uid)
-            .execute(&mut **tx)
-            .await?
-            .rows_affected() as i64;
-
-            // For any surviving multi-guild session, durably record per-guild revocations so live
-            // Discord role checks cannot silently re-hydrate access for the erased guild(s).
-            let _ = sqlx::query(
-                r#"
-                INSERT INTO session_guild_revocations (session_id, guild_id, revoked_at)
-                SELECT s.id, g.gid, utc_now_iso()
-                FROM sessions s
-                CROSS JOIN UNNEST($2::bigint[]) AS g(gid)
-                WHERE s.user_id = $1
-                ON CONFLICT (session_id, guild_id) DO UPDATE SET
-                    revoked_at = utc_now_iso()
-                "#,
-            )
-            .bind(uid)
-            .bind(gids)
-            .execute(&mut **tx)
+            .fetch_all(&mut **tx)
             .await?;
 
-            removed_access.max(removed_orphan_sessions)
+            if touched_session_ids.is_empty() {
+                0
+            } else {
+                let removed_access = touched_session_ids.len() as i64;
+                let mut unique_touched_ids = touched_session_ids;
+                unique_touched_ids.sort();
+                unique_touched_ids.dedup();
+
+                // Delete orphaned `sessions` rows carrying user PII ONLY among sessions whose
+                // guild access for `gids` was actually removed above (and only when no remaining
+                // guild access rows or other invitable guilds exist), never destroying unrelated
+                // member-portal or invitable-guild staff sessions.
+                let orphan_candidates: Vec<(String, Option<String>)> = sqlx::query_as(
+                    r#"
+                    SELECT s.id, s.manageable_guilds_json
+                    FROM sessions s
+                    WHERE s.user_id = $1
+                      AND s.id = ANY($2)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM session_guild_access g WHERE g.session_id = s.id
+                      )
+                    "#,
+                )
+                .bind(uid)
+                .bind(&unique_touched_ids)
+                .fetch_all(&mut **tx)
+                .await?;
+
+                let excluded_gids: Vec<String> = gids.iter().map(|gid| gid.to_string()).collect();
+                let orphan_ids_to_delete: Vec<String> = orphan_candidates
+                    .into_iter()
+                    .filter(|(_, mg_json)| {
+                        !has_remaining_manageable_guilds_outside(mg_json.as_deref(), &excluded_gids)
+                    })
+                    .map(|(sid, _)| sid)
+                    .collect();
+
+                let removed_orphan_sessions = if orphan_ids_to_delete.is_empty() {
+                    0
+                } else {
+                    sqlx::query("DELETE FROM sessions WHERE id = ANY($1)")
+                        .bind(&orphan_ids_to_delete)
+                        .execute(&mut **tx)
+                        .await?
+                        .rows_affected() as i64
+                };
+
+                // For any surviving touched multi-guild session, durably record per-guild
+                // revocations so live Discord role checks cannot silently re-hydrate access for
+                // the erased guild(s). Never write revocations for untouched sessions.
+                let _ = sqlx::query(
+                    r#"
+                    INSERT INTO session_guild_revocations (session_id, guild_id, revoked_at)
+                    SELECT s.id, g.gid, utc_now_iso()
+                    FROM sessions s
+                    CROSS JOIN UNNEST($2::bigint[]) AS g(gid)
+                    WHERE s.user_id = $1
+                      AND s.id = ANY($3)
+                    ON CONFLICT (session_id, guild_id) DO UPDATE SET
+                        revoked_at = utc_now_iso()
+                    "#,
+                )
+                .bind(uid)
+                .bind(gids)
+                .bind(&unique_touched_ids)
+                .execute(&mut **tx)
+                .await?;
+
+                removed_access.max(removed_orphan_sessions)
+            }
         }
         None => sqlx::query("DELETE FROM sessions WHERE user_id = $1")
             .bind(uid)
@@ -2229,6 +2306,25 @@ pub(crate) async fn execute_member_erasure_in_tx(
     )
     .await?;
 
+    let anon_automod_proposals_staff = exec_guilds(
+        tx,
+        "UPDATE automod_rule_proposals
+         SET proposed_by = CASE WHEN proposed_by = $1 THEN 0 ELSE proposed_by END,
+             proposed_by_name = CASE WHEN proposed_by = $1 THEN '[erased]' ELSE proposed_by_name END,
+             reviewed_by = CASE WHEN reviewed_by = $1 THEN NULL ELSE reviewed_by END,
+             reviewed_by_name = CASE WHEN reviewed_by = $1 THEN '[erased]' ELSE reviewed_by_name END
+         WHERE proposed_by = $1 OR reviewed_by = $1",
+        "UPDATE automod_rule_proposals
+         SET proposed_by = CASE WHEN proposed_by = $1 THEN 0 ELSE proposed_by END,
+             proposed_by_name = CASE WHEN proposed_by = $1 THEN '[erased]' ELSE proposed_by_name END,
+             reviewed_by = CASE WHEN reviewed_by = $1 THEN NULL ELSE reviewed_by END,
+             reviewed_by_name = CASE WHEN reviewed_by = $1 THEN '[erased]' ELSE reviewed_by_name END
+         WHERE (proposed_by = $1 OR reviewed_by = $1) AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
     let anon_staff_actor_refs = anon_member_notes_author
         + anon_ask_mod_staff
         + anon_case_comments
@@ -2236,7 +2332,8 @@ pub(crate) async fn execute_member_erasure_in_tx(
         + anon_qa_a_staff
         + anon_sug_staff
         + anon_appeal_reviewer
-        + anon_flag_restriction_staff;
+        + anon_flag_restriction_staff
+        + anon_automod_proposals_staff;
 
     // Count legal-exempt moderation records (retained per GDPR Art. 17(3)(e))
     let exempt_warnings = count_guilds_rows_in_tx(
@@ -2287,15 +2384,17 @@ pub(crate) async fn execute_member_erasure_in_tx(
         tx,
         "UPDATE admin_audit_logs
          SET target_user_id = NULL,
-             target_id = CASE WHEN target_type = 'member' THEN NULL ELSE target_id END,
+             target_id = CASE WHEN target_type = 'member' OR target_id = $1::text THEN NULL ELSE target_id END,
              target_label = '[erased]',
+             summary = CONCAT('[erased member] ', action),
              details = ((details || '{\"_target_erased\":true}'::jsonb) - 'member_id' - 'user_id' - 'username' - 'masked_email')
          WHERE target_user_id = $1
            AND category NOT IN ('moderation', 'automod', 'privacy')",
         "UPDATE admin_audit_logs
          SET target_user_id = NULL,
-             target_id = CASE WHEN target_type = 'member' THEN NULL ELSE target_id END,
+             target_id = CASE WHEN target_type = 'member' OR target_id = $1::text THEN NULL ELSE target_id END,
              target_label = '[erased]',
+             summary = CONCAT('[erased member] ', action),
              details = ((details || '{\"_target_erased\":true}'::jsonb) - 'member_id' - 'user_id' - 'username' - 'masked_email')
          WHERE target_user_id = $1
            AND category NOT IN ('moderation', 'automod', 'privacy')
@@ -2700,32 +2799,32 @@ pub async fn execute_network_member_erasure(
             &note,
         )
         .await?;
-        crate::db::admin_audit::record_in_tx(
-            &mut tx,
-            AuditEntry::new(
-                gid,
-                AuditCategory::Privacy,
-                "privacy.network_erasure_executed",
-                format!("Executed network #{network_id} erasure"),
-            )
-            .actor(Some(actor_id), "")
-            .target(
-                AuditTargetType::Network,
-                network_id,
-                format!("Network #{network_id}"),
-            )
-            .target_user_ref(user_id)
-            .details(serde_json::json!({
-                "network_id": network_id,
-                "deleted": summary.total_deleted,
-                "anonymized": summary.total_anonymized,
-                "exempt": summary.total_exempt,
-                "retained_shared": summary.total_retained_shared,
-            }))
-            .source(AuditSource::Dashboard),
-        )
-        .await?;
     }
+    crate::db::admin_audit::record_in_tx(
+        &mut tx,
+        AuditEntry::new(
+            audit_guild_id.unwrap_or(0),
+            AuditCategory::Privacy,
+            "privacy.network_erasure_executed",
+            format!("Executed network #{network_id} erasure"),
+        )
+        .actor(Some(actor_id), "")
+        .target(
+            AuditTargetType::Network,
+            network_id,
+            format!("Network #{network_id}"),
+        )
+        .target_user_ref(user_id)
+        .details(serde_json::json!({
+            "network_id": network_id,
+            "deleted": summary.total_deleted,
+            "anonymized": summary.total_anonymized,
+            "exempt": summary.total_exempt,
+            "retained_shared": summary.total_retained_shared,
+        }))
+        .source(AuditSource::Dashboard),
+    )
+    .await?;
 
     tx.commit().await?;
     Ok((summary, verified_donor_guilds))
