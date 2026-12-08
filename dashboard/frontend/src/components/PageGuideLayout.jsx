@@ -10,12 +10,15 @@ import {
 } from '@heroicons/react/24/outline';
 import { PAGE_GUIDES } from '../guides/pageGuides';
 
-function readGuidePref(pageKey) {
-  if (!pageKey) return false;
+function readGuidePref(pageKey, defaultOpen = false) {
+  if (!pageKey) return Boolean(defaultOpen);
   try {
-    return window.localStorage.getItem(`wlm_guide_v2_open_${pageKey}`) === 'true';
+    const stored = window.localStorage.getItem(`wlm_guide_v2_open_${pageKey}`);
+    if (stored === 'true') return true;
+    if (stored === 'false') return false;
+    return Boolean(defaultOpen);
   } catch {
-    return false;
+    return Boolean(defaultOpen);
   }
 }
 
@@ -102,15 +105,16 @@ function PageGuideLayout({
   flush = false,
   customRightPane = null,
   rightPaneTitle = null,
+  defaultOpen = false,
   children,
 }) {
-  const [guideOpen, setGuideOpen] = useState(() => readGuidePref(pageKey));
+  const [guideOpen, setGuideOpen] = useState(() => readGuidePref(pageKey, defaultOpen));
   const guide = pageKey ? PAGE_GUIDES[pageKey] : undefined;
   const hasGuidePane = Boolean(customRightPane || guide);
 
   useEffect(() => {
-    setGuideOpen(readGuidePref(pageKey));
-  }, [pageKey]);
+    setGuideOpen(readGuidePref(pageKey, defaultOpen));
+  }, [pageKey, defaultOpen]);
 
   const toggleGuide = () => {
     if (!hasGuidePane) return;

@@ -61,12 +61,17 @@ vi.mock('./pages/Members', () => ({
 }));
 
 vi.mock('./pages/Configuration', () => ({
-  default: function MockConfiguration({ onDirtyChange }) {
+  default: function MockConfiguration({ onDirtyChange, onSkipSetup }) {
     const [draft, setDraft] = useState('initial');
     const navigate = useNavigate();
     return (
       <div data-testid="mock-configuration">
         <h1>Setup &amp; Settings</h1>
+        {onSkipSetup && (
+          <button type="button" onClick={onSkipSetup}>
+            Skip to Dashboard
+          </button>
+        )}
         <label htmlFor="cfg-draft">Draft setting</label>
         <input
           id="cfg-draft"
@@ -383,6 +388,58 @@ describe('App shell: auth, 401 re-auth overlay, guild access gating, and dirty n
     // Discard Changes completes the back navigation to Dashboard
     await user.click(screen.getByRole('button', { name: 'Discard Changes' }));
     expect(await screen.findByTestId('mock-dashboard')).toBeInTheDocument();
+  });
+
+  it('redirects first-run admins landing on /g/:id to /configuration and respects Skip to Dashboard', async () => {
+    const user = userEvent.setup();
+    window.sessionStorage.clear();
+    const unconfiguredGuild = { ...GUILD_A, setup_completed: false };
+
+    globalThis.fetch.mockImplementation(async (url) => {
+      if (url === '/api/status') {
+        return makeJsonResponse({
+          logged_in: true,
+          bot_tag: 'Community Bot',
+          auth_required: true,
+          oauth_configured: true,
+          missing_config: [],
+        });
+      }
+      if (url === '/api/auth/me') {
+        return makeJsonResponse({ ...STAFF_USER, managed_guilds: [unconfiguredGuild] });
+      }
+      if (url === '/api/auth/guilds') {
+        return makeJsonResponse({
+          connected_guilds: [unconfiguredGuild],
+          invitable_guilds: [],
+          primary_guild_id: unconfiguredGuild.guild_id,
+        });
+      }
+      if (url.endsWith('/guild/metadata')) {
+        return makeJsonResponse({
+          guild_id: unconfiguredGuild.guild_id,
+          guild_name: unconfiguredGuild.name,
+          bot_connected: true,
+          channels: [],
+          roles: [],
+        });
+      }
+      return makeJsonResponse({});
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/g/${unconfiguredGuild.guild_id}`]}>
+        <App />
+      </MemoryRouter>
+    );
+
+    // Auto-guided into Setup & Settings on first run
+    expect(await screen.findByTestId('mock-configuration')).toBeInTheDocument();
+
+    // Clicking Skip to Dashboard persists session skip and opens Dashboard
+    await user.click(screen.getByRole('button', { name: 'Skip to Dashboard' }));
+    expect(await screen.findByTestId('mock-dashboard')).toBeInTheDocument();
+    expect(window.sessionStorage.getItem(`wlm_setup_skipped_${unconfiguredGuild.guild_id}`)).toBe('true');
   });
 });
 

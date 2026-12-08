@@ -11,8 +11,16 @@ import { useToast } from '../../context/ToastContext';
 import { DEFAULT_BOT_NAME } from '../../utils/format';
 
 const MAX_NICK_LEN = 32;
+const MAX_ORG_LEN = 80;
 
-function BotIdentityCard({ config, onUpdated, onDraftChange, embedded = false }) {
+function BotIdentityCard({
+  config,
+  organizationName = '',
+  onOrganizationNameChange = null,
+  onUpdated,
+  onDraftChange,
+  embedded = false,
+}) {
   const toast = useToast();
   const {
     botConnected,
@@ -21,12 +29,13 @@ function BotIdentityCard({ config, onUpdated, onDraftChange, embedded = false })
     botGlobalName,
     botAvatarUrl,
     botCanChangeNickname,
+    guildName,
     applyBotNicknameUpdate,
   } = useGuildMetadata();
 
   const savedNick = (botNickname ?? config?.bot_nickname ?? '') || '';
   const globalName = botGlobalName || config?.bot_global_name || DEFAULT_BOT_NAME;
-  const effectiveName = savedNick || botDisplayName || config?.bot_display_name || DEFAULT_BOT_NAME;
+  const effectiveName = savedNick || botDisplayName || config?.bot_display_name || globalName;
   const canChange = Boolean(
     botConnected && (botCanChangeNickname || config?.bot_can_change_nickname)
   );
@@ -39,7 +48,7 @@ function BotIdentityCard({ config, onUpdated, onDraftChange, embedded = false })
   }, [savedNick]);
 
   const trimmedDraft = draft.trim();
-  const livePreviewName = trimmedDraft || DEFAULT_BOT_NAME;
+  const livePreviewName = trimmedDraft || globalName;
 
   useEffect(() => {
     onDraftChange?.(livePreviewName);
@@ -85,15 +94,12 @@ function BotIdentityCard({ config, onUpdated, onDraftChange, embedded = false })
     await submitNickname(null);
   };
 
-  const globalDiffersFromMain =
-    globalName.toLowerCase() !== DEFAULT_BOT_NAME.toLowerCase();
-
   return (
     <section
-      aria-label="Bot Name in This Server"
+      aria-label="Server Branding & Bot Identity"
       className={
         embedded
-          ? 'bg-inset/25 px-5 sm:px-6 py-4 space-y-3.5'
+          ? 'bg-inset/25 px-5 sm:px-6 py-4 space-y-4'
           : 'wlm-ledger rounded-xl p-5 space-y-4'
       }
     >
@@ -112,7 +118,9 @@ function BotIdentityCard({ config, onUpdated, onDraftChange, embedded = false })
           )}
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="font-display text-sm font-bold text-ink">Bot Name in This Server</h2>
+              <h2 className="font-display text-sm font-bold text-ink">
+                Bot Name &amp; Community Display Name
+              </h2>
               <span
                 className={`px-2 py-0.5 rounded-md font-mono text-[11px] font-medium border ${
                   isCustom
@@ -120,13 +128,12 @@ function BotIdentityCard({ config, onUpdated, onDraftChange, embedded = false })
                     : 'bg-card text-ink-secondary border-line'
                 }`}
               >
-                {isCustom ? `Custom: ${savedNick}` : `Default: ${DEFAULT_BOT_NAME}`}
+                {isCustom ? `Nickname: ${savedNick}` : `Default: ${globalName}`}
               </span>
             </div>
             <p className="text-xs text-ink-secondary mt-0.5 leading-relaxed">
-              Customize {DEFAULT_BOT_NAME}&apos;s Discord server nickname for this server only.
-              Applies immediately in Discord, <code className="font-mono text-ink">/help</code>, and{' '}
-              <code className="font-mono text-ink">/about</code> without affecting other servers.
+              Customize the bot&apos;s server nickname (applies immediately in Discord) and optional
+              community name used in member-facing embeds, privacy notices, and portals.
             </p>
           </div>
         </div>
@@ -160,19 +167,19 @@ function BotIdentityCard({ config, onUpdated, onDraftChange, embedded = false })
         <div className="rounded-lg bg-ochre-bg border border-ochre-border px-3.5 py-2.5 text-xs text-ochre-ink flex items-start gap-2">
           <ExclamationTriangleIcon className="h-4 w-4 text-ochre-ink shrink-0 mt-0.5" aria-hidden="true" />
           <p className="leading-relaxed">
-            {DEFAULT_BOT_NAME} does not have the <strong>Change Nickname</strong> permission in
-            this server yet. Enable it under <em>Discord Server Settings → Roles</em> to rename the
+            {effectiveName} does not have the <strong>Change Nickname</strong> permission in this
+            server yet. Enable it under <em>Discord Server Settings &gt; Roles</em> to rename the
             bot from here.
           </p>
         </div>
       )}
 
-      <form onSubmit={handleSubmit} className="space-y-2">
-        <div className="flex flex-col sm:flex-row gap-2.5">
-          <div className="flex-1 min-w-0">
-            <label htmlFor="cfg-bot-nickname" className="sr-only">
-              Server Bot Nickname
-            </label>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <form onSubmit={handleSubmit} className="space-y-2">
+          <label htmlFor="cfg-bot-nickname" className="block text-xs font-semibold text-ink">
+            Server Bot Nickname (Applies Immediately)
+          </label>
+          <div className="flex flex-col sm:flex-row gap-2">
             <input
               id="cfg-bot-nickname"
               type="text"
@@ -180,63 +187,77 @@ function BotIdentityCard({ config, onUpdated, onDraftChange, embedded = false })
               value={draft}
               disabled={saving || !canChange}
               onChange={(e) => setDraft(e.target.value)}
-              placeholder={`${DEFAULT_BOT_NAME} (server default)`}
-              className="w-full rounded-lg bg-card border border-line focus:border-accent px-3 py-2 text-sm text-ink placeholder:text-ink-muted disabled:opacity-60"
+              placeholder={`${globalName} (server default)`}
+              className="flex-1 min-w-0 rounded-lg bg-card border border-line focus:border-accent px-3 py-2 text-sm text-ink placeholder:text-ink-muted disabled:opacity-60"
             />
-          </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="submit"
-              disabled={saving || !canChange || !hasChanged || tooLong || hasReservedMention}
-              className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
-            >
-              {saving ? 'Updating...' : trimmedDraft ? 'Save Bot Name' : `Reset to ${DEFAULT_BOT_NAME}`}
-            </button>
-
-            {isCustom && (
+            <div className="flex items-center gap-2 shrink-0">
               <button
-                type="button"
-                disabled={saving || !canChange}
-                onClick={handleReset}
-                className="wlm-pressable inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-40"
-                title={`Clear custom nickname and return to ${DEFAULT_BOT_NAME}`}
+                type="submit"
+                disabled={saving || !canChange || !hasChanged || tooLong || hasReservedMention}
+                className="wlm-pressable px-3.5 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
               >
-                <ArrowUturnLeftIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                Reset
+                {saving ? 'Updating...' : trimmedDraft ? 'Save Name' : 'Reset Name'}
               </button>
-            )}
-          </div>
-        </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
-          <span>
-            {hasReservedMention ? (
-              <span className="text-clay-ink font-medium">
-                Nickname cannot include @everyone or @here mentions.
-              </span>
-            ) : globalDiffersFromMain ? (
-              <>
-                Leave blank or reset to clear the server nickname (Discord global username:{' '}
-                <code className="font-mono text-ink">{globalName}</code>; default embeds use{' '}
-                <strong className="text-ink">{DEFAULT_BOT_NAME}</strong>).
-              </>
-            ) : (
-              <>
-                Leave blank or click Reset to use the main bot name (
-                <strong className="text-ink">{DEFAULT_BOT_NAME}</strong>).
-              </>
-            )}
-          </span>
-          <span
-            className={`font-mono tabular-nums shrink-0 ${
-              tooLong ? 'text-clay-ink font-semibold' : 'text-ink-muted'
-            }`}
-          >
-            {trimmedDraft.length}/{MAX_NICK_LEN}
-          </span>
-        </div>
-      </form>
+              {isCustom && (
+                <button
+                  type="button"
+                  disabled={saving || !canChange}
+                  onClick={handleReset}
+                  className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-40"
+                  title={`Clear custom nickname and return to ${globalName}`}
+                >
+                  <ArrowUturnLeftIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
+            <span>
+              {hasReservedMention ? (
+                <span className="text-clay-ink font-medium">
+                  Nickname cannot include @everyone or @here mentions.
+                </span>
+              ) : (
+                <>
+                  Applies only in this server without affecting other servers.
+                </>
+              )}
+            </span>
+            <span
+              className={`font-mono tabular-nums shrink-0 ${
+                tooLong ? 'text-clay-ink font-semibold' : 'text-ink-muted'
+              }`}
+            >
+              {trimmedDraft.length}/{MAX_NICK_LEN}
+            </span>
+          </div>
+        </form>
+
+        {typeof onOrganizationNameChange === 'function' && (
+          <div className="space-y-2">
+            <label htmlFor="cfg-org-name" className="block text-xs font-semibold text-ink">
+              Community / Organization Display Name (Saved with Settings)
+            </label>
+            <input
+              id="cfg-org-name"
+              type="text"
+              maxLength={MAX_ORG_LEN}
+              value={organizationName}
+              onChange={(e) => onOrganizationNameChange(e.target.value)}
+              placeholder={guildName || 'Use Discord server name'}
+              className="w-full rounded-lg bg-card border border-line focus:border-accent px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
+            />
+            <p className="text-[11px] text-ink-muted">
+              Shown in member portals, privacy notices, and donation acknowledgments. Leave blank to
+              use your Discord server name ({guildName || 'default'}).
+            </p>
+          </div>
+        )}
+      </div>
     </section>
   );
 }

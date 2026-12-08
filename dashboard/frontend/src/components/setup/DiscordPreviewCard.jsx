@@ -1,13 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircleIcon,
   ExclamationTriangleIcon,
   LightBulbIcon,
   ShieldCheckIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../../api';
+import { testPronounRegex } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
-import { DEFAULT_BOT_NAME, pluralize } from '../../utils/format';
+import { DEFAULT_BOT_NAME, pluralize, resolveServerLabels } from '../../utils/format';
 import { SETUP_STEPS, evaluateStepReadiness } from './setupSteps';
 
 const DISCORD_COLORS = {
@@ -129,10 +129,17 @@ function DiscordPreviewCard({
   activeStepId,
   form,
   config,
+  discovery = null,
+  activeGuild = null,
   sampleNick = 'Alex (she/her)',
   botName = '',
 }) {
   const guildMeta = useGuildMetadata();
+  const labels = useMemo(
+    () => resolveServerLabels({ guildMeta, config: form || config, activeGuild }),
+    [guildMeta, form, config, activeGuild]
+  );
+
   const resolvedBotName =
     (botName || '').trim() ||
     guildMeta.botDisplayName ||
@@ -140,11 +147,11 @@ function DiscordPreviewCard({
     DEFAULT_BOT_NAME;
   const botAvatarUrl = guildMeta.botAvatarUrl || null;
   const step = SETUP_STEPS.find((s) => s.id === activeStepId) || SETUP_STEPS[0];
-  const readiness = evaluateStepReadiness(step.id, form, config, guildMeta);
+  const readiness = evaluateStepReadiness(step.id, form, config, guildMeta, discovery, activeGuild);
 
   // Evaluate pronoun pattern preview strictly on the server (Rust linear-time regex crate)
   // with debounce and ONLY while viewing the Onboarding step to prevent client-side ReDoS.
-  const [sampleMatchState, setSampleMatchState] = useState('idle'); // 'idle' | 'checking' | 'match' | 'fail' | 'invalid'
+  const [sampleMatchState, setSampleMatchState] = useState('idle');
 
   useEffect(() => {
     if (step.id !== 'onboarding') return undefined;
@@ -159,14 +166,14 @@ function DiscordPreviewCard({
     setSampleMatchState('checking');
     const timer = window.setTimeout(async () => {
       try {
-        const res = await apiFetch('/api/config/test-pronoun-regex', {
-          method: 'POST',
-          body: JSON.stringify({
+        const res = await testPronounRegex(
+          {
             pattern,
             sample_nicknames: [nick],
             dry_run_guild: false,
-          }),
-        });
+          },
+          guildMeta.guildId
+        );
         if (cancelled) return;
         if (!res.valid) {
           setSampleMatchState('invalid');
@@ -183,7 +190,7 @@ function DiscordPreviewCard({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [step.id, form.pronoun_regex, sampleNick]);
+  }, [step.id, form.pronoun_regex, sampleNick, guildMeta.guildId]);
 
   const channelLabel = (cid, fallback) => {
     const ch = guildMeta.getChannel(cid);
@@ -191,6 +198,7 @@ function DiscordPreviewCard({
   };
 
   const thresholdNum = Math.max(1, Number(form.welcome_graduation_threshold) || 50);
+  const communityDisplay = form.organization_name?.trim() || guildMeta.guildName || 'Your Server';
 
   return (
     <div className="space-y-4">
@@ -237,11 +245,12 @@ function DiscordPreviewCard({
               accentColor="#5865f2"
             >
               <p className="text-sm font-bold" style={{ color: DISCORD_COLORS.textPrimary }}>
-                👋 Welcome to {guildMeta.guildName || 'Our Community'}!
+                👋 Welcome to {communityDisplay}!
               </p>
               <p className="leading-relaxed" style={{ color: DISCORD_COLORS.textBody }}>
-                Pick your pronouns below and we&apos;ll update your server nickname and unlock all
-                channels right away.
+                Pick your pronouns below and we&apos;ll update your server nickname and grant{' '}
+                <strong style={{ color: DISCORD_COLORS.textPrimary }}>@{labels.memberRole}</strong>{' '}
+                right away.
               </p>
               <p className="text-[11px]" style={{ color: DISCORD_COLORS.mention }}>
                 Format: {form.pronoun_format_hint?.trim() || 'Name (pronoun/pronoun)'}
@@ -296,7 +305,7 @@ function DiscordPreviewCard({
 
           {step.id === 'welcome' && (
             <DiscordFrame
-              channelName={channelLabel(form.welcome_wagon_report_channel_id, 'welcome-wagon')}
+              channelName={channelLabel(form.welcome_wagon_report_channel_id, 'welcome-reports')}
               botName={resolvedBotName}
               botAvatarUrl={botAvatarUrl}
               accentColor="#f59e0b"
@@ -305,7 +314,11 @@ function DiscordPreviewCard({
                 🎓 Daily Graduation Suggestions
               </p>
               <p style={{ color: DISCORD_COLORS.textBody }}>
-                These New In Town members hit at least{' '}
+                Members holding{' '}
+                <strong style={{ color: DISCORD_COLORS.textPrimary }}>
+                  @{labels.newcomerRole}
+                </strong>{' '}
+                who hit at least{' '}
                 <strong style={{ color: DISCORD_COLORS.textPrimary }}>
                   {pluralize(thresholdNum, 'message')}
                 </strong>
@@ -327,7 +340,7 @@ function DiscordPreviewCard({
               </div>
               <p className="text-[11px]" style={{ color: DISCORD_COLORS.textMuted }}>
                 {form.welcome_wagon_report_channel_id
-                  ? `Posted daily in #${channelLabel(form.welcome_wagon_report_channel_id, 'welcome-wagon')}.`
+                  ? `Posted daily in #${channelLabel(form.welcome_wagon_report_channel_id, 'welcome-reports')}.`
                   : 'No report channel selected yet, so daily posts are paused.'}
                 {form.welcome_celebration_channel_id
                   ? ` Graduation celebrations go to #${channelLabel(form.welcome_celebration_channel_id, 'celebrations')}.`
@@ -382,7 +395,7 @@ function DiscordPreviewCard({
                   ✅ Mark Resolved
                 </span>
                 <span className="text-[11px]" style={{ color: DISCORD_COLORS.textMuted }}>
-                  Flags → #{channelLabel(form.flag_alert_channel_id, 'not set')}
+                  Flags -&gt; #{channelLabel(form.flag_alert_channel_id, 'not set')}
                 </span>
               </div>
             </DiscordFrame>
@@ -435,33 +448,13 @@ function DiscordPreviewCard({
               </DiscordFrame>
               <div className="rounded-lg bg-inset/45 border border-line p-3 text-[11px] text-ink-secondary space-y-1">
                 <p className="font-semibold text-ink">
-                  🌊 Busy-Awareness:{' '}
+                  Busy-Awareness:{' '}
                   <span className="capitalize text-accent-ink">{form.busy_mode || 'balanced'}</span>
                 </p>
-                {form.busy_mode === 'off' ? (
-                  <p className="text-ink-muted">
-                    Full cards post regardless of channel speed. Solo screens (/rank, leaderboards)
-                    still open privately with a Share button.
-                  </p>
-                ) : (
-                  <>
-                    <p>
-                      • <strong className="text-sage-ink">Quiet:</strong> Full cards right where
-                      people chat
-                    </p>
-                    <p>
-                      • <strong className="text-ochre-ink">Busy:</strong> Sleek 1-line auto-tidying
-                      toasts &amp; compact game recaps
-                    </p>
-                    <p>
-                      • <strong className="text-clay-ink">Very Busy:</strong> Silent 🎉 / 🪙
-                      reactions on messages
-                      {form.level_up_channel_id && form.level_up_overflow_only
-                        ? ' + level-up overflow'
-                        : ''}
-                    </p>
-                  </>
-                )}
+                <p className="text-ink-muted">
+                  Tomato Game:{' '}
+                  <strong className="text-ink">{form.tomato_enabled ? 'Enabled' : 'Off (opt-in)'}</strong>
+                </p>
               </div>
             </div>
           )}
@@ -470,7 +463,7 @@ function DiscordPreviewCard({
             <DiscordFrame
               channelName={
                 form.sam_report_channel_id
-                  ? channelLabel(form.sam_report_channel_id, 'channel-health-digest')
+                  ? channelLabel(form.sam_report_channel_id, 'channel-health')
                   : 'digest-channel-not-set'
               }
               botName={resolvedBotName}
@@ -480,60 +473,70 @@ function DiscordPreviewCard({
               <p className="text-sm font-bold" style={{ color: DISCORD_COLORS.textPrimary }}>
                 🛡️ Channel Health Summary
               </p>
-              <p style={{ color: DISCORD_COLORS.textBody }}>
-                Skipping{' '}
-                <strong style={{ color: DISCORD_COLORS.textPrimary }}>
-                  {pluralize(form.sam_excluded_channel_ids?.length || 0, 'channel')}
-                </strong>{' '}
-                and{' '}
-                <strong style={{ color: DISCORD_COLORS.textPrimary }}>
-                  {pluralize(
-                    form.sam_excluded_category_ids?.length || 0,
-                    'category',
-                    'categories'
-                  )}
-                </strong>
-                .
-              </p>
-              <div className="space-y-1 text-[11px]">
-                <p style={{ color: DISCORD_COLORS.success }}>✅ #introductions · 100/100</p>
-                <p style={{ color: DISCORD_COLORS.warning }}>
-                  ⚠️ #book-club · 85/100 (missing pins, quiet)
+              {!form.sam_enabled ? (
+                <p className="italic" style={{ color: DISCORD_COLORS.textMuted }}>
+                  Daily Channel Health appraisals are turned off for this server. Enable SAM on the
+                  left when ready.
                 </p>
-                <p style={{ color: DISCORD_COLORS.textMuted }}>
-                  🚫 Skipped channels won&apos;t appear here
-                </p>
-              </div>
-              <p className="text-[11px] pt-1" style={{ color: DISCORD_COLORS.textMuted }}>
-                {form.sam_digest_cadence && form.sam_digest_cadence !== 'off'
-                  ? form.sam_report_channel_id
-                    ? `Automated digest (${form.sam_digest_cadence.replace('_', ' ')}) posts to #${channelLabel(form.sam_report_channel_id, 'digest')}.`
-                    : `Digest schedule is "${form.sam_digest_cadence.replace('_', ' ')}". Pick a Digest Channel to enable posting.`
-                  : 'Automated digest posts are off (reports still update in the dashboard).'}
-              </p>
+              ) : (
+                <>
+                  <p style={{ color: DISCORD_COLORS.textBody }}>
+                    Skipping{' '}
+                    <strong style={{ color: DISCORD_COLORS.textPrimary }}>
+                      {pluralize(form.sam_excluded_channel_ids?.length || 0, 'channel')}
+                    </strong>{' '}
+                    and{' '}
+                    <strong style={{ color: DISCORD_COLORS.textPrimary }}>
+                      {pluralize(
+                        form.sam_excluded_category_ids?.length || 0,
+                        'category',
+                        'categories'
+                      )}
+                    </strong>
+                    .
+                  </p>
+                  <p className="text-[11px] pt-1" style={{ color: DISCORD_COLORS.textMuted }}>
+                    {form.sam_digest_cadence && form.sam_digest_cadence !== 'off'
+                      ? form.sam_report_channel_id
+                        ? `Automated digest (${form.sam_digest_cadence.replace('_', ' ')}) posts to #${channelLabel(form.sam_report_channel_id, 'digest')}.`
+                        : `Digest schedule is "${form.sam_digest_cadence.replace('_', ' ')}". Pick a Digest Channel to enable posting.`
+                      : 'Automated digest posts are off (reports still update in the dashboard).'}
+                  </p>
+                </>
+              )}
             </DiscordFrame>
+          )}
+
+          {step.id === 'modules' && (
+            <div className="rounded-lg bg-inset/45 border border-line p-3.5 space-y-2 text-xs text-ink-secondary">
+              <p className="font-display font-bold text-ink">Modular by Default</p>
+              <p className="leading-relaxed">
+                Each optional module has its own searchable channel and role pickers with inline bot
+                setup. You can skip any module you do not need and enable it later without
+                re-running setup.
+              </p>
+            </div>
           )}
 
           {step.id === 'ops' && (
             <div className="rounded-lg bg-inset/45 border border-line p-3.5 space-y-2 text-xs">
               <p className="font-display font-bold text-ink">Dashboard Access Quick Reference</p>
               <p className="text-ink-secondary leading-relaxed">
-                • <strong className="text-sage-ink">Welcome Wagon:</strong> Overview, Members (view
-                &amp; graduate New In Town), Welcome Wagon, Channel Health, Community Q&amp;A
-                (view), Suggestion Box (view), Community &amp; Games, Goose Events (view), and Roles
-                &amp; Permissions (read-only)
+                • <strong className="text-sage-ink">@{labels.welcomeTeamRole}:</strong> Overview,
+                Members (view &amp; graduate @{labels.newcomerRole}), Welcome Team tools, Channel
+                Health, Community Q&amp;A (view), Suggestion Box (view), Community &amp; Games, and
+                Roles &amp; Permissions (read-only)
               </p>
               <p className="text-ink-secondary leading-relaxed">
                 • <strong className="text-ochre-ink">Moderators:</strong> Everything above (except
-                Welcome Wagon unless also assigned), plus Member Dossiers &amp; Bulk Roles, Flags
+                Welcome Team actions unless assigned), plus Member Dossiers &amp; Bulk Roles, Flags
                 &amp; Moderation, Automod &amp; Raid Shield, Ask a Mod, and Q&amp;A / Suggestion Box
                 moderation
               </p>
               <p className="text-ink-secondary leading-relaxed">
                 • <strong className="text-accent-ink">Admins:</strong> Full access to every section,
-                plus Supporters &amp; Donations, Privacy &amp; Data Requests, Roles &amp;
-                Permissions editing, Goose/Q&amp;A/Suggestion settings, XP/Tomato adjustments, Setup
-                &amp; Settings, Sessions, Commands &amp; Backups
+                plus Supporters &amp; Donations, Privacy &amp; Data Requests, Roles &amp; Channels
+                Studios, Setup &amp; Settings, Sessions, Commands &amp; Backups
               </p>
             </div>
           )}

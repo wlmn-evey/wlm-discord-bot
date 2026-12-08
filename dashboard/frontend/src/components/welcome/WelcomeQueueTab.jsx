@@ -447,7 +447,7 @@ export default function WelcomeQueueTab({
                       htmlFor={`ww-note-${item.user_id}`}
                       className="block text-xs font-semibold text-ink"
                     >
-                      Volunteer handoff note (private to Welcome Wagon &amp; staff)
+                      Volunteer handoff note (private to welcome team &amp; staff)
                     </label>
                     <textarea
                       id={`ww-note-${item.user_id}`}
@@ -455,7 +455,7 @@ export default function WelcomeQueueTab({
                       maxLength={1000}
                       value={noteDraft}
                       onChange={(e) => setNoteDraft(e.target.value)}
-                      placeholder="e.g. Welcomed in #introductions, interested in astronomy and cooking..."
+                      placeholder="e.g. Welcomed in the intro channel, interested in astronomy and cooking..."
                       className="w-full rounded-xl bg-card border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                     />
                     <div className="flex items-center justify-end gap-2">

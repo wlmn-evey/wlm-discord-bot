@@ -1,17 +1,24 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeftIcon,
   ArrowPathIcon,
   ArrowRightIcon,
   ArrowUturnLeftIcon,
+  CheckBadgeIcon,
   CheckCircleIcon,
   CheckIcon,
   ExclamationTriangleIcon,
   ListBulletIcon,
   Squares2X2Icon,
+  XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, isAbortError } from '../api';
+import {
+  apiFetch,
+  completeOnboardingSetup,
+  getOnboardingDiscovery,
+  isAbortError,
+} from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useGuilds } from '../context/GuildContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
@@ -23,6 +30,10 @@ import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import BotIdentityCard from '../components/setup/BotIdentityCard';
 import DiscordPreviewCard from '../components/setup/DiscordPreviewCard';
 import AdminOpsPanel from '../components/setup/AdminOpsPanel';
+import OnboardingPreflightCard from '../components/setup/OnboardingPreflightCard';
+import SmartDiscoveryBar from '../components/setup/SmartDiscoveryBar';
+import ModulesHubPanel from '../components/setup/ModulesHubPanel';
+import { normalizeModules, normalizePreflight } from '../components/setup/discoveryUtils';
 import {
   LevelingStepPanel,
   ModerationStepPanel,
@@ -35,14 +46,19 @@ import TimeDisplay from '../components/TimeDisplay';
 
 function formFromConfig(cfg) {
   return {
+    onboarding_mode: cfg.onboarding_mode || 'existing_server',
+    organization_name: cfg.organization_name || '',
     approval_enabled: Boolean(cfg.approval_enabled),
     approval_waiting_room_channel_id: cfg.approval_waiting_room_channel_id || '',
     approval_unapproved_role_id: cfg.approval_unapproved_role_id || '',
     approval_member_role_id: cfg.approval_member_role_id || '',
+    approval_existing_member_policy: cfg.approval_existing_member_policy || 'new_joins_only',
+    approval_grandfathered_before: cfg.approval_grandfathered_before || null,
     welcome_wagon_enabled: Boolean(cfg.welcome_wagon_enabled),
     welcome_wagon_role_id: cfg.welcome_wagon_role_id || '',
     welcome_new_in_town_role_id: cfg.welcome_new_in_town_role_id || '',
     flag_moderator_role_ids: cfg.flag_moderator_role_ids || [],
+    restricted_role_ids: cfg.restricted_role_ids || [],
     flag_notify_user_ids: cfg.flag_notify_user_ids || [],
     welcome_graduation_threshold: String(cfg.welcome_graduation_threshold ?? 50),
     welcome_wagon_report_channel_id: cfg.welcome_wagon_report_channel_id || '',
@@ -54,6 +70,8 @@ function formFromConfig(cfg) {
     level_up_channel_id: cfg.level_up_channel_id || '',
     level_up_announcements: Boolean(cfg.level_up_announcements),
     level_up_overflow_only: Boolean(cfg.level_up_overflow_only),
+    tomato_enabled: Boolean(cfg.tomato_enabled),
+    sam_enabled: Boolean(cfg.sam_enabled),
     sam_excluded_channel_ids: cfg.sam_excluded_channel_ids || [],
     sam_excluded_category_ids: cfg.sam_excluded_category_ids || [],
     sam_report_channel_id: cfg.sam_report_channel_id || '',
@@ -68,9 +86,17 @@ function formFromConfig(cfg) {
   };
 }
 
-function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
+function Configuration({
+  user,
+  activeGuild: activeGuildProp = null,
+  onSkipSetup = null,
+  onDirtyChange,
+  onBeforeNavigate,
+}) {
   const toast = useToast();
-  const { refreshGuilds } = useGuilds();
+  const navigate = useNavigate();
+  const { activeGuild: contextGuild, refreshGuilds } = useGuilds();
+  const activeGuild = activeGuildProp || contextGuild;
   const guildMeta = useGuildMetadata();
   const { isCalmMotion } = usePreferences();
   const [searchParams] = useSearchParams();
@@ -78,9 +104,13 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
   const [config, setConfig] = useState(null);
   const configRef = useRef(null);
   const [form, setForm] = useState(null);
+  const [discovery, setDiscovery] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [recheckingDiscord, setRecheckingDiscord] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [completing, setCompleting] = useState(false);
+  const [saveWarnings, setSaveWarnings] = useState([]);
   const [error, setError] = useState(null);
 
   const urlStep = searchParams.get('step');
@@ -91,16 +121,34 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
   const [sampleNick, setSampleNick] = useState('Alex (she/her)');
   const [botNamePreview, setBotNamePreview] = useState('');
   const configGuard = useAbortableRequest();
+  const discoveryGuard = useAbortableRequest();
   const saveInFlightRef = useRef(false);
   const tabPrefix = useId();
   const tabRefs = useRef([]);
   const stepIds = useMemo(() => SETUP_STEPS.map((s) => s.id), []);
+
+  const effectiveGuildId = activeGuild?.guild_id || guildMeta.guildId || null;
+  const isFirstRun = Boolean(activeGuild && !activeGuild.setup_completed);
 
   useEffect(() => {
     if (urlStep && SETUP_STEPS.some((s) => s.id === urlStep)) {
       setActiveStepId(urlStep);
     }
   }, [urlStep]);
+
+  const loadDiscovery = useCallback(async () => {
+    const { signal, isCurrent } = discoveryGuard.begin();
+    try {
+      const data = await getOnboardingDiscovery(effectiveGuildId, { signal });
+      if (!isCurrent()) return null;
+      setDiscovery(data || null);
+      return data || null;
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return null;
+      // Graceful fallback: setup still works from GuildMetadataProvider alone
+      return null;
+    }
+  }, [discoveryGuard, effectiveGuildId]);
 
   const loadConfig = useCallback(
     async ({ silent = false } = {}) => {
@@ -137,7 +185,8 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
 
   useEffect(() => {
     loadConfig();
-  }, [loadConfig]);
+    loadDiscovery();
+  }, [loadConfig, loadDiscovery]);
 
   const initialFormJson = useMemo(
     () => (config ? JSON.stringify(formFromConfig(config)) : ''),
@@ -150,93 +199,219 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
     return () => onDirtyChange?.(false);
   }, [isDirty, onDirtyChange]);
 
-  const updateField = (key, value) => {
-    setForm((prev) => ({ ...prev, [key]: value }));
-  };
+  const updateField = useCallback((key, value) => {
+    setForm((prev) => (prev ? { ...prev, [key]: value } : prev));
+  }, []);
 
   const handleReset = useCallback(() => {
     if (config) {
       setForm(formFromConfig(config));
+      setSaveWarnings([]);
       toast.info('Reverted unsaved changes.');
     }
   }, [config, toast]);
+
+  const handleRecheckDiscord = useCallback(async () => {
+    try {
+      setRecheckingDiscord(true);
+      await Promise.all([
+        guildMeta.refreshMetadata?.({ fresh: true }),
+        loadDiscovery(),
+      ]);
+      toast.success('Re-checked live Discord channels, roles, and permissions.');
+    } catch (err) {
+      toast.error(err?.message || 'Could not re-check Discord right now.');
+    } finally {
+      setRecheckingDiscord(false);
+    }
+  }, [guildMeta, loadDiscovery, toast]);
 
   const handleRefresh = useCallback(async () => {
     try {
       setRefreshing(true);
       if (isDirty) {
-        await guildMeta.refreshMetadata?.();
+        await Promise.all([guildMeta.refreshMetadata?.({ fresh: true }), loadDiscovery()]);
         toast.info('Refreshed live Discord channels and roles. Unsaved edits were kept.');
       } else {
-        await Promise.all([loadConfig({ silent: true }), guildMeta.refreshMetadata?.()]);
+        await Promise.all([
+          loadConfig({ silent: true }),
+          guildMeta.refreshMetadata?.({ fresh: true }),
+          loadDiscovery(),
+        ]);
       }
     } catch (err) {
       toast.error(err?.message || 'Could not refresh server settings.');
     } finally {
       setRefreshing(false);
     }
-  }, [isDirty, guildMeta, loadConfig, toast]);
+  }, [isDirty, guildMeta, loadConfig, loadDiscovery, toast]);
 
-  const handleSave = useCallback(async () => {
-    if (!form || saveInFlightRef.current) return;
-    const thresholdNum = Number(form.welcome_graduation_threshold);
-    if (!Number.isInteger(thresholdNum) || thresholdNum < 1 || thresholdNum > 10000) {
-      toast.error('Graduation message goal must be a whole number between 1 and 10,000.');
-      setActiveStepId('welcome');
-      return;
+  const handleApplyDiscoveryMatches = useCallback(
+    ({ patch, appliedFields, skippedWarnings }) => {
+      if (!patch || Object.keys(patch).length === 0) return;
+      setForm((prev) => (prev ? { ...prev, ...patch } : prev));
+      toast.success(
+        `Applied ${appliedFields.length} suggested ${
+          appliedFields.length === 1 ? 'match' : 'matches'
+        } to empty setup fields. Review and save when ready.`
+      );
+      if (skippedWarnings?.length > 0) {
+        toast.warning(skippedWarnings[0], 7000);
+      }
+    },
+    [toast]
+  );
+
+  const handleSave = useCallback(
+    async ({ silentSuccess = false } = {}) => {
+      if (!form || saveInFlightRef.current) return null;
+      const thresholdNum = Number(form.welcome_graduation_threshold);
+      if (!Number.isInteger(thresholdNum) || thresholdNum < 1 || thresholdNum > 10000) {
+        toast.error('Graduation message goal must be a whole number between 1 and 10,000.');
+        setActiveStepId('welcome');
+        return null;
+      }
+      if (
+        form.approval_unapproved_role_id &&
+        form.approval_member_role_id &&
+        form.approval_unapproved_role_id === form.approval_member_role_id
+      ) {
+        toast.error('Waiting Room role and Approved Member role cannot be the same role.');
+        setActiveStepId('onboarding');
+        return null;
+      }
+      if (
+        form.welcome_wagon_role_id &&
+        form.welcome_new_in_town_role_id &&
+        form.welcome_wagon_role_id === form.welcome_new_in_town_role_id
+      ) {
+        toast.error('Welcome Team role and Newcomer role cannot be the same role.');
+        setActiveStepId('welcome');
+        return null;
+      }
+      saveInFlightRef.current = true;
+      try {
+        setSaving(true);
+        const payload = {
+          onboarding_mode: form.onboarding_mode || 'existing_server',
+          organization_name: form.organization_name?.trim() || null,
+          approval_enabled: Boolean(form.approval_enabled),
+          approval_waiting_room_channel_id: form.approval_waiting_room_channel_id || null,
+          approval_unapproved_role_id: form.approval_unapproved_role_id || null,
+          approval_member_role_id: form.approval_member_role_id || null,
+          approval_existing_member_policy:
+            form.approval_existing_member_policy || 'new_joins_only',
+          approval_grandfathered_before: form.approval_grandfathered_before || null,
+          welcome_wagon_enabled: Boolean(form.welcome_wagon_enabled),
+          welcome_wagon_role_id: form.welcome_wagon_role_id || null,
+          welcome_new_in_town_role_id: form.welcome_new_in_town_role_id || null,
+          flag_moderator_role_ids: form.flag_moderator_role_ids || [],
+          restricted_role_ids: form.restricted_role_ids || [],
+          flag_notify_user_ids: form.flag_notify_user_ids || [],
+          welcome_graduation_threshold: thresholdNum,
+          welcome_wagon_report_channel_id: form.welcome_wagon_report_channel_id || null,
+          welcome_celebration_channel_id: form.welcome_celebration_channel_id || null,
+          pronoun_regex: form.pronoun_regex,
+          pronoun_format_hint: form.pronoun_format_hint.trim() || null,
+          mod_log_channel_id: form.mod_log_channel_id || null,
+          flag_alert_channel_id: form.flag_alert_channel_id || null,
+          level_up_channel_id: form.level_up_channel_id || null,
+          level_up_announcements: Boolean(form.level_up_announcements),
+          level_up_overflow_only: Boolean(form.level_up_overflow_only),
+          tomato_enabled: Boolean(form.tomato_enabled),
+          sam_enabled: Boolean(form.sam_enabled),
+          sam_excluded_channel_ids: form.sam_excluded_channel_ids,
+          sam_excluded_category_ids: form.sam_excluded_category_ids,
+          sam_report_channel_id: form.sam_report_channel_id || null,
+          sam_digest_cadence: form.sam_digest_cadence || 'off',
+          tomato_splatted_role_id:
+            form.tomato_splatted_role_id === '__disabled__'
+              ? null
+              : form.tomato_splatted_role_id || 'auto',
+          tomato_chat_drops_enabled: Boolean(form.tomato_chat_drops_enabled),
+          busy_mode: form.busy_mode || 'balanced',
+          busy_exempt_channel_ids: form.busy_exempt_channel_ids || [],
+          busy_exempt_category_ids: form.busy_exempt_category_ids || [],
+        };
+        const updated = await apiFetch('/api/config', {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        configRef.current = updated;
+        setConfig(updated);
+        setForm(formFromConfig(updated));
+        const warnings = Array.isArray(updated?.warnings) ? updated.warnings.filter(Boolean) : [];
+        setSaveWarnings(warnings);
+        refreshGuilds();
+        loadDiscovery();
+        if (!silentSuccess) {
+          if (warnings.length > 0) {
+            toast.warning(`Settings saved with ${warnings.length} notice(s) to review.`);
+          } else {
+            toast.success('Settings saved! Changes are live in Discord right away.');
+          }
+        }
+        return updated;
+      } catch (err) {
+        toast.error(err.message);
+        return null;
+      } finally {
+        saveInFlightRef.current = false;
+        setSaving(false);
+      }
+    },
+    [form, refreshGuilds, loadDiscovery, toast]
+  );
+
+  const handleSaveAndPostPanel = useCallback(async () => {
+    if (isDirty) {
+      const saved = await handleSave({ silentSuccess: true });
+      if (!saved) return;
     }
-    saveInFlightRef.current = true;
     try {
-      setSaving(true);
-      const payload = {
-        approval_enabled: Boolean(form.approval_enabled),
-        approval_waiting_room_channel_id: form.approval_waiting_room_channel_id || null,
-        approval_unapproved_role_id: form.approval_unapproved_role_id || null,
-        approval_member_role_id: form.approval_member_role_id || null,
-        welcome_wagon_enabled: Boolean(form.welcome_wagon_enabled),
-        welcome_wagon_role_id: form.welcome_wagon_role_id || null,
-        welcome_new_in_town_role_id: form.welcome_new_in_town_role_id || null,
-        flag_moderator_role_ids: form.flag_moderator_role_ids || [],
-        flag_notify_user_ids: form.flag_notify_user_ids || [],
-        welcome_graduation_threshold: thresholdNum,
-        welcome_wagon_report_channel_id: form.welcome_wagon_report_channel_id || null,
-        welcome_celebration_channel_id: form.welcome_celebration_channel_id || null,
-        pronoun_regex: form.pronoun_regex,
-        pronoun_format_hint: form.pronoun_format_hint.trim() || null,
-        mod_log_channel_id: form.mod_log_channel_id || null,
-        flag_alert_channel_id: form.flag_alert_channel_id || null,
-        level_up_channel_id: form.level_up_channel_id || null,
-        level_up_announcements: Boolean(form.level_up_announcements),
-        level_up_overflow_only: Boolean(form.level_up_overflow_only),
-        sam_excluded_channel_ids: form.sam_excluded_channel_ids,
-        sam_excluded_category_ids: form.sam_excluded_category_ids,
-        sam_report_channel_id: form.sam_report_channel_id || null,
-        sam_digest_cadence: form.sam_digest_cadence || 'off',
-        tomato_splatted_role_id:
-          form.tomato_splatted_role_id === '__disabled__'
-            ? null
-            : form.tomato_splatted_role_id || 'auto',
-        tomato_chat_drops_enabled: Boolean(form.tomato_chat_drops_enabled),
-        busy_mode: form.busy_mode || 'balanced',
-        busy_exempt_channel_ids: form.busy_exempt_channel_ids || [],
-        busy_exempt_category_ids: form.busy_exempt_category_ids || [],
-      };
-      const updated = await apiFetch('/api/config', {
-        method: 'PUT',
-        body: JSON.stringify(payload),
+      const res = await apiFetch('/api/actions/setup-waiting-room', {
+        method: 'POST',
+        body: JSON.stringify({}),
       });
-      configRef.current = updated;
-      setConfig(updated);
-      setForm(formFromConfig(updated));
-      refreshGuilds();
-      toast.success('Settings saved! Changes are live in Discord right away.');
+      toast.success(res.message || 'Posted the pronoun panel in the waiting room!');
     } catch (err) {
       toast.error(err.message);
-    } finally {
-      saveInFlightRef.current = false;
-      setSaving(false);
     }
-  }, [form, refreshGuilds, toast]);
+  }, [isDirty, handleSave, toast]);
+
+  const handleCompleteSetup = useCallback(async () => {
+    if (completing || saving) return;
+    if (isDirty) {
+      const saved = await handleSave({ silentSuccess: true });
+      if (!saved) return;
+    }
+    try {
+      setCompleting(true);
+      await completeOnboardingSetup(
+        { onboarding_mode: form?.onboarding_mode || 'existing_server' },
+        effectiveGuildId
+      );
+      await refreshGuilds();
+      toast.success('Server setup completed! Opening your dashboard.');
+      if (effectiveGuildId) {
+        navigate(`/g/${effectiveGuildId}`);
+      }
+    } catch (err) {
+      toast.error(err.message || 'Could not mark setup complete right now.');
+    } finally {
+      setCompleting(false);
+    }
+  }, [completing, saving, isDirty, handleSave, form?.onboarding_mode, effectiveGuildId, refreshGuilds, toast, navigate]);
+
+  const preflight = useMemo(
+    () => normalizePreflight(discovery, guildMeta),
+    [discovery, guildMeta]
+  );
+
+  const modules = useMemo(
+    () => normalizeModules(discovery, effectiveGuildId, activeGuild),
+    [discovery, effectiveGuildId, activeGuild]
+  );
 
   const stepIndex = SETUP_STEPS.findIndex((s) => s.id === activeStepId);
   const currentStep = SETUP_STEPS[stepIndex] || SETUP_STEPS[0];
@@ -245,9 +420,9 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
     if (!form) return [];
     return SETUP_STEPS.map((step) => ({
       step,
-      readiness: evaluateStepReadiness(step.id, form, config, guildMeta),
+      readiness: evaluateStepReadiness(step.id, form, config, guildMeta, discovery, activeGuild),
     }));
-  }, [form, config, guildMeta]);
+  }, [form, config, guildMeta, discovery, activeGuild]);
 
   const setupStats = useMemo(() => {
     let readyCount = 0;
@@ -263,8 +438,21 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
         optionalCount += 1;
       }
     }
-    return { readyCount, attentionCount, optionalCount, firstAttentionStepId };
-  }, [stepStates]);
+    const preflightIssueCount =
+      (preflight.missingPermissions.length > 0 ? 1 : 0) +
+      (guildMeta.botConnected &&
+      (preflight.botCeilingCompressed || preflight.rolesAboveBotCount > 0)
+        ? 1
+        : 0);
+    return {
+      readyCount,
+      attentionCount,
+      optionalCount,
+      firstAttentionStepId,
+      preflightIssueCount,
+      totalChecksToReview: attentionCount + preflightIssueCount,
+    };
+  }, [stepStates, preflight, guildMeta.botConnected]);
 
   const currentReadiness =
     stepStates.find((item) => item.step.id === currentStep.id)?.readiness || null;
@@ -286,7 +474,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
         label: 'Steps Ready',
         value: `${setupStats.readyCount}/${SETUP_STEPS.length}`,
         tone:
-          setupStats.attentionCount > 0
+          setupStats.totalChecksToReview > 0
             ? 'warning'
             : setupStats.readyCount === SETUP_STEPS.length
               ? 'success'
@@ -305,11 +493,11 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
         tone: guildMeta.botConnected ? 'success' : 'danger',
       },
     ];
-    if (setupStats.attentionCount > 0) {
+    if (setupStats.totalChecksToReview > 0) {
       items.splice(1, 0, {
         id: 'attention',
         label: 'Attention',
-        value: String(setupStats.attentionCount),
+        value: String(setupStats.totalChecksToReview),
         tone: 'warning',
       });
     }
@@ -322,20 +510,61 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
       return (
         <OnboardingStepPanel
           form={form}
-          config={config}
           isDirty={isDirty}
           updateField={updateField}
           sampleNick={sampleNick}
           onSampleNickChange={setSampleNick}
           onFocusStep={focus}
+          discovery={discovery}
+          humanMembers={preflight.humanMembers}
+          onSaveAndPostPanel={handleSaveAndPostPanel}
+          onGrandfathered={(cutoff) => {
+            if (cutoff) {
+              setConfig((prev) => {
+                const next = prev
+                  ? {
+                      ...prev,
+                      approval_grandfathered_before: cutoff,
+                      approval_existing_member_policy: 'new_joins_only',
+                    }
+                  : prev;
+                configRef.current = next;
+                return next;
+              });
+              setForm((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      approval_grandfathered_before: cutoff,
+                      approval_existing_member_policy: 'new_joins_only',
+                    }
+                  : prev
+              );
+            }
+            loadDiscovery();
+          }}
         />
       );
     }
     if (stepId === 'welcome') {
-      return <WelcomeWagonStepPanel form={form} updateField={updateField} onFocusStep={focus} />;
+      return (
+        <WelcomeWagonStepPanel
+          form={form}
+          updateField={updateField}
+          onFocusStep={focus}
+          discovery={discovery}
+        />
+      );
     }
     if (stepId === 'moderation') {
-      return <ModerationStepPanel form={form} updateField={updateField} onFocusStep={focus} />;
+      return (
+        <ModerationStepPanel
+          form={form}
+          updateField={updateField}
+          onFocusStep={focus}
+          discovery={discovery}
+        />
+      );
     }
     if (stepId === 'leveling') {
       return (
@@ -344,15 +573,33 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
           updateField={updateField}
           onFocusStep={focus}
           onBeforeNavigate={onBeforeNavigate}
+          discovery={discovery}
         />
       );
     }
     if (stepId === 'sam') {
-      return <SamSkipListStepPanel form={form} updateField={updateField} onFocusStep={focus} />;
+      return (
+        <SamSkipListStepPanel
+          form={form}
+          updateField={updateField}
+          onFocusStep={focus}
+          discovery={discovery}
+        />
+      );
+    }
+    if (stepId === 'modules') {
+      return (
+        <ModulesHubPanel
+          modules={modules}
+          onBeforeNavigate={onBeforeNavigate}
+          onFocusStep={focus}
+        />
+      );
     }
     return (
       <AdminOpsPanel
         config={config}
+        form={form}
         currentUserId={user?.user_id}
         isBotOwner={Boolean(user?.is_bot_owner)}
       />
@@ -377,6 +624,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
   return (
     <PageGuideLayout
       pageKey="configuration"
+      defaultOpen={isFirstRun}
       rightPaneTitle="Live Setup Guide & Discord Preview"
       topSlot={({ guideButton }) => (
         <TelescopingRibbon
@@ -385,6 +633,15 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
           scrollContainerId="main-content"
           actions={
             <div className="flex flex-wrap items-center gap-2">
+              {isFirstRun && onSkipSetup && (
+                <button
+                  type="button"
+                  onClick={onSkipSetup}
+                  className="wlm-pressable inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line"
+                >
+                  Skip to Dashboard
+                </button>
+              )}
               {form && (
                 <>
                   <button
@@ -399,7 +656,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
                   <button
                     type="button"
                     disabled={!isDirty || saving}
-                    onClick={handleSave}
+                    onClick={() => handleSave()}
                     className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-45"
                   >
                     <CheckIcon className="h-3.5 w-3.5" aria-hidden="true" />
@@ -430,6 +687,8 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
             activeStepId={activeStepId}
             form={form}
             config={config}
+            discovery={discovery}
+            activeGuild={activeGuild}
             sampleNick={sampleNick}
             botName={botNamePreview}
           />
@@ -456,6 +715,33 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
         </div>
       ) : (
         <div className="space-y-5">
+          {saveWarnings.length > 0 && (
+            <div
+              role="alert"
+              className="rounded-xl bg-ochre-bg border border-ochre-border px-4 py-3 text-xs text-ochre-ink flex items-start justify-between gap-3"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <ExclamationTriangleIcon className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="space-y-1">
+                  <p className="font-semibold">Settings saved with notices to review:</p>
+                  <ul className="list-disc list-inside space-y-0.5 text-ink-secondary">
+                    {saveWarnings.map((w) => (
+                      <li key={w}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSaveWarnings([])}
+                className="text-ochre-ink hover:text-ink p-1 rounded shrink-0"
+                aria-label="Dismiss save notices"
+              >
+                <XMarkIcon className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
           <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
             {/* Asymmetric Synthesis Dispatch Header */}
             <section
@@ -468,13 +754,13 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
                     Setup &amp; Settings
                   </h1>
                   <p className="text-sm text-ink-secondary mt-1 max-w-md leading-relaxed">
-                    {config?.updated_at
-                      ? 'Step through each feature with live Discord previews and permission checks.'
-                      : 'Walk through each step below to get your bot configured safely.'}
+                    {isFirstRun
+                      ? 'Check Discord permissions, map existing channels and roles or let the bot create missing ones, then activate when ready.'
+                      : 'Manage mapped channels, roles, safety policies, and optional modules with live Discord previews.'}
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-3 pt-1">
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
                   <button
                     type="button"
                     onClick={() => setShowAllSettings((v) => !v)}
@@ -492,6 +778,15 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
                       </>
                     )}
                   </button>
+                  {isFirstRun && onSkipSetup && (
+                    <button
+                      type="button"
+                      onClick={onSkipSetup}
+                      className="wlm-pressable inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line"
+                    >
+                      Skip to Dashboard
+                    </button>
+                  )}
                   {config?.updated_at && (
                     <span className="text-xs text-ink-muted">
                       Last saved <TimeDisplay value={config.updated_at} />
@@ -516,14 +811,20 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
                   </span>
                   <span
                     className={`text-xs font-medium ${
-                      setupStats.attentionCount > 0 ? 'text-ochre-ink' : 'text-sage-ink'
+                      setupStats.attentionCount > 0
+                        ? 'text-ochre-ink'
+                        : setupStats.readyCount === 0
+                          ? 'text-ink-muted'
+                          : 'text-sage-ink'
                     }`}
                   >
                     {setupStats.attentionCount > 0
                       ? `${setupStats.attentionCount} need review`
-                      : setupStats.optionalCount > 0
-                        ? `${setupStats.optionalCount} optional`
-                        : 'All configured'}
+                      : setupStats.readyCount === 0
+                        ? 'Not configured yet'
+                        : setupStats.optionalCount > 0
+                          ? `${setupStats.optionalCount} optional`
+                          : 'All configured'}
                   </span>
                 </button>
 
@@ -533,7 +834,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
                     handleSelectStep(setupStats.firstAttentionStepId || activeStepId)
                   }
                   className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
-                    setupStats.attentionCount > 0
+                    setupStats.totalChecksToReview > 0
                       ? 'bg-ochre-bg/55 hover:bg-ochre-bg/80'
                       : 'hover:bg-hover/70'
                   }`}
@@ -543,13 +844,31 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
                   </span>
                   <span
                     className={`font-mono text-2xl font-bold tabular-nums ${
-                      setupStats.attentionCount > 0 ? 'text-ochre-ink' : 'text-sage-ink'
+                      setupStats.totalChecksToReview > 0
+                        ? 'text-ochre-ink'
+                        : !guildMeta.botConnected
+                          ? 'text-clay-ink'
+                          : setupStats.readyCount === 0
+                            ? 'text-ink-secondary'
+                            : 'text-sage-ink'
                     }`}
                   >
-                    {setupStats.attentionCount === 0 ? 'Clear' : setupStats.attentionCount}
+                    {!guildMeta.botConnected
+                      ? 'Offline'
+                      : setupStats.totalChecksToReview > 0
+                        ? setupStats.totalChecksToReview
+                        : setupStats.readyCount === 0
+                          ? 'Pending'
+                          : 'Clear'}
                   </span>
                   <span className="text-xs font-medium text-ink-secondary">
-                    {setupStats.attentionCount > 0 ? 'Jump to issue' : 'Permissions healthy'}
+                    {!guildMeta.botConnected
+                      ? 'Waiting for Discord'
+                      : setupStats.totalChecksToReview > 0
+                        ? 'Review warnings'
+                        : setupStats.readyCount === 0
+                          ? 'Start with Step 1'
+                          : 'Checks healthy'}
                   </span>
                 </button>
 
@@ -566,18 +885,20 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
                       isDirty ? 'text-ochre-ink' : 'text-ink'
                     }`}
                   >
-                    {isDirty ? 'Unsaved' : 'Saved'}
+                    {isDirty ? 'Unsaved' : isFirstRun ? 'Draft' : 'Saved'}
                   </span>
                   <span
                     className={`text-xs font-medium ${
-                      isDirty ? 'text-ochre-ink' : 'text-sage-ink'
+                      isDirty ? 'text-ochre-ink' : isFirstRun ? 'text-ink-muted' : 'text-sage-ink'
                     }`}
                   >
                     {isDirty
                       ? 'Save to apply live'
-                      : config?.updated_at
-                        ? 'Synced with Discord'
-                        : 'Server defaults'}
+                      : isFirstRun
+                        ? 'Complete setup below'
+                        : config?.updated_at
+                          ? 'Synced with Discord'
+                          : 'Server defaults'}
                   </span>
                 </div>
 
@@ -601,10 +922,31 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
               </div>
             </section>
 
-            {/* Per-Server Bot Identity (Immediate Discord Nickname Control) */}
+            {/* Stage 0: Mode & Live Bot Permission / Role Hierarchy Preflight */}
+            <OnboardingPreflightCard
+              mode={form.onboarding_mode || preflight.recommendedMode}
+              onChangeMode={(nextMode) => updateField('onboarding_mode', nextMode)}
+              preflight={preflight}
+              botConnected={guildMeta.botConnected}
+              rechecking={recheckingDiscord}
+              onRecheck={handleRecheckDiscord}
+            />
+
+            {/* Stage 1: Smart Auto-Discovery Review Bar */}
+            <SmartDiscoveryBar
+              guildName={activeGuild?.name || guildMeta.guildName}
+              form={form}
+              discovery={discovery}
+              guildMeta={guildMeta}
+              onApplyMatches={handleApplyDiscoveryMatches}
+            />
+
+            {/* Per-Server Bot Identity & Community Display Name */}
             <BotIdentityCard
               embedded
               config={config}
+              organizationName={form.organization_name}
+              onOrganizationNameChange={(val) => updateField('organization_name', val)}
               onDraftChange={setBotNamePreview}
               onUpdated={(res) => {
                 setConfig((prev) => {
@@ -693,7 +1035,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
               )}
             </div>
 
-            {/* Either single guided step panel OR all 6 steps separated by hairlines */}
+            {/* Either single guided step panel OR all 7 steps separated by hairlines */}
             {showAllSettings ? (
               <div className="divide-y divide-line bg-card">
                 <div className="px-5 sm:px-6 py-2.5 bg-inset/35 text-xs text-ink-muted flex flex-wrap items-center justify-between gap-2">
@@ -790,7 +1132,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
 
                 <div className="px-5 sm:px-6 py-5 bg-card">{renderStepBody(currentStep.id)}</div>
 
-                <div className="px-5 sm:px-6 py-3.5 bg-inset/30 flex items-center justify-between gap-3">
+                <div className="px-5 sm:px-6 py-3.5 bg-inset/30 flex flex-wrap items-center justify-between gap-3">
                   <button
                     type="button"
                     disabled={stepIndex <= 0}
@@ -800,7 +1142,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
                     <ArrowLeftIcon className="h-4 w-4" aria-hidden="true" />
                     Back
                   </button>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {stepIndex < SETUP_STEPS.length - 1 ? (
                       <button
                         type="button"
@@ -811,17 +1153,63 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
                         <ArrowRightIcon className="h-4 w-4" aria-hidden="true" />
                       </button>
                     ) : (
-                      <button
-                        type="button"
-                        disabled={!isDirty || saving}
-                        onClick={handleSave}
-                        className="wlm-pressable px-4 py-2 rounded-lg text-sm font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-40"
-                      >
-                        {saving ? 'Saving...' : isDirty ? 'Save All Settings' : 'All Changes Saved'}
-                      </button>
+                      isFirstRun ? (
+                        <>
+                          {isDirty && (
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleSave()}
+                              className="wlm-pressable px-4 py-2 rounded-lg text-sm font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-40"
+                            >
+                              {saving ? 'Saving...' : 'Save Draft'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={completing || saving}
+                            onClick={handleCompleteSetup}
+                            className="wlm-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-40"
+                          >
+                            <CheckBadgeIcon className="h-4 w-4" aria-hidden="true" />
+                            {completing ? 'Finishing Setup...' : 'Complete Setup & Open Dashboard'}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={!isDirty || saving}
+                          onClick={() => handleSave()}
+                          className="wlm-pressable px-4 py-2 rounded-lg text-sm font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-40"
+                        >
+                          {saving ? 'Saving...' : isDirty ? 'Save All Settings' : 'All Changes Saved'}
+                        </button>
+                      )
                     )}
                   </div>
                 </div>
+              </div>
+            )}
+
+            {/* Explicit Completion Strip when in Show All Settings mode or first-run */}
+            {isFirstRun && showAllSettings && (
+              <div className="px-5 sm:px-6 py-4 bg-sage-bg/50 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-semibold text-ink">Ready to finish initial setup?</p>
+                  <p className="text-xs text-ink-secondary mt-0.5">
+                    This saves any pending changes and marks {activeGuild?.name || 'your server'} as
+                    ready on the dashboard.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={completing || saving}
+                  onClick={handleCompleteSetup}
+                  className="wlm-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-40"
+                >
+                  <CheckBadgeIcon className="h-4 w-4" aria-hidden="true" />
+                  {completing ? 'Finishing Setup...' : 'Complete Setup & Open Dashboard'}
+                </button>
               </div>
             )}
           </div>
@@ -854,7 +1242,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
                 <button
                   type="button"
                   disabled={saving}
-                  onClick={handleSave}
+                  onClick={() => handleSave()}
                   className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
                 >
                   {saving ? 'Saving...' : 'Save Changes'}

@@ -9,8 +9,9 @@ import {
 import { apiFetch, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useDossier } from '../context/DossierContext';
+import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
-import { formatNumber } from '../utils/format';
+import { formatNumber, resolveServerLabels } from '../utils/format';
 import { handleRovingKeyDown } from '../utils/a11y';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
@@ -24,7 +25,9 @@ import OnboardingRolesCensusTab from '../components/welcome/OnboardingRolesCensu
 
 function WelcomeWagon({ user }) {
   const toast = useToast();
+  const guildMeta = useGuildMetadata();
   const { openDossier, refreshTick } = useDossier();
+  const labels = useMemo(() => resolveServerLabels({ guildMeta }), [guildMeta]);
   const canModerate = Boolean(
     user?.capabilities && (user.capabilities.is_admin || user.capabilities.is_moderator)
   );
@@ -79,7 +82,9 @@ function WelcomeWagon({ user }) {
           setData(newRes.value);
           setNewMembersNotice(null);
         } else if (!isAbortError(newRes.reason)) {
-          setNewMembersNotice(newRes.reason?.message || 'New In Town role is not configured yet.');
+          setNewMembersNotice(
+            newRes.reason?.message || `${labels.newcomerRole} is not configured yet.`
+          );
         }
         if (queueRes.status === 'fulfilled') {
           setQueueData(queueRes.value);
@@ -109,7 +114,7 @@ function WelcomeWagon({ user }) {
         }
       }
     },
-    [toast, loadGuard]
+    [toast, loadGuard, labels.newcomerRole]
   );
 
   useEffect(() => {
@@ -250,7 +255,7 @@ function WelcomeWagon({ user }) {
       await apiFetch(`/api/welcome-wagon/ungraduate/${encodeURIComponent(ungradTarget.target_user_id)}`, {
         method: 'POST',
       });
-      toast.success(`Returned ${ungradTarget.target_user_name} to New In Town.`);
+      toast.success(`Returned ${ungradTarget.target_user_name} to ${labels.newcomerRole}.`);
       setUngradTarget(null);
       await loadAll(true);
     } catch (err) {
@@ -289,12 +294,12 @@ function WelcomeWagon({ user }) {
       },
       {
         id: 'waiting',
-        label: 'Waiting Room',
+        label: labels.waitingRoomRole,
         value: formatNumber(waitingRoomCount),
         tone: waitingRoomCount > 0 ? 'accent' : 'neutral',
       },
     ],
-    [pendingWelcomeCount, fallingOffCount, readyCount, waitingRoomCount]
+    [pendingWelcomeCount, fallingOffCount, readyCount, waitingRoomCount, labels.waitingRoomRole]
   );
 
   const wwTabs = useMemo(
@@ -307,13 +312,13 @@ function WelcomeWagon({ user }) {
       },
       {
         id: 'new-members',
-        label: 'New In Town',
+        label: labels.newcomerRole,
         count: newInTownCount,
         urgent: readyCount > 0,
       },
       {
         id: 'waiting-room',
-        label: 'Waiting Room',
+        label: labels.waitingRoomRole,
         count: waitingRoomCount,
         urgent: waitingRoomCount > 0,
       },
@@ -344,6 +349,8 @@ function WelcomeWagon({ user }) {
       waitingRoomCount,
       history?.total_count,
       fallingOffCount,
+      labels.newcomerRole,
+      labels.waitingRoomRole,
     ]
   );
 
@@ -352,7 +359,7 @@ function WelcomeWagon({ user }) {
       pageKey="welcome-wagon"
       topSlot={({ guideButton }) => (
         <TelescopingRibbon
-          title="Welcome Wagon"
+          title={labels.welcomeTeamRole}
           metrics={ribbonMetrics}
           scrollContainerId="main-content"
           actions={
@@ -385,10 +392,10 @@ function WelcomeWagon({ user }) {
       )}
     >
       {loading && !data && !queueData ? (
-        <div className="text-sm text-ink-muted py-8">Loading Welcome Wagon roster...</div>
+        <div className="text-sm text-ink-muted py-8">Loading {labels.welcomeTeamRole} roster...</div>
       ) : error && !data && !queueData ? (
         <div className="rounded-xl bg-clay-bg border border-clay-border p-5 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3">
-          <span>Couldn&apos;t load Welcome Wagon: {error}</span>
+          <span>Couldn&apos;t load {labels.welcomeTeamRole}: {error}</span>
           <button
             type="button"
             onClick={() => loadAll(false)}
@@ -408,7 +415,7 @@ function WelcomeWagon({ user }) {
               <div className="xl:col-span-4 p-5 sm:p-6 flex flex-col justify-between gap-2">
                 <div>
                   <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
-                    Welcome Wagon
+                    {labels.welcomeTeamRole}
                   </h1>
                   <p className="text-sm text-ink-secondary mt-1 leading-relaxed">
                     Guide waiting-room arrivals, claim newcomer welcomes, monitor quiet check-ins, and graduate active members.
@@ -438,7 +445,7 @@ function WelcomeWagon({ user }) {
                   },
                   {
                     key: 'new_in_town',
-                    label: 'New In Town',
+                    label: labels.newcomerRole,
                     value: formatNumber(newInTownCount),
                     hint: `${formatNumber(threshold)}+ msgs goal`,
                     toneClass: 'text-ink-muted',
@@ -462,7 +469,7 @@ function WelcomeWagon({ user }) {
                   },
                   {
                     key: 'waiting',
-                    label: 'Waiting Room',
+                    label: labels.waitingRoomRole,
                     value: formatNumber(waitingRoomCount),
                     hint: waitingRoomCount > 0 ? 'Awaiting approval' : 'Room empty',
                     toneClass: waitingRoomCount > 0 ? 'text-accent-ink' : 'text-ink-muted',
@@ -602,7 +609,8 @@ function WelcomeWagon({ user }) {
 
             {tab === 'new-members' && newMembersNotice && !data && (
               <div className="wlm-ledger rounded-xl p-6 text-sm text-ink-secondary">
-                {newMembersNotice} Configure the New In Town role in Setup &amp; Settings to track graduation progress.
+                {newMembersNotice} Configure your Newcomer Role in Setup &amp; Settings to track
+                graduation progress.
               </div>
             )}
 
@@ -622,7 +630,7 @@ function WelcomeWagon({ user }) {
                           setSearch(e.target.value);
                           setSelectedIds([]);
                         }}
-                        aria-label="Filter New In Town members"
+                        aria-label={`Filter ${labels.newcomerRole} members`}
                         placeholder="Filter by member name..."
                         className="w-full pl-9 pr-3 py-2 rounded-lg bg-card border border-line text-sm text-ink placeholder:text-ink-muted"
                       />
@@ -678,8 +686,8 @@ function WelcomeWagon({ user }) {
                   {filteredMembers.length === 0 ? (
                     <div className="p-8 text-center text-sm text-ink-muted">
                       {search || readyOnly
-                        ? 'No New In Town members match that filter right now.'
-                        : 'Everyone has graduated! No members currently hold New In Town.'}
+                        ? `No ${labels.newcomerRole} members match that filter right now.`
+                        : `Everyone has graduated! No members currently hold ${labels.newcomerRole}.`}
                     </div>
                   ) : (
                     <table className="w-full text-left text-sm">
@@ -808,6 +816,7 @@ function WelcomeWagon({ user }) {
                 canModerate={canModerate}
                 onOpenDossier={openDossier}
                 onUngraduate={setUngradTarget}
+                newcomerRoleLabel={labels.newcomerRole}
               />
             )}
           </div>
@@ -834,9 +843,9 @@ function WelcomeWagon({ user }) {
       <ConfirmDialog
         open={Boolean(ungradTarget)}
         variant="warning"
-        title={`Return ${ungradTarget?.target_user_name} to New In Town?`}
-        description="This re-adds the New In Town role so Welcome Wagon can keep supporting them."
-        confirmLabel="Return to New In Town"
+        title={`Return ${ungradTarget?.target_user_name} to ${labels.newcomerRole}?`}
+        description={`This re-adds ${labels.newcomerRole} so ${labels.welcomeTeamRole} can keep supporting them.`}
+        confirmLabel={`Return to ${labels.newcomerRole}`}
         busy={ungradBusy}
         onConfirm={handleConfirmUngraduate}
         onCancel={() => setUngradTarget(null)}

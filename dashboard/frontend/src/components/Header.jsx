@@ -35,7 +35,7 @@ function primaryRoleBadge(capabilities, isBotOwner) {
   }
   if (capabilities.is_welcome_wagon) {
     return {
-      label: 'Welcome Wagon',
+      label: 'Welcome Team',
       cls: 'bg-sage-bg text-sage-ink border-sage-border',
     };
   }
@@ -79,7 +79,7 @@ function Header({
 
           <nav aria-label="Current location" className="flex items-center gap-1.5 min-w-0">
             <span className="font-display text-sm font-bold text-ink truncate max-w-[125px] sm:max-w-[220px]">
-              {activeGuild ? activeGuild.name : 'WLM Staff Console'}
+              {activeGuild ? activeGuild.name : 'Staff Console'}
             </span>
             {currentSection && (
               <>

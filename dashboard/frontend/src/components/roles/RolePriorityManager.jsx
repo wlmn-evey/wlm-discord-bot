@@ -325,7 +325,7 @@ export default function RolePriorityManager({
                 type="button"
                 onClick={handleApplyRecommendedOrder}
                 className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-accent-soft border border-accent-border text-accent-ink hover:bg-accent-soft-hover transition-colors"
-                title="Stage Staff → Bots → 🍅 Splatted → Level Rewards → Supporters → Cosmetics → Member → New In Town → Unapproved"
+                title={`Stage Staff > Bots > ${splattedRole?.name || 'Splatted'} > Level Rewards > Supporters > Cosmetics > Member > Newcomer > Unapproved`}
               >
                 <SparklesIcon className="h-4 w-4" aria-hidden="true" />
                 Apply Recommended Order
@@ -338,7 +338,7 @@ export default function RolePriorityManager({
                 className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-clay-bg border border-clay-border text-clay-ink hover:opacity-90 transition-colors"
               >
                 <SparklesIcon className="h-4 w-4" aria-hidden="true" />
-                Auto-Position 🍅 Splatted Above Cosmetics
+                Auto-Position {splattedRole?.name || 'Splatted'} Above Cosmetics
               </button>
             )}
           </div>
@@ -384,7 +384,10 @@ export default function RolePriorityManager({
                   <strong className="font-mono text-ink">pos #{botTopPosition ?? 1}</strong>, older
                   roles (like <code className="font-mono text-ink">@Member</code>) currently outrank
                   newer roles (like <code className="font-mono text-ink">@Moderator</code> and{' '}
-                  <code className="font-mono text-ink">@🍅 Splatted</code>) by creation-order
+                  <code className="font-mono text-ink">
+                    @{splattedRole?.name || 'Splatted'}
+                  </code>
+                  ) by creation-order
                   tie-breaking.
                 </p>
                 <div className="rounded-lg bg-card border border-ochre-border p-3 space-y-1">

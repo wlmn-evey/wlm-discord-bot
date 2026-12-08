@@ -4,9 +4,10 @@ import {
   MagnifyingGlassIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { formatNumber } from '../../utils/format';
+import { formatNumber, resolveServerLabels } from '../../utils/format';
+import { useGuildMetadata } from '../../context/GuildMetadataContext';
 
-function buildQuickChips(stats, canModerate) {
+function buildQuickChips(stats, canModerate, labels) {
   const onlineAny =
     (stats?.presence?.online || 0) + (stats?.presence?.idle || 0) + (stats?.presence?.dnd || 0);
 
@@ -14,8 +15,8 @@ function buildQuickChips(stats, canModerate) {
     { id: 'all', label: 'All Members', count: stats?.human_members },
     { id: 'online', label: 'Online', count: onlineAny },
     { id: 'staff', label: 'Staff', count: stats?.staff?.total },
-    { id: 'waiting_room', label: 'Waiting Room', count: stats?.onboarding?.waiting_room },
-    { id: 'new_in_town', label: 'New In Town', count: stats?.onboarding?.new_in_town },
+    { id: 'waiting_room', label: labels?.waitingRoomRole || 'Waiting Room', count: stats?.onboarding?.waiting_room },
+    { id: 'new_in_town', label: labels?.newcomerRole || 'Newcomer Role', count: stats?.onboarding?.new_in_town },
     {
       id: 'ready_to_graduate',
       label: 'Ready to Graduate',
@@ -74,7 +75,9 @@ function MemberFilterBar({
   hasActiveFilters,
   onReset,
 }) {
-  const chips = buildQuickChips(stats, canModerate);
+  const guildMeta = useGuildMetadata();
+  const labels = resolveServerLabels({ guildMeta, roles });
+  const chips = buildQuickChips(stats, canModerate, labels);
 
   return (
     <div className="px-5 sm:px-6 py-4 bg-canvas/50 space-y-3.5">

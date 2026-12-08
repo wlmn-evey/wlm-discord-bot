@@ -1,4 +1,4 @@
-export const DEFAULT_BOT_NAME = 'WLMNOP';
+export const DEFAULT_BOT_NAME = 'Community Bot';
 
 const ACTION_LABELS = {
   warn_yellow: 'Yellow Warning',
@@ -18,7 +18,7 @@ const ACTION_LABELS = {
   config_updated: 'Settings Updated',
   bot_nickname_updated: 'Bot Nickname Updated',
   graduate: 'Graduated',
-  ungraduate: 'Returned to New In Town',
+  ungraduate: 'Returned to Newcomer Role',
   approve: 'Member Approved',
   pronoun_revert: 'Returned for Pronouns',
   timeout: 'Timed Out',
@@ -175,4 +175,106 @@ export function safeHttpsUrl(raw) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Strip a leading "@" or "#" prefix from a Discord entity label when rendering
+ * it inside natural prose (e.g. "Return member to Fresh Faces").
+ */
+export function stripEntityPrefix(label) {
+  return String(label || '').replace(/^[@#]+/, '').trim();
+}
+
+/**
+ * Resolve server-specific mapped role/channel/brand labels with neutral
+ * fallbacks so standalone servers see their own structure instead of
+ * hardcoded community names.
+ */
+export function resolveServerLabels({
+  guildMeta = null,
+  config = null,
+  roles = null,
+  activeGuild = null,
+} = {}) {
+  const roleList = Array.isArray(roles)
+    ? roles
+    : Array.isArray(guildMeta?.roles)
+      ? guildMeta.roles
+      : [];
+
+  const getRoleNameById = (id) => {
+    if (!id) return '';
+    const byHelper = typeof guildMeta?.getRole === 'function' ? guildMeta.getRole(id) : null;
+    if (byHelper?.name) return byHelper.name;
+    const found = roleList.find((r) => String(r.id) === String(id));
+    return found?.name || '';
+  };
+
+  const getRoleNameByTag = (tag) => {
+    const found = roleList.find((r) => r && r.staff_tag === tag && r.name);
+    return found?.name || '';
+  };
+
+  const getChannelNameById = (id) => {
+    if (!id) return '';
+    const byHelper = typeof guildMeta?.getChannel === 'function' ? guildMeta.getChannel(id) : null;
+    return byHelper?.name || '';
+  };
+
+  const metaObj = guildMeta?.metadata || null;
+
+  const newcomerRole =
+    getRoleNameById(config?.welcome_new_in_town_role_id || metaObj?.welcome_new_in_town_role_id) ||
+    getRoleNameByTag('new_in_town') ||
+    'Newcomer Role';
+
+  const welcomeTeamRole =
+    getRoleNameById(config?.welcome_wagon_role_id || metaObj?.welcome_wagon_role_id) ||
+    getRoleNameByTag('welcome_wagon') ||
+    'Welcome Team';
+
+  const waitingRoomRole =
+    getRoleNameById(config?.approval_unapproved_role_id || metaObj?.approval_unapproved_role_id) ||
+    getRoleNameByTag('unapproved') ||
+    'Waiting Room';
+
+  const memberRole =
+    getRoleNameById(config?.approval_member_role_id || metaObj?.approval_member_role_id) ||
+    getRoleNameByTag('member') ||
+    'Member';
+
+  const splattedRole =
+    getRoleNameById(config?.tomato_splatted_role_id || metaObj?.tomato_splatted_role_id) ||
+    getRoleNameByTag('splatted') ||
+    'Splatted';
+
+  const waitingRoomChName = getChannelNameById(
+    config?.approval_waiting_room_channel_id || metaObj?.approval_waiting_room_channel_id
+  );
+  const modLogChName = getChannelNameById(
+    config?.mod_log_channel_id || metaObj?.mod_log_channel_id
+  );
+
+  const organizationName =
+    (config?.organization_name || metaObj?.organization_name || '').trim() ||
+    activeGuild?.name ||
+    guildMeta?.guildName ||
+    'Community Console';
+
+  const botName =
+    guildMeta?.botDisplayName || config?.bot_display_name || DEFAULT_BOT_NAME;
+
+  return {
+    organizationName,
+    botName,
+    newcomerRole,
+    welcomeTeamRole,
+    waitingRoomRole,
+    memberRole,
+    splattedRole,
+    waitingRoomChannel: waitingRoomChName ? `#${waitingRoomChName}` : 'the waiting room',
+    waitingRoomChannelBare: waitingRoomChName || 'waiting-room',
+    modLogChannel: modLogChName ? `#${modLogChName}` : 'the moderation log',
+    modLogChannelBare: modLogChName || 'mod-log',
+  };
 }
