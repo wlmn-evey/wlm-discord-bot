@@ -2,7 +2,7 @@ use sqlx::PgPool;
 
 use super::{
     PrivacyConsentRow, PrivacyError, PrivacyResult, clear_census_responses_for_scope_in_tx,
-    enforced_restriction_for_consent, synced_restriction_for_consent,
+    enforced_restriction_for_consent,
 };
 
 fn validate_consent_type(consent_type: &str) -> PrivacyResult<&'static str> {
@@ -112,10 +112,12 @@ pub async fn grant_consent(
 }
 
 /// Revoke an active consent grant in `scope_key` and enforce withdrawal at runtime:
-/// - Overlapping categories (`xp_tracking`, `game_participation`, `qa_participation`) activate the
-///   corresponding `processing_restrictions` row atomically.
-/// - `census_data` clears saved `onboarding_census_responses` in `scope_key` and records withdrawal.
-/// - `profile_data` records withdrawal so profile edits are blocked, profiles hidden, and birthdays skipped.
+/// - All runtime-enforced categories (`xp_tracking`, `game_participation`, `qa_participation`,
+///   `profile_data`, `census_data`) activate the corresponding `processing_restrictions` row
+///   atomically so 730-day `privacy_consents` retention anonymization never silently lifts an
+///   active withdrawal pause.
+/// - `census_data` also clears saved `onboarding_census_responses` in `scope_key`.
+/// - `profile_data` blocks profile edits, hides saved profiles, and skips birthday announcements.
 ///
 /// Returns `true` if an active consent was revoked or runtime enforcement state changed.
 pub async fn revoke_consent(
@@ -144,7 +146,7 @@ pub async fn revoke_consent(
 
     let mut state_changed = revoked_active;
 
-    if let Some(restriction_type) = synced_restriction_for_consent(valid_type) {
+    if let Some(restriction_type) = enforced_restriction_for_consent(valid_type) {
         let added = sqlx::query(
             r#"
             INSERT INTO processing_restrictions (scope_key, user_id, restriction_type, reason)
@@ -161,46 +163,47 @@ pub async fn revoke_consent(
         .rows_affected()
             > 0;
         state_changed = state_changed || added;
-    } else if matches!(valid_type, "profile_data" | "census_data") {
-        if valid_type == "census_data" {
-            let cleared =
-                clear_census_responses_for_scope_in_tx(&mut tx, scope_key, user_id).await?;
-            if cleared > 0 {
-                state_changed = true;
-            }
+    }
+
+    if valid_type == "census_data" {
+        let cleared = clear_census_responses_for_scope_in_tx(&mut tx, scope_key, user_id).await?;
+        if cleared > 0 {
+            state_changed = true;
         }
-        if !revoked_active {
-            // If the member never previously pressed "Grant Consent" (e.g., created a profile
-            // before explicit consent existed), record an immediately-revoked consent entry so
-            // runtime checks immediately enforce withdrawal without creating an extra restriction row.
-            let already_revoked: Option<(i64,)> = sqlx::query_as(
+    }
+
+    if matches!(valid_type, "profile_data" | "census_data") && !revoked_active {
+        // Also record an Art. 7 consent-withdrawal timeline entry if the member never previously
+        // pressed "Grant Consent" (e.g., created a profile before explicit consent existed).
+        // Runtime enforcement is anchored by the active `processing_restrictions` row above so
+        // 730-day `privacy_consents` retention anonymization never lifts a live pause.
+        let already_revoked: Option<(i64,)> = sqlx::query_as(
+            r#"
+            SELECT 1::bigint
+            FROM privacy_consents
+            WHERE scope_key = $1 AND user_id = $2 AND consent_type = $3 AND revoked_at IS NOT NULL
+            LIMIT 1
+            "#,
+        )
+        .bind(scope_key)
+        .bind(user_id as i64)
+        .bind(valid_type)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if already_revoked.is_none() {
+            sqlx::query(
                 r#"
-                SELECT 1::bigint
-                FROM privacy_consents
-                WHERE scope_key = $1 AND user_id = $2 AND consent_type = $3 AND revoked_at IS NOT NULL
-                LIMIT 1
+                INSERT INTO privacy_consents (scope_key, user_id, consent_type, source, granted_at, revoked_at)
+                VALUES ($1, $2, $3, 'api', utc_now_iso(), utc_now_iso())
                 "#,
             )
             .bind(scope_key)
             .bind(user_id as i64)
             .bind(valid_type)
-            .fetch_optional(&mut *tx)
+            .execute(&mut *tx)
             .await?;
-
-            if already_revoked.is_none() {
-                sqlx::query(
-                    r#"
-                    INSERT INTO privacy_consents (scope_key, user_id, consent_type, source, granted_at, revoked_at)
-                    VALUES ($1, $2, $3, 'api', utc_now_iso(), utc_now_iso())
-                    "#,
-                )
-                .bind(scope_key)
-                .bind(user_id as i64)
-                .bind(valid_type)
-                .execute(&mut *tx)
-                .await?;
-                state_changed = true;
-            }
+            state_changed = true;
         }
     }
 

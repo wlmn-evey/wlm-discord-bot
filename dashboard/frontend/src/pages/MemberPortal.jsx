@@ -913,7 +913,7 @@ export default function MemberPortal() {
                     </p>
                     <p className="text-sm text-band-apricot-muted leading-relaxed">
                       You are opted out of Tomato Game throwing and public game leaderboards. Use{' '}
-                      <code className="font-mono text-xs">/tomato</code> in Discord or update your{' '}
+                      <code className="font-mono text-xs">/tomato-optout</code> in Discord or update your{' '}
                       <Link
                         to={withGuildQuery('/privacy', effectiveGuildId)}
                         className="font-semibold text-band-apricot-accent hover:underline"

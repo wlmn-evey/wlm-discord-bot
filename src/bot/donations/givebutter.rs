@@ -15,6 +15,7 @@ pub struct ParsedGivebutterTransaction {
     pub donor_email_normalized: Option<String>,
     pub amount_cents: i64,
     pub refunded_cents: i64,
+    pub is_incremental_refund_delta: bool,
     pub currency: String,
     pub status: String,
     pub is_recurring: bool,
@@ -364,11 +365,20 @@ pub fn parse_transaction_value(
         None
     };
 
+    // A `refund.*` event without an explicit cumulative `refunded_amount` / `amount_refunded`
+    // field carries only this single refund's delta in `amount`, so sequential partial refunds
+    // must be summed rather than overwritten with `GREATEST(...)`.
+    let is_incremental_refund_delta = is_refund_event
+        && explicit_refunded_cents.is_none()
+        && status == "partially_refunded"
+        && refunded_cents > 0;
+
     Some(ParsedGivebutterTransaction {
         external_transaction_id: tx_id,
         donor_email_normalized: extract_email_normalized(data),
         amount_cents,
         refunded_cents,
+        is_incremental_refund_delta,
         currency,
         status,
         is_recurring,
@@ -579,14 +589,16 @@ pub async fn fetch_givebutter_transactions_with_meta(
             None => has_next_link,
         };
 
-        // Guard against misbehaving/looping pagination that keeps returning already-seen pages.
-        if parsed_on_page == items.len() && unseen_on_page == 0 {
+        // Guard against misbehaving/looping pagination that keeps returning already-seen pages,
+        // even if a page contains an unparseable/malformed item alongside duplicate transactions.
+        if parsed_on_page > 0 && unseen_on_page == 0 {
             if has_more_pages {
                 truncated = true;
                 stopped_on_duplicate_page = true;
                 tracing::warn!(
                     page,
                     item_count = items.len(),
+                    parsed_on_page,
                     last_page = ?last_page,
                     total_transactions = ?total_transactions,
                     "Givebutter transaction pagination returned zero unseen transaction IDs while more pages remained; aborting loop as truncated"
@@ -595,6 +607,7 @@ pub async fn fetch_givebutter_transactions_with_meta(
                 tracing::info!(
                     page,
                     item_count = items.len(),
+                    parsed_on_page,
                     "Givebutter transaction pagination returned zero unseen transaction IDs on final page; finishing cleanly"
                 );
             }
@@ -1096,5 +1109,82 @@ mod tests {
             .map(|t| t.external_transaction_id.as_str())
             .collect();
         assert_eq!(ids, vec!["tx_fin_1", "tx_fin_2"]);
+    }
+
+    #[test]
+    fn incremental_partial_refund_webhook_sets_delta_flag_only_without_cumulative_total() {
+        let delta_only = serde_json::json!({
+            "transaction_id": "tx_partial_1",
+            "amount": 50.0,
+            "currency": "USD"
+        });
+        let parsed_delta =
+            parse_transaction_value(&delta_only, Some("refund.created")).expect("parsed delta");
+        assert_eq!(parsed_delta.status, "partially_refunded");
+        assert_eq!(parsed_delta.refunded_cents, 5000);
+        assert!(parsed_delta.is_incremental_refund_delta);
+
+        let cumulative = serde_json::json!({
+            "transaction_id": "tx_partial_1",
+            "refunded_amount": 50.0,
+            "transaction": { "amount": 100.0 },
+            "currency": "USD"
+        });
+        let parsed_cum =
+            parse_transaction_value(&cumulative, Some("refund.created")).expect("parsed cum");
+        assert_eq!(parsed_cum.status, "partially_refunded");
+        assert_eq!(parsed_cum.refunded_cents, 5000);
+        assert!(!parsed_cum.is_incremental_refund_delta);
+    }
+
+    #[tokio::test]
+    async fn duplicate_page_loop_with_unparseable_entry_still_aborts() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let mock = Router::new().route(
+            "/transactions",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                    // Every page includes an unparseable object (no id) plus an already-seen item
+                    // on page 2+, which previously bypassed `parsed_on_page == items.len()`.
+                    let data = json!([
+                        { "id": "tx_dup_guard_1", "amount": 15.0, "status": "succeeded" },
+                        { "unexpected": "missing_id" }
+                    ]);
+                    Json(json!({
+                        "data": data,
+                        "links": { "next": format!("http://mock/transactions?page={}", page + 1) }
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        }));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result =
+            fetch_givebutter_transactions_with_meta(&client, &format!("http://{addr}"), "key", 10)
+                .await
+                .expect("should abort duplicate page loop despite unparseable item");
+
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(result.truncated);
+        assert!(result.stopped_on_duplicate_page);
+        assert_eq!(result.transactions.len(), 1);
     }
 }

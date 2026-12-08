@@ -10,6 +10,24 @@ use super::{
     sanitize_control_chars,
 };
 
+fn validate_active_restriction_type(restriction_type: &str) -> PrivacyResult<&'static str> {
+    let clean = restriction_type.trim().to_ascii_lowercase();
+    super::ACTIVE_RESTRICTION_TYPES
+        .iter()
+        .find(|(k, _)| *k == clean)
+        .map(|(k, _)| *k)
+        .ok_or_else(|| {
+            let valid = super::ACTIVE_RESTRICTION_TYPES
+                .iter()
+                .map(|(_, label)| *label)
+                .collect::<Vec<_>>()
+                .join(", ");
+            PrivacyError::Validation(format!(
+                "That opt-out category isn't recognized. Valid options: {valid}."
+            ))
+        })
+}
+
 fn validate_restriction_type(restriction_type: &str) -> PrivacyResult<&'static str> {
     let clean = restriction_type.trim().to_ascii_lowercase();
     super::RESTRICTION_TYPES
@@ -17,7 +35,7 @@ fn validate_restriction_type(restriction_type: &str) -> PrivacyResult<&'static s
         .find(|(k, _)| *k == clean)
         .map(|(k, _)| *k)
         .ok_or_else(|| {
-            let valid = super::RESTRICTION_TYPES
+            let valid = super::ACTIVE_RESTRICTION_TYPES
                 .iter()
                 .map(|(_, label)| *label)
                 .collect::<Vec<_>>()
@@ -38,7 +56,7 @@ pub async fn add_restriction(
     restriction_type: &str,
     reason: Option<&str>,
 ) -> PrivacyResult<(ProcessingRestrictionRow, bool)> {
-    let valid_type = validate_restriction_type(restriction_type)?;
+    let valid_type = validate_active_restriction_type(restriction_type)?;
     let clean_reason = reason
         .map(sanitize_control_chars)
         .filter(|s| !s.is_empty())

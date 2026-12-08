@@ -3753,12 +3753,14 @@ pub async fn execute_member_erasure_scoped(
 }
 
 /// Atomically execute Bot-Owner network-wide right-to-erasure across every guild in `network_id`,
-/// returning the full [`ErasureExecutionOutcome`] (including Ask-a-Mod threads closed for locking).
-pub async fn execute_network_member_erasure_outcome(
+/// snapshotting `actor_name` in `admin_audit_logs` (`HYG-03`) and returning the full
+/// [`ErasureExecutionOutcome`] (including Ask-a-Mod threads closed for locking).
+pub async fn execute_network_member_erasure_outcome_named(
     pool: &PgPool,
     network_id: i64,
     user_id: u64,
     actor_id: u64,
+    actor_name: &str,
 ) -> PrivacyResult<ErasureExecutionOutcome> {
     let mut tx = pool.begin().await?;
     let scope = PrivacyScope::for_network_in_tx(&mut tx, network_id).await?;
@@ -3806,7 +3808,7 @@ pub async fn execute_network_member_erasure_outcome(
             "privacy.network_erasure_executed",
             format!("Executed network #{network_id} erasure"),
         )
-        .actor(Some(actor_id), "")
+        .actor(Some(actor_id), actor_name)
         .target(
             AuditTargetType::Network,
             network_id,
@@ -3826,6 +3828,17 @@ pub async fn execute_network_member_erasure_outcome(
 
     tx.commit().await?;
     Ok(outcome)
+}
+
+/// Atomically execute Bot-Owner network-wide right-to-erasure across every guild in `network_id`,
+/// returning the full [`ErasureExecutionOutcome`] (including Ask-a-Mod threads closed for locking).
+pub async fn execute_network_member_erasure_outcome(
+    pool: &PgPool,
+    network_id: i64,
+    user_id: u64,
+    actor_id: u64,
+) -> PrivacyResult<ErasureExecutionOutcome> {
+    execute_network_member_erasure_outcome_named(pool, network_id, user_id, actor_id, "").await
 }
 
 /// Atomically execute Bot-Owner network-wide right-to-erasure across every guild in `network_id`,

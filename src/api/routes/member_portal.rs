@@ -189,14 +189,22 @@ pub async fn get_member_portal(
 
     let gcfg = state.guild_config(gid).await;
     let now = Utc::now();
+    let is_member = member.is_guild_member;
     let handle = state.discord_handle().await;
-    let guild_name = handle
-        .as_ref()
-        .and_then(|h| h.cache.guild(GuildId::new(gid)).map(|g| g.name.to_string()))
-        .or_else(|| gcfg.guild_name.clone())
-        .unwrap_or_else(|| "Community Server".to_string());
+    // Gate guild-level metadata (`guild_name`, `network_name`, sharing flags, feature flags,
+    // milestone role names) strictly on verified current guild membership (`SEC-06`) so non-members
+    // probing arbitrary guild IDs only receive their own personal DSR/appeals shell.
+    let guild_name = if is_member {
+        handle
+            .as_ref()
+            .and_then(|h| h.cache.guild(GuildId::new(gid)).map(|g| g.name.to_string()))
+            .or_else(|| gcfg.guild_name.clone())
+            .unwrap_or_else(|| "Community Server".to_string())
+    } else {
+        "Community Server".to_string()
+    };
 
-    let donations_enabled = gcfg.share_givebutter_supporters;
+    let donations_enabled = is_member && gcfg.share_givebutter_supporters;
     let ledger_gid_opt = if donations_enabled {
         Some(state.primary_guild_id().await.unwrap_or(gid))
     } else {
@@ -207,11 +215,15 @@ pub async fn get_member_portal(
     // request never saturates the shared PgPool, while propagating critical DB errors rather than
     // swallowing them.
 
-    // Stage 1 (4 queries): Guild settings & member privacy preferences.
-    let (lb_settings, restrictions, consents, qa_settings) = tokio::try_join!(
+    // Stage 1 (<= 4 queries): Guild feature flags (current members only) & member privacy preferences.
+    let (public_leaderboard_enabled, restrictions, consents, qa_enabled) = tokio::try_join!(
         async {
+            if !is_member {
+                return Ok(false);
+            }
             db::xp_ledger::get_public_leaderboard_settings(&state.pool, gid)
                 .await
+                .map(|s| s.enabled)
                 .map_err(|err| internal_db_error("get_public_leaderboard_settings", err))
         },
         async {
@@ -229,8 +241,12 @@ pub async fn get_member_portal(
                 .map_err(|err| internal_db_error("list_active_consents", err))
         },
         async {
+            if !is_member {
+                return Ok(false);
+            }
             db::qa::get_settings(&state.pool, gid)
                 .await
+                .map(|s| s.enabled)
                 .map_err(|err| internal_db_error("get_qa_settings", err))
         },
     )?;
@@ -325,14 +341,20 @@ pub async fn get_member_portal(
         },
     )?;
 
-    // Stage 3 (4 queries): XP multipliers/rewards & Tomato stats/inventory.
+    // Stage 3 (<= 4 queries): XP multipliers/rewards (current members only) & Tomato stats/inventory.
     let (role_multipliers, rewards, stats_opt, inv_map) = tokio::try_join!(
         async {
+            if !is_member {
+                return Ok(Vec::new());
+            }
             db::xp_ledger::list_role_multipliers(&state.pool, gid)
                 .await
                 .map_err(|err| internal_db_error("list_role_multipliers", err))
         },
         async {
+            if !is_member {
+                return Ok(Vec::new());
+            }
             db::levels::list_level_role_rewards(&state.pool, gid)
                 .await
                 .map_err(|err| internal_db_error("list_level_role_rewards", err))
@@ -450,23 +472,27 @@ pub async fn get_member_portal(
     let effective_multiplier =
         db::xp_ledger::effective_multiplier_for_roles(&role_multipliers, &member_role_ids);
 
-    let next_role_reward = rewards.into_iter().find(|r| r.level > level).map(|r| {
-        let role_name = from_db_id(r.role_id)
-            .and_then(|rid| {
-                handle.as_ref().and_then(|h| {
-                    h.cache.guild(GuildId::new(gid)).and_then(|g| {
-                        g.roles
-                            .get(&RoleId::new(rid.get()))
-                            .map(|role| role.name.to_string())
+    let next_role_reward = if is_member {
+        rewards.into_iter().find(|r| r.level > level).map(|r| {
+            let role_name = from_db_id(r.role_id)
+                .and_then(|rid| {
+                    handle.as_ref().and_then(|h| {
+                        h.cache.guild(GuildId::new(gid)).and_then(|g| {
+                            g.roles
+                                .get(&RoleId::new(rid.get()))
+                                .map(|role| role.name.to_string())
+                        })
                     })
                 })
-            })
-            .unwrap_or_else(|| "Milestone Role".to_string());
-        PortalNextRewardDto {
-            level: r.level,
-            role_name,
-        }
-    });
+                .unwrap_or_else(|| "Milestone Role".to_string());
+            PortalNextRewardDto {
+                level: r.level,
+                role_name,
+            }
+        })
+    } else {
+        None
+    };
 
     // 3. Tomato Game 2.0 + Goose Arsenal summary
     let tomato_stats = stats_opt.unwrap_or(TomatoStats {
@@ -530,7 +556,6 @@ pub async fn get_member_portal(
         .collect();
 
     // 4. Community Q&A summary
-    let qa_enabled = qa_settings.enabled;
     let (total_q, approved_q, pending_q, total_answers) = qa_counts;
     let recent_questions = recent_q_rows
         .into_iter()
@@ -600,12 +625,12 @@ pub async fn get_member_portal(
         avatar_url: member.avatar_url,
         guild_id: gid.to_string(),
         guild_name,
-        is_guild_member: member.is_guild_member,
-        network_name: gcfg.network_name.clone(),
-        share_tomato_economy: gcfg.share_tomato_economy,
-        share_privacy_preferences: gcfg.share_privacy_preferences,
-        share_givebutter_supporters: gcfg.share_givebutter_supporters,
-        public_leaderboard_enabled: lb_settings.enabled,
+        is_guild_member: is_member,
+        network_name: is_member.then_some(gcfg.network_name.clone()).flatten(),
+        share_tomato_economy: is_member && gcfg.share_tomato_economy,
+        share_privacy_preferences: is_member && gcfg.share_privacy_preferences,
+        share_givebutter_supporters: is_member && gcfg.share_givebutter_supporters,
+        public_leaderboard_enabled,
         xp: PortalXpSummaryDto {
             xp_opted_out,
             total_xp,
@@ -630,7 +655,7 @@ pub async fn get_member_portal(
             game_opted_out: game_opted_out || tomato_stats.opted_out,
             play_mode,
             player_title: player_title(&tomato_stats),
-            shared_across_network: gcfg.share_tomato_economy,
+            shared_across_network: is_member && gcfg.share_tomato_economy,
             coins: tomato_stats.coins,
             daily_streak: effective_streak,
             best_daily_streak: tomato_stats.best_daily_streak,

@@ -8,6 +8,7 @@ use tracing::{error, warn};
 
 use crate::api::auth::{
     AdminAuth, ApiError, MemberAuth, RequiredGuild, ResolvedGuild, SESSION_COOKIE_NAME,
+    StaffSession,
 };
 use crate::api::{OptionalConnectInfo, extract_client_rate_limit_key};
 use crate::bot::donations::{
@@ -22,6 +23,14 @@ use crate::db::privacy::{
 };
 use crate::serde_snowflake::{from_db_id, parse_snowflake};
 use crate::state::AppState;
+
+fn staff_audit_actor_name(staff: &StaffSession) -> &str {
+    if !staff.display_name.trim().is_empty() {
+        &staff.display_name
+    } else {
+        &staff.username
+    }
+}
 
 fn map_privacy_error(err: PrivacyError) -> ApiError {
     match err {
@@ -181,30 +190,46 @@ pub struct PublicPrivacyPolicyResponse {
 
 pub async fn get_public_privacy_policy() -> Json<PublicPrivacyPolicyResponse> {
     Json(PublicPrivacyPolicyResponse {
-        version: "1.0",
-        effective_date: "2026-12-01",
+        version: "2.0",
+        effective_date: "2026-12-07",
         organization: "Wanna Learn More Network (WLMN)",
-        summary: "We collect only the minimum Discord activity and community data needed to run a safe, welcoming learning space — and you stay in control of your data at all times.",
+        summary: "We collect only the minimum Discord activity and community data needed to run a safe, welcoming learning space, and you stay in control of your data at all times.",
         sections: vec![
             PublicPrivacyPolicySection {
                 heading: "What Data We Store",
-                body: "We store your Discord user ID alongside server participation data you create or trigger: onboarding approval status, optional onboarding census selections, Welcome Wagon check-in and message counts, XP and level totals, Tomato Game stats and bag inventory, Community Q&A questions/answers/votes, Suggestions, Ask a Mod thread transcripts, and moderation safety records.",
+                body: "We store your Discord user ID alongside server participation records you create or trigger: (1) Onboarding and Welcome records (approval status, optional Onboarding Census responses, Welcome Wagon queue state, check-in DMs, and message counts); (2) Member Profiles and Birthdays (optional /profile details you enter, including display name, pronouns, bio, location, timezone, birthday month/day, avatar URL, and birthday announcement logs); (3) Levels and Games (XP totals, rolling XP ledger, level milestones, Tomato Game stats and bag inventory, and Goose Chaos tables covering arsenal, activity, rampages, and event actions); (4) Community Contributions (Community Q&A questions, answers, and votes; Suggestions and votes; and Ask a Mod private thread transcripts); (5) Givebutter Donations and Supporter Links (transaction amounts, currency, refund status, campaign code, recurring flag, one-way HMAC-SHA256 donor email hashes, masked email previews such as a***e@e***.com, donor-to-Discord links, short-lived claim challenges with hashed codes and source hashes, and claim audit events; plaintext donor emails are never stored in our database); (6) Safety and Moderation Records (warnings, moderation logs, temporary bans, appeals, channel safety flags, and safety flag abuse controls including restrictions and rate-limit telemetry); and (7) Unified Admin Audit Logs and Dashboard OAuth2 Sessions (staff configuration/moderation accountability logs retained at least 365 days, plus active web sessions storing Discord username, display name, avatar URL, browser user-agent, and manageable guild metadata).",
+            },
+            PublicPrivacyPolicySection {
+                heading: "Lawful Bases for Processing",
+                body: "We rely on clear lawful bases for each category: Consent (GDPR Art. 6(1)(a)) for optional member profiles and birthdays (profile_data), Onboarding Census responses (census_data), and explicit feature consents you grant and may withdraw at any time; Contract / Member-Requested Service (Art. 6(1)(b)) for linking verified Givebutter donations to grant Discord Supporter role perks when you initiate a claim and for maintaining your web sign-in session; Legitimate Interests (Art. 6(1)(f)) for community moderation, anti-abuse safety flag controls, onboarding support, XP/games/Q&A community features (each with opt-out controls), and administrative accountability logs; and Legal Obligation / Compliance (Art. 6(1)(c) and Art. 17(3)(b)) for hashed data-rights compliance archives, financial donation ledger integrity, and safety records.",
+            },
+            PublicPrivacyPolicySection {
+                heading: "Third-Party Sub-Processors & Transfers",
+                body: "We rely on three external service providers: (1) Discord (bot gateway events, slash commands, role/channel updates, DMs, and OAuth2 authentication under Discord's Privacy Policy); (2) Givebutter (donation processing, webhooks, and REST ledger reconciliation when Supporter perks are enabled); and (3) Transactional Email Delivery (Resend or a configured custom email webhook), to which your email address is transmitted solely in transit when you request a one-time 6-digit Supporter claim verification code. We never sell personal data or share it with advertising brokers.",
+            },
+            PublicPrivacyPolicySection {
+                heading: "Community Network Cross-Server Sharing",
+                body: "Servers linked together in a Community Network may optionally share Tomato Game stats/inventory, Givebutter Supporter perks (hosted on the Primary Server's donation ledger), or privacy opt-outs and consents across linked servers. When network sharing is active, Privacy Settings and /privacy info show which network applies. Single-server deletion removes local server data while retaining shared network records still used by other linked servers until you request platform-wide or network-wide erasure.",
             },
             PublicPrivacyPolicySection {
                 heading: "How We Protect Your Identity",
-                body: "Community Q&A questions, answers, and Suggestions are anonymous publicly by default unless you choose to display your name. Public read-only APIs never expose raw Discord user IDs or internal moderator notes.",
+                body: "Community Q&A questions, answers, and Suggestions are anonymous publicly by default unless you choose to display your name. Public read-only APIs never expose raw Discord user IDs or internal staff notes. Donor emails are masked and hashed with keyed HMAC-SHA256, dashboard sessions use signed HttpOnly cookies, and administrative audit logs redact inline credentials and plaintext email addresses.",
             },
             PublicPrivacyPolicySection {
                 heading: "Your Choices & Controls",
-                body: "You can pause future collection for XP tracking, games, Q&A, birthday posts, or onboarding check-in DMs at any time using /privacy opt-out in Discord or Privacy Settings on the web. You can also download a full copy of your data in JSON or CSV format, or request deletion of your personal data.",
+                body: "You can pause future collection or withdraw consent at any time using /privacy opt-out, /privacy revoke-consent, /tomato-optout, or Privacy Settings on the web (covering XP tracking, Tomato & Goose games, Q&A, birthday announcements, onboarding check-in DMs, community profiles, and onboarding census responses). You can also download a full copy of your data in JSON or CSV format, request corrections, or erase your personal data.",
             },
             PublicPrivacyPolicySection {
                 heading: "How Deletion Works",
-                body: "When you request deletion, we hard-delete your personal progression, game state, votes, preferences, and active sessions, and redact & anonymize text in community Q&A, Suggestions, and Ask a Mod threads. Safety warnings and moderation audit logs are retained where necessary for community safety and legal accountability.",
+                body: "When you request deletion, we hard-delete your personal progression, member profile, census answers, game state, votes, preferences, donor links, and active sessions (preserving your current portal session only for single-server erasure so you can view your confirmation), close and lock open Ask a Mod threads, withdraw pending appeals, and redact and anonymize text in Community Q&A, Suggestions, Ask a Mod threads, and non-exempt admin audit logs. Safety warnings, moderation records, and Givebutter financial transaction records (donation_records) are retained as exempt where necessary for community safety, accounting, and legal accountability, and post-erasure self-erasure compliance entries are pseudonymized.",
             },
             PublicPrivacyPolicySection {
-                heading: "Retention & Response Times",
-                body: "We respond to all formal data rights requests within 30 days. Completed data requests are archived with one-way hashed identifiers (no plaintext user IDs) after the retention window so we can prove compliance without keeping unnecessary personal details.",
+                heading: "Retention Windows & Response Times",
+                body: "We respond to all formal data rights requests within 30 days. Automated daily retention sweeps enforce category windows: Dashboard OAuth2 sessions expire after 7 days and expired/revoked sessions are pruned daily; onboarding check-in DMs, graduated/departed welcome queue entries, posted/failed scheduled messages, and Goose Chaos activity/event identifiers are pruned or anonymized after max(server retention setting, 30 days); abandoned unclosed data rights requests are scrubbed and closed after 90 days; donation claim challenges are pruned after 90 days; XP ledger entries, donation webhook/claim audit logs, and safety flag abuse telemetry are pruned after max(server retention setting, 90 days); synced revoked or expired donor links and SAM channel health history are pruned after max(server retention setting, 180 days); unified admin audit logs and finalized data-rights request archival (into one-way HMAC-SHA256 hashed compliance proofs with no plaintext user IDs) use at least 365 days; birthday announcement logs are pruned after 400 days; lifted processing restrictions and revoked consent logs are anonymized after 730 days (with staff actor IDs scrubbed after 365 days); and moderation safety records and financial donation records are retained as needed for community safety and accounting compliance.",
+            },
+            PublicPrivacyPolicySection {
+                heading: "Data Controller & Contact",
+                body: "Data processing is operated by Wanna Learn More Network (WLMN) and the administrators of each participating Discord server. You can exercise your privacy rights without signing in via the public Data Rights Request form (/privacy/request), manage settings directly in /privacy on the web or in Discord, or contact server administrators through /ask-a-mod in Discord.",
             },
         ],
         opt_out_persistence_notice: OPT_OUT_PERSISTENCE_NOTICE,
@@ -277,12 +302,20 @@ pub async fn submit_public_dsr(
         ));
     }
 
-    let uid = parse_snowflake(payload.discord_user_id.trim())
+    let cleaned_id = payload.discord_user_id.trim();
+    if !(17..=19).contains(&cleaned_id.len()) || !cleaned_id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Please enter a valid Discord User ID (17 to 19 digits).",
+        ));
+    }
+    let uid = parse_snowflake(cleaned_id)
         .map_err(|_| {
             ApiError::with_code(
                 StatusCode::BAD_REQUEST,
                 "validation",
-                "Please enter a valid Discord User ID (17–20 digits).",
+                "Please enter a valid Discord User ID (17 to 19 digits).",
             )
         })?
         .get();
@@ -392,9 +425,8 @@ pub async fn get_member_privacy_state(
     Ok(Json(MemberPrivacyStateResponse {
         user_id: member.user_id,
         guild_id: gid.to_string(),
-        privacy_scope_shared: gcfg.share_privacy_preferences,
-        network_name: gcfg
-            .share_privacy_preferences
+        privacy_scope_shared: member.is_guild_member && gcfg.share_privacy_preferences,
+        network_name: (member.is_guild_member && gcfg.share_privacy_preferences)
             .then_some(gcfg.network_name.clone())
             .flatten(),
         restrictions,
@@ -503,22 +535,21 @@ pub async fn delete_my_data(
     let closed_ask_mod_threads = outcome.closed_ask_mod_threads;
     let session_cleared = outcome.session_cleared;
 
-    // Evict in-memory voice XP session state and guild config cache (in case flag_notify_user_ids
+    // Evict in-memory active voice XP sessions AND pending departed voice settlements under
+    // `voice_xp_lock_for` (`CHAOS-11`), plus guild config cache (in case `flag_notify_user_ids`
     // was scrubbed) so erased members never accrue retroactive voice XP or receive stale alerts.
     match &target_scope {
         PrivacyScope::Guild { guild_id, .. } => {
-            state.voice_xp_sessions.remove(&(*guild_id, uid));
+            crate::bot::levels::voice::evict_user_voice_state(&state, Some(*guild_id), uid).await;
             state.invalidate_guild_config(*guild_id);
         }
         PrivacyScope::PlatformAll => {
-            state
-                .voice_xp_sessions
-                .retain(|&(_, session_uid), _| session_uid != uid);
+            crate::bot::levels::voice::evict_user_voice_state(&state, None, uid).await;
             state.invalidate_all_guild_configs();
         }
         PrivacyScope::Network { guild_ids, .. } => {
             for &gid in guild_ids {
-                state.voice_xp_sessions.remove(&(gid, uid));
+                crate::bot::levels::voice::evict_user_voice_state(&state, Some(gid), uid).await;
                 state.invalidate_guild_config(gid);
             }
         }
@@ -538,21 +569,28 @@ pub async fn delete_my_data(
     )
     .await;
 
-    // Self-service audit entry is fail-open because erasure has already committed.
+    // Self-service compliance entry is pseudonymized (`target_user_id = None`, `moderator_id = 0`)
+    // so post-erasure `moderation_logs` never re-persist plaintext Discord user IDs (`PRIV-14`).
     let audit_gid = match member.guild_id_u64 {
         Some(gid) => Some(gid),
         None => state.primary_guild_id().await,
     };
     if let Some(gid) = audit_gid {
+        let subject_tag = state
+            .config
+            .valid_privacy_archive_hash_secret()
+            .and_then(|secret| privacy::hash_user_id_for_archive(uid as i64, secret).ok())
+            .map(|h| format!("subject_hmac={h}"))
+            .unwrap_or_else(|| "subject=pseudonymized".to_string());
         let _ = db::moderation::record_action(
             &state.pool,
             gid,
             "privacy_self_erasure",
-            Some(uid),
             None,
-            uid,
+            None,
+            0,
             &format!(
-                "Self-service erasure completed (scope={}, deleted={}, anonymized={}, exempt={})",
+                "Self-service erasure completed ({subject_tag}, scope={}, deleted={}, anonymized={}, exempt={})",
                 if guild_only { "guild" } else { "all" },
                 summary.total_deleted,
                 summary.total_anonymized,
@@ -831,9 +869,15 @@ pub async fn verify_admin_dsr_identity(
     let guild_id = admin.require_guild_id()?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
     // Atomically lock row (`FOR UPDATE`), update identity verification, and write audit log in one tx.
-    let updated = privacy::verify_dsr_identity_with_audit(&state.pool, guild_id, dsr_id, admin_id)
-        .await
-        .map_err(map_privacy_error)?;
+    let updated = privacy::verify_dsr_identity_with_audit_named(
+        &state.pool,
+        guild_id,
+        dsr_id,
+        admin_id,
+        staff_audit_actor_name(&admin),
+    )
+    .await
+    .map_err(map_privacy_error)?;
 
     let label = dsr_type_label(&updated.request_type).unwrap_or("Data request");
     Ok(Json(AdminDsrDetailResponse {
@@ -1030,16 +1074,22 @@ pub async fn execute_admin_dsr_erasure(
         }));
     }
 
-    let (_updated, outcome) =
-        privacy::execute_dsr_erasure_with_audit_outcome(&state.pool, guild_id, dsr_id, admin_id)
-            .await
-            .map_err(map_privacy_error)?;
+    let (_updated, outcome) = privacy::execute_dsr_erasure_with_audit_outcome_named(
+        &state.pool,
+        guild_id,
+        dsr_id,
+        admin_id,
+        staff_audit_actor_name(&admin),
+    )
+    .await
+    .map_err(map_privacy_error)?;
     let summary = outcome.summary;
     let verified_donor_guilds = outcome.verified_donor_guilds;
     let closed_ask_mod_threads = outcome.closed_ask_mod_threads;
 
-    // Evict in-memory voice XP session state and cached guild settings for the erased member.
-    state.voice_xp_sessions.remove(&(guild_id, uid));
+    // Evict active voice XP sessions AND pending departed voice settlements under
+    // `voice_xp_lock_for` (`CHAOS-11`), plus cached guild settings for the erased member.
+    crate::bot::levels::voice::evict_user_voice_state(&state, Some(guild_id), uid).await;
     state.invalidate_guild_config(guild_id);
 
     // Best-effort lock & archive open Ask-a-Mod Discord threads closed during erasure (`CHAOS-06`).
@@ -1077,11 +1127,12 @@ pub async fn update_admin_dsr(
 ) -> Result<Json<AdminDsrDetailResponse>, ApiError> {
     let guild_id = admin.require_guild_id()?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
-    let updated = privacy::update_dsr_with_audit(
+    let updated = privacy::update_dsr_with_audit_named(
         &state.pool,
         guild_id,
         dsr_id,
         admin_id,
+        staff_audit_actor_name(&admin),
         payload.status.as_deref(),
         payload.admin_notes.as_deref(),
     )
@@ -1280,6 +1331,8 @@ pub async fn run_admin_privacy_retention(
             "abandoned_dsrs_scrubbed": report.abandoned_dsrs_scrubbed,
             "dsrs_skipped_integrity": report.dsrs_skipped_integrity,
             "stale_sessions_pruned": report.stale_sessions_pruned,
+            "revoked_donor_links_pruned": report.revoked_donor_links_pruned,
+            "self_erasure_logs_pseudonymized": report.self_erasure_logs_pseudonymized,
             "admin_audit_logs_pruned": report.admin_audit_logs_pruned,
         })),
     )

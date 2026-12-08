@@ -122,6 +122,7 @@ pub struct DonationOverviewStats {
     pub qualifying_donations: i64,
     pub refunded_donations: i64,
     pub total_net_cents: i64,
+    pub net_cents_by_currency: BTreeMap<String, i64>,
     pub failed_webhooks_24h: i64,
 }
 
@@ -155,6 +156,17 @@ pub(super) async fn lock_donor_email_xact(
 pub async fn upsert_donation_record(
     pool: &PgPool,
     input: &UpsertDonationRecordInput,
+) -> DonationResult<UpsertDonationRecordOutcome> {
+    upsert_donation_record_with_refund_mode(pool, input, false).await
+}
+
+/// Upsert a donation record into the ledger, optionally accumulating `input.refunded_cents`
+/// incrementally on conflict when processing a Givebutter `refund.*` webhook that reports only the
+/// per-event refund delta (without an explicit cumulative `refunded_amount` total).
+pub async fn upsert_donation_record_with_refund_mode(
+    pool: &PgPool,
+    input: &UpsertDonationRecordInput,
+    incremental_refund_delta: bool,
 ) -> DonationResult<UpsertDonationRecordOutcome> {
     let mut tx = pool.begin().await?;
 
@@ -215,20 +227,44 @@ pub async fn upsert_donation_record(
             donor_email_hash = COALESCE(EXCLUDED.donor_email_hash, donation_records.donor_email_hash),
             masked_email     = COALESCE(EXCLUDED.masked_email, donation_records.masked_email),
             amount_cents     = GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents),
-            refunded_cents   = GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents),
+            refunded_cents   = CASE
+                                 WHEN $15::boolean THEN
+                                     CASE
+                                         WHEN GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents) > 0
+                                             THEN LEAST(
+                                                 donation_records.refunded_cents + EXCLUDED.refunded_cents,
+                                                 GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents)
+                                             )
+                                         ELSE donation_records.refunded_cents + EXCLUDED.refunded_cents
+                                     END
+                                 ELSE GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents)
+                               END,
             currency         = EXCLUDED.currency,
             status           = CASE
                                  WHEN donation_records.status = 'refunded'
                                       OR EXCLUDED.status = 'refunded'
                                       OR (
                                           GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents) > 0
-                                          AND GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents)
-                                              >= GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents)
+                                          AND (
+                                              CASE
+                                                  WHEN $15::boolean THEN
+                                                      LEAST(
+                                                          donation_records.refunded_cents + EXCLUDED.refunded_cents,
+                                                          GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents)
+                                                      )
+                                                  ELSE GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents)
+                                              END
+                                          ) >= GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents)
                                       )
                                      THEN 'refunded'
                                  WHEN donation_records.status = 'partially_refunded'
                                       OR EXCLUDED.status = 'partially_refunded'
-                                      OR GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents) > 0
+                                      OR (
+                                          CASE
+                                              WHEN $15::boolean THEN donation_records.refunded_cents + EXCLUDED.refunded_cents
+                                              ELSE GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents)
+                                          END
+                                      ) > 0
                                      THEN 'partially_refunded'
                                  WHEN donation_records.status = 'succeeded'
                                       OR EXCLUDED.status = 'succeeded'
@@ -262,6 +298,7 @@ pub async fn upsert_donation_record(
     .bind(&input.donated_at)
     .bind(&input.refunded_at)
     .bind(&input.source)
+    .bind(incremental_refund_delta)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -1014,7 +1051,7 @@ pub async fn get_overview_stats(
             COUNT(*)::bigint,
             COALESCE(SUM(CASE WHEN status IN ('succeeded', 'partially_refunded') AND amount_cents > 0 AND refunded_cents < amount_cents THEN 1 ELSE 0 END), 0)::bigint,
             COALESCE(SUM(CASE WHEN status = 'refunded' OR (amount_cents > 0 AND refunded_cents >= amount_cents) THEN 1 ELSE 0 END), 0)::bigint,
-            COALESCE(SUM(GREATEST(amount_cents - refunded_cents, 0)), 0)::bigint
+            COALESCE(SUM(GREATEST(amount_cents - refunded_cents, 0)) FILTER (WHERE status IN ('succeeded', 'partially_refunded')), 0)::bigint
         FROM donation_records
         WHERE guild_id = $1
         "#,
@@ -1022,6 +1059,24 @@ pub async fn get_overview_stats(
     .bind(gid)
     .fetch_one(pool)
     .await?;
+
+    let currency_rows: Vec<(String, i64)> = sqlx::query_as(
+        r#"
+        SELECT
+            UPPER(COALESCE(NULLIF(TRIM(currency), ''), 'USD')) AS currency,
+            COALESCE(SUM(GREATEST(amount_cents - refunded_cents, 0)), 0)::bigint AS net_cents
+        FROM donation_records
+        WHERE guild_id = $1
+          AND status IN ('succeeded', 'partially_refunded')
+          AND amount_cents > refunded_cents
+        GROUP BY UPPER(COALESCE(NULLIF(TRIM(currency), ''), 'USD'))
+        ORDER BY currency ASC
+        "#,
+    )
+    .bind(gid)
+    .fetch_all(pool)
+    .await?;
+    let net_cents_by_currency: BTreeMap<String, i64> = currency_rows.into_iter().collect();
 
     let cutoff_24h = (chrono::Utc::now() - chrono::Duration::hours(24))
         .format("%Y-%m-%dT%H:%M:%SZ")
@@ -1048,6 +1103,7 @@ pub async fn get_overview_stats(
         qualifying_donations,
         refunded_donations,
         total_net_cents,
+        net_cents_by_currency,
         failed_webhooks_24h,
     })
 }

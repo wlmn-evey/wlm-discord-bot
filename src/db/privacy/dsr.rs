@@ -219,7 +219,7 @@ async fn verify_dsr_identity_inner(
     guild_id: u64,
     dsr_id: i64,
     admin_id: u64,
-    write_audit: bool,
+    audit_actor_name: Option<&str>,
 ) -> PrivacyResult<DsrRow> {
     let mut tx = pool.begin().await?;
     let existing: DsrRow = sqlx::query_as(
@@ -271,7 +271,7 @@ async fn verify_dsr_identity_inner(
         )
     })?;
 
-    if write_audit {
+    if let Some(actor_name) = audit_actor_name {
         let target_uid = from_db_id(updated.discord_user_id).map(|n| n.get());
         record_privacy_audit_in_tx(
             &mut tx,
@@ -288,7 +288,7 @@ async fn verify_dsr_identity_inner(
             "privacy.dsr_identity_verified",
             format!("Verified identity for DSR #{dsr_id}"),
         )
-        .actor(Some(admin_id), "")
+        .actor(Some(admin_id), actor_name)
         .target(AuditTargetType::Dsr, dsr_id, format!("DSR #{dsr_id}"))
         .details(serde_json::json!({
             "dsr_id": dsr_id,
@@ -312,7 +312,19 @@ pub async fn verify_dsr_identity(
     dsr_id: i64,
     admin_id: u64,
 ) -> PrivacyResult<DsrRow> {
-    verify_dsr_identity_inner(pool, guild_id, dsr_id, admin_id, false).await
+    verify_dsr_identity_inner(pool, guild_id, dsr_id, admin_id, None).await
+}
+
+/// Atomically verify DSR identity and write the GDPR `moderation_logs` + unified `admin_audit_logs`
+/// rows in one transaction, snapshotting `actor_name` (`HYG-03`).
+pub async fn verify_dsr_identity_with_audit_named(
+    pool: &PgPool,
+    guild_id: u64,
+    dsr_id: i64,
+    admin_id: u64,
+    actor_name: &str,
+) -> PrivacyResult<DsrRow> {
+    verify_dsr_identity_inner(pool, guild_id, dsr_id, admin_id, Some(actor_name)).await
 }
 
 /// Atomically verify DSR identity and write the GDPR `moderation_logs` audit row in one transaction.
@@ -322,7 +334,7 @@ pub async fn verify_dsr_identity_with_audit(
     dsr_id: i64,
     admin_id: u64,
 ) -> PrivacyResult<DsrRow> {
-    verify_dsr_identity_inner(pool, guild_id, dsr_id, admin_id, true).await
+    verify_dsr_identity_with_audit_named(pool, guild_id, dsr_id, admin_id, "").await
 }
 
 async fn update_dsr_inner(
@@ -332,7 +344,7 @@ async fn update_dsr_inner(
     admin_id: u64,
     new_status: Option<&str>,
     admin_notes: Option<&str>,
-    write_audit: bool,
+    audit_actor_name: Option<&str>,
 ) -> PrivacyResult<DsrRow> {
     let mut tx = pool.begin().await?;
     let existing: DsrRow = sqlx::query_as(
@@ -445,7 +457,7 @@ async fn update_dsr_inner(
         })?
     };
 
-    if write_audit {
+    if let Some(actor_name) = audit_actor_name {
         let target_uid = from_db_id(updated.discord_user_id).map(|n| n.get());
         record_privacy_audit_in_tx(
             &mut tx,
@@ -462,7 +474,7 @@ async fn update_dsr_inner(
             "privacy.dsr_updated",
             format!("Updated DSR #{dsr_id} (status: {})", updated.status),
         )
-        .actor(Some(admin_id), "")
+        .actor(Some(admin_id), actor_name)
         .target(AuditTargetType::Dsr, dsr_id, format!("DSR #{dsr_id}"))
         .details(serde_json::json!({
             "dsr_id": dsr_id,
@@ -500,7 +512,30 @@ pub async fn update_dsr(
         admin_id,
         new_status,
         admin_notes,
-        false,
+        None,
+    )
+    .await
+}
+
+/// Atomically update a DSR and record the `moderation_logs` + unified `admin_audit_logs` rows
+/// in one transaction, snapshotting `actor_name` (`HYG-03`).
+pub async fn update_dsr_with_audit_named(
+    pool: &PgPool,
+    guild_id: u64,
+    dsr_id: i64,
+    admin_id: u64,
+    actor_name: &str,
+    new_status: Option<&str>,
+    admin_notes: Option<&str>,
+) -> PrivacyResult<DsrRow> {
+    update_dsr_inner(
+        pool,
+        guild_id,
+        dsr_id,
+        admin_id,
+        new_status,
+        admin_notes,
+        Some(actor_name),
     )
     .await
 }
@@ -514,14 +549,14 @@ pub async fn update_dsr_with_audit(
     new_status: Option<&str>,
     admin_notes: Option<&str>,
 ) -> PrivacyResult<DsrRow> {
-    update_dsr_inner(
+    update_dsr_with_audit_named(
         pool,
         guild_id,
         dsr_id,
         admin_id,
+        "",
         new_status,
         admin_notes,
-        true,
     )
     .await
 }
@@ -571,13 +606,15 @@ pub async fn mark_erasure_dsr_completed(
 }
 
 /// Atomically validate, execute right-to-erasure, mark a DSR `completed`, and write the
-/// `moderation_logs` GDPR audit entry inside ONE PostgreSQL transaction, returning the updated
-/// DSR row and full [`ErasureExecutionOutcome`] (including closed Ask-a-Mod threads & donor guilds).
-pub async fn execute_dsr_erasure_with_audit_outcome(
+/// `moderation_logs` + unified `admin_audit_logs` GDPR audit entries inside ONE PostgreSQL
+/// transaction (snapshotting `actor_name` per `HYG-03`), returning the updated DSR row and full
+/// [`ErasureExecutionOutcome`] (including closed Ask-a-Mod threads & donor guilds).
+pub async fn execute_dsr_erasure_with_audit_outcome_named(
     pool: &PgPool,
     guild_id: u64,
     dsr_id: i64,
     admin_id: u64,
+    actor_name: &str,
 ) -> PrivacyResult<(DsrRow, ErasureExecutionOutcome)> {
     let mut tx = pool.begin().await?;
 
@@ -693,7 +730,7 @@ pub async fn execute_dsr_erasure_with_audit_outcome(
             "privacy.dsr_erasure_executed",
             format!("Executed {} erasure for DSR #{dsr_id}", summary.scope),
         )
-        .actor(Some(admin_id), "")
+        .actor(Some(admin_id), actor_name)
         .target(AuditTargetType::Dsr, dsr_id, format!("DSR #{dsr_id}"))
         .target_user_ref(uid)
         .details(serde_json::json!({
@@ -710,6 +747,18 @@ pub async fn execute_dsr_erasure_with_audit_outcome(
 
     tx.commit().await?;
     Ok((updated, outcome))
+}
+
+/// Atomically validate, execute right-to-erasure, mark a DSR `completed`, and write the
+/// `moderation_logs` GDPR audit entry inside ONE PostgreSQL transaction, returning the updated
+/// DSR row and full [`ErasureExecutionOutcome`].
+pub async fn execute_dsr_erasure_with_audit_outcome(
+    pool: &PgPool,
+    guild_id: u64,
+    dsr_id: i64,
+    admin_id: u64,
+) -> PrivacyResult<(DsrRow, ErasureExecutionOutcome)> {
+    execute_dsr_erasure_with_audit_outcome_named(pool, guild_id, dsr_id, admin_id, "").await
 }
 
 /// Atomically validate, execute right-to-erasure, mark a DSR `completed`, and write the

@@ -20,6 +20,7 @@ pub struct RetentionRunReport {
     pub goose_records_anonymized: i64,
     pub donation_challenges_pruned: i64,
     pub donation_logs_pruned: i64,
+    pub revoked_donor_links_pruned: i64,
     pub scheduled_messages_pruned: i64,
     pub birthday_logs_pruned: i64,
     pub xp_ledger_pruned: i64,
@@ -27,6 +28,7 @@ pub struct RetentionRunReport {
     pub welcome_queue_pruned: i64,
     pub flag_abuse_events_pruned: i64,
     pub admin_audit_logs_pruned: i64,
+    pub self_erasure_logs_pseudonymized: i64,
 }
 
 /// Daily GDPR data-retention sweep:
@@ -189,12 +191,14 @@ pub async fn run_retention_cleanup<'a>(
         );
     }
 
-    // 2. Anonymize lifted_by on lifted restrictions older than 365 days within this guild's privacy scope
+    // 2. Anonymize lifted_by on lifted restrictions older than 365 days, and scrub `user_id` +
+    //    free-text `reason` on lifted restrictions older than 730 days (`PRIV-14`), matching
+    //    `privacy_consents` retention while never touching active (`lifted_at IS NULL`) rows.
     let privacy_scope = crate::db::networks::resolve_privacy_scope_key(pool, guild_id).await?;
     let restriction_cutoff = (Utc::now() - Duration::days(365))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
-    report.lifted_restrictions_anonymized = sqlx::query(
+    let scrubbed_365d = sqlx::query(
         r#"
         UPDATE processing_restrictions
         SET lifted_by = NULL
@@ -207,10 +211,29 @@ pub async fn run_retention_cleanup<'a>(
     .await?
     .rows_affected() as i64;
 
-    // 3. Anonymize revoked consent rows older than 730 days (retains Art. 7 grant/revoke timeline)
     let consent_cutoff = (Utc::now() - Duration::days(730))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
+    let scrubbed_730d = sqlx::query(
+        r#"
+        UPDATE processing_restrictions
+        SET user_id = 0,
+            reason = NULL,
+            lifted_by = NULL
+        WHERE scope_key = $2
+          AND lifted_at IS NOT NULL
+          AND lifted_at < $1
+          AND (user_id <> 0 OR reason IS NOT NULL OR lifted_by IS NOT NULL)
+        "#,
+    )
+    .bind(&consent_cutoff)
+    .bind(&privacy_scope)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+    report.lifted_restrictions_anonymized = scrubbed_365d + scrubbed_730d;
+
+    // 3. Anonymize revoked consent rows older than 730 days (retains Art. 7 grant/revoke timeline)
     report.revoked_consents_scrubbed = sqlx::query(
         r#"
         UPDATE privacy_consents
@@ -391,6 +414,27 @@ pub async fn run_retention_cleanup<'a>(
     .rows_affected() as i64;
     report.donation_logs_pruned = pruned_webhooks + pruned_runs + pruned_claim_audits;
 
+    // 7b. Prune synced revoked or expired donor links older than max(retention_days, 180) days (`PRIV-14`).
+    //     Never prune revoked links whose Discord Supporter role cleanup has not yet been confirmed
+    //     (`role_synced_at IS NULL`) so hourly reconciliation can still remove stranded roles.
+    let revoked_link_cutoff = (Utc::now() - Duration::days(settings.retention_days.max(180)))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    report.revoked_donor_links_pruned = sqlx::query(
+        r#"
+        DELETE FROM donor_member_links
+        WHERE guild_id = $1
+          AND status IN ('revoked', 'expired')
+          AND COALESCE(revoked_at, updated_at) < $2
+          AND (status = 'expired' OR role_synced_at IS NOT NULL)
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&revoked_link_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+
     // 8. Prune old posted & permanently-failed scheduled announcements and aged birthday logs
     let sched_cutoff = (Utc::now() - Duration::days(settings.retention_days.max(30)))
         .format("%Y-%m-%dT%H:%M:%SZ")
@@ -549,6 +593,23 @@ pub async fn run_retention_cleanup<'a>(
     .await?
     .rows_affected() as i64;
     audit_tx.commit().await?;
+
+    // 13. Pseudonymize any legacy post-erasure `privacy_self_erasure` rows in `moderation_logs`
+    //     that still contain plaintext Discord user IDs (`PRIV-14`).
+    report.self_erasure_logs_pseudonymized = sqlx::query(
+        r#"
+        UPDATE moderation_logs
+        SET target_user_id = NULL,
+            moderator_id = 0
+        WHERE guild_id = $1
+          AND action = 'privacy_self_erasure'
+          AND (target_user_id IS NOT NULL OR moderator_id <> 0)
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
 
     Ok(report)
 }

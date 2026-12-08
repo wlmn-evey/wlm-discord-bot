@@ -566,6 +566,18 @@ pub async fn verify_self_service_link(
 ) -> DonationResult<DonorMemberLinkRow> {
     let mut tx = pool.begin().await?;
 
+    // Serialize with concurrent donation upserts and refund-triggered revocations for the same
+    // `(guild_id, email_hash)` so a refund cannot race between pre-check and link activation.
+    super::records::lock_donor_email_xact(&mut tx, guild_id, email_hash).await?;
+
+    if !super::records::email_hash_has_qualifying_donation_exec(&mut *tx, guild_id, email_hash)
+        .await?
+    {
+        return Err(DonationError::Conflict(
+            "No active non-refunded Givebutter donation matches that email right now.".into(),
+        ));
+    }
+
     let conflicting: Option<i64> = sqlx::query_scalar(
         r#"
         SELECT member_id

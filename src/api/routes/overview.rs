@@ -86,11 +86,33 @@ pub struct GuildMetadataResponse {
     pub roles: Vec<GuildRoleMeta>,
 }
 
+/// Sanitize internal Discord/Serenity runtime error text for non-admin staff tiers (`SEC-07`).
+/// Admins and Bot Owners retain the diagnostic detail; non-admin staff (Moderators and Welcome
+/// Wagon volunteers) receive only an opaque status enum code so internal error details never leak.
+pub fn sanitize_bot_error_for_staff(
+    raw_error: Option<&str>,
+    is_admin_or_owner: bool,
+) -> Option<String> {
+    let raw = raw_error.map(str::trim).filter(|s| !s.is_empty())?;
+    if is_admin_or_owner {
+        return Some(raw.to_string());
+    }
+    let lower = raw.to_ascii_lowercase();
+    let opaque_status = if lower.contains("not configured") {
+        "bot_unconfigured"
+    } else if lower.contains("initialization failed") || lower.contains("token") {
+        "bot_init_failed"
+    } else {
+        "bot_disconnected"
+    };
+    Some(opaque_status.to_string())
+}
+
 pub async fn get_overview(
     StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
 ) -> Result<Json<OverviewResponse>, ApiError> {
-    let (bot_logged_in, bot_error, uptime_seconds) = {
+    let (bot_logged_in, raw_bot_error, uptime_seconds) = {
         let rt = state.runtime.read().await;
         (
             rt.logged_in,
@@ -101,6 +123,8 @@ pub async fn get_overview(
                 .max(0),
         )
     };
+    let is_admin_or_owner = staff.is_bot_owner || staff.capabilities.is_admin;
+    let bot_error = sanitize_bot_error_for_staff(raw_bot_error.as_deref(), is_admin_or_owner);
     let guild_id_raw = staff.guild_id_u64;
     let gcfg = match guild_id_raw {
         Some(gid) => Some(state.guild_config(gid).await),
@@ -210,30 +234,29 @@ pub async fn get_overview(
         recent_rows,
         sam_reports,
     ) = if let Some(gid) = guild_id_raw {
-        let open = db::warnings::count_active_flags(&state.pool, gid)
-            .await
-            .map_err(|err| internal_db_error("count_active_flags", err))?;
-        let locks = db::channel_locks::count_locked_channels(&state.pool, gid)
-            .await
-            .unwrap_or(0);
-        let pending_sugs = db::suggestions::count_by_status(&state.pool, gid)
-            .await
-            .map(|c| c.pending)
-            .unwrap_or(0);
-        let active_modq = if staff.capabilities.can_moderate() {
-            db::ask_mod::count_inquiries(&state.pool, gid)
+        let can_mod = staff.capabilities.can_moderate();
+        let (open, locks, pending_sugs, active_modq, recent) = if can_mod {
+            let open = db::warnings::count_active_flags(&state.pool, gid)
+                .await
+                .map_err(|err| internal_db_error("count_active_flags", err))?;
+            let locks = db::channel_locks::count_locked_channels(&state.pool, gid)
+                .await
+                .unwrap_or(0);
+            let pending_sugs = db::suggestions::count_by_status(&state.pool, gid)
+                .await
+                .map(|c| c.pending)
+                .unwrap_or(0);
+            let active_modq = db::ask_mod::count_inquiries(&state.pool, gid)
                 .await
                 .map(|c| c.active)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let recent = if staff.capabilities.can_moderate() {
-            db::warnings::list_recent_warnings(&state.pool, gid, 10)
+                .unwrap_or(0);
+            let recent = db::warnings::list_recent_warnings(&state.pool, gid, 10)
                 .await
-                .map_err(|err| internal_db_error("list_recent_warnings", err))?
+                .map_err(|err| internal_db_error("list_recent_warnings", err))?;
+            (open, locks, pending_sugs, active_modq, recent)
         } else {
-            vec![]
+            // Gate moderation queue counts strictly on `can_moderate()` (`SEC-07`).
+            (0, 0, 0, 0, vec![])
         };
         let reports = db::sam::list_reports(&state.pool, gid)
             .await

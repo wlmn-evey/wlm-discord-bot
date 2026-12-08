@@ -169,6 +169,45 @@ pub async fn clear_voice_session(state: &AppState, guild_id: u64, user_id: u64) 
     state.voice_xp_sessions.remove(&(guild_id, user_id));
 }
 
+/// Atomically evict BOTH active `voice_xp_sessions` AND queued `PENDING_DEPARTED_VOICE_SETTLEMENTS`
+/// for `user_id` while holding `voice_xp_lock_for(gid)` (`CHAOS-11`).
+///
+/// Pass `Some(guild_id)` for guild-scoped GDPR erasure or `None` for platform-wide erasure so no
+/// in-flight voice XP tick or transient retry sweep can resurrect erased XP rows.
+pub async fn evict_user_voice_state(state: &AppState, guild_id: Option<u64>, user_id: u64) {
+    match guild_id {
+        Some(gid) => {
+            let lock = state.voice_xp_lock_for(gid);
+            let _guard = lock.lock().await;
+            state.voice_xp_sessions.remove(&(gid, user_id));
+            PENDING_DEPARTED_VOICE_SETTLEMENTS.remove(&(gid, user_id));
+        }
+        None => {
+            let mut gids: Vec<u64> = state
+                .voice_xp_sessions
+                .iter()
+                .filter(|e| e.key().1 == user_id)
+                .map(|e| e.key().0)
+                .chain(
+                    PENDING_DEPARTED_VOICE_SETTLEMENTS
+                        .iter()
+                        .filter(|e| e.key().1 == user_id)
+                        .map(|e| e.key().0),
+                )
+                .collect();
+            gids.extend(state.active_guild_ids().await);
+            gids.sort_unstable();
+            gids.dedup();
+            for gid in gids {
+                let lock = state.voice_xp_lock_for(gid);
+                let _guard = lock.lock().await;
+                state.voice_xp_sessions.remove(&(gid, user_id));
+                PENDING_DEPARTED_VOICE_SETTLEMENTS.remove(&(gid, user_id));
+            }
+        }
+    }
+}
+
 /// Settle any completed voice XP intervals for `session`.
 /// Returns `true` if settlement completed (or nothing was due), or `false` if `award_passive_xp`
 /// encountered a transient database error and the unsettled intervals must be retained for retry.

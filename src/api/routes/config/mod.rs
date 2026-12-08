@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use regex::RegexBuilder;
-use serenity::model::id::{GuildId, RoleId};
+use serenity::model::id::{GuildId, RoleId, UserId};
 use tracing::info;
 
 use crate::api::auth::{AdminAuth, ApiError};
@@ -30,6 +30,82 @@ fn sorted_id_strings(ids: impl IntoIterator<Item = u64>) -> Vec<String> {
     let mut v: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
     v.sort();
     v
+}
+
+pub const MAX_FLAG_NOTIFY_USER_IDS: usize = 25;
+
+/// Strictly verify that `user_id` is an active non-bot member of `guild_id` (`SEC-05`):
+/// - When connected to Discord: checks guild cache first, falling back to live Discord REST
+///   `GuildId::member`; rejects non-members (`400`) and bot accounts (`400`), and fails closed
+///   (`503`) on transient Discord API errors.
+/// - When disconnected AND `DISCORD_BOT_TOKEN` is configured: fails closed (`503`) to prevent
+///   offline cross-guild DM spam injection.
+/// - Only when `discord_handle` is `None` AND `discord_bot_token` is `None` (headless API-only
+///   test harness that can never connect to Discord) does validation return `Ok(())`.
+pub(crate) async fn validate_guild_member_strict(
+    state: &AppState,
+    guild_id: u64,
+    user_id: u64,
+    label: &str,
+) -> Result<(), ApiError> {
+    let Some(handle) = state.discord_handle().await else {
+        if state.config.discord_bot_token.is_some() {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "Discord bot is currently offline; reconnect the bot before validating {label}."
+                ),
+            ));
+        }
+        return Ok(());
+    };
+
+    let gid = GuildId::new(guild_id);
+    let uid = UserId::new(user_id);
+    if let Some(is_bot) = handle
+        .cache
+        .guild(gid)
+        .and_then(|g| g.members.get(&uid).map(|m| m.user.bot()))
+    {
+        if is_bot {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("{label} (`{user_id}`) cannot be a bot account."),
+            ));
+        }
+        return Ok(());
+    }
+
+    match gid.member(&handle.http, uid).await {
+        Ok(member) => {
+            if member.user.bot() {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("{label} (`{user_id}`) cannot be a bot account."),
+                ));
+            }
+            Ok(())
+        }
+        Err(serenity::Error::Http(http_err))
+            if matches!(
+                http_err.status_code(),
+                Some(
+                    serenity::http::StatusCode::NOT_FOUND | serenity::http::StatusCode::BAD_REQUEST
+                )
+            ) =>
+        {
+            Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("{label} (`{user_id}`) is not a member of this Discord server."),
+            ))
+        }
+        Err(_) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "Could not verify {label} (`{user_id}`) membership in Discord right now. Try again in a moment."
+            ),
+        )),
+    }
 }
 
 /// Strictly validate that `role_id` is NOT `@everyone` (`role_id != guild_id`) unconditionally,
@@ -329,7 +405,18 @@ pub async fn update_config(
     };
     let flag_notify_user_ids = match &payload.flag_notify_user_ids {
         Some(list) => {
-            let validated = validate_snowflake_vec(list, "Flag notify users")?;
+            let mut validated = validate_snowflake_vec(list, "Flag notify users")?;
+            // Deduplicate while preserving order, then enforce the staff DM fan-out cap (`SEC-05`).
+            let mut seen = std::collections::HashSet::with_capacity(validated.len());
+            validated.retain(|id| seen.insert(id.clone()));
+            if validated.len() > MAX_FLAG_NOTIFY_USER_IDS {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Flag notify users: at most {MAX_FLAG_NOTIFY_USER_IDS} server members are allowed."
+                    ),
+                ));
+            }
             if validated.is_empty() {
                 cleared_set.insert("flag_notify_user_ids".to_string());
             } else {
@@ -575,6 +662,17 @@ pub async fn update_config(
                 if !current_gcfg.flag_moderator_role_ids.contains(&rid) {
                     validate_guild_role_strict(&state, gid, rid, "Moderator role").await?;
                 }
+            }
+        }
+    }
+    // Fail-closed guild membership validation for every newly added `flag_notify_user_ids` target
+    // so secondary-guild admins cannot abuse the bot to DM arbitrary cross-guild users (`SEC-05`).
+    if let Some(ref notify_users) = flag_notify_user_ids {
+        for raw_id in notify_users {
+            if let Ok(uid) = raw_id.parse::<u64>()
+                && !current_gcfg.flag_notify_user_ids.contains(&uid)
+            {
+                validate_guild_member_strict(&state, gid, uid, "Flag notify user").await?;
             }
         }
     }

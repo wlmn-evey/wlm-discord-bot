@@ -38,6 +38,7 @@ struct StreamedReconcileStats {
     pages_fetched: usize,
     provider_count: i64,
     records_upserted: i64,
+    upsert_errors: i64,
     drift_count: i64,
     refunds_processed: i64,
     refunded_email_hashes: HashSet<String>,
@@ -155,6 +156,7 @@ async fn upsert_page_records(
                         }
                     }
                     Err(row_err) => {
+                        stats.upsert_errors += 1;
                         warn!(
                             tx_id = %input.external_transaction_id,
                             error = %row_err,
@@ -290,6 +292,7 @@ async fn stream_and_upsert_givebutter_pages(
                     match parsed.into_upsert_input(guild_id, "reconciliation", hash_secret) {
                         Ok(inp) => page_inputs.push(inp),
                         Err(err) => {
+                            stats.upsert_errors += 1;
                             warn!(
                                 error = %err,
                                 "Skipping Givebutter transaction due to hashing error during reconciliation"
@@ -314,14 +317,16 @@ async fn stream_and_upsert_givebutter_pages(
             None => has_next_link,
         };
 
-        // Guard against misbehaving/looping pagination that keeps returning already-seen pages.
-        if parsed_on_page == items.len() && unseen_on_page == 0 {
+        // Guard against misbehaving/looping pagination that keeps returning already-seen pages,
+        // even when a page includes an unparseable item alongside duplicate transactions.
+        if parsed_on_page > 0 && unseen_on_page == 0 {
             if has_more_pages {
                 stats.truncated = true;
                 stats.stopped_on_duplicate_page = true;
                 warn!(
                     page,
                     item_count = items.len(),
+                    parsed_on_page,
                     last_page = ?stats.last_page,
                     total_transactions = ?stats.total_transactions,
                     "Givebutter transaction pagination returned zero unseen transaction IDs while more pages remained; aborting loop as truncated"
@@ -330,6 +335,7 @@ async fn stream_and_upsert_givebutter_pages(
                 info!(
                     page,
                     item_count = items.len(),
+                    parsed_on_page,
                     "Givebutter transaction pagination returned zero unseen transaction IDs on final page; finishing cleanly"
                 );
             }
@@ -778,6 +784,7 @@ pub async fn run_donation_reconciliation(
     let total_transactions = stats.total_transactions;
     let provider_count = stats.provider_count;
     let records_upserted = stats.records_upserted;
+    let upsert_errors = stats.upsert_errors;
     let drift_count = stats.drift_count;
     let refunds_processed = stats.refunds_processed;
     let refunded_email_hashes = stats.refunded_email_hashes;
@@ -904,20 +911,31 @@ pub async fn run_donation_reconciliation(
         .await
         .unwrap_or(initial_ledger_count);
 
-    let truncation_warning = if truncated {
-        Some(format_truncation_warning(
+    let mut warnings: Vec<String> = Vec::new();
+    if truncated {
+        warnings.push(format_truncation_warning(
             pages_fetched,
             max_pages,
             provider_count,
             last_page,
             total_transactions,
             stopped_on_duplicate_page,
-        ))
-    } else {
+        ));
+    }
+    if upsert_errors > 0 {
+        warnings.push(format!(
+            "{upsert_errors} Givebutter transaction record(s) failed to save during reconciliation; check server logs and retry sync."
+        ));
+    }
+    let run_notes = if warnings.is_empty() {
         None
+    } else {
+        Some(warnings.join(" "))
     };
 
-    let status = if truncated || (drift_count > 0 && trigger == "scheduler") {
+    let status = if upsert_errors > 0 && records_upserted == 0 {
+        "failed"
+    } else if upsert_errors > 0 || truncated || (drift_count > 0 && trigger == "scheduler") {
         "drift_detected"
     } else {
         "ok"
@@ -933,7 +951,7 @@ pub async fn run_donation_reconciliation(
         refunds_processed,
         roles_revoked,
         drift_count,
-        truncation_warning.as_deref(),
+        run_notes.as_deref(),
     )
     .await
     .map_err(|e| format!("Failed to finalize reconciliation run: {e}"))?;
@@ -954,6 +972,7 @@ pub async fn run_donation_reconciliation(
         total_transactions = ?total_transactions,
         provider_count,
         final_ledger_count,
+        upsert_errors,
         drift_count,
         refunds_processed,
         roles_revoked,
@@ -994,7 +1013,8 @@ pub async fn run_donation_reconciliation(
         refunds_processed,
         roles_revoked,
         recent_truncation_alert,
-    ) {
+    ) || (upsert_errors > 0 && !is_member_claim_trigger(trigger))
+    {
         let sent = notify_reconciliation_alert(state, settings.alert_channel_id, &completed).await;
         if sent
             && truncated

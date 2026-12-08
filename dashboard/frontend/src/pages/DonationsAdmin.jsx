@@ -105,6 +105,32 @@ function formatCurrency(cents, currency = 'USD') {
   }
 }
 
+function formatNetTotalsSummary(stats) {
+  const byCurrency = stats?.net_cents_by_currency;
+  if (byCurrency && typeof byCurrency === 'object') {
+    const entries = Object.entries(byCurrency)
+      .filter(([code, cents]) => Boolean(code) && Number(cents) > 0)
+      .sort(([a], [b]) => a.localeCompare(b));
+    if (entries.length === 1) {
+      const [code, cents] = entries[0];
+      return {
+        primary: formatCurrency(cents, code),
+        hint: `After refunds (${code})`,
+      };
+    }
+    if (entries.length > 1) {
+      return {
+        primary: entries.map(([code, cents]) => formatCurrency(cents, code)).join(' · '),
+        hint: `Grouped across ${entries.length} currencies`,
+      };
+    }
+  }
+  return {
+    primary: formatCurrency(stats?.total_net_cents ?? 0, 'USD'),
+    hint: 'After refunds',
+  };
+}
+
 function StatusPill({ ok, okLabel, warnLabel }) {
   return (
     <span
@@ -436,6 +462,8 @@ export default function DonationsAdmin() {
         toast.info(run.error_message || 'Givebutter API is not configured yet.');
       } else if (run.status === 'failed') {
         toast.error(run.error_message || 'Givebutter reconciliation failed.');
+      } else if (run.status === 'drift_detected' && run.error_message) {
+        toast.warning(run.error_message);
       } else {
         toast.success(
           `Sync complete: ${run.provider_count} transactions fetched, ${run.drift_count} updated, ${run.roles_revoked} role(s) revoked.`
@@ -508,6 +536,8 @@ export default function DonationsAdmin() {
       : null;
   const safeCampaignUrl = safeHttpsUrl(settingsForm.donation_url);
   const stats = overview?.stats;
+  const netTotalsSummary = useMemo(() => formatNetTotalsSummary(stats), [stats]);
+  const latestSyncRun = reconcileData.runs[0] || overview?.latest_run || null;
   const totalLinkPages = Math.max(1, Math.ceil((linksData.total || 0) / PAGE_SIZE));
   const totalWebhookPages = Math.max(1, Math.ceil((webhooksData.total || 0) / 15));
   const totalRecordPages = Math.max(1, Math.ceil((reconcileData.total_records || 0) / 15));
@@ -553,7 +583,7 @@ export default function DonationsAdmin() {
       {
         id: 'net',
         label: 'Net Total',
-        value: loadingOverview ? '--' : formatCurrency(stats?.total_net_cents ?? 0),
+        value: loadingOverview ? '--' : netTotalsSummary.primary,
         tone: 'accent',
       },
       {
@@ -570,7 +600,7 @@ export default function DonationsAdmin() {
     loadingOverview,
     stats?.verified_links,
     stats?.pending_links,
-    stats?.total_net_cents,
+    netTotalsSummary.primary,
     stats?.failed_webhooks_24h,
   ]);
 
@@ -778,8 +808,8 @@ export default function DonationsAdmin() {
                   {
                     key: 'net',
                     label: 'Recorded Net Total',
-                    value: loadingOverview ? '--' : formatCurrency(stats?.total_net_cents ?? 0),
-                    hint: 'After refunds',
+                    value: loadingOverview ? '--' : netTotalsSummary.primary,
+                    hint: netTotalsSummary.hint,
                     toneClass: 'text-accent-ink',
                     active: false,
                     onClick: () => setTab('sync'),
@@ -1187,6 +1217,15 @@ export default function DonationsAdmin() {
                     {runningSync ? 'Running...' : 'Run Sync Now'}
                   </button>
                 </div>
+                {latestSyncRun?.status === 'drift_detected' && latestSyncRun?.error_message && (
+                  <div
+                    role="status"
+                    className="bg-ochre-bg px-5 py-3 text-xs text-ochre-ink leading-relaxed"
+                  >
+                    <strong className="font-semibold">Latest sync warning:</strong>{' '}
+                    {latestSyncRun.error_message}
+                  </div>
+                )}
                 <div className="bg-card overflow-x-auto">
                   <table className="min-w-full divide-y divide-line text-xs">
                     <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">

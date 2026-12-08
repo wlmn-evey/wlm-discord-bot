@@ -1389,12 +1389,35 @@ async fn execute_red_flag(
 
     let notify_ids = gcfg.flag_notify_user_ids.clone();
     let http = ctx.http();
-    let notified: usize = stream::iter(notify_ids.iter().copied())
+    let cache = ctx.cache();
+    let notified: usize = stream::iter(notify_ids.iter().copied().take(25))
         .map(|uid| {
             let payload =
                 v2_channel_message(vec![build_alert_container()], CreateAllowedMentions::new());
             async move {
-                match UserId::new(uid).create_dm_channel(http).await {
+                // Defense-in-depth (`SEC-05`): verify the target is a current non-bot member of
+                // this guild before opening a DM channel (protects against departed staff or
+                // legacy unvalidated rows).
+                let target_uid = UserId::new(uid);
+                let is_active_human_member = match cache
+                    .guild(guild_id)
+                    .and_then(|g| g.members.get(&target_uid).map(|m| !m.user.bot()))
+                {
+                    Some(human) => human,
+                    None => match guild_id.member(http, target_uid).await {
+                        Ok(member) => !member.user.bot(),
+                        Err(_) => false,
+                    },
+                };
+                if !is_active_human_member {
+                    warn!(
+                        guild_id = guild_id.get(),
+                        user_id = uid,
+                        "Skipping red flag notify DM for user who is not an active member of this server"
+                    );
+                    return 0usize;
+                }
+                match target_uid.create_dm_channel(http).await {
                     Ok(dm) => match dm.id.widen().send_message(http, payload).await {
                         Ok(_) => 1usize,
                         Err(err) => {
