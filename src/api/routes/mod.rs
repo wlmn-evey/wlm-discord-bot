@@ -81,13 +81,18 @@ pub use audit_log::{
     export_audit_log_csv, get_audit_log_entry, list_audit_log, list_owner_audit_log,
 };
 pub use automod::{
-    ActivateRaidModeRequest, AutomodRuleDto, AutomodRulesListResponse, DeactivateRaidModeRequest,
-    EscalationTiersListResponse, TestAutomodRequest, TestAutomodResponse, UpsertAutomodRuleRequest,
-    UpsertEscalationTierRequest, activate_raid_mode_api, create_automod_rule,
+    ActivateRaidModeRequest, ApproveAutomodProposalResponse, AutomodEligibleRuleDto,
+    AutomodProposalDto, AutomodProposalMutationResponse, AutomodProposalsListResponse,
+    AutomodRuleDto, AutomodRulesListResponse, CreateAutomodProposalRequest,
+    DeactivateRaidModeRequest, EscalationTiersListResponse, ListAutomodProposalsQuery,
+    ReviewAutomodProposalRequest, TestAutomodRequest, TestAutomodResponse,
+    UpsertAutomodRuleRequest, UpsertEscalationTierRequest, activate_raid_mode_api,
+    approve_automod_proposal, create_automod_proposal, create_automod_rule,
     create_escalation_tier_api, deactivate_raid_mode_api, delete_automod_rule,
-    delete_escalation_tier_api, get_raid_mode_api, get_user_escalation_preview, list_automod_rules,
-    list_escalation_tiers_api, promote_automod_rule, test_automod_rules, update_automod_rule,
-    update_escalation_tier_api,
+    delete_escalation_tier_api, get_raid_mode_api, get_user_escalation_preview,
+    list_automod_proposals, list_automod_rules, list_escalation_tiers_api, promote_automod_rule,
+    reject_automod_proposal, test_automod_rules, update_automod_rule, update_escalation_tier_api,
+    withdraw_automod_proposal,
 };
 pub use channels_studio::{
     BulkChannelFailureDto, BulkChannelSkipDto, BulkChannelUpdateRequest, BulkChannelUpdateResponse,

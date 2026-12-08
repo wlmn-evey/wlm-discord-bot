@@ -7,6 +7,11 @@ use crate::db::privacy::sanitize_control_chars;
 use crate::serde_snowflake;
 
 pub const MAX_AUTOMOD_RULES_PER_GUILD: i64 = 50;
+pub const MAX_PENDING_PROPOSALS_PER_GUILD: i64 = 50;
+pub const MAX_PROPOSALS_LIST_LIMIT: i64 = 200;
+pub const MIN_PROPOSAL_RATIONALE_CHARS: usize = 5;
+pub const MAX_PROPOSAL_RATIONALE_CHARS: usize = 500;
+pub const MAX_PROPOSAL_REVIEW_NOTE_CHARS: usize = 500;
 pub const MAX_REGEX_PATTERN_LEN: usize = 200;
 pub const MAX_ESCALATION_TIERS_PER_TRACK: i64 = 20;
 pub const CONTENT_DECAY_WINDOW_DAYS: i64 = 90;
@@ -25,6 +30,47 @@ pub const VALID_RULE_TYPES: &[&str] = &[
 pub const VALID_TIERS: &[&str] = &["shadow", "soft", "enforce"];
 pub const VALID_ACTIONS: &[&str] = &["warn", "timeout", "kick", "ban"];
 pub const VALID_TRACKS: &[&str] = &["content", "conduct"];
+pub const VALID_PROPOSAL_KINDS: &[&str] = &["create_rule", "promote_rule"];
+pub const VALID_PROPOSAL_STATUSES: &[&str] = &["pending", "approved", "rejected", "withdrawn"];
+
+/// Return the rollout precedence of an automod rule tier (`shadow < soft < enforce`).
+pub fn tier_rank(tier: &str) -> Option<u8> {
+    match tier {
+        "shadow" => Some(0),
+        "soft" => Some(1),
+        "enforce" => Some(2),
+        _ => None,
+    }
+}
+
+fn check_no_nul_bytes(value: &str, label: &str) -> AutomodResult<()> {
+    if value.contains('\0') {
+        return Err(AutomodError::Validation(format!(
+            "{label} cannot contain NUL bytes."
+        )));
+    }
+    Ok(())
+}
+
+fn check_json_no_nul_bytes(value: &serde_json::Value, label: &str) -> AutomodResult<()> {
+    match value {
+        serde_json::Value::String(s) => check_no_nul_bytes(s, label),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                check_json_no_nul_bytes(item, label)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                check_no_nul_bytes(k, label)?;
+                check_json_no_nul_bytes(v, label)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutomodError {
@@ -193,6 +239,14 @@ fn sanitize_rule_config(
 }
 
 fn validate_rule_input(input: &AutomodRuleInput) -> AutomodResult<ValidatedRuleInput> {
+    check_no_nul_bytes(&input.name, "Rule name")?;
+    check_no_nul_bytes(&input.rule_type, "Rule type")?;
+    check_no_nul_bytes(&input.pattern, "Rule pattern")?;
+    check_no_nul_bytes(&input.tier, "Rule tier")?;
+    check_no_nul_bytes(&input.action, "Rule action")?;
+    check_no_nul_bytes(&input.track, "Rule track")?;
+    check_json_no_nul_bytes(&input.config_json, "Automod rule config")?;
+
     let name = sanitize_control_chars(&input.name);
     let name_len = name.chars().count();
     if !(2..=80).contains(&name_len) {
@@ -344,6 +398,30 @@ fn validate_rule_input(input: &AutomodRuleInput) -> AutomodResult<ValidatedRuleI
     })
 }
 
+/// Validate an [`AutomodRuleInput`] using the same rules as `create_rule` (including linear-time
+/// regex compilation and config key allowlisting) and return a canonical JSON object suitable for
+/// storing in `automod_rule_proposals.rule_payload_json`.
+pub fn validate_and_canonicalize_rule_payload(
+    input: &AutomodRuleInput,
+) -> AutomodResult<serde_json::Value> {
+    let v = validate_rule_input(input)?;
+    let config: serde_json::Value =
+        serde_json::from_str(&v.cfg_str).unwrap_or_else(|_| serde_json::json!({}));
+    Ok(serde_json::json!({
+        "name": v.name,
+        "rule_type": v.rule_type,
+        "pattern": v.pattern,
+        "config": config,
+        "tier": v.tier,
+        "action": v.action,
+        "action_duration_minutes": v.duration,
+        "track": v.track,
+        "exempt_channel_ids": input.exempt_channel_ids,
+        "exempt_role_ids": input.exempt_role_ids,
+        "enabled": input.enabled,
+    }))
+}
+
 pub async fn list_rules(pool: &PgPool, guild_id: u64) -> AutomodResult<Vec<AutomodRuleRow>> {
     let rows: Vec<AutomodRuleRow> = sqlx::query_as(
         r#"
@@ -456,6 +534,18 @@ pub async fn update_rule(
     rule_id: i64,
     input: &AutomodRuleInput,
 ) -> AutomodResult<AutomodRuleRow> {
+    update_rule_with_tier_guard(pool, guild_id, rule_id, input, None).await
+}
+
+/// Update an automod rule, optionally requiring its current DB tier to match `required_existing_tier`
+/// atomically in the SQL `WHERE` clause (prevents TOCTOU tier races when non-admin mods edit shadow rules).
+pub async fn update_rule_with_tier_guard(
+    pool: &PgPool,
+    guild_id: u64,
+    rule_id: i64,
+    input: &AutomodRuleInput,
+    required_existing_tier: Option<&str>,
+) -> AutomodResult<AutomodRuleRow> {
     let v = validate_rule_input(input)?;
     let row: Option<AutomodRuleRow> = sqlx::query_as(
         r#"
@@ -472,7 +562,9 @@ pub async fn update_rule(
             exempt_role_ids = $12,
             enabled = $13,
             updated_at = utc_now_iso()
-        WHERE guild_id = $1 AND id = $2
+        WHERE guild_id = $1
+          AND id = $2
+          AND ($14::text IS NULL OR tier = $14)
         RETURNING id, guild_id, name, rule_type, pattern, config_json, tier, action,
                   action_duration_minutes, track, exempt_channel_ids, exempt_role_ids,
                   enabled, hit_count, last_triggered_at, created_by, created_at, updated_at
@@ -491,19 +583,58 @@ pub async fn update_rule(
     .bind(&v.exempt_ch)
     .bind(&v.exempt_roles)
     .bind(input.enabled)
+    .bind(required_existing_tier)
     .fetch_optional(pool)
     .await?;
 
-    row.ok_or_else(|| AutomodError::NotFound(format!("Automod rule #{rule_id} was not found.")))
+    if let Some(updated) = row {
+        return Ok(updated);
+    }
+
+    if required_existing_tier.is_some() && get_rule(pool, guild_id, rule_id).await?.is_some() {
+        return Err(AutomodError::Conflict(format!(
+            "Automod rule #{rule_id} changed tier concurrently; please refresh and retry."
+        )));
+    }
+    Err(AutomodError::NotFound(format!(
+        "Automod rule #{rule_id} was not found."
+    )))
 }
 
 pub async fn delete_rule(pool: &PgPool, guild_id: u64, rule_id: i64) -> AutomodResult<bool> {
-    let res = sqlx::query("DELETE FROM automod_rules WHERE guild_id = $1 AND id = $2")
-        .bind(guild_id as i64)
-        .bind(rule_id)
-        .execute(pool)
-        .await?;
-    Ok(res.rows_affected() > 0)
+    delete_rule_with_tier_guard(pool, guild_id, rule_id, None).await
+}
+
+/// Delete an automod rule, optionally requiring its current DB tier to match `required_existing_tier`
+/// atomically in the SQL `WHERE` clause (prevents TOCTOU races when non-admin mods delete shadow rules).
+pub async fn delete_rule_with_tier_guard(
+    pool: &PgPool,
+    guild_id: u64,
+    rule_id: i64,
+    required_existing_tier: Option<&str>,
+) -> AutomodResult<bool> {
+    let res = sqlx::query(
+        r#"
+        DELETE FROM automod_rules
+        WHERE guild_id = $1
+          AND id = $2
+          AND ($3::text IS NULL OR tier = $3)
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(rule_id)
+    .bind(required_existing_tier)
+    .execute(pool)
+    .await?;
+    if res.rows_affected() > 0 {
+        return Ok(true);
+    }
+    if required_existing_tier.is_some() && get_rule(pool, guild_id, rule_id).await?.is_some() {
+        return Err(AutomodError::Conflict(format!(
+            "Automod rule #{rule_id} changed tier concurrently and cannot be deleted without Administrator permissions."
+        )));
+    }
+    Ok(false)
 }
 
 /// Promote a rule through staged rollout: `shadow -> soft -> enforce`.
@@ -516,7 +647,19 @@ pub async fn promote_rule(
     let existing = get_rule(pool, guild_id, rule_id)
         .await?
         .ok_or_else(|| AutomodError::NotFound(format!("Automod rule #{rule_id} was not found.")))?;
-    let next_tier = match existing.tier.as_str() {
+    promote_rule_from_tier(pool, guild_id, rule_id, &existing.tier).await
+}
+
+/// Atomically promote a rule strictly from `expected_from_tier` to its next rollout tier
+/// (`shadow -> soft` or `soft -> enforce`). Fails with `Conflict` if the rule's tier changed
+/// concurrently between authorization verification and the SQL update.
+pub async fn promote_rule_from_tier(
+    pool: &PgPool,
+    guild_id: u64,
+    rule_id: i64,
+    expected_from_tier: &str,
+) -> AutomodResult<AutomodRuleRow> {
+    let next_tier = match expected_from_tier {
         "shadow" => "soft",
         "soft" => "enforce",
         _ => {
@@ -539,7 +682,7 @@ pub async fn promote_rule(
     .bind(guild_id as i64)
     .bind(rule_id)
     .bind(next_tier)
-    .bind(&existing.tier)
+    .bind(expected_from_tier)
     .fetch_optional(pool)
     .await?;
     row.ok_or_else(|| {
@@ -1060,4 +1203,733 @@ pub async fn expire_raid_mode_if_due(
     .fetch_optional(pool)
     .await?;
     Ok(expired)
+}
+
+// ── Staff Automod Rule & Promotion Proposals Queue (Decision 6B) ────────────
+
+const PROPOSAL_ADVISORY_LOCK_NS: i32 = 0x616d_7072; // "ampr"
+const RULE_ADVISORY_LOCK_NS: i32 = 0x616d_726c; // "amrl"
+
+fn guild_advisory_lock_key(guild_id: u64) -> i32 {
+    (guild_id ^ (guild_id >> 32)) as i32
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AutomodProposalRow {
+    pub id: i64,
+    pub guild_id: i64,
+    pub proposal_kind: String,
+    pub target_rule_id: Option<i64>,
+    pub target_rule_name: Option<String>,
+    pub proposed_tier: String,
+    pub rule_payload_json: Option<String>,
+    pub rationale: String,
+    pub status: String,
+    pub proposed_by: i64,
+    pub proposed_by_name: String,
+    pub proposed_by_role: String,
+    pub reviewed_by: Option<i64>,
+    pub reviewed_by_name: Option<String>,
+    pub review_note: Option<String>,
+    pub enacted_rule_id: Option<i64>,
+    pub created_at: DateTime<Utc>,
+    pub reviewed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct LockedProposalRow {
+    pub id: i64,
+    pub guild_id: i64,
+    pub proposal_kind: String,
+    pub target_rule_id: Option<i64>,
+    pub proposed_tier: String,
+    pub rule_payload_json: Option<String>,
+    pub rationale: String,
+    pub status: String,
+    pub proposed_by: i64,
+    pub proposed_by_name: String,
+    pub proposed_by_role: String,
+    pub reviewed_by: Option<i64>,
+    pub reviewed_by_name: Option<String>,
+    pub review_note: Option<String>,
+    pub enacted_rule_id: Option<i64>,
+    pub created_at: DateTime<Utc>,
+    pub reviewed_at: Option<DateTime<Utc>>,
+}
+
+impl LockedProposalRow {
+    fn into_proposal_row(self, target_rule_name: Option<String>) -> AutomodProposalRow {
+        AutomodProposalRow {
+            id: self.id,
+            guild_id: self.guild_id,
+            proposal_kind: self.proposal_kind,
+            target_rule_id: self.target_rule_id,
+            target_rule_name,
+            proposed_tier: self.proposed_tier,
+            rule_payload_json: self.rule_payload_json,
+            rationale: self.rationale,
+            status: self.status,
+            proposed_by: self.proposed_by,
+            proposed_by_name: self.proposed_by_name,
+            proposed_by_role: self.proposed_by_role,
+            reviewed_by: self.reviewed_by,
+            reviewed_by_name: self.reviewed_by_name,
+            review_note: self.review_note,
+            enacted_rule_id: self.enacted_rule_id,
+            created_at: self.created_at,
+            reviewed_at: self.reviewed_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct AutomodEligibleRuleRow {
+    pub id: i64,
+    pub name: String,
+    pub rule_type: String,
+    pub tier: String,
+    pub action: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateAutomodProposalInput {
+    pub proposal_kind: String,
+    pub target_rule_id: Option<i64>,
+    pub proposed_tier: String,
+    pub rule_payload_json: Option<serde_json::Value>,
+    pub rationale: String,
+    pub proposed_by: u64,
+    pub proposed_by_name: String,
+    pub proposed_by_role: String,
+}
+
+pub enum ProposalEnactment<'a> {
+    CreateRule {
+        rule_input: &'a AutomodRuleInput,
+    },
+    PromoteRule {
+        expected_target_rule_id: i64,
+        expected_action: &'a str,
+    },
+}
+
+fn validate_proposal_rationale(raw: &str) -> AutomodResult<String> {
+    check_no_nul_bytes(raw, "Proposal rationale")?;
+    let clean = sanitize_control_chars(raw);
+    let len = clean.chars().count();
+    if !(MIN_PROPOSAL_RATIONALE_CHARS..=MAX_PROPOSAL_RATIONALE_CHARS).contains(&len) {
+        return Err(AutomodError::Validation(format!(
+            "Proposal rationale must be between {MIN_PROPOSAL_RATIONALE_CHARS} and {MAX_PROPOSAL_RATIONALE_CHARS} characters."
+        )));
+    }
+    Ok(clean)
+}
+
+pub fn validate_proposal_review_note(raw: Option<&str>) -> AutomodResult<Option<String>> {
+    let Some(note) = raw else {
+        return Ok(None);
+    };
+    check_no_nul_bytes(note, "Review note")?;
+    let clean = sanitize_control_chars(note);
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    if clean.chars().count() > MAX_PROPOSAL_REVIEW_NOTE_CHARS {
+        return Err(AutomodError::Validation(format!(
+            "Review note cannot exceed {MAX_PROPOSAL_REVIEW_NOTE_CHARS} characters."
+        )));
+    }
+    Ok(Some(clean))
+}
+
+fn sanitize_actor_label(raw: &str, fallback: &str, max_chars: usize) -> AutomodResult<String> {
+    check_no_nul_bytes(raw, "Staff display name")?;
+    let clean = sanitize_control_chars(raw);
+    if clean.is_empty() {
+        Ok(fallback.to_string())
+    } else {
+        Ok(crate::serde_snowflake::truncate_chars(&clean, max_chars))
+    }
+}
+
+pub async fn list_proposals(
+    pool: &PgPool,
+    guild_id: u64,
+    status_filter: Option<&str>,
+) -> AutomodResult<Vec<AutomodProposalRow>> {
+    if let Some(status) = status_filter
+        && !VALID_PROPOSAL_STATUSES.contains(&status)
+    {
+        return Err(AutomodError::Validation(
+            "Status filter must be pending, approved, rejected, withdrawn, or all.".to_string(),
+        ));
+    }
+
+    let rows: Vec<AutomodProposalRow> = sqlx::query_as(
+        r#"
+        SELECT p.id,
+               p.guild_id,
+               p.proposal_kind,
+               p.target_rule_id,
+               r.name AS target_rule_name,
+               p.proposed_tier,
+               p.rule_payload_json::text AS rule_payload_json,
+               p.rationale,
+               p.status,
+               p.proposed_by,
+               p.proposed_by_name,
+               p.proposed_by_role,
+               p.reviewed_by,
+               p.reviewed_by_name,
+               p.review_note,
+               p.enacted_rule_id,
+               p.created_at,
+               p.reviewed_at
+        FROM automod_rule_proposals p
+        LEFT JOIN automod_rules r
+          ON r.id = p.target_rule_id AND r.guild_id = p.guild_id
+        WHERE p.guild_id = $1
+          AND ($2::text IS NULL OR p.status = $2)
+        ORDER BY p.created_at DESC, p.id DESC
+        LIMIT $3
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(status_filter)
+    .bind(MAX_PROPOSALS_LIST_LIMIT)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Safe read-only rule summaries for rules eligible for promotion (`shadow` or `soft`).
+/// Exposes only non-sensitive metadata so Welcome Wagon staff can propose promotions without
+/// needing `ModeratorAuth` access to moderation logs or raw rule patterns.
+pub async fn list_eligible_rules_for_proposals(
+    pool: &PgPool,
+    guild_id: u64,
+) -> AutomodResult<Vec<AutomodEligibleRuleRow>> {
+    let rows: Vec<AutomodEligibleRuleRow> = sqlx::query_as(
+        r#"
+        SELECT id, name, rule_type, tier, action, enabled
+        FROM automod_rules
+        WHERE guild_id = $1
+          AND tier IN ('shadow', 'soft')
+        ORDER BY id ASC
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn get_proposal(
+    pool: &PgPool,
+    guild_id: u64,
+    proposal_id: i64,
+) -> AutomodResult<Option<AutomodProposalRow>> {
+    let row: Option<AutomodProposalRow> = sqlx::query_as(
+        r#"
+        SELECT p.id,
+               p.guild_id,
+               p.proposal_kind,
+               p.target_rule_id,
+               r.name AS target_rule_name,
+               p.proposed_tier,
+               p.rule_payload_json::text AS rule_payload_json,
+               p.rationale,
+               p.status,
+               p.proposed_by,
+               p.proposed_by_name,
+               p.proposed_by_role,
+               p.reviewed_by,
+               p.reviewed_by_name,
+               p.review_note,
+               p.enacted_rule_id,
+               p.created_at,
+               p.reviewed_at
+        FROM automod_rule_proposals p
+        LEFT JOIN automod_rules r
+          ON r.id = p.target_rule_id AND r.guild_id = p.guild_id
+        WHERE p.guild_id = $1 AND p.id = $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(proposal_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn create_proposal(
+    pool: &PgPool,
+    guild_id: u64,
+    input: &CreateAutomodProposalInput,
+) -> AutomodResult<AutomodProposalRow> {
+    check_no_nul_bytes(&input.proposal_kind, "Proposal kind")?;
+    check_no_nul_bytes(&input.proposed_tier, "Proposed tier")?;
+    check_no_nul_bytes(&input.proposed_by_role, "Proposer role")?;
+
+    let proposal_kind = input.proposal_kind.trim().to_ascii_lowercase();
+    if !VALID_PROPOSAL_KINDS.contains(&proposal_kind.as_str()) {
+        return Err(AutomodError::Validation(
+            "Proposal kind must be `create_rule` or `promote_rule`.".to_string(),
+        ));
+    }
+
+    let proposed_tier = input.proposed_tier.trim().to_ascii_lowercase();
+    let Some(proposed_rank) = tier_rank(&proposed_tier) else {
+        return Err(AutomodError::Validation(
+            "Proposed tier must be shadow, soft, or enforce.".to_string(),
+        ));
+    };
+
+    let rationale = validate_proposal_rationale(&input.rationale)?;
+    let proposed_by_name = sanitize_actor_label(&input.proposed_by_name, "Staff", 100)?;
+    let proposed_by_role = sanitize_actor_label(&input.proposed_by_role, "staff", 32)?;
+
+    let payload_str = match proposal_kind.as_str() {
+        "create_rule" => {
+            if input.target_rule_id.is_some() {
+                return Err(AutomodError::Validation(
+                    "target_rule_id must not be set for `create_rule` proposals.".to_string(),
+                ));
+            }
+            let Some(ref payload_val) = input.rule_payload_json else {
+                return Err(AutomodError::Validation(
+                    "rule_payload is required for `create_rule` proposals.".to_string(),
+                ));
+            };
+            check_json_no_nul_bytes(payload_val, "rule_payload")?;
+            let serialized = serde_json::to_string(payload_val).map_err(|err| {
+                AutomodError::Validation(format!("Invalid rule_payload JSON: {err}"))
+            })?;
+            Some(serialized)
+        }
+        "promote_rule" => {
+            if input.rule_payload_json.is_some() {
+                return Err(AutomodError::Validation(
+                    "rule_payload must not be set for `promote_rule` proposals.".to_string(),
+                ));
+            }
+            match input.target_rule_id {
+                Some(id) if id > 0 => None,
+                _ => {
+                    return Err(AutomodError::Validation(
+                        "A valid target_rule_id is required for `promote_rule` proposals."
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        _ => unreachable!(),
+    };
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1::integer, $2::integer)")
+        .bind(PROPOSAL_ADVISORY_LOCK_NS)
+        .bind(guild_advisory_lock_key(guild_id))
+        .execute(&mut *tx)
+        .await?;
+
+    let (pending_count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM automod_rule_proposals WHERE guild_id = $1 AND status = 'pending'",
+    )
+    .bind(guild_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
+    if pending_count >= MAX_PENDING_PROPOSALS_PER_GUILD {
+        return Err(AutomodError::Conflict(format!(
+            "This server already has the maximum of {MAX_PENDING_PROPOSALS_PER_GUILD} pending automod proposals."
+        )));
+    }
+
+    let mut target_rule_name: Option<String> = None;
+    if proposal_kind == "promote_rule" {
+        let target_id = input.target_rule_id.unwrap_or(0);
+        let existing_target: Option<(String, String)> = sqlx::query_as(
+            "SELECT name, tier FROM automod_rules WHERE guild_id = $1 AND id = $2 FOR SHARE",
+        )
+        .bind(guild_id as i64)
+        .bind(target_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((name, current_tier)) = existing_target else {
+            return Err(AutomodError::NotFound(format!(
+                "Automod rule #{target_id} was not found."
+            )));
+        };
+        let current_rank = tier_rank(&current_tier).unwrap_or(u8::MAX);
+        if proposed_rank <= current_rank {
+            return Err(AutomodError::Validation(format!(
+                "Proposed tier `{proposed_tier}` must be strictly higher than rule #{target_id}'s current tier (`{current_tier}`)."
+            )));
+        }
+        target_rule_name = Some(name);
+    }
+
+    let inserted: LockedProposalRow = sqlx::query_as(
+        r#"
+        INSERT INTO automod_rule_proposals (
+            guild_id, proposal_kind, target_rule_id, proposed_tier,
+            rule_payload_json, rationale, status,
+            proposed_by, proposed_by_name, proposed_by_role
+        )
+        VALUES ($1, $2, $3, $4, $5::jsonb, $6, 'pending', $7, $8, $9)
+        RETURNING id, guild_id, proposal_kind, target_rule_id, proposed_tier,
+                  rule_payload_json::text AS rule_payload_json, rationale, status,
+                  proposed_by, proposed_by_name, proposed_by_role,
+                  reviewed_by, reviewed_by_name, review_note, enacted_rule_id,
+                  created_at, reviewed_at
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&proposal_kind)
+    .bind(input.target_rule_id)
+    .bind(&proposed_tier)
+    .bind(&payload_str)
+    .bind(&rationale)
+    .bind(input.proposed_by as i64)
+    .bind(&proposed_by_name)
+    .bind(&proposed_by_role)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(inserted.into_proposal_row(target_rule_name))
+}
+
+/// Atomically enact a pending automod proposal (`create_rule` or `promote_rule`) and mark it
+/// `approved` inside a single PostgreSQL transaction.
+pub async fn approve_proposal(
+    pool: &PgPool,
+    guild_id: u64,
+    proposal_id: i64,
+    reviewed_by: u64,
+    reviewed_by_name: &str,
+    review_note: Option<&str>,
+    enactment: ProposalEnactment<'_>,
+) -> AutomodResult<(AutomodProposalRow, AutomodRuleRow)> {
+    let clean_reviewer = sanitize_actor_label(reviewed_by_name, "Admin", 100)?;
+    let clean_note = validate_proposal_review_note(review_note)?;
+
+    let mut tx = pool.begin().await?;
+    let locked: Option<LockedProposalRow> = sqlx::query_as(
+        r#"
+        SELECT id, guild_id, proposal_kind, target_rule_id, proposed_tier,
+               rule_payload_json::text AS rule_payload_json, rationale, status,
+               proposed_by, proposed_by_name, proposed_by_role,
+               reviewed_by, reviewed_by_name, review_note, enacted_rule_id,
+               created_at, reviewed_at
+        FROM automod_rule_proposals
+        WHERE guild_id = $1 AND id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(proposal_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(proposal) = locked else {
+        return Err(AutomodError::NotFound(format!(
+            "Automod proposal #{proposal_id} was not found."
+        )));
+    };
+    if proposal.status != "pending" {
+        return Err(AutomodError::Conflict(format!(
+            "Automod proposal #{proposal_id} is already `{}` and cannot be approved.",
+            proposal.status
+        )));
+    }
+
+    let (enacted_rule, target_rule_name) = match (proposal.proposal_kind.as_str(), enactment) {
+        ("create_rule", ProposalEnactment::CreateRule { rule_input }) => {
+            let v = validate_rule_input(rule_input)?;
+            if v.tier != proposal.proposed_tier {
+                return Err(AutomodError::Validation(
+                    "Rule payload tier does not match the proposal's proposed_tier.".to_string(),
+                ));
+            }
+            sqlx::query("SELECT pg_advisory_xact_lock($1::integer, $2::integer)")
+                .bind(RULE_ADVISORY_LOCK_NS)
+                .bind(guild_advisory_lock_key(guild_id))
+                .execute(&mut *tx)
+                .await?;
+            let (count,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM automod_rules WHERE guild_id = $1")
+                    .bind(guild_id as i64)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if count >= MAX_AUTOMOD_RULES_PER_GUILD {
+                return Err(AutomodError::Conflict(format!(
+                    "A server can have at most {MAX_AUTOMOD_RULES_PER_GUILD} automod rules."
+                )));
+            }
+            let rule: AutomodRuleRow = sqlx::query_as(
+                r#"
+                INSERT INTO automod_rules (
+                    guild_id, name, rule_type, pattern, config_json, tier, action,
+                    action_duration_minutes, track, exempt_channel_ids, exempt_role_ids,
+                    enabled, created_by
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                RETURNING id, guild_id, name, rule_type, pattern, config_json, tier, action,
+                          action_duration_minutes, track, exempt_channel_ids, exempt_role_ids,
+                          enabled, hit_count, last_triggered_at, created_by, created_at, updated_at
+                "#,
+            )
+            .bind(guild_id as i64)
+            .bind(&v.name)
+            .bind(&v.rule_type)
+            .bind(&v.pattern)
+            .bind(&v.cfg_str)
+            .bind(&v.tier)
+            .bind(&v.action)
+            .bind(v.duration)
+            .bind(&v.track)
+            .bind(&v.exempt_ch)
+            .bind(&v.exempt_roles)
+            .bind(rule_input.enabled)
+            .bind(reviewed_by as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+            (rule, None)
+        }
+        (
+            "promote_rule",
+            ProposalEnactment::PromoteRule {
+                expected_target_rule_id,
+                expected_action,
+            },
+        ) => {
+            if proposal.target_rule_id != Some(expected_target_rule_id) {
+                return Err(AutomodError::Conflict(
+                    "The target automod rule reference changed concurrently; please retry."
+                        .to_string(),
+                ));
+            }
+            let target: Option<AutomodRuleRow> = sqlx::query_as(
+                r#"
+                SELECT id, guild_id, name, rule_type, pattern, config_json, tier, action,
+                       action_duration_minutes, track, exempt_channel_ids, exempt_role_ids,
+                       enabled, hit_count, last_triggered_at, created_by, created_at, updated_at
+                FROM automod_rules
+                WHERE guild_id = $1 AND id = $2
+                FOR UPDATE
+                "#,
+            )
+            .bind(guild_id as i64)
+            .bind(expected_target_rule_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(target) = target else {
+                return Err(AutomodError::Conflict(
+                    "The target automod rule no longer exists.".to_string(),
+                ));
+            };
+            if target.action != expected_action {
+                return Err(AutomodError::Conflict(
+                    "The target automod rule's action changed concurrently; please review and retry."
+                        .to_string(),
+                ));
+            }
+            let proposed_rank = tier_rank(&proposal.proposed_tier).unwrap_or(0);
+            let current_rank = tier_rank(&target.tier).unwrap_or(u8::MAX);
+            if proposed_rank <= current_rank {
+                return Err(AutomodError::Conflict(format!(
+                    "Rule #{} is already at `{}` tier (at or above `{}`).",
+                    target.id, target.tier, proposal.proposed_tier
+                )));
+            }
+            let updated: AutomodRuleRow = sqlx::query_as(
+                r#"
+                UPDATE automod_rules
+                SET tier = $3, updated_at = utc_now_iso()
+                WHERE guild_id = $1 AND id = $2
+                RETURNING id, guild_id, name, rule_type, pattern, config_json, tier, action,
+                          action_duration_minutes, track, exempt_channel_ids, exempt_role_ids,
+                          enabled, hit_count, last_triggered_at, created_by, created_at, updated_at
+                "#,
+            )
+            .bind(guild_id as i64)
+            .bind(expected_target_rule_id)
+            .bind(&proposal.proposed_tier)
+            .fetch_one(&mut *tx)
+            .await?;
+            let name = updated.name.clone();
+            (updated, Some(name))
+        }
+        _ => {
+            return Err(AutomodError::Conflict(
+                "Proposal kind changed concurrently; please refresh and retry.".to_string(),
+            ));
+        }
+    };
+
+    let updated_proposal: LockedProposalRow = sqlx::query_as(
+        r#"
+        UPDATE automod_rule_proposals
+        SET status = 'approved',
+            reviewed_by = $3,
+            reviewed_by_name = $4,
+            review_note = $5,
+            enacted_rule_id = $6,
+            reviewed_at = NOW()
+        WHERE guild_id = $1 AND id = $2 AND status = 'pending'
+        RETURNING id, guild_id, proposal_kind, target_rule_id, proposed_tier,
+                  rule_payload_json::text AS rule_payload_json, rationale, status,
+                  proposed_by, proposed_by_name, proposed_by_role,
+                  reviewed_by, reviewed_by_name, review_note, enacted_rule_id,
+                  created_at, reviewed_at
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(proposal_id)
+    .bind(reviewed_by as i64)
+    .bind(&clean_reviewer)
+    .bind(&clean_note)
+    .bind(enacted_rule.id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok((
+        updated_proposal.into_proposal_row(target_rule_name),
+        enacted_rule,
+    ))
+}
+
+pub async fn reject_proposal(
+    pool: &PgPool,
+    guild_id: u64,
+    proposal_id: i64,
+    reviewed_by: u64,
+    reviewed_by_name: &str,
+    review_note: Option<&str>,
+) -> AutomodResult<AutomodProposalRow> {
+    let clean_reviewer = sanitize_actor_label(reviewed_by_name, "Admin", 100)?;
+    let clean_note = validate_proposal_review_note(review_note)?;
+
+    let mut tx = pool.begin().await?;
+    let locked: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT status, target_rule_id FROM automod_rule_proposals WHERE guild_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(guild_id as i64)
+    .bind(proposal_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((status, target_rule_id)) = locked else {
+        return Err(AutomodError::NotFound(format!(
+            "Automod proposal #{proposal_id} was not found."
+        )));
+    };
+    if status != "pending" {
+        return Err(AutomodError::Conflict(format!(
+            "Automod proposal #{proposal_id} is already `{status}` and cannot be rejected."
+        )));
+    }
+
+    let updated: LockedProposalRow = sqlx::query_as(
+        r#"
+        UPDATE automod_rule_proposals
+        SET status = 'rejected',
+            reviewed_by = $3,
+            reviewed_by_name = $4,
+            review_note = $5,
+            reviewed_at = NOW()
+        WHERE guild_id = $1 AND id = $2 AND status = 'pending'
+        RETURNING id, guild_id, proposal_kind, target_rule_id, proposed_tier,
+                  rule_payload_json::text AS rule_payload_json, rationale, status,
+                  proposed_by, proposed_by_name, proposed_by_role,
+                  reviewed_by, reviewed_by_name, review_note, enacted_rule_id,
+                  created_at, reviewed_at
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(proposal_id)
+    .bind(reviewed_by as i64)
+    .bind(&clean_reviewer)
+    .bind(&clean_note)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let target_rule_name = match target_rule_id {
+        Some(tid) => {
+            sqlx::query_scalar::<_, String>(
+                "SELECT name FROM automod_rules WHERE guild_id = $1 AND id = $2",
+            )
+            .bind(guild_id as i64)
+            .bind(tid)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+        None => None,
+    };
+
+    tx.commit().await?;
+    Ok(updated.into_proposal_row(target_rule_name))
+}
+
+pub async fn withdraw_proposal(
+    pool: &PgPool,
+    guild_id: u64,
+    proposal_id: i64,
+) -> AutomodResult<AutomodProposalRow> {
+    let mut tx = pool.begin().await?;
+    let locked: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT status, target_rule_id FROM automod_rule_proposals WHERE guild_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(guild_id as i64)
+    .bind(proposal_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((status, target_rule_id)) = locked else {
+        return Err(AutomodError::NotFound(format!(
+            "Automod proposal #{proposal_id} was not found."
+        )));
+    };
+    if status != "pending" {
+        return Err(AutomodError::Conflict(format!(
+            "Automod proposal #{proposal_id} is already `{status}` and cannot be withdrawn."
+        )));
+    }
+
+    let updated: LockedProposalRow = sqlx::query_as(
+        r#"
+        UPDATE automod_rule_proposals
+        SET status = 'withdrawn',
+            reviewed_at = NOW()
+        WHERE guild_id = $1 AND id = $2 AND status = 'pending'
+        RETURNING id, guild_id, proposal_kind, target_rule_id, proposed_tier,
+                  rule_payload_json::text AS rule_payload_json, rationale, status,
+                  proposed_by, proposed_by_name, proposed_by_role,
+                  reviewed_by, reviewed_by_name, review_note, enacted_rule_id,
+                  created_at, reviewed_at
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(proposal_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let target_rule_name = match target_rule_id {
+        Some(tid) => {
+            sqlx::query_scalar::<_, String>(
+                "SELECT name FROM automod_rules WHERE guild_id = $1 AND id = $2",
+            )
+            .bind(guild_id as i64)
+            .bind(tid)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+        None => None,
+    };
+
+    tx.commit().await?;
+    Ok(updated.into_proposal_row(target_rule_name))
 }
