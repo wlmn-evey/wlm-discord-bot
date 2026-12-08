@@ -24,6 +24,7 @@ pub enum XpSource {
     AdminAward,
     System,
     Reset,
+    UserReset,
 }
 
 impl XpSource {
@@ -35,6 +36,7 @@ impl XpSource {
             Self::AdminAward => "admin_award",
             Self::System => "system",
             Self::Reset => "reset",
+            Self::UserReset => "user_reset",
         }
     }
 
@@ -46,6 +48,7 @@ impl XpSource {
             "admin_award" => Some(Self::AdminAward),
             "system" => Some(Self::System),
             "reset" => Some(Self::Reset),
+            "user_reset" => Some(Self::UserReset),
             _ => None,
         }
     }
@@ -204,7 +207,7 @@ impl XpSettingsRow {
             XpSource::Voice => self.voice_daily_cap,
             XpSource::Reaction => self.reaction_daily_cap,
             XpSource::AdminAward => self.admin_daily_award_cap,
-            XpSource::System | XpSource::Reset => 0,
+            XpSource::System | XpSource::Reset | XpSource::UserReset => 0,
         }
     }
 }
@@ -661,6 +664,30 @@ async fn sum_source_xp_today_in_tx(
     Ok(sum)
 }
 
+async fn lock_guild_xp_writes_shared_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    guild_id: u64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared(hashtext('xp_guild_reset'), hashtext($1::text))",
+    )
+    .bind(guild_id as i64)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn lock_guild_xp_writes_exclusive_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    guild_id: u64,
+) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('xp_guild_reset'), hashtext($1::text))")
+        .bind(guild_id as i64)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// Atomically award passive XP (`message`, `voice`, or `reaction`), enforcing optional cooldown,
 /// UTC per-source daily cap, and `idempotency_key` deduplication inside one locked transaction.
 pub async fn award_passive_xp(
@@ -668,6 +695,7 @@ pub async fn award_passive_xp(
     input: &PassiveXpAwardInput<'_>,
 ) -> XpResult<PassiveXpAwardOutcome> {
     let mut tx = pool.begin().await?;
+    lock_guild_xp_writes_shared_in_tx(&mut tx, input.guild_id).await?;
     sqlx::query(
         "INSERT INTO users (user_id, guild_id) VALUES ($1, $2) ON CONFLICT (user_id, guild_id) DO NOTHING",
     )
@@ -893,6 +921,7 @@ pub async fn admin_adjust_xp_audited(
 ) -> XpResult<XpAdjustment> {
     let settings = get_xp_settings(pool, guild_id).await?;
     let mut tx = pool.begin().await?;
+    lock_guild_xp_writes_shared_in_tx(&mut tx, guild_id).await?;
     sqlx::query(
         "INSERT INTO users (user_id, guild_id) VALUES ($1, $2) ON CONFLICT (user_id, guild_id) DO NOTHING",
     )
@@ -989,6 +1018,7 @@ pub async fn admin_set_xp_audited(
 ) -> XpResult<XpAdjustment> {
     let settings = get_xp_settings(pool, guild_id).await?;
     let mut tx = pool.begin().await?;
+    lock_guild_xp_writes_shared_in_tx(&mut tx, guild_id).await?;
     sqlx::query(
         "INSERT INTO users (user_id, guild_id) VALUES ($1, $2) ON CONFLICT (user_id, guild_id) DO NOTHING",
     )
@@ -1072,6 +1102,77 @@ pub async fn admin_set_xp_audited(
     })
 }
 
+/// Atomically reset a single member's XP back to 0 (Level 1) and record a per-user
+/// `'user_reset'` ledger watermark so their 7d/30d windowed leaderboards and daily activity
+/// buckets start cleanly from 0 without affecting any other guild member.
+pub async fn admin_reset_user_xp_audited(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    actor_id: u64,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> XpResult<XpAdjustment> {
+    let mut tx = pool.begin().await?;
+    lock_guild_xp_writes_shared_in_tx(&mut tx, guild_id).await?;
+    sqlx::query(
+        "INSERT INTO users (user_id, guild_id) VALUES ($1, $2) ON CONFLICT (user_id, guild_id) DO NOTHING",
+    )
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    let (old_xp, old_level): (i64, i64) = sqlx::query_as(
+        "SELECT xp, level FROM users WHERE user_id = $1 AND guild_id = $2 FOR UPDATE",
+    )
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let ledger_reason = if reason.trim().is_empty() {
+        "Admin member XP reset".to_string()
+    } else {
+        format_admin_ledger_reason(reason)
+    };
+    insert_ledger_entry_in_tx(
+        &mut tx,
+        guild_id,
+        user_id,
+        old_xp.saturating_neg(),
+        XpSource::UserReset,
+        &ledger_reason,
+        Some(actor_id),
+        None,
+        &now_iso,
+    )
+    .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE users
+        SET xp = 0,
+            level = 1,
+            updated_at = utc_now_iso()
+        WHERE user_id = $1 AND guild_id = $2
+        "#,
+    )
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(XpAdjustment {
+        old_xp,
+        new_xp: 0,
+        old_level,
+        new_level: 1,
+    })
+}
+
 /// Atomically award system XP (e.g., Goose blessings) with an immutable `'system'` ledger row.
 pub async fn award_system_xp(
     pool: &PgPool,
@@ -1082,6 +1183,7 @@ pub async fn award_system_xp(
     idempotency_key: Option<&str>,
 ) -> XpResult<XpAdjustment> {
     let mut tx = pool.begin().await?;
+    lock_guild_xp_writes_shared_in_tx(&mut tx, guild_id).await?;
     sqlx::query(
         "INSERT INTO users (user_id, guild_id) VALUES ($1, $2) ON CONFLICT (user_id, guild_id) DO NOTHING",
     )
@@ -1187,7 +1289,9 @@ pub async fn get_leaderboard_window(
     offset: i64,
     now: DateTime<Utc>,
 ) -> XpResult<Vec<WindowLeaderboardRow>> {
-    let clamped_limit = limit.clamp(1, 500);
+    // Allow up to 501 rows so CSV exports requesting `XP_CSV_MAX_ROWS + 1` (501) can accurately
+    // detect truncation and set `X-WLM-Truncated: true`.
+    let clamped_limit = limit.clamp(1, 501);
     let clamped_offset = offset.clamp(0, 100_000);
 
     match window.cutoff_iso(now) {
@@ -1211,21 +1315,33 @@ pub async fn get_leaderboard_window(
         Some(cutoff) => {
             let rows: Vec<WindowLeaderboardRow> = sqlx::query_as(
                 r#"
+                WITH guild_reset AS (
+                    SELECT COALESCE(MAX(r.id), 0)::bigint AS max_id
+                    FROM xp_ledger r
+                    WHERE r.guild_id = $1 AND r.source = 'reset'
+                ),
+                user_resets AS (
+                    SELECT ur.user_id, MAX(ur.id)::bigint AS max_id
+                    FROM xp_ledger ur
+                    WHERE ur.guild_id = $1 AND ur.source = 'user_reset'
+                    GROUP BY ur.user_id
+                )
                 SELECT
                     l.user_id,
                     SUM(l.amount)::bigint AS period_xp,
                     COALESCE(u.xp, 0)::bigint AS total_xp,
                     COALESCE(u.level, 1)::bigint AS level
                 FROM xp_ledger l
+                CROSS JOIN guild_reset gr
+                LEFT JOIN user_resets ur
+                  ON ur.user_id = l.user_id
                 LEFT JOIN users u
                   ON u.guild_id = l.guild_id AND u.user_id = l.user_id
                 WHERE l.guild_id = $1
                   AND l.source <> 'reset'
+                  AND l.source <> 'user_reset'
                   AND l.created_at >= $2
-                  AND l.id > COALESCE(
-                      (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
-                      0
-                  )
+                  AND l.id > GREATEST(gr.max_id, COALESCE(ur.max_id, 0))
                 GROUP BY l.user_id, u.xp, u.level
                 HAVING SUM(l.amount) > 0
                 ORDER BY SUM(l.amount) DESC, l.user_id ASC
@@ -1261,19 +1377,31 @@ pub async fn count_ranked_users_window(
         Some(cutoff) => {
             let (count,): (i64,) = sqlx::query_as(
                 r#"
+                WITH guild_reset AS (
+                    SELECT COALESCE(MAX(r.id), 0)::bigint AS max_id
+                    FROM xp_ledger r
+                    WHERE r.guild_id = $1 AND r.source = 'reset'
+                ),
+                user_resets AS (
+                    SELECT ur.user_id, MAX(ur.id)::bigint AS max_id
+                    FROM xp_ledger ur
+                    WHERE ur.guild_id = $1 AND ur.source = 'user_reset'
+                    GROUP BY ur.user_id
+                )
                 SELECT COUNT(*)::bigint
                 FROM (
-                    SELECT user_id
-                    FROM xp_ledger
-                    WHERE guild_id = $1
-                      AND source <> 'reset'
-                      AND created_at >= $2
-                      AND id > COALESCE(
-                          (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
-                          0
-                      )
-                    GROUP BY user_id
-                    HAVING SUM(amount) > 0
+                    SELECT l.user_id
+                    FROM xp_ledger l
+                    CROSS JOIN guild_reset gr
+                    LEFT JOIN user_resets ur
+                      ON ur.user_id = l.user_id
+                    WHERE l.guild_id = $1
+                      AND l.source <> 'reset'
+                      AND l.source <> 'user_reset'
+                      AND l.created_at >= $2
+                      AND l.id > GREATEST(gr.max_id, COALESCE(ur.max_id, 0))
+                    GROUP BY l.user_id
+                    HAVING SUM(l.amount) > 0
                 ) ranked
                 "#,
             )
@@ -1322,9 +1450,15 @@ pub async fn get_user_rank_window(
                 WHERE guild_id = $1
                   AND user_id = $2
                   AND source <> 'reset'
+                  AND source <> 'user_reset'
                   AND created_at >= $3
                   AND id > COALESCE(
-                      (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
+                      (
+                          SELECT MAX(r.id)
+                          FROM xp_ledger r
+                          WHERE r.guild_id = $1
+                            AND (r.source = 'reset' OR (r.source = 'user_reset' AND r.user_id = $2))
+                      ),
                       0
                   )
                 "#,
@@ -1339,19 +1473,31 @@ pub async fn get_user_rank_window(
             }
             let (higher,): (i64,) = sqlx::query_as(
                 r#"
+                WITH guild_reset AS (
+                    SELECT COALESCE(MAX(r.id), 0)::bigint AS max_id
+                    FROM xp_ledger r
+                    WHERE r.guild_id = $1 AND r.source = 'reset'
+                ),
+                user_resets AS (
+                    SELECT ur.user_id, MAX(ur.id)::bigint AS max_id
+                    FROM xp_ledger ur
+                    WHERE ur.guild_id = $1 AND ur.source = 'user_reset'
+                    GROUP BY ur.user_id
+                )
                 SELECT COUNT(*)::bigint
                 FROM (
-                    SELECT user_id, SUM(amount)::bigint AS total
-                    FROM xp_ledger
-                    WHERE guild_id = $1
-                      AND source <> 'reset'
-                      AND created_at >= $2
-                      AND id > COALESCE(
-                          (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
-                          0
-                      )
-                    GROUP BY user_id
-                    HAVING SUM(amount) > 0
+                    SELECT l.user_id, SUM(l.amount)::bigint AS total
+                    FROM xp_ledger l
+                    CROSS JOIN guild_reset gr
+                    LEFT JOIN user_resets ur
+                      ON ur.user_id = l.user_id
+                    WHERE l.guild_id = $1
+                      AND l.source <> 'reset'
+                      AND l.source <> 'user_reset'
+                      AND l.created_at >= $2
+                      AND l.id > GREATEST(gr.max_id, COALESCE(ur.max_id, 0))
+                    GROUP BY l.user_id
+                    HAVING SUM(l.amount) > 0
                 ) t
                 WHERE t.total > $3 OR (t.total = $3 AND t.user_id < $4)
                 "#,
@@ -1379,7 +1525,7 @@ pub struct UserDailyXpBucket {
 
 /// Return `days` consecutive UTC calendar-day XP buckets ending on `now` for a guild member,
 /// grouped by source (`message`, `voice`, `reaction`, and `admin_award`/`system` as `bonus_xp`).
-/// Respects guild-wide reset markers in `xp_ledger`.
+/// Respects both guild-wide (`'reset'`) and per-user (`'user_reset'`) reset markers in `xp_ledger`.
 pub async fn list_user_daily_xp_buckets(
     pool: &PgPool,
     user_id: u64,
@@ -1405,9 +1551,15 @@ pub async fn list_user_daily_xp_buckets(
         WHERE guild_id = $1
           AND user_id = $2
           AND source <> 'reset'
+          AND source <> 'user_reset'
           AND created_at >= $3
           AND id > COALESCE(
-              (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
+              (
+                  SELECT MAX(r.id)
+                  FROM xp_ledger r
+                  WHERE r.guild_id = $1
+                    AND (r.source = 'reset' OR (r.source = 'user_reset' AND r.user_id = $2))
+              ),
               0
           )
         GROUP BY day_key
@@ -1564,21 +1716,33 @@ pub async fn get_public_leaderboard_window(
         Some(cutoff) => {
             let rows: Vec<WindowLeaderboardRow> = sqlx::query_as(
                 r#"
+                WITH guild_reset AS (
+                    SELECT COALESCE(MAX(r.id), 0)::bigint AS max_id
+                    FROM xp_ledger r
+                    WHERE r.guild_id = $1 AND r.source = 'reset'
+                ),
+                user_resets AS (
+                    SELECT ur.user_id, MAX(ur.id)::bigint AS max_id
+                    FROM xp_ledger ur
+                    WHERE ur.guild_id = $1 AND ur.source = 'user_reset'
+                    GROUP BY ur.user_id
+                )
                 SELECT
                     l.user_id,
                     SUM(l.amount)::bigint AS period_xp,
                     COALESCE(u.xp, 0)::bigint AS total_xp,
                     COALESCE(u.level, 1)::bigint AS level
                 FROM xp_ledger l
+                CROSS JOIN guild_reset gr
+                LEFT JOIN user_resets ur
+                  ON ur.user_id = l.user_id
                 LEFT JOIN users u
                   ON u.guild_id = l.guild_id AND u.user_id = l.user_id
                 WHERE l.guild_id = $1
                   AND l.source <> 'reset'
+                  AND l.source <> 'user_reset'
                   AND l.created_at >= $2
-                  AND l.id > COALESCE(
-                      (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
-                      0
-                  )
+                  AND l.id > GREATEST(gr.max_id, COALESCE(ur.max_id, 0))
                   AND NOT EXISTS (
                       SELECT 1 FROM processing_restrictions pr
                       WHERE pr.scope_key = $3
@@ -1637,17 +1801,29 @@ pub async fn count_public_ranked_users_window(
         Some(cutoff) => {
             let (count,): (i64,) = sqlx::query_as(
                 r#"
+                WITH guild_reset AS (
+                    SELECT COALESCE(MAX(r.id), 0)::bigint AS max_id
+                    FROM xp_ledger r
+                    WHERE r.guild_id = $1 AND r.source = 'reset'
+                ),
+                user_resets AS (
+                    SELECT ur.user_id, MAX(ur.id)::bigint AS max_id
+                    FROM xp_ledger ur
+                    WHERE ur.guild_id = $1 AND ur.source = 'user_reset'
+                    GROUP BY ur.user_id
+                )
                 SELECT COUNT(*)::bigint
                 FROM (
                     SELECT l.user_id
                     FROM xp_ledger l
+                    CROSS JOIN guild_reset gr
+                    LEFT JOIN user_resets ur
+                      ON ur.user_id = l.user_id
                     WHERE l.guild_id = $1
                       AND l.source <> 'reset'
+                      AND l.source <> 'user_reset'
                       AND l.created_at >= $2
-                      AND l.id > COALESCE(
-                          (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
-                          0
-                      )
+                      AND l.id > GREATEST(gr.max_id, COALESCE(ur.max_id, 0))
                       AND NOT EXISTS (
                           SELECT 1 FROM processing_restrictions pr
                           WHERE pr.scope_key = $3
@@ -1737,9 +1913,15 @@ pub async fn get_public_user_rank_window(
                 WHERE guild_id = $1
                   AND user_id = $2
                   AND source <> 'reset'
+                  AND source <> 'user_reset'
                   AND created_at >= $3
                   AND id > COALESCE(
-                      (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
+                      (
+                          SELECT MAX(r.id)
+                          FROM xp_ledger r
+                          WHERE r.guild_id = $1
+                            AND (r.source = 'reset' OR (r.source = 'user_reset' AND r.user_id = $2))
+                      ),
                       0
                   )
                 "#,
@@ -1754,17 +1936,29 @@ pub async fn get_public_user_rank_window(
             }
             let (higher,): (i64,) = sqlx::query_as(
                 r#"
+                WITH guild_reset AS (
+                    SELECT COALESCE(MAX(r.id), 0)::bigint AS max_id
+                    FROM xp_ledger r
+                    WHERE r.guild_id = $1 AND r.source = 'reset'
+                ),
+                user_resets AS (
+                    SELECT ur.user_id, MAX(ur.id)::bigint AS max_id
+                    FROM xp_ledger ur
+                    WHERE ur.guild_id = $1 AND ur.source = 'user_reset'
+                    GROUP BY ur.user_id
+                )
                 SELECT COUNT(*)::bigint
                 FROM (
                     SELECT l.user_id, SUM(l.amount)::bigint AS total
                     FROM xp_ledger l
+                    CROSS JOIN guild_reset gr
+                    LEFT JOIN user_resets ur
+                      ON ur.user_id = l.user_id
                     WHERE l.guild_id = $1
                       AND l.source <> 'reset'
+                      AND l.source <> 'user_reset'
                       AND l.created_at >= $2
-                      AND l.id > COALESCE(
-                          (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
-                          0
-                      )
+                      AND l.id > GREATEST(gr.max_id, COALESCE(ur.max_id, 0))
                       AND NOT EXISTS (
                           SELECT 1 FROM processing_restrictions pr
                           WHERE pr.scope_key = $3
@@ -1992,6 +2186,10 @@ pub async fn execute_guild_reset(
                 .to_string(),
         ));
     }
+
+    // Serialize the guild-wide reset against concurrent XP writes so no ledger row sequence ID
+    // can interleave across the `source = 'reset'` watermark.
+    lock_guild_xp_writes_exclusive_in_tx(&mut tx, guild_id).await?;
 
     let members: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT user_id, xp FROM users WHERE guild_id = $1 AND xp > 0 ORDER BY user_id ASC FOR UPDATE",

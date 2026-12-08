@@ -355,9 +355,11 @@ pub(super) async fn build_dossier_card<'a>(
             );
         }
         let can_grad_target = btns.allow_graduate
-            && cached
-                .as_ref()
-                .is_some_and(|c| !user.bot() && c.has_new_in_town);
+            && gcfg.welcome_wagon_ready()
+            && !user.bot()
+            && user.id != ctx.author().id
+            && !is_guild_owner
+            && cached.as_ref().is_some_and(|c| c.has_new_in_town);
         if can_grad_target && row_btns.len() < 5 {
             row_btns.push(
                 CreateButton::new(btns.graduate_id.clone())

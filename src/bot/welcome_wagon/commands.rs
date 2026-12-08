@@ -12,7 +12,10 @@ use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::truncate_chars;
 use crate::state::AppState;
 
-use super::has_welcome_wagon_permission;
+use super::{
+    GraduationInFlightGuard, has_welcome_wagon_permission,
+    verify_discord_welcome_wagon_target_authority,
+};
 
 /// Verify `actor` has View Channel + Send Messages (or Send Messages in Threads) in `channel_id`.
 /// Fails closed if the guild or channel is not in cache.
@@ -216,6 +219,30 @@ pub async fn graduate(
     }
 
     let role_id = RoleId::new(new_in_town_id);
+    let Some(actor_member) = ctx.author_member().await else {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Could not verify your server roles right now. Try again in a moment.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    if let Err(msg) = verify_discord_welcome_wagon_target_authority(
+        ctx.cache(),
+        &ctx.data(),
+        &gcfg,
+        member.guild_id,
+        role_id,
+        &actor_member,
+        &member,
+        true,
+    ) {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
+
     if !member.roles.contains(&role_id) {
         ctx.send(
             poise::CreateReply::default()
@@ -229,6 +256,18 @@ pub async fn graduate(
         .await?;
         return Ok(());
     }
+
+    let Some(_in_flight_guard) =
+        GraduationInFlightGuard::try_acquire(member.guild_id.get(), member.user.id.get())
+    else {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("⏳ That member is already being graduated right now.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
 
     // Always defer ephemerally so permission errors never leak publicly into chat.
     ctx.defer_ephemeral().await?;
@@ -287,7 +326,7 @@ pub async fn graduate(
             member.guild_id.get(),
             AuditCategory::Onboarding,
             "onboarding.member_graduated",
-            format!("Graduated {} via /graduate", member.display_name()),
+            "Graduated member via /graduate",
         )
         .target_member(member.user.id.get(), member.display_name()),
     )
@@ -421,15 +460,31 @@ pub async fn ungraduate(
         return Ok(());
     };
 
-    if member.user.bot() {
+    let role_id = RoleId::new(new_in_town_id);
+    let Some(actor_member) = ctx.author_member().await else {
         ctx.send(
             poise::CreateReply::default()
-                .content("Bots can't be added to New In Town.")
+                .content("Could not verify your server roles right now. Try again in a moment.")
                 .ephemeral(true),
         )
         .await?;
         return Ok(());
+    };
+    if let Err(msg) = verify_discord_welcome_wagon_target_authority(
+        ctx.cache(),
+        &ctx.data(),
+        &gcfg,
+        member.guild_id,
+        role_id,
+        &actor_member,
+        &member,
+        false,
+    ) {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(());
     }
+
     if gcfg
         .approval_unapproved_role_id
         .is_some_and(|rid| member.roles.contains(&RoleId::new(rid)))
@@ -443,7 +498,6 @@ pub async fn ungraduate(
         return Ok(());
     }
 
-    let role_id = RoleId::new(new_in_town_id);
     if member.roles.contains(&role_id) {
         ctx.send(
             poise::CreateReply::default()
@@ -474,6 +528,12 @@ pub async fn ungraduate(
         return Ok(());
     }
 
+    let _ = db::graduations::remove_from_queue(
+        &ctx.data().pool,
+        member.guild_id.get(),
+        member.user.id.get() as i64,
+    )
+    .await;
     let _ = db::onboarding::welcome_queue::mark_welcome_ungraduated(
         &ctx.data().pool,
         member.guild_id.get(),
@@ -497,10 +557,7 @@ pub async fn ungraduate(
             member.guild_id.get(),
             AuditCategory::Onboarding,
             "onboarding.member_ungraduated",
-            format!(
-                "Restored {} to New In Town via /ungraduate",
-                member.display_name()
-            ),
+            "Restored member to New In Town via /ungraduate",
         )
         .target_member(member.user.id.get(), member.display_name()),
     )

@@ -1,5 +1,5 @@
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, CreateButton, CreateModal, InputTextStyle};
+use serenity::{Color, CreateAllowedMentions, CreateButton, CreateModal, GuildId, InputTextStyle};
 use tracing::warn;
 
 use crate::bot::ui::{
@@ -88,6 +88,29 @@ fn web_profile_url(
     Some(parsed.to_string())
 }
 
+async fn check_profile_community_access(
+    ctx: BotContext<'_>,
+    guild_id: GuildId,
+) -> Result<(), &'static str> {
+    let state = ctx.data();
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let Some(member) = ctx.author_member().await else {
+        if gcfg.approval_enabled {
+            return Err(
+                "Could not verify your server membership right now. Please try again in a moment.",
+            );
+        }
+        return Ok(());
+    };
+    crate::bot::approval::is_member_approved_for_community(
+        ctx.cache(),
+        guild_id,
+        &member,
+        &state.config,
+        &gcfg,
+    )
+}
+
 /// View or manage your private community profile and optional birthday.
 #[poise::command(
     slash_command,
@@ -109,6 +132,19 @@ pub async fn view(ctx: BotContext<'_>) -> Result<(), BotError> {
     let state = ctx.data();
     let uid = ctx.author().id.get();
 
+    if let Err(msg) = check_profile_community_access(ctx, guild_id).await {
+        send_v2_deferred(
+            ctx,
+            vec![container(
+                Color::GOLD,
+                vec![text(format!("## ⏳ Not Yet Available\n{msg}"))],
+            )],
+            CreateAllowedMentions::new(),
+        )
+        .await?;
+        return Ok(());
+    }
+
     if state
         .is_privacy_restricted(guild_id.get(), uid, "profile_data")
         .await
@@ -118,7 +154,7 @@ pub async fn view(ctx: BotContext<'_>) -> Result<(), BotError> {
             vec![container(
                 Color::GOLD,
                 vec![text(
-                    "## 🛡️ Community Profile Paused\nYou have paused or revoked `profile_data` consent for this server. Your profile is hidden from views and birthday announcements, and edits are blocked.\n\nRe-enable `profile_data` in **Member Privacy Settings** or via `/privacy grant-consent` to view or edit your profile again (you can still permanently delete it anytime with `/profile clear`).",
+                    "## 🛡️ Community Profile Paused\nYou have paused or revoked `profile_data` consent for this server. Your profile is hidden from views and birthday announcements, and edits are blocked.\n\nRe-enable `profile_data` in **Member Privacy Settings** or via `/privacy consent` to view or edit your profile again (you can still permanently delete it anytime with `/profile clear`).",
                 )],
             )],
             CreateAllowedMentions::new(),
@@ -242,6 +278,16 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
     let state = ctx.data();
     let uid = ctx.author().id.get();
 
+    if let Err(msg) = check_profile_community_access(ctx, guild_id).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(format!("⏳ {msg}"))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
     if state
         .is_privacy_restricted(guild_id.get(), uid, "profile_data")
         .await
@@ -249,7 +295,7 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
         ctx.send(
             poise::CreateReply::default()
                 .content(
-                    "🛡️ Profile editing is disabled while your `profile_data` consent is revoked or paused. Re-enable `profile_data` via `/privacy grant-consent` or **Member Privacy Settings** first.",
+                    "🛡️ Profile editing is disabled while your `profile_data` consent is revoked or paused. Re-enable `profile_data` via `/privacy consent` or **Member Privacy Settings** first.",
                 )
                 .ephemeral(true),
         )
@@ -424,12 +470,17 @@ pub async fn timezone(
     let state = ctx.data();
     let uid = ctx.author().id.get();
 
+    if let Err(msg) = check_profile_community_access(ctx, guild_id).await {
+        ctx.say(format!("⏳ {msg}")).await?;
+        return Ok(());
+    }
+
     if state
         .is_privacy_restricted(guild_id.get(), uid, "profile_data")
         .await
     {
         ctx.say(
-            "🛡️ Profile timezone updates are disabled while your `profile_data` consent is revoked or paused. Re-enable `profile_data` via `/privacy grant-consent` or **Member Privacy Settings** first.",
+            "🛡️ Profile timezone updates are disabled while your `profile_data` consent is revoked or paused. Re-enable `profile_data` via `/privacy consent` or **Member Privacy Settings** first.",
         )
         .await?;
         return Ok(());

@@ -17,7 +17,7 @@ use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::onboarding::census::{self, CensusCategoryWithOptions, CensusSettingsRow};
-use crate::serde_snowflake::truncate_chars;
+use crate::serde_snowflake::{from_db_id, truncate_chars};
 use crate::state::AppState;
 
 use super::self_roles::{
@@ -248,7 +248,9 @@ pub async fn census_cmd(ctx: BotContext<'_>) -> Result<(), BotError> {
         .await?;
         return Ok(());
     };
-    if let Err(msg) = check_member_self_service_eligible(&member, &gcfg) {
+    if let Err(msg) =
+        check_member_self_service_eligible(ctx.cache(), guild_id, &member, &state.config, &gcfg)
+    {
         send_v2_deferred(
             ctx,
             vec![container(
@@ -269,7 +271,7 @@ pub async fn census_cmd(ctx: BotContext<'_>) -> Result<(), BotError> {
             vec![container(
                 Color::GOLD,
                 vec![text(
-                    "### 🛡️ Census Data Paused\nYou have paused or revoked `census_data` consent for this server, so new census responses are blocked and any previous answers were cleared.\n\nRe-enable `census_data` in **Member Privacy Settings** or via `/privacy grant-consent` if you want to participate again.",
+                    "### 🛡️ Census Data Paused\nYou have paused or revoked `census_data` consent for this server, so new census responses are blocked and any previous answers were cleared.\n\nRe-enable `census_data` in **Member Privacy Settings** or via `/privacy consent` if you want to participate again.",
                 )],
             )],
             CreateAllowedMentions::new(),
@@ -492,7 +494,13 @@ pub async fn handle_census_interaction(
                 .await;
                 return true;
             };
-            if let Err(msg) = check_member_self_service_eligible(&member, &gcfg) {
+            if let Err(msg) = check_member_self_service_eligible(
+                &ctx.cache,
+                guild_id,
+                &member,
+                &state.config,
+                &gcfg,
+            ) {
                 edit_comp_v2(
                     &ctx.http,
                     comp,
@@ -514,7 +522,7 @@ pub async fn handle_census_interaction(
                     vec![container(
                         Color::GOLD,
                         vec![text(
-                            "### 🛡️ Census Data Paused\nYou have paused or revoked `census_data` consent for this server, so census submissions are currently disabled.\n\nRe-enable `census_data` in **Member Privacy Settings** or via `/privacy grant-consent` if you want to participate again.",
+                            "### 🛡️ Census Data Paused\nYou have paused or revoked `census_data` consent for this server, so census submissions are currently disabled.\n\nRe-enable `census_data` in **Member Privacy Settings** or via `/privacy consent` if you want to participate again.",
                         )],
                     )],
                 )
@@ -547,6 +555,55 @@ pub async fn handle_census_interaction(
                 .get(3)
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1);
+            let Ok(member) = guild_id.member(&ctx.http, user_id).await else {
+                edit_comp_v2(
+                    &ctx.http,
+                    comp,
+                    vec![container(
+                        Color::RED,
+                        vec![text(
+                            "### ⚠️ Server Membership Required\nYou need to be a current member of that server to view its onboarding census.",
+                        )],
+                    )],
+                )
+                .await;
+                return true;
+            };
+            if let Err(msg) = check_member_self_service_eligible(
+                &ctx.cache,
+                guild_id,
+                &member,
+                &state.config,
+                &gcfg,
+            ) {
+                edit_comp_v2(
+                    &ctx.http,
+                    comp,
+                    vec![container(
+                        Color::GOLD,
+                        vec![text(format!("### ⏳ Not Yet Available\n{msg}"))],
+                    )],
+                )
+                .await;
+                return true;
+            }
+            if state
+                .is_privacy_restricted(gid, user_id.get(), "census_data")
+                .await
+            {
+                edit_comp_v2(
+                    &ctx.http,
+                    comp,
+                    vec![container(
+                        Color::GOLD,
+                        vec![text(
+                            "### 🛡️ Census Data Paused\nYou have paused or revoked `census_data` consent for this server.\n\nRe-enable `census_data` in **Member Privacy Settings** or via `/privacy consent` if you want to participate again.",
+                        )],
+                    )],
+                )
+                .await;
+                return true;
+            }
             let settings = census::get_settings(&state.pool, gid)
                 .await
                 .unwrap_or_else(|_| CensusSettingsRow::default_for(gid));
@@ -598,7 +655,13 @@ pub async fn handle_census_interaction(
                 .await;
                 return true;
             };
-            if let Err(msg) = check_member_self_service_eligible(&member, &gcfg) {
+            if let Err(msg) = check_member_self_service_eligible(
+                &ctx.cache,
+                guild_id,
+                &member,
+                &state.config,
+                &gcfg,
+            ) {
                 edit_comp_v2(
                     &ctx.http,
                     comp,
@@ -620,7 +683,7 @@ pub async fn handle_census_interaction(
                     vec![container(
                         Color::GOLD,
                         vec![text(
-                            "### 🛡️ Census Data Paused\nYou have paused or revoked `census_data` consent for this server, so new census selections cannot be saved.\n\nRe-enable `census_data` in **Member Privacy Settings** or via `/privacy grant-consent` first.",
+                            "### 🛡️ Census Data Paused\nYou have paused or revoked `census_data` consent for this server, so new census selections cannot be saved.\n\nRe-enable `census_data` in **Member Privacy Settings** or via `/privacy consent` first.",
                         )],
                     )],
                 )
@@ -693,6 +756,36 @@ pub async fn handle_census_interaction(
                 return true;
             }
 
+            if !selected_option_ids.is_empty()
+                && let Err(err) = db::privacy::consents::grant_consent(
+                    &state.pool,
+                    &gcfg.privacy_scope_key,
+                    user_id.get(),
+                    "census_data",
+                    "onboarding",
+                )
+                .await
+            {
+                warn!(
+                    guild_id = gid,
+                    user_id = user_id.get(),
+                    error = %err,
+                    "Failed recording census_data GDPR consent before saving census selection"
+                );
+                edit_comp_v2(
+                    &ctx.http,
+                    comp,
+                    vec![container(
+                        Color::RED,
+                        vec![text(
+                            "### ⚠️ Could Not Record Privacy Consent\nSomething went wrong recording your `census_data` consent, so your selection was not saved. Please try again in a moment.",
+                        )],
+                    )],
+                )
+                .await;
+                return true;
+            }
+
             let saved = match census::replace_member_category_responses(
                 &state.pool,
                 gid,
@@ -727,17 +820,6 @@ pub async fn handle_census_interaction(
                 }
             };
 
-            if !saved.is_empty() {
-                let _ = db::privacy::consents::grant_consent(
-                    &state.pool,
-                    &gcfg.privacy_scope_key,
-                    user_id.get(),
-                    "census_data",
-                    "onboarding",
-                )
-                .await;
-            }
-
             // Sync optional Discord roles mapped to this category's options safely.
             let saved_set: HashSet<i64> = saved.iter().copied().collect();
             let desired_roles: HashSet<u64> = cat_data
@@ -755,6 +837,13 @@ pub async fn handle_census_interaction(
             let held: HashSet<u64> = member.roles.iter().map(|r| r.get()).collect();
             let (supporter_role_id, splatted_role_id) =
                 resolve_reserved_extra_roles(state, gid).await;
+            let reward_role_ids: HashSet<u64> =
+                db::levels::list_level_role_rewards(&state.pool, gid)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|r| from_db_id(r.role_id).map(|nz| nz.get()))
+                    .collect();
             let bot_id = ctx.cache.current_user().id;
 
             let mut roles_added = 0usize;
@@ -762,6 +851,10 @@ pub async fn handle_census_interaction(
             let mut roles_skipped = 0usize;
 
             for rid in desired_roles.iter().copied().filter(|r| !held.contains(r)) {
+                if reward_role_ids.contains(&rid) {
+                    roles_skipped += 1;
+                    continue;
+                }
                 let allowed = ctx.cache.guild(guild_id).is_some_and(|g| {
                     g.roles.get(&RoleId::new(rid)).is_some_and(|role| {
                         validate_self_assignable_role_in_guild(
@@ -796,6 +889,10 @@ pub async fn handle_census_interaction(
                 .copied()
                 .filter(|r| held.contains(r) && !desired_roles.contains(r))
             {
+                if reward_role_ids.contains(&rid) {
+                    roles_skipped += 1;
+                    continue;
+                }
                 let allowed = ctx.cache.guild(guild_id).is_some_and(|g| {
                     g.roles.get(&RoleId::new(rid)).is_some_and(|role| {
                         validate_self_assignable_role_in_guild(
@@ -862,19 +959,55 @@ pub async fn handle_census_interaction(
                 .get(3)
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1);
-            let Ok((deleted, mapped_roles)) =
-                census::clear_member_responses(&state.pool, gid, user_id.get()).await
-            else {
-                return true;
+            let (deleted, mapped_roles) = match census::clear_member_responses(
+                &state.pool,
+                gid,
+                user_id.get(),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    warn!(
+                        guild_id = gid,
+                        user_id = user_id.get(),
+                        error = %err,
+                        "Failed clearing census responses"
+                    );
+                    edit_comp_v2(
+                            &ctx.http,
+                            comp,
+                            vec![container(
+                                Color::RED,
+                                vec![text(
+                                    "### ⚠️ Could Not Clear Census Answers\nSomething went wrong clearing your saved answers. Please try again in a moment.",
+                                )],
+                            )],
+                        )
+                        .await;
+                    return true;
+                }
             };
 
-            let _ = db::privacy::consents::revoke_consent(
+            let consent_revoked = match db::privacy::consents::revoke_consent(
                 &state.pool,
                 &gcfg.privacy_scope_key,
                 user_id.get(),
                 "census_data",
             )
-            .await;
+            .await
+            {
+                Ok(_) => true,
+                Err(err) => {
+                    warn!(
+                        guild_id = gid,
+                        user_id = user_id.get(),
+                        error = %err,
+                        "Failed revoking census_data GDPR consent during census:clear"
+                    );
+                    false
+                }
+            };
 
             if !mapped_roles.is_empty()
                 && let Ok(member) = guild_id.member(&ctx.http, user_id).await
@@ -882,8 +1015,18 @@ pub async fn handle_census_interaction(
                 let held: HashSet<u64> = member.roles.iter().map(|r| r.get()).collect();
                 let (supporter_role_id, splatted_role_id) =
                     resolve_reserved_extra_roles(state, gid).await;
+                let reward_role_ids: HashSet<u64> =
+                    db::levels::list_level_role_rewards(&state.pool, gid)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|r| from_db_id(r.role_id).map(|nz| nz.get()))
+                        .collect();
                 let bot_id = ctx.cache.current_user().id;
-                for rid in mapped_roles.into_iter().filter(|r| held.contains(r)) {
+                for rid in mapped_roles
+                    .into_iter()
+                    .filter(|r| held.contains(r) && !reward_role_ids.contains(r))
+                {
                     let allowed = ctx.cache.guild(guild_id).is_some_and(|g| {
                         g.roles.get(&RoleId::new(rid)).is_some_and(|role| {
                             validate_self_assignable_role_in_guild(
@@ -915,8 +1058,14 @@ pub async fn handle_census_interaction(
             let categories = census::list_categories_with_options(&state.pool, gid, true)
                 .await
                 .unwrap_or_default();
-            let note = if deleted > 0 {
-                "🧹 Cleared all of your Onboarding Census answers and revoked `census_data` consent. Re-enable `census_data` via `/privacy` if you want to submit answers again."
+            let note = if !consent_revoked {
+                if deleted > 0 {
+                    "⚠️ Cleared your Onboarding Census answers, but we couldn't update your `census_data` consent record right now. Please run `/privacy` to verify your privacy settings."
+                } else {
+                    "⚠️ Couldn't update your `census_data` consent record right now. Please try again or run `/privacy`."
+                }
+            } else if deleted > 0 {
+                "🧹 Cleared all of your Onboarding Census answers and revoked `census_data` consent. Re-enable `census_data` via `/privacy consent` if you want to submit answers again."
             } else {
                 "ℹ️ You didn't have any saved census answers (`census_data` consent is revoked)."
             };

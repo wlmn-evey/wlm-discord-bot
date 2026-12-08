@@ -232,6 +232,20 @@ pub async fn xp_add(
     }
 
     ctx.defer_ephemeral().await?;
+    if amount > 0
+        && ctx
+            .data()
+            .is_privacy_restricted(guild_id.get(), user.id.get(), "xp_tracking")
+            .await
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("This member has opted out of XP tracking (`xp_tracking` privacy restriction). Only XP reductions or resets are permitted.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
     let safe_reason = normalize_reason(reason.as_deref().unwrap_or(""), 200);
     let adj = match db::xp_ledger::admin_adjust_xp_audited(
         &ctx.data().pool,
@@ -328,6 +342,24 @@ pub async fn xp_set(
     ctx.defer_ephemeral().await?;
     let safe_reason = normalize_reason(reason.as_deref().unwrap_or(""), 200);
     let clamped = amount.clamp(0, MAX_USER_XP);
+    let current_xp = db::levels::get_user(&ctx.data().pool, user.id.get(), guild_id.get())
+        .await?
+        .map(|u| u.xp)
+        .unwrap_or(0);
+    if clamped > current_xp
+        && ctx
+            .data()
+            .is_privacy_restricted(guild_id.get(), user.id.get(), "xp_tracking")
+            .await
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("This member has opted out of XP tracking (`xp_tracking` privacy restriction). Only XP reductions or resets are permitted.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
     let adj = match db::xp_ledger::admin_set_xp_audited(
         &ctx.data().pool,
         guild_id.get(),
@@ -427,6 +459,24 @@ pub async fn xp_set_level(
     let safe_reason = normalize_reason(reason.as_deref().unwrap_or(""), 200);
     let clamped_level = level.clamp(1, db::levels::MAX_ACHIEVABLE_LEVEL);
     let target_xp = db::levels::cumulative_xp_for_level(clamped_level).clamp(0, MAX_USER_XP);
+    let current_xp = db::levels::get_user(&ctx.data().pool, user.id.get(), guild_id.get())
+        .await?
+        .map(|u| u.xp)
+        .unwrap_or(0);
+    if target_xp > current_xp
+        && ctx
+            .data()
+            .is_privacy_restricted(guild_id.get(), user.id.get(), "xp_tracking")
+            .await
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("This member has opted out of XP tracking (`xp_tracking` privacy restriction). Only XP reductions or resets are permitted.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
     let adj = match db::xp_ledger::admin_set_xp_audited(
         &ctx.data().pool,
         guild_id.get(),
@@ -585,12 +635,11 @@ pub async fn xp_reset(
             .await;
             return Ok(());
         }
-        let adj = match db::xp_ledger::admin_set_xp_audited(
+        let adj = match db::xp_ledger::admin_reset_user_xp_audited(
             &state.pool,
             guild_id.get(),
             user.id.get(),
             ctx.author().id.get(),
-            0,
             &safe_reason,
             Utc::now(),
         )
@@ -625,12 +674,11 @@ pub async fn xp_reset(
     }
 
     ctx.defer_ephemeral().await?;
-    let adj = db::xp_ledger::admin_set_xp_audited(
+    let adj = db::xp_ledger::admin_reset_user_xp_audited(
         &ctx.data().pool,
         guild_id.get(),
         user.id.get(),
         ctx.author().id.get(),
-        0,
         &safe_reason,
         Utc::now(),
     )

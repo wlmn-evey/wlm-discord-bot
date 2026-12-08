@@ -1,11 +1,30 @@
 use std::collections::HashMap;
 
+use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 
 use crate::serde_snowflake;
 
 use super::{OnboardingError, OnboardingResult};
+
+/// Duration (hours) after which a volunteer's Welcome Queue claim is considered stale and may
+/// be taken over or released by another Welcome Wagon volunteer without admin force-override.
+pub const WELCOME_CLAIM_TTL_HOURS: i64 = 24;
+
+/// Returns `true` if a Welcome Queue claim timestamp is missing, unparseable, or at least
+/// `WELCOME_CLAIM_TTL_HOURS` (24h) old relative to `now`.
+pub fn is_welcome_claim_expired(claimed_at: Option<&str>, now: DateTime<Utc>) -> bool {
+    let Some(raw) = claimed_at.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| {
+            now.signed_duration_since(dt.with_timezone(&Utc))
+                >= Duration::hours(WELCOME_CLAIM_TTL_HOURS)
+        })
+        .unwrap_or(true)
+}
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct WelcomeQueueItemRow {
@@ -220,6 +239,7 @@ pub async fn claim_welcome_item(
         && existing_claimer > 0
         && existing_claimer as u64 != actor_id
         && !force
+        && !is_welcome_claim_expired(current.claimed_at.as_deref(), Utc::now())
     {
         return Err(OnboardingError::AlreadyClaimedBy(existing_claimer as u64));
     }
@@ -282,6 +302,7 @@ pub async fn unclaim_welcome_item(
         && existing_claimer > 0
         && existing_claimer as u64 != actor_id
         && !is_admin
+        && !is_welcome_claim_expired(current.claimed_at.as_deref(), Utc::now())
     {
         return Err(OnboardingError::AlreadyClaimedBy(existing_claimer as u64));
     }
@@ -592,11 +613,60 @@ pub async fn mark_welcome_departed(
     Ok(())
 }
 
-/// Find approved newcomers in the Welcome Queue with 0 messages and 0 XP whose `approved_at`
-/// is on or before `cutoff_iso` and who haven't been flagged for falling-off yet.
-pub async fn list_falling_off_candidates(
+/// Clear `falling_off_flagged_at` for a newcomer who has resumed chatting/activity (`COMM-10`).
+pub async fn clear_falling_off_flag_for_user(
     pool: &PgPool,
     guild_id: u64,
+    user_id: u64,
+) -> OnboardingResult<bool> {
+    let res = sqlx::query(
+        "UPDATE welcome_queue_items
+         SET falling_off_flagged_at = NULL,
+             updated_at = utc_now_iso()
+         WHERE guild_id = $1
+           AND user_id = $2
+           AND falling_off_flagged_at IS NOT NULL",
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Clear stale `falling_off_flagged_at` badges for any queued newcomer who now has `xp > 0`
+/// or `message_count > 0` (`COMM-10`).
+pub async fn clear_stale_falling_off_flags(pool: &PgPool, guild_id: u64) -> OnboardingResult<u64> {
+    let res = sqlx::query(
+        "UPDATE welcome_queue_items w
+         SET falling_off_flagged_at = NULL,
+             updated_at = utc_now_iso()
+         WHERE w.guild_id = $1
+           AND w.falling_off_flagged_at IS NOT NULL
+           AND (
+               EXISTS (
+                   SELECT 1 FROM users u
+                   WHERE u.guild_id = w.guild_id AND u.user_id = w.user_id AND u.xp > 0
+               )
+               OR EXISTS (
+                   SELECT 1 FROM activity a
+                   WHERE a.guild_id = w.guild_id AND a.user_id = w.user_id AND a.message_count > 0
+               )
+           )",
+    )
+    .bind(guild_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Find approved newcomers in the Welcome Queue with 0 messages and 0 XP whose `approved_at`
+/// is on or before `cutoff_iso`, who haven't been flagged for falling-off yet, and who do NOT
+/// hold an active `xp_tracking` GDPR restriction in `privacy_scope_key` (`PRIV-10`).
+pub async fn list_falling_off_candidates_for_scope(
+    pool: &PgPool,
+    guild_id: u64,
+    privacy_scope_key: &str,
     cutoff_iso: &str,
 ) -> OnboardingResult<Vec<FallingOffCandidateRow>> {
     let rows: Vec<FallingOffCandidateRow> = sqlx::query_as(
@@ -611,14 +681,34 @@ pub async fn list_falling_off_candidates(
            AND COALESCE(u.is_approved, TRUE) = TRUE
            AND COALESCE(u.xp, 0) = 0
            AND COALESCE(a.message_count, 0) = 0
+           AND NOT EXISTS (
+               SELECT 1 FROM processing_restrictions pr
+               WHERE pr.scope_key = $3
+                 AND pr.user_id = w.user_id
+                 AND pr.restriction_type = 'xp_tracking'
+                 AND pr.lifted_at IS NULL
+           )
          ORDER BY w.approved_at ASC
          LIMIT 100",
     )
     .bind(guild_id as i64)
     .bind(cutoff_iso)
+    .bind(privacy_scope_key)
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+/// Find approved newcomers in the Welcome Queue with 0 messages and 0 XP whose `approved_at`
+/// is on or before `cutoff_iso` and who haven't been flagged for falling-off yet
+/// (using the default guild-local privacy scope `guild:<guild_id>`).
+pub async fn list_falling_off_candidates(
+    pool: &PgPool,
+    guild_id: u64,
+    cutoff_iso: &str,
+) -> OnboardingResult<Vec<FallingOffCandidateRow>> {
+    list_falling_off_candidates_for_scope(pool, guild_id, &format!("guild:{guild_id}"), cutoff_iso)
+        .await
 }
 
 pub async fn mark_falling_off_flagged(

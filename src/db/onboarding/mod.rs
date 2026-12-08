@@ -59,6 +59,9 @@ pub type OnboardingResult<T> = Result<T, OnboardingError>;
 /// Parse a Discord custom emoji token `<:name:id>` or `<a:name:id>` into `(animated, name, id)`.
 pub fn parse_custom_emoji_parts(raw: &str) -> Option<(bool, &str, u64)> {
     let trimmed = raw.trim();
+    if trimmed.chars().count() > 64 {
+        return None;
+    }
     let (animated, rest) = if let Some(r) = trimmed.strip_prefix("<a:") {
         (true, r)
     } else {
@@ -66,13 +69,13 @@ pub fn parse_custom_emoji_parts(raw: &str) -> Option<(bool, &str, u64)> {
     };
     let inner = rest.strip_suffix('>')?;
     let (name, id_str) = inner.split_once(':')?;
-    if name.is_empty()
+    if name.len() < 2
         || name.len() > 32
         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
         return None;
     }
-    if id_str.is_empty() || !id_str.bytes().all(|b| b.is_ascii_digit()) {
+    if !(17..=20).contains(&id_str.len()) || !id_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let id = id_str.parse::<u64>().ok()?;
@@ -127,23 +130,34 @@ pub fn is_valid_unicode_emoji(raw: &str) -> bool {
     has_base
 }
 
-pub(crate) fn clean_optional_emoji(raw: Option<&str>) -> OnboardingResult<Option<String>> {
+pub fn clean_optional_emoji(raw: Option<&str>) -> OnboardingResult<Option<String>> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
         Some(s) => {
-            if s.chars().count() > 16 {
-                return Err(OnboardingError::Validation(
-                    "Emoji must be 16 characters or fewer.".into(),
-                ));
-            }
             if s.chars().any(char::is_control) {
                 return Err(OnboardingError::Validation(
                     "Emoji cannot contain control characters.".into(),
                 ));
             }
-            if !is_valid_unicode_emoji(s) && parse_custom_emoji_parts(s).is_none() {
+            if parse_custom_emoji_parts(s).is_some() {
+                return Ok(Some(s.to_string()));
+            }
+            if s.starts_with("<:") || s.starts_with("<a:") {
                 return Err(OnboardingError::Validation(
-                    "Emoji must be a valid Unicode emoji (not plain text or :shortcode:).".into(),
+                    "Custom Discord emoji must use `<:name:id>` or `<a:name:id>` format (64 characters or fewer)."
+                        .into(),
+                ));
+            }
+            if s.chars().count() > 16 {
+                return Err(OnboardingError::Validation(
+                    "Unicode emoji must be 16 characters or fewer (or use a custom Discord emoji like `<:name:id>`)."
+                        .into(),
+                ));
+            }
+            if !is_valid_unicode_emoji(s) {
+                return Err(OnboardingError::Validation(
+                    "Emoji must be a valid Unicode emoji or Discord custom emoji `<:name:id>` (not plain text or :shortcode:)."
+                        .into(),
                 ));
             }
             Ok(Some(s.to_string()))

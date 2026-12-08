@@ -16,8 +16,8 @@ use crate::api::auth::{ApiError, StaffSession, WelcomeWagonAuth};
 use crate::bot::moderation::{check_member_hierarchy_in_guild, member_is_staff_moderator};
 use crate::bot::ui::v2_channel_message;
 use crate::bot::welcome_wagon::{
-    build_batch_graduation_celebration_v2, build_graduation_celebration_v2,
-    member_has_welcome_wagon_permission_with_config,
+    GraduationInFlightGuard, build_batch_graduation_celebration_v2,
+    build_graduation_celebration_v2, member_has_welcome_wagon_permission_with_config,
 };
 use crate::db;
 use crate::db::guilds::ResolvedGuildConfig;
@@ -363,12 +363,24 @@ async fn graduate_member_inner(
 
     let guild_id_raw = staff.require_guild_id()?;
     let gcfg = state.guild_config(guild_id_raw).await;
-    let Some(role_id_raw) = gcfg.welcome_new_in_town_role_id else {
+    let Some(role_id_raw) = gcfg
+        .welcome_new_in_town_role_id
+        .filter(|_| gcfg.welcome_wagon_ready())
+    else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "New In Town role is not configured for this server yet.",
+            "Welcome Wagon is not enabled or its required roles are not configured for this server yet.",
         ));
     };
+
+    let _in_flight_guard =
+        GraduationInFlightGuard::try_acquire(guild_id_raw, user_id).ok_or_else(|| {
+            ApiError::with_code(
+                StatusCode::CONFLICT,
+                "graduation_in_flight",
+                "This member is already being graduated.",
+            )
+        })?;
 
     let staff_uid = staff.user_id.parse::<u64>().ok().filter(|&id| id > 0);
     let role_id = RoleId::new(role_id_raw);
@@ -559,6 +571,13 @@ pub async fn graduate_members_batch(
     }
 
     let gid = staff.require_guild_id()?;
+    let gcfg = state.guild_config(gid).await;
+    if !gcfg.welcome_wagon_ready() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Welcome Wagon is not enabled or its required roles are not configured for this server yet.",
+        ));
+    }
     let staff_uid = staff.user_id.parse::<u64>().ok().filter(|&id| id > 0);
     let handle = state.discord_handle().await;
     let announce_channel = if payload.announce {
@@ -713,10 +732,13 @@ pub async fn ungraduate_member(
 
     let guild_id_raw = staff.require_guild_id()?;
     let gcfg = state.guild_config(guild_id_raw).await;
-    let Some(role_id_raw) = gcfg.welcome_new_in_town_role_id else {
+    let Some(role_id_raw) = gcfg
+        .welcome_new_in_town_role_id
+        .filter(|_| gcfg.welcome_wagon_ready())
+    else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "New In Town role is not configured for this server yet.",
+            "Welcome Wagon is not enabled or its required roles are not configured for this server yet.",
         ));
     };
     let Some(handle) = state.discord_handle().await else {

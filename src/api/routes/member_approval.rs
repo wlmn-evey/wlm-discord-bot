@@ -51,6 +51,12 @@ pub async fn approve_member_api(
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
     let gid = staff.require_guild_id()?;
     let gcfg = state.guild_config(gid).await;
+    if !gcfg.approval_ready() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Pronoun approval is not enabled or fully configured for this server yet. Enable it and configure the Waiting Room, Unapproved, and Member roles in Server Configuration first.",
+        ));
+    }
     let (Some(unapproved_id), Some(member_id)) = (
         gcfg.approval_unapproved_role_id,
         gcfg.approval_member_role_id,

@@ -7,9 +7,11 @@ pub mod voice;
 
 pub use admin::xp;
 pub use leaderboard::leaderboard;
-pub use reactions::on_reaction_add;
-pub use rewards::format_with_commas;
+pub use reactions::{is_reaction_message_author_ineligible, on_reaction_add};
 pub(crate) use rewards::grant_level_rewards_with_handles;
+pub use rewards::{
+    dangerous_level_reward_permissions, format_with_commas, validate_level_reward_role_attrs,
+};
 pub use voice::{
     clear_voice_session, flush_all_sessions_on_shutdown, on_voice_state_update,
     spawn_voice_xp_tick_task,

@@ -12,6 +12,19 @@ pub const DEFAULT_BIRTHDAY_TEMPLATE: &str =
     "🎂 Happy Birthday to {mentions}! Wishing you a wonderful day!";
 pub const BIRTHDAY_TEMPLATE_MAX_LEN: usize = 500;
 pub const FAILURE_REASON_MAX_LEN: usize = 500;
+/// Maximum number of transient Discord rejections (HTTP 429/408/5xx) before a scheduled
+/// announcement transitions permanently to `failed` instead of retrying forever.
+pub const MAX_SCHEDULED_TRANSIENT_RETRIES: i32 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduledRetryOutcome {
+    ScheduledRetry {
+        retry_count: i32,
+        next_retry_at: String,
+    },
+    ExhaustedAndFailed,
+    NotPending,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnnouncementError {
@@ -59,6 +72,8 @@ pub struct ScheduledMessageRow {
     pub failed_at: Option<String>,
     pub failure_reason: Option<String>,
     pub claimed_at: Option<String>,
+    pub retry_count: i32,
+    pub next_retry_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -393,7 +408,7 @@ pub async fn create_scheduled_message(
         RETURNING
             id, guild_id, channel_id, content, mention_mode, scheduled_at,
             created_by, posted_at, posted_message_id, failed_at, failure_reason,
-            claimed_at, created_at, updated_at
+            claimed_at, retry_count, next_retry_at, created_at, updated_at
         "#,
     )
     .bind(guild_id as i64)
@@ -447,6 +462,8 @@ pub async fn update_pending_scheduled_message(
             failed_at = NULL,
             failure_reason = NULL,
             claimed_at = NULL,
+            retry_count = 0,
+            next_retry_at = NULL,
             updated_at = utc_now_iso()
         WHERE id = $1
           AND guild_id = $2
@@ -455,7 +472,7 @@ pub async fn update_pending_scheduled_message(
         RETURNING
             id, guild_id, channel_id, content, mention_mode, scheduled_at,
             created_by, posted_at, posted_message_id, failed_at, failure_reason,
-            claimed_at, created_at, updated_at
+            claimed_at, retry_count, next_retry_at, created_at, updated_at
         "#,
     )
     .bind(id)
@@ -485,7 +502,7 @@ pub async fn get_scheduled_message(
         SELECT
             id, guild_id, channel_id, content, mention_mode, scheduled_at,
             created_by, posted_at, posted_message_id, failed_at, failure_reason,
-            claimed_at, created_at, updated_at
+            claimed_at, retry_count, next_retry_at, created_at, updated_at
         FROM scheduled_messages
         WHERE id = $1 AND guild_id = $2
         "#,
@@ -534,7 +551,7 @@ pub async fn list_scheduled_messages(
         SELECT
             id, guild_id, channel_id, content, mention_mode, scheduled_at,
             created_by, posted_at, posted_message_id, failed_at, failure_reason,
-            claimed_at, created_at, updated_at
+            claimed_at, retry_count, next_retry_at, created_at, updated_at
         FROM scheduled_messages
         WHERE {where_clause}
         ORDER BY {order_clause}
@@ -613,7 +630,7 @@ pub async fn cancel_scheduled_message(
         RETURNING
             id, guild_id, channel_id, content, mention_mode, scheduled_at,
             created_by, posted_at, posted_message_id, failed_at, failure_reason,
-            claimed_at, created_at, updated_at
+            claimed_at, retry_count, next_retry_at, created_at, updated_at
         "#,
     )
     .bind(id)
@@ -629,7 +646,7 @@ pub async fn cancel_scheduled_message(
     })
 }
 
-/// Find unclaimed pending scheduled messages whose `scheduled_at <= now`.
+/// Find unclaimed pending scheduled messages whose `scheduled_at <= now` and backoff window elapsed.
 pub async fn find_pending_due(
     pool: &PgPool,
     guild_id: u64,
@@ -642,13 +659,14 @@ pub async fn find_pending_due(
         SELECT
             id, guild_id, channel_id, content, mention_mode, scheduled_at,
             created_by, posted_at, posted_message_id, failed_at, failure_reason,
-            claimed_at, created_at, updated_at
+            claimed_at, retry_count, next_retry_at, created_at, updated_at
         FROM scheduled_messages
         WHERE guild_id = $1
           AND posted_at IS NULL
           AND failed_at IS NULL
           AND claimed_at IS NULL
           AND scheduled_at <= $2
+          AND (next_retry_at IS NULL OR next_retry_at <= $2)
         ORDER BY scheduled_at ASC, id ASC
         LIMIT $3
         "#,
@@ -680,6 +698,7 @@ pub async fn claim_due_scheduled_messages(
               AND failed_at IS NULL
               AND claimed_at IS NULL
               AND scheduled_at <= $2
+              AND (next_retry_at IS NULL OR next_retry_at <= $2)
             ORDER BY scheduled_at ASC, id ASC
             LIMIT $3
             FOR UPDATE SKIP LOCKED
@@ -692,7 +711,7 @@ pub async fn claim_due_scheduled_messages(
         RETURNING
             sm.id, sm.guild_id, sm.channel_id, sm.content, sm.mention_mode, sm.scheduled_at,
             sm.created_by, sm.posted_at, sm.posted_message_id, sm.failed_at, sm.failure_reason,
-            sm.claimed_at, sm.created_at, sm.updated_at
+            sm.claimed_at, sm.retry_count, sm.next_retry_at, sm.created_at, sm.updated_at
         "#,
     )
     .bind(guild_id as i64)
@@ -718,6 +737,100 @@ pub async fn release_scheduled_message_claim(pool: &PgPool, id: i64) -> Announce
     .execute(pool)
     .await?;
     Ok(res.rows_affected() > 0)
+}
+
+/// Record a transient Discord rejection (HTTP 429/408/5xx) on a claimed scheduled announcement.
+/// Releases the claim with exponential backoff (`2m, 4m, 8m, 16m`) up to
+/// `MAX_SCHEDULED_TRANSIENT_RETRIES` attempts, then transitions permanently to `failed` so no
+/// announcement can loop infinitely.
+pub async fn schedule_transient_retry_or_fail(
+    pool: &PgPool,
+    id: i64,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> AnnouncementResult<ScheduledRetryOutcome> {
+    let mut tx = pool.begin().await?;
+    let existing: Option<(i32,)> = sqlx::query_as(
+        r#"
+        SELECT retry_count
+        FROM scheduled_messages
+        WHERE id = $1 AND posted_at IS NULL AND failed_at IS NULL
+        FOR UPDATE
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((current_retries,)) = existing else {
+        tx.commit().await?;
+        return Ok(ScheduledRetryOutcome::NotPending);
+    };
+
+    let next_retries = current_retries.saturating_add(1);
+    let clean_reason =
+        serde_snowflake::truncate_chars(&sanitize_control_chars(reason), FAILURE_REASON_MAX_LEN);
+
+    if next_retries >= MAX_SCHEDULED_TRANSIENT_RETRIES {
+        let final_reason = serde_snowflake::truncate_chars(
+            &format!(
+                "Failed after {next_retries} transient delivery attempts: {}",
+                if clean_reason.is_empty() {
+                    "transient Discord error"
+                } else {
+                    clean_reason.as_str()
+                }
+            ),
+            FAILURE_REASON_MAX_LEN,
+        );
+        sqlx::query(
+            r#"
+            UPDATE scheduled_messages
+            SET retry_count = $2,
+                claimed_at = NULL,
+                next_retry_at = NULL,
+                failed_at = utc_now_iso(),
+                failure_reason = $3,
+                updated_at = utc_now_iso()
+            WHERE id = $1 AND posted_at IS NULL AND failed_at IS NULL
+            "#,
+        )
+        .bind(id)
+        .bind(next_retries)
+        .bind(&final_reason)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(ScheduledRetryOutcome::ExhaustedAndFailed);
+    }
+
+    // Exponential backoff: 2m, 4m, 8m, 16m (capped at 60m).
+    let shift = (next_retries.saturating_sub(1) as u32).min(5);
+    let backoff_secs = (120i64.saturating_mul(1i64 << shift)).min(3_600);
+    let next_retry_at = (now + Duration::seconds(backoff_secs))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+
+    sqlx::query(
+        r#"
+        UPDATE scheduled_messages
+        SET retry_count = $2,
+            claimed_at = NULL,
+            next_retry_at = $3,
+            updated_at = utc_now_iso()
+        WHERE id = $1 AND posted_at IS NULL AND failed_at IS NULL
+        "#,
+    )
+    .bind(id)
+    .bind(next_retries)
+    .bind(&next_retry_at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(ScheduledRetryOutcome::ScheduledRetry {
+        retry_count: next_retries,
+        next_retry_at,
+    })
 }
 
 /// Mark stale in-flight claims (older than `stale_before`) as failed rather than auto-retrying,

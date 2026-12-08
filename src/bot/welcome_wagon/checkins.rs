@@ -531,9 +531,17 @@ pub async fn run_falling_off_sweep_once(
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
 
-    let candidates = welcome_queue::list_falling_off_candidates(&state.pool, guild_id, &cutoff)
-        .await
-        .map_err(|e| e.to_string())?;
+    // Clear stale falling-off badges for newcomers who have resumed chatting or earning XP (`COMM-10`).
+    let _ = welcome_queue::clear_stale_falling_off_flags(&state.pool, guild_id).await;
+
+    let candidates = welcome_queue::list_falling_off_candidates_for_scope(
+        &state.pool,
+        guild_id,
+        &gcfg.privacy_scope_key,
+        &cutoff,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     let mut active_flagged: Vec<(u64, String, Option<i64>)> = Vec::new();
     let mut departed_cleaned = 0usize;
@@ -546,6 +554,12 @@ pub async fn run_falling_off_sweep_once(
         let Some(uid) = from_db_id(cand.user_id).map(|nz| nz.get()) else {
             continue;
         };
+        if state
+            .is_privacy_restricted(guild_id, uid, "xp_tracking")
+            .await
+        {
+            continue;
+        }
         let member_state: Option<Option<Vec<RoleId>>> = match cache
             .guild(gid)
             .and_then(|g| g.members.get(&UserId::new(uid)).map(|m| m.roles.to_vec()))
@@ -928,46 +942,67 @@ pub async fn handle_checkin_interaction(
             }
         }
         "pause" => {
-            match checkins::record_checkin_response(&state.pool, gid, checkin_id, uid, "paused")
+            if row.member_response.is_some() {
+                existing_response_note(row.member_response.as_deref())
+            } else {
+                // Persist the GDPR `checkin_dms` opt-out restriction FIRST and surface any DB
+                // error honestly instead of confirming opt-out when the write failed (`HYG-08`).
+                let gcfg = state.guild_config(gid).await;
+                if let Err(err) = db::privacy::restrictions::add_restriction(
+                    &state.pool,
+                    &gcfg.privacy_scope_key,
+                    uid,
+                    "checkin_dms",
+                    Some("Paused via check-in DM button"),
+                )
                 .await
-            {
-                Ok(Some(_)) => {
-                    let _ = checkins::cancel_pending_checkins_for_user(
-                        &state.pool,
-                        gid,
-                        uid,
-                        "opted_out",
-                    )
-                    .await;
-                    let gcfg = state.guild_config(gid).await;
-                    let _ = db::privacy::restrictions::add_restriction(
-                        &state.pool,
-                        &gcfg.privacy_scope_key,
-                        uid,
-                        "checkin_dms",
-                        Some("Paused via check-in DM button"),
-                    )
-                    .await;
-                    "🔕 **Check-in DMs paused.** You won't receive any more automated check-in messages from us. You can re-enable them anytime via `/privacy opt-in`."
-                }
-                Ok(None) => existing_response_note(row.member_response.as_deref()),
-                Err(err) => {
+                {
                     warn!(
                         guild_id = gid,
                         checkin_id,
                         user_id = uid,
                         error = %err,
-                        "Failed recording pause check-in response"
+                        "Failed to persist checkin_dms GDPR restriction on pause button"
                     );
                     let _ = send_text_followup(
                         &ctx.http,
                         &comp.token,
-                        &err.user_message(),
+                        "⚠️ Couldn't save your check-in DM opt-out right now. Please try again in a moment or run `/privacy opt-out`.",
                         CreateAllowedMentions::new(),
                         true,
                     )
                     .await;
                     return true;
+                }
+                if let Err(err) =
+                    checkins::cancel_pending_checkins_for_user(&state.pool, gid, uid, "opted_out")
+                        .await
+                {
+                    warn!(
+                        guild_id = gid,
+                        checkin_id,
+                        user_id = uid,
+                        error = %err,
+                        "Failed cancelling pending check-ins after persisting checkin_dms opt-out"
+                    );
+                }
+                match checkins::record_checkin_response(&state.pool, gid, checkin_id, uid, "paused")
+                    .await
+                {
+                    Ok(Some(_)) => {
+                        "🔕 **Check-in DMs paused.** You won't receive any more automated check-in messages from us. You can re-enable them anytime via `/privacy opt-in`."
+                    }
+                    Ok(None) => existing_response_note(row.member_response.as_deref()),
+                    Err(err) => {
+                        warn!(
+                            guild_id = gid,
+                            checkin_id,
+                            user_id = uid,
+                            error = %err,
+                            "Failed recording pause check-in response after persisting opt-out"
+                        );
+                        "🔕 **Check-in DMs paused.** You won't receive any more automated check-in messages from us. You can re-enable them anytime via `/privacy opt-in`."
+                    }
                 }
             }
         }

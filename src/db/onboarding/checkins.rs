@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use sqlx::{FromRow, PgPool};
@@ -474,10 +476,58 @@ pub async fn list_checkins_for_guild(
          LIMIT $2",
     )
     .bind(guild_id as i64)
-    .bind(limit.clamp(1, 100))
+    .bind(limit.clamp(1, 500))
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserCheckinSummary {
+    pub sent: i64,
+    pub pending: i64,
+    pub last_response: Option<String>,
+}
+
+/// Aggregate check-in telemetry (`sent`, `pending`, and most recent `member_response`) strictly
+/// for the specified `user_ids` in `guild_id`, avoiding guild-wide row truncation (`COMM-11`).
+pub async fn summarize_checkins_for_users(
+    pool: &PgPool,
+    guild_id: u64,
+    user_ids: &[u64],
+) -> OnboardingResult<HashMap<u64, UserCheckinSummary>> {
+    if user_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<i64> = user_ids.iter().map(|&u| u as i64).collect();
+    let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT user_id, status, member_response
+         FROM onboarding_checkin_dms
+         WHERE guild_id = $1 AND user_id = ANY($2)
+         ORDER BY COALESCE(responded_at, sent_at, scheduled_for) DESC, id DESC",
+    )
+    .bind(guild_id as i64)
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out: HashMap<u64, UserCheckinSummary> = HashMap::new();
+    for (raw_uid, status, member_response) in rows {
+        if let Some(uid) = serde_snowflake::from_db_id(raw_uid).map(|nz| nz.get()) {
+            let entry = out.entry(uid).or_default();
+            match status.as_str() {
+                "sent" => entry.sent += 1,
+                "pending" => entry.pending += 1,
+                _ => {}
+            }
+            if entry.last_response.is_none()
+                && let Some(resp) = member_response
+            {
+                entry.last_response = Some(resp);
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub async fn get_stats_summary(

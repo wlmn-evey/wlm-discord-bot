@@ -325,6 +325,22 @@ async fn run_pronoun_enforcement_once(
             revert_reason,
         )
         .await;
+        let _ = db::admin_audit::record(
+            &state.pool,
+            db::admin_audit::AuditEntry::new(
+                guild_id.get(),
+                db::admin_audit::AuditCategory::Onboarding,
+                "onboarding.pronoun_reverted",
+                "Automatically reverted member to Unapproved (missing pronouns)",
+            )
+            .system_actor()
+            .target_member(user_id.get(), &display_name)
+            .details(serde_json::json!({
+                "had_new_in_town": has_nit,
+                "automatic": true,
+            })),
+        )
+        .await;
 
         let dm_card = vec![container(
             Color::ORANGE,

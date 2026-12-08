@@ -23,6 +23,17 @@ use super::exclusions::is_channel_xp_excluded_for_config;
 use super::negative_xp_cooldown;
 use super::rewards::{format_with_commas, grant_level_rewards_with_handles};
 
+/// Returns `true` when the reacted message's author is ineligible for Reaction XP
+/// (self-reactions, bot messages, or webhook messages).
+pub fn is_reaction_message_author_ineligible(
+    reacting_user_id: u64,
+    message_author_id: u64,
+    author_is_bot: bool,
+    has_webhook_id: bool,
+) -> bool {
+    reacting_user_id == message_author_id || author_is_bot || has_webhook_id
+}
+
 /// Record the reaction XP cooldown for both awarded and non-awarded (`awarded == false`) outcomes
 /// so reaction toggles or daily-capped users cannot trigger per-reaction `FOR UPDATE` storms.
 pub fn record_reaction_xp_outcome_cooldown(
@@ -100,25 +111,44 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
         return;
     }
 
-    // If gateway omitted message_author_id, fetch the message AFTER checking enabled + cooldown
-    // and fail CLOSED on error so self-reaction XP farming is impossible.
-    if reaction.message_author_id.is_none() {
-        match reaction
-            .channel_id
-            .message(&ctx.http, reaction.message_id)
-            .await
-        {
-            Ok(msg) if msg.author.id == user_id => return,
-            Ok(_) => {}
-            Err(err) => {
-                warn!(
-                    guild_id = gid,
-                    channel_id = reaction.channel_id.get(),
-                    message_id = reaction.message_id.get(),
-                    error = %err,
-                    "Failed to verify reacted message author; skipping reaction XP (fail-closed)"
-                );
-                return;
+    // Verify the reacted message author is neither self, nor a bot, nor a webhook.
+    // Fast-path via guild member cache when `message_author_id` is provided (webhooks are never
+    // guild members, so they fall through to the REST fetch); fail closed on REST errors.
+    let cached_author_bot: Option<bool> = reaction.message_author_id.and_then(|author_id| {
+        ctx.cache
+            .guild(guild_id)
+            .and_then(|g| g.members.get(&author_id).map(|m| m.user.bot()))
+    });
+    match cached_author_bot {
+        Some(true) => return,
+        Some(false) => {}
+        None => {
+            match reaction
+                .channel_id
+                .message(&ctx.http, reaction.message_id)
+                .await
+            {
+                Ok(msg)
+                    if is_reaction_message_author_ineligible(
+                        uid,
+                        msg.author.id.get(),
+                        msg.author.bot(),
+                        msg.webhook_id.is_some(),
+                    ) =>
+                {
+                    return;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        guild_id = gid,
+                        channel_id = reaction.channel_id.get(),
+                        message_id = reaction.message_id.get(),
+                        error = %err,
+                        "Failed to verify reacted message author; skipping reaction XP (fail-closed)"
+                    );
+                    return;
+                }
             }
         }
     }

@@ -11,7 +11,9 @@ use tracing::{error, info, warn};
 
 use crate::bot::ui::{container, divider, safe_v2_text, text, v2_channel_message};
 use crate::db;
-use crate::db::announcements::{DEFAULT_BIRTHDAY_TEMPLATE, ScheduledMessageRow};
+use crate::db::announcements::{
+    DEFAULT_BIRTHDAY_TEMPLATE, ScheduledMessageRow, ScheduledRetryOutcome,
+};
 use crate::serde_snowflake::from_db_id;
 use crate::state::{AppState, DiscordHandle};
 
@@ -110,31 +112,96 @@ fn allowed_mentions_for_mode(mode: &str) -> CreateAllowedMentions<'static> {
     }
 }
 
-/// Classify a Discord send error: returns `Some(permanent_reason)` if retrying cannot succeed
-/// (e.g., deleted channel `10003`, missing access `50001`, missing permissions `50013`),
-/// or `None` if transient (rate limit, 5xx, network timeout).
-fn classify_permanent_discord_error(err: &serenity::Error) -> Option<String> {
-    if let serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp)) = err {
-        let code = resp.error.code.0;
-        return match code {
-            10003 => Some("Channel not found (Discord error 10003)".to_string()),
-            50001 => Some("Missing access to channel (Discord error 50001)".to_string()),
-            50013 => Some("Missing Send Messages permission (Discord error 50013)".to_string()),
-            50006 => Some("Cannot send an empty message (Discord error 50006)".to_string()),
-            50035 => Some(format!(
-                "Invalid message payload (Discord error 50035): {}",
-                resp.error.message
-            )),
-            _ if resp.status_code == serenity::http::StatusCode::NOT_FOUND => {
-                Some(format!("Channel not found (HTTP 404, code {code})"))
-            }
-            _ if resp.status_code == serenity::http::StatusCode::FORBIDDEN => {
-                Some(format!("Missing permissions (HTTP 403, code {code})"))
-            }
-            _ => None,
+/// Pure classifier mapping Discord HTTP status + JSON error code to `Some(permanent_reason)`
+/// for all non-retryable client errors (`4xx` except `429 Too Many Requests` and
+/// `408 Request Timeout`), or `None` for transient errors (`429`, `408`, `5xx`).
+pub fn classify_discord_http_error(
+    status_code: u16,
+    discord_code: i64,
+    message: &str,
+) -> Option<String> {
+    match discord_code {
+        10003 => return Some("Channel not found (Discord error 10003)".to_string()),
+        50001 => return Some("Missing access to channel (Discord error 50001)".to_string()),
+        50013 => return Some("Missing Send Messages permission (Discord error 50013)".to_string()),
+        50006 => return Some("Cannot send an empty message (Discord error 50006)".to_string()),
+        50008 => {
+            return Some(
+                "Cannot send messages in a non-text channel (Discord error 50008)".to_string(),
+            );
+        }
+        50024 => {
+            return Some(
+                "Cannot post announcements in this channel type (Discord error 50024)".to_string(),
+            );
+        }
+        50035 => {
+            return Some(format!(
+                "Invalid message payload (Discord error 50035): {message}"
+            ));
+        }
+        50083 | 160004 => {
+            return Some(format!(
+                "Target thread is archived or locked (Discord error {discord_code})"
+            ));
+        }
+        40005 => {
+            return Some("Announcement payload exceeds Discord size limits (40005)".to_string());
+        }
+        200000 => {
+            return Some(
+                "Announcement blocked by Discord AutoMod (Discord error 200000)".to_string(),
+            );
+        }
+        _ => {}
+    }
+
+    if status_code == 404 {
+        return Some(format!("Channel not found (HTTP 404, code {discord_code})"));
+    }
+    if status_code == 403 {
+        return Some(format!(
+            "Missing permissions (HTTP 403, code {discord_code})"
+        ));
+    }
+    // Classify ALL remaining HTTP 4xx client errors as permanent EXCEPT 429 (rate limit) and
+    // 408 (request timeout) so invalid payloads/channels never enter an infinite retry loop.
+    if (400..500).contains(&status_code) && status_code != 429 && status_code != 408 {
+        let suffix = if message.trim().is_empty() {
+            String::new()
+        } else {
+            format!(": {}", message.trim())
         };
+        return Some(format!(
+            "Discord rejected announcement (HTTP {status_code}, code {discord_code}){suffix}"
+        ));
     }
     None
+}
+
+/// Classify a Discord send error: returns `Some(permanent_reason)` if retrying cannot succeed
+/// (any HTTP `4xx` except `429` / `408`), or `None` if transient (`429`, `408`, `5xx`, network).
+fn classify_permanent_discord_error(err: &serenity::Error) -> Option<String> {
+    if let serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp)) = err {
+        return classify_discord_http_error(
+            resp.status_code.as_u16(),
+            resp.error.code.0 as i64,
+            &resp.error.message,
+        );
+    }
+    None
+}
+
+/// Returns `true` when it is safe to unclaim a birthday announcement batch after an unsent
+/// delivery attempt: ONLY when Discord explicitly rejected the request pre-delivery (or no
+/// request was sent yet due to shutdown), NEVER on uncertain network/TCP timeouts where Discord
+/// may have already posted the card.
+pub fn should_unclaim_birthday_batch(
+    explicit_discord_rejection: bool,
+    uncertain_delivery: bool,
+    sent_any_attempt: bool,
+) -> bool {
+    !uncertain_delivery && (explicit_discord_rejection || !sent_any_attempt)
 }
 
 /// Returns `true` when Discord explicitly rejected the HTTP request with a non-2xx transient error
@@ -326,16 +393,50 @@ async fn deliver_single_scheduled_message(
                 let _ = db::announcements::mark_failed(&state.pool, row.id, &perm_reason).await;
                 summary.failed += 1;
             } else if is_explicit_discord_rejection(&err) {
-                warn!(
-                    guild_id,
-                    scheduled_id = row.id,
-                    channel_id = channel_nz.get(),
-                    error = %err,
-                    "Transient Discord rejection delivering scheduled announcement; releasing claim for next sweep"
-                );
-                let _ =
-                    db::announcements::release_scheduled_message_claim(&state.pool, row.id).await;
-                summary.transient_errors += 1;
+                match db::announcements::schedule_transient_retry_or_fail(
+                    &state.pool,
+                    row.id,
+                    &err.to_string(),
+                    Utc::now(),
+                )
+                .await
+                {
+                    Ok(ScheduledRetryOutcome::ExhaustedAndFailed) => {
+                        warn!(
+                            guild_id,
+                            scheduled_id = row.id,
+                            channel_id = channel_nz.get(),
+                            error = %err,
+                            "Scheduled announcement exhausted transient retry cap; marked permanently failed"
+                        );
+                        summary.failed += 1;
+                    }
+                    Ok(ScheduledRetryOutcome::ScheduledRetry {
+                        retry_count,
+                        next_retry_at,
+                    }) => {
+                        warn!(
+                            guild_id,
+                            scheduled_id = row.id,
+                            channel_id = channel_nz.get(),
+                            retry_count,
+                            next_retry_at = %next_retry_at,
+                            error = %err,
+                            "Transient Discord rejection delivering scheduled announcement; scheduled backoff retry"
+                        );
+                        summary.transient_errors += 1;
+                    }
+                    Ok(ScheduledRetryOutcome::NotPending) => {}
+                    Err(db_err) => {
+                        warn!(
+                            guild_id,
+                            scheduled_id = row.id,
+                            error = %db_err,
+                            "Failed updating scheduled announcement retry state"
+                        );
+                        summary.transient_errors += 1;
+                    }
+                }
             } else {
                 warn!(
                     guild_id,
@@ -542,9 +643,10 @@ pub async fn run_birthday_announcements_sweep(
         return Ok(summary);
     }
 
-    // Fail CLOSED when guild cache / member list is not ready (or still receiving initial
-    // startup chunks) so we never ping departed/banned members or split a day's birthdays
-    // across multiple posts.
+    // Read cached member snapshot. If member cache has drifted >5 below `member_count`
+    // (or is still syncing), log a warning and verify the handful of today's unannounced
+    // birthday candidates via targeted Discord REST `guild_id.member(...)` lookups instead
+    // of silently skipping the guild all day.
     let bot_user_id = handle.cache.current_user().id;
     let Some((guild_member_ids, cached_total, reported_total, bot_cached)) =
         handle.cache.guild(GuildId::new(gid)).map(|g| {
@@ -566,13 +668,6 @@ pub async fn run_birthday_announcements_sweep(
             Some("Waiting for Discord server cache to finish loading.".to_string());
         return Ok(summary);
     };
-    if guild_member_ids.is_empty()
-        || (!force_now && (!bot_cached || cached_total.saturating_add(5) < reported_total))
-    {
-        summary.skipped_reason =
-            Some("Waiting for Discord member list to finish syncing.".to_string());
-        return Ok(summary);
-    }
 
     // Defense-in-depth guild channel ownership verification before posting.
     if !crate::bot::channel_belongs_to_guild(&handle.cache, gid, channel_id.get()) {
@@ -596,19 +691,63 @@ pub async fn run_birthday_announcements_sweep(
     .await
     .map_err(|e| e.to_string())?;
 
+    let cache_drifted = guild_member_ids.is_empty()
+        || !bot_cached
+        || cached_total.saturating_add(5) < reported_total;
+    if cache_drifted {
+        warn!(
+            guild_id = gid,
+            cached_total,
+            reported_total,
+            bot_cached,
+            candidates = candidates.len(),
+            "Discord member cache drifted below reported member_count during birthday sweep; using targeted REST verification for uncached birthday candidates"
+        );
+    }
+
     let mut celebrants: Vec<u64> = Vec::new();
+    let mut had_transient_member_lookup_err = false;
     for p in candidates {
         let Some(uid) = from_db_id(p.user_id).map(|nz| nz.get()) else {
             continue;
         };
-        if !guild_member_ids.contains(&uid) {
+        if guild_member_ids.contains(&uid) {
+            celebrants.push(uid);
             continue;
         }
-        celebrants.push(uid);
+        if cache_drifted || force_now {
+            match GuildId::new(gid)
+                .member(&handle.http, UserId::new(uid))
+                .await
+            {
+                Ok(member) if !member.user.bot() => {
+                    celebrants.push(uid);
+                }
+                Ok(_) => {}
+                Err(serenity::Error::Http(http_err))
+                    if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) => {}
+                Err(err) => {
+                    had_transient_member_lookup_err = true;
+                    warn!(
+                        guild_id = gid,
+                        user_id = uid,
+                        error = %err,
+                        "Transient Discord REST error verifying uncached birthday candidate; will retry on next sweep"
+                    );
+                }
+            }
+        }
     }
 
     summary.eligible_count = celebrants.len();
     if celebrants.is_empty() {
+        if had_transient_member_lookup_err {
+            summary.skipped_reason = Some(
+                "Could not verify uncached birthday candidates via Discord REST; will retry."
+                    .to_string(),
+            );
+            return Ok(summary);
+        }
         let _ = db::jobs::record_run(&state.pool, gid, JOB_BIRTHDAY_ANNOUNCEMENTS).await;
         return Ok(summary);
     }
@@ -662,16 +801,22 @@ pub async fn run_birthday_announcements_sweep(
         let user_ids: Vec<UserId> = claimed_batch.iter().copied().map(UserId::new).collect();
         let mentions = CreateAllowedMentions::new().users(user_ids);
 
-        // Retry up to 3 times with cancellable 2s/4s backoff (respecting shutdown signal).
+        // Retry up to 3 times ONLY on explicit transient Discord rejections (HTTP 429/408/5xx).
+        // On uncertain network/TCP timeouts, STOP immediately and NEVER unclaim so we preserve
+        // at-most-once delivery and never post duplicate birthday announcements.
         let mut posted = false;
         let mut last_err = String::new();
         let mut shutdown_interrupted = false;
+        let mut sent_any_attempt = false;
+        let mut explicit_discord_rejection = false;
+        let mut uncertain_delivery = false;
         for attempt in 1..=3u8 {
             if state.shutdown.is_cancelled() {
                 warn!("Birthday announcement retry interrupted by shutdown signal");
                 shutdown_interrupted = true;
                 break;
             }
+            sent_any_attempt = true;
             let payload = v2_channel_message(card.clone(), mentions.clone());
             match ChannelId::new(channel_id.get())
                 .widen()
@@ -684,13 +829,37 @@ pub async fn run_birthday_announcements_sweep(
                 }
                 Err(err) => {
                     last_err = err.to_string();
-                    if classify_permanent_discord_error(&err).is_some() || attempt == 3 {
+                    if classify_permanent_discord_error(&err).is_some() {
+                        explicit_discord_rejection = true;
                         warn!(
                             guild_id = gid,
                             channel_id = channel_id.get(),
                             attempt,
                             error = %err,
-                            "Failed to post daily birthday announcement"
+                            "Permanent pre-delivery rejection posting daily birthday announcement"
+                        );
+                        break;
+                    }
+                    if is_explicit_discord_rejection(&err) {
+                        explicit_discord_rejection = true;
+                        if attempt == 3 {
+                            warn!(
+                                guild_id = gid,
+                                channel_id = channel_id.get(),
+                                attempt,
+                                error = %err,
+                                "Transient Discord rejection posting daily birthday announcement after 3 attempts"
+                            );
+                            break;
+                        }
+                    } else {
+                        uncertain_delivery = true;
+                        error!(
+                            guild_id = gid,
+                            channel_id = channel_id.get(),
+                            attempt,
+                            error = %err,
+                            "Uncertain network/timeout failure posting daily birthday announcement; keeping claim locked to prevent duplicate posts"
                         );
                         break;
                     }
@@ -708,12 +877,26 @@ pub async fn run_birthday_announcements_sweep(
         }
 
         if !posted {
-            if !unclaim_birthdays_with_retry(&state.pool, gid, &claimed_batch, local_date).await {
-                error!(
+            if should_unclaim_birthday_batch(
+                explicit_discord_rejection,
+                uncertain_delivery,
+                sent_any_attempt,
+            ) {
+                if !unclaim_birthdays_with_retry(&state.pool, gid, &claimed_batch, local_date).await
+                {
+                    error!(
+                        guild_id = gid,
+                        batch_size = claimed_batch.len(),
+                        date = %summary.local_date,
+                        "Discord birthday post failed and claim rollback also failed after retries"
+                    );
+                }
+            } else {
+                warn!(
                     guild_id = gid,
                     batch_size = claimed_batch.len(),
                     date = %summary.local_date,
-                    "Discord birthday post failed and claim rollback also failed after retries"
+                    "Preserving birthday announcement claim after uncertain delivery failure to prevent duplicate announcements"
                 );
             }
             if shutdown_interrupted {
@@ -787,13 +970,25 @@ pub fn spawn_birthday_announcements_task(state: AppState) {
                     if state_ref.shutdown.is_cancelled() {
                         return;
                     }
-                    if let Err(err) = run_birthday_announcements_sweep(state_ref, gid, false).await
-                    {
-                        warn!(
-                            guild_id = gid,
-                            error = %err,
-                            "Birthday announcement sweep failed; will retry on next tick"
-                        );
+                    match run_birthday_announcements_sweep(state_ref, gid, false).await {
+                        Ok(summary) => {
+                            if let Some(reason) = summary.skipped_reason.as_deref()
+                                && reason != "Birthday announcements are disabled."
+                                && !reason.starts_with("Waiting until ")
+                            {
+                                warn!(
+                                    guild_id = gid,
+                                    reason, "Birthday announcement sweep skipped on scheduled tick"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                guild_id = gid,
+                                error = %err,
+                                "Birthday announcement sweep failed; will retry on next tick"
+                            );
+                        }
                     }
                 })
                 .await;

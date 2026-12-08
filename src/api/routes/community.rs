@@ -95,6 +95,7 @@ pub struct AdjustXpResponse {
     pub new_xp: i64,
     pub old_level: i64,
     pub new_level: i64,
+    pub unlocked_rewards: Vec<String>,
 }
 
 fn parse_tomato_category(raw: Option<&str>) -> (&'static str, TomatoStatField) {
@@ -330,6 +331,17 @@ pub async fn adjust_member_xp(
                     "XP adjustment must be non-zero and between -1,000,000 and 1,000,000.",
                 ));
             }
+            if amt > 0
+                && state
+                    .is_privacy_restricted(gid, uid_nz.get(), "xp_tracking")
+                    .await
+            {
+                return Err(ApiError::with_code(
+                    StatusCode::CONFLICT,
+                    "privacy_restricted",
+                    "This member has an active xp_tracking privacy restriction. Only XP reductions or resets are permitted.",
+                ));
+            }
             let adj = db::xp_ledger::admin_adjust_xp_audited(
                 &state.pool,
                 gid,
@@ -358,6 +370,22 @@ pub async fn adjust_member_xp(
                     format!("Total XP must be between 0 and {MAX_USER_XP}."),
                 ));
             }
+            let current_xp = db::levels::get_user(&state.pool, uid_nz.get(), gid)
+                .await
+                .map_err(|err| internal_db_error("get_user_before_xp_set", err))?
+                .map(|u| u.xp)
+                .unwrap_or(0);
+            if amt > current_xp
+                && state
+                    .is_privacy_restricted(gid, uid_nz.get(), "xp_tracking")
+                    .await
+            {
+                return Err(ApiError::with_code(
+                    StatusCode::CONFLICT,
+                    "privacy_restricted",
+                    "This member has an active xp_tracking privacy restriction. Only XP reductions or resets are permitted.",
+                ));
+            }
             let adj = db::xp_ledger::admin_set_xp_audited(
                 &state.pool,
                 gid,
@@ -372,17 +400,16 @@ pub async fn adjust_member_xp(
             (adj, format!("set to {amt}"))
         }
         "reset" => {
-            let adj = db::xp_ledger::admin_set_xp_audited(
+            let adj = db::xp_ledger::admin_reset_user_xp_audited(
                 &state.pool,
                 gid,
                 uid_nz.get(),
                 staff_uid,
-                0,
                 &safe_reason,
                 now,
             )
             .await
-            .map_err(|err| map_admin_xp_error("admin_reset_xp_audited", err))?;
+            .map_err(|err| map_admin_xp_error("admin_reset_user_xp_audited", err))?;
             (adj, "reset to 0".to_string())
         }
         _ => {
@@ -391,6 +418,26 @@ pub async fn adjust_member_xp(
                 "action must be 'add', 'set', or 'reset'.",
             ));
         }
+    };
+
+    let discord_handle = state.discord_handle().await;
+    let unlocked_rewards = if adj.new_level > adj.old_level {
+        if let Some(handle) = discord_handle.as_ref() {
+            crate::bot::levels::grant_level_rewards_with_handles(
+                &handle.http,
+                &handle.cache,
+                GuildId::new(gid),
+                serenity::UserId::new(uid_nz.get()),
+                adj.old_level,
+                adj.new_level,
+                &state,
+            )
+            .await
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
     };
 
     let detail = format!(
@@ -426,13 +473,14 @@ pub async fn adjust_member_xp(
             "new_xp": adj.new_xp,
             "old_level": adj.old_level,
             "new_level": adj.new_level,
+            "unlocked_rewards": &unlocked_rewards,
             "reason": safe_reason,
         })),
     )
     .await;
 
-    if let Some(handle) = state.discord_handle().await {
-        let card = ModLogCard::new("✨ XP Adjusted (Dashboard)", Color::from_rgb(99, 102, 241))
+    if let Some(handle) = discord_handle.as_ref() {
+        let mut card = ModLogCard::new("✨ XP Adjusted (Dashboard)", Color::from_rgb(99, 102, 241))
             .field("Member", format!("<@{}>", uid_nz.get()))
             .field("Admin", format_staff_actor(&staff.display_name, staff_uid))
             .field("Action", action_label)
@@ -442,8 +490,11 @@ pub async fn adjust_member_xp(
                     "`{} XP` (Lv {}) → **`{} XP`** (Lv {})",
                     adj.old_xp, adj.old_level, adj.new_xp, adj.new_level
                 ),
-            )
-            .block("Reason", &safe_reason);
+            );
+        if !unlocked_rewards.is_empty() {
+            card = card.field("Rewards Granted", unlocked_rewards.join("\n"));
+        }
+        card = card.block("Reason", &safe_reason);
         send_mod_log_v2(&handle.http, &state, GuildId::new(gid), card).await;
     }
 
@@ -451,6 +502,7 @@ pub async fn adjust_member_xp(
         user_id = uid_nz.get(),
         old_xp = adj.old_xp,
         new_xp = adj.new_xp,
+        rewards_granted = unlocked_rewards.len(),
         by = %staff.username,
         "Adjusted member XP via dashboard"
     );
@@ -461,5 +513,6 @@ pub async fn adjust_member_xp(
         new_xp: adj.new_xp,
         old_level: adj.old_level,
         new_level: adj.new_level,
+        unlocked_rewards,
     }))
 }

@@ -14,17 +14,10 @@ use crate::state::AppState;
 use super::admin::is_admin_or_owner;
 
 /// Discord permissions that must never be granted automatically via XP level milestone rewards.
-fn dangerous_level_reward_permissions() -> Permissions {
-    Permissions::ADMINISTRATOR
-        | Permissions::MANAGE_GUILD
-        | Permissions::MANAGE_ROLES
-        | Permissions::MANAGE_CHANNELS
-        | Permissions::KICK_MEMBERS
-        | Permissions::BAN_MEMBERS
-        | Permissions::MODERATE_MEMBERS
-        | Permissions::MANAGE_WEBHOOKS
-        | Permissions::MANAGE_MESSAGES
-        | Permissions::MENTION_EVERYONE
+/// Shared with the self-role / census role safety denylist so cosmetic rewards never confer
+/// moderation, audit, voice-control, thread, event, or expression management powers.
+pub fn dangerous_level_reward_permissions() -> Permissions {
+    crate::bot::approval::dangerous_self_role_permissions()
 }
 
 async fn resolve_guild_supporter_role_id(
@@ -55,7 +48,7 @@ async fn resolve_guild_supporter_role_id(
 /// the Supporter role, the Tomato Splatted role, any role carrying dangerous permissions, and
 /// any role at or above the bot's highest role.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_level_reward_role_attrs(
+pub fn validate_level_reward_role_attrs(
     guild_id: u64,
     role_id: u64,
     managed: bool,
@@ -105,6 +98,7 @@ fn validate_level_reward_role_in_guild(
     gcfg: &ResolvedGuildConfig,
     supporter_role_id: Option<u64>,
 ) -> Result<(), &'static str> {
+    crate::bot::approval::validate_self_assignable_role_name(&role.name)?;
     let bot_top_rank = guild.members.get(&bot_id).and_then(|bm| {
         bm.roles
             .iter()
@@ -405,6 +399,7 @@ pub async fn xp_rewards(ctx: BotContext<'_>) -> Result<(), BotError> {
                 if gcfg.is_system_role(role.id.get())
                     || supporter_role_id == Some(role.id.get())
                     || gcfg.tomato_splatted_role_id == Some(role.id.get())
+                    || crate::bot::approval::validate_self_assignable_role_name(&role.name).is_err()
                     || role
                         .permissions
                         .intersects(dangerous_level_reward_permissions())
@@ -559,6 +554,29 @@ pub async fn xp_reward_add(
     }
 
     ctx.defer_ephemeral().await?;
+    let (used_in_self_service,): (bool,) = sqlx::query_as(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM self_role_options WHERE guild_id = $1 AND role_id = $2
+        ) OR EXISTS(
+            SELECT 1 FROM onboarding_census_options WHERE guild_id = $1 AND role_id = $2
+        )
+        "#,
+    )
+    .bind(guild_id.get() as i64)
+    .bind(role.id.get() as i64)
+    .fetch_one(&ctx.data().pool)
+    .await?;
+    if used_in_self_service {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("That role is already configured in `/roles` or `/census`. Pick a dedicated role for XP milestone rewards so members can't self-assign or remove an earned reward.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
     let coins = bonus_coins.unwrap_or(0).clamp(0, 50_000);
     db::levels::upsert_level_role_reward(
         &ctx.data().pool,
@@ -860,6 +878,15 @@ mod tests {
             Permissions::MANAGE_WEBHOOKS,
             Permissions::MANAGE_MESSAGES,
             Permissions::MENTION_EVERYONE,
+            Permissions::VIEW_AUDIT_LOG,
+            Permissions::MANAGE_THREADS,
+            Permissions::MANAGE_NICKNAMES,
+            Permissions::MUTE_MEMBERS,
+            Permissions::DEAFEN_MEMBERS,
+            Permissions::MOVE_MEMBERS,
+            Permissions::MANAGE_EVENTS,
+            Permissions::CREATE_EVENTS,
+            Permissions::MANAGE_GUILD_EXPRESSIONS,
         ] {
             assert!(
                 validate_level_reward_role_attrs(

@@ -5,10 +5,12 @@ use serenity::{
 };
 use tracing::{error, info, warn};
 
+use crate::bot::audit_entry_for_user;
 use crate::bot::ui::{
     ModalValues, defer_modal_ephemeral, reply_modal_ephemeral, v2_channel_message,
 };
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::truncate_chars;
 use crate::state::AppState;
 
@@ -16,10 +18,13 @@ use super::commands::{
     build_batch_graduation_celebration_v2, build_graduation_celebration_v2,
     resolve_celebration_channel, send_graduation_dm_v2,
 };
-use super::member_has_welcome_wagon_permission_with_config;
 use super::newmembers_render::{
     FIELD_GRAD_ANNOUNCE, FIELD_GRAD_DM, FIELD_GRAD_NOTE, FIELD_GRAD_USERS, NewMemberEntry,
     NewMemberSort, build_quick_graduate_modal, parse_iso_unix,
+};
+use super::{
+    GraduationInFlightGuard, member_has_welcome_wagon_permission_with_config,
+    verify_discord_welcome_wagon_target_authority,
 };
 
 pub const BTN_WW_SUGGEST_QUICK_GRAD: &str = "ww_suggest_quick_grad";
@@ -84,16 +89,35 @@ pub(super) async fn execute_quick_graduate_batch(
     personal_note: Option<&str>,
     source_label: &str,
 ) -> (Vec<u64>, String) {
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let mut in_flight_guards: Vec<GraduationInFlightGuard> = Vec::new();
     let mut graduated_entries: Vec<(UserId, String, String)> = Vec::new();
     let mut already_gone_ids: Vec<u64> = Vec::new();
     let mut failed_count = 0usize;
 
     for &uid in selected_ids {
+        let Some(guard) = GraduationInFlightGuard::try_acquire(guild_id.get(), uid) else {
+            already_gone_ids.push(uid);
+            continue;
+        };
         let user_id = UserId::new(uid);
         let Ok(member) = guild_id.member(http, user_id).await else {
             already_gone_ids.push(uid);
             continue;
         };
+        if let Err(reason) = verify_discord_welcome_wagon_target_authority(
+            cache, state, &gcfg, guild_id, role_id, actor, &member, true,
+        ) {
+            warn!(
+                guild_id = guild_id.get(),
+                user_id = uid,
+                actor_id = actor.user.id.get(),
+                reason,
+                "Blocked Quick Graduate target via authority/hierarchy check"
+            );
+            failed_count += 1;
+            continue;
+        }
         if !member.roles.contains(&role_id) {
             already_gone_ids.push(uid);
             continue;
@@ -133,7 +157,25 @@ pub(super) async fn execute_quick_graduate_batch(
         )
         .await;
         let display_name = member.display_name().to_string();
+        let _ = db::admin_audit::record(
+            &state.pool,
+            audit_entry_for_user(
+                &actor.user,
+                guild_id.get(),
+                AuditCategory::Onboarding,
+                "onboarding.member_graduated",
+                "Graduated member via Quick Graduate",
+            )
+            .target_member(uid, &display_name)
+            .details(serde_json::json!({
+                "source": source_label,
+                "announce": announce,
+                "send_dm": send_dm,
+            })),
+        )
+        .await;
         info!(graduated = %display_name, by = %actor.user.name, "Member graduated via Quick Graduate");
+        in_flight_guards.push(guard);
         graduated_entries.push((user_id, display_name, member.face()));
     }
 
@@ -240,6 +282,8 @@ pub(super) async fn execute_quick_graduate_batch(
     } else {
         format!("🎓 Graduated {}{extra_str}!", graduated_names.join(", "))
     };
+
+    drop(in_flight_guards);
 
     (removed_uids, reply)
 }

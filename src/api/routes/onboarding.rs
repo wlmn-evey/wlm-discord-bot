@@ -91,6 +91,17 @@ async fn validate_role_for_self_assignment(
             "The cosmetic Splatted role is managed by Tomato Game and cannot be self-assigned.",
         ));
     }
+    let is_level_reward = db::levels::list_level_role_rewards(&state.pool, guild_id)
+        .await
+        .map_err(|err| internal_db_error("list_level_role_rewards", err))?
+        .into_iter()
+        .any(|r| from_db_id(r.role_id).is_some_and(|nz| nz.get() == role_id));
+    if is_level_reward {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "XP level milestone reward roles cannot also be configured as self-assignable or census roles.",
+        ));
+    }
 
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
@@ -1166,24 +1177,11 @@ pub async fn get_welcome_queue_api(
         .filter_map(|(uid, xp)| from_db_id(uid).map(|nz| (nz.get(), xp)))
         .collect();
 
-    let checkin_rows = checkins::list_checkins_for_guild(&state.pool, gid, 500)
-        .await
-        .unwrap_or_default();
-    let mut checkin_sent_map: HashMap<u64, i64> = HashMap::new();
-    let mut checkin_pending_map: HashMap<u64, i64> = HashMap::new();
-    let mut checkin_resp_map: HashMap<u64, String> = HashMap::new();
-    for c in checkin_rows {
-        if let Some(uid) = from_db_id(c.user_id).map(|nz| nz.get()) {
-            match c.status.as_str() {
-                "sent" => *checkin_sent_map.entry(uid).or_insert(0) += 1,
-                "pending" => *checkin_pending_map.entry(uid).or_insert(0) += 1,
-                _ => {}
-            }
-            if let Some(resp) = c.member_response {
-                checkin_resp_map.entry(uid).or_insert(resp);
-            }
-        }
-    }
+    let queue_uids: Vec<u64> = by_user.keys().copied().collect();
+    let mut checkin_summary_map =
+        checkins::summarize_checkins_for_users(&state.pool, gid, &queue_uids)
+            .await
+            .unwrap_or_default();
 
     let mut resolve_ids: HashSet<u64> = HashSet::new();
     for (&uid, item) in &by_user {
@@ -1230,6 +1228,7 @@ pub async fn get_welcome_queue_api(
 
         let display_name = entities.user_name(uid as i64);
         let avatar_url = entities.user_avatar(uid as i64);
+        let checkin_summary = checkin_summary_map.remove(&uid).unwrap_or_default();
         all_entries.push(WelcomeQueueEntryDto {
             user_id: uid.to_string(),
             display_name,
@@ -1259,9 +1258,9 @@ pub async fn get_welcome_queue_api(
             escalation_reason: row.escalation_reason,
             falling_off_flagged_at: row.falling_off_flagged_at,
             notes: row.notes,
-            checkins_sent: checkin_sent_map.get(&uid).copied().unwrap_or(0),
-            checkins_pending: checkin_pending_map.get(&uid).copied().unwrap_or(0),
-            last_checkin_response: checkin_resp_map.remove(&uid),
+            checkins_sent: checkin_summary.sent,
+            checkins_pending: checkin_summary.pending,
+            last_checkin_response: checkin_summary.last_response,
             updated_at: row.updated_at,
         });
     }
