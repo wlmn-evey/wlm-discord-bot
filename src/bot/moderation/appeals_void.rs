@@ -5,6 +5,7 @@ use poise::serenity_prelude as serenity;
 use serenity::{Color, CreateAllowedMentions, EditMember, GenericId, GuildId, Permissions, UserId};
 use tracing::{info, warn};
 
+use crate::bot::automod::humanize_mod_action;
 use crate::bot::ui::{container, divider, safe_v2_text, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
@@ -19,7 +20,8 @@ use crate::state::AppState;
 use super::auth::{check_hierarchy, format_moderator_mention, is_staff_moderator};
 use super::ban_events::{clear_bot_ban_event, mark_bot_ban_event};
 use super::mod_log::{
-    ModLogCard, resolve_dm_privacy_url, send_appeal_resolution_dm_v2, send_mod_log_v2,
+    ModLogCard, humanize_appeal_status, resolve_dm_privacy_url, send_appeal_resolution_dm_v2,
+    send_mod_log_v2,
 };
 use super::removals_modals::member_has_guild_perm;
 use super::role_guard::{RoleRank, top_role_rank};
@@ -41,8 +43,7 @@ fn friendly_case_error(err: ModCaseError) -> String {
         | ModCaseError::Conflict(m)
         | ModCaseError::RateLimited(m) => m,
         ModCaseError::Database(_) => {
-            "Something went wrong talking to the database. Please try again in a moment."
-                .to_string()
+            "Something went wrong on our end. Please try again in a moment.".to_string()
         }
     }
 }
@@ -428,11 +429,15 @@ async fn autocomplete_appealable_cases<'a>(
             needle.is_empty()
                 || c.id.to_string().contains(&needle)
                 || c.action.to_ascii_lowercase().contains(&needle)
+                || humanize_mod_action(&c.action)
+                    .to_ascii_lowercase()
+                    .contains(&needle)
                 || c.reason.to_ascii_lowercase().contains(&needle)
         })
         .take(25)
         .map(|c| {
-            let label = truncate_chars(&format!("#{} · {} — {}", c.id, c.action, c.reason), 95);
+            let action_label = humanize_mod_action(&c.action);
+            let label = truncate_chars(&format!("#{} · {action_label}: {}", c.id, c.reason), 95);
             serenity::AutocompleteChoice::new(label, c.id as u64)
         })
         .collect();
@@ -465,8 +470,9 @@ async fn autocomplete_voidable_cases<'a>(
                 .target_user_id
                 .map(|id| format!(" ({id})"))
                 .unwrap_or_default();
+            let action_label = humanize_mod_action(&c.action);
             let label = truncate_chars(
-                &format!("#{} · {}{target_part} — {}", c.id, c.action, c.reason),
+                &format!("#{} · {action_label}{target_part}: {}", c.id, c.reason),
                 95,
             );
             serenity::AutocompleteChoice::new(label, c.id as u64)
@@ -499,6 +505,7 @@ pub async fn submit(
     {
         Ok(appeal) => {
             let deadline = format_discord_ts(&appeal.timeout_at);
+            let action_label = humanize_mod_action(&appeal.action);
             let card = container(
                 Color::BLURPLE,
                 vec![
@@ -506,8 +513,8 @@ pub async fn submit(
                     divider(),
                     text(safe_v2_text(
                         &format!(
-                            "**Case:** #{} (`{}`)\n**Status:** Pending review\n**Review Window:** {APPEAL_WINDOW_HOURS} hours (until {deadline})\n\nA different staff member (never the moderator who issued the original action) will review your appeal. Use `/appeal status` to check progress anytime.",
-                            appeal.case_id, appeal.action
+                            "**Case:** #{} ({action_label})\n**Status:** Pending Review\n**Review Window:** {APPEAL_WINDOW_HOURS} hours (until {deadline})\n\nA different staff member (never the moderator who issued the original action) will review your appeal. Use `/appeal status` to check progress anytime.",
+                            appeal.case_id
                         ),
                         1_500,
                     )),
@@ -520,14 +527,14 @@ pub async fn submit(
                 Color::BLURPLE,
             )
             .field("Member", format!("<@{uid}> (`{uid}`)"))
-            .field("Case", format!("#{} (`{}`)", appeal.case_id, appeal.action))
+            .field("Case", format!("#{} ({action_label})", appeal.case_id))
             .field(
                 "Original Moderator",
                 format_moderator_mention(appeal.original_moderator_id),
             )
             .field("Review Deadline", deadline)
             .block("Appeal Reason", &appeal.reason)
-            .footer("Review in the Staff Dashboard → Flags & Moderation → Appeals");
+            .footer("Review in the Staff Console → Flags & Moderation → Appeals");
             send_mod_log_v2(ctx.http(), &state, guild_id, log_card).await;
         }
         Err(err) => {
@@ -566,6 +573,8 @@ pub async fn status(
             .as_deref()
             .map(|r| format!("\n**Decision Note:** {r}"))
             .unwrap_or_default();
+        let action_label = humanize_mod_action(&a.action);
+        let status_label = humanize_appeal_status(&a.status);
         let card = container(
             Color::BLURPLE,
             vec![
@@ -573,9 +582,7 @@ pub async fn status(
                 divider(),
                 text(safe_v2_text(
                     &format!(
-                        "**Action:** `{}`\n**Status:** `{}`\n**Submitted:** {}\n**Review Window Ends:** {}{decision}",
-                        a.action,
-                        a.status,
+                        "**Action:** {action_label}\n**Status:** {status_label}\n**Submitted:** {}\n**Review Window Ends:** {}{decision}",
                         format_discord_ts(&a.created_at),
                         format_discord_ts(&a.timeout_at),
                     ),
@@ -600,14 +607,16 @@ pub async fn status(
         .into_iter()
         .take(10)
         .map(|a| {
+            let action_label = humanize_mod_action(&a.action);
+            let status_label = humanize_appeal_status(&a.status);
             let note = a
                 .reviewer_reason
                 .as_deref()
-                .map(|r| format!(" — *{r}*"))
+                .map(|r| format!(" · *{r}*"))
                 .unwrap_or_default();
             format!(
-                "• **Appeal #{}** (Case #{} · `{}`) — **{}**{}",
-                a.id, a.case_id, a.action, a.status, note
+                "• **Appeal #{}** (Case #{} · {action_label}): **{status_label}**{note}",
+                a.id, a.case_id
             )
         })
         .collect::<Vec<_>>()
@@ -666,8 +675,8 @@ pub async fn modundo(
     };
     if !moderation_cases::is_voidable_action(&existing.action) {
         ctx.say(format!(
-            "⚠️ Action `{}` is not a disciplinary moderation case and cannot be voided.",
-            existing.action
+            "⚠️ {} is not a disciplinary moderation case and cannot be voided.",
+            humanize_mod_action(&existing.action)
         ))
         .await?;
         return Ok(());
@@ -773,8 +782,10 @@ pub async fn modundo(
                 (actor_is_admin, actor_rank, orig_is_owner, cached_orig)
             });
             let Some((actor_is_admin, actor_rank, orig_is_owner, cached_orig)) = cached_info else {
-                ctx.say("⚠️ Server role cache is temporarily unavailable. Try again in a moment.")
-                    .await?;
+                ctx.say(
+                    "⚠️ I'm still loading this server's role list. Please try again in a moment.",
+                )
+                .await?;
                 return Ok(());
             };
             if let Err(msg) = evaluate_modundo_issuer_authority(
@@ -863,7 +874,7 @@ pub async fn modundo(
                     }
                     None => {
                         ctx.say(
-                            "⚠️ Server role cache is temporarily unavailable. Try again in a moment.",
+                            "⚠️ I'm still loading this server's role list. Please try again in a moment.",
                         )
                         .await?;
                         return Ok(());
@@ -903,8 +914,8 @@ pub async fn modundo(
                 "Moderate Members"
             };
             ctx.say(format!(
-                "🚫 You need Discord's **{perm_name}** permission to void and reverse this `{}` case. Re-run with `reverse: false` to void only the database record, or ask a staff member with {perm_name}.",
-                existing.action
+                "🚫 You need Discord's **{perm_name}** permission to void and reverse this {} case. Re-run with `reverse: false` to void only the record, or ask a staff member with {perm_name}.",
+                humanize_mod_action(&existing.action)
             ))
             .await?;
             return Ok(());
@@ -1001,8 +1012,9 @@ pub async fn modundo(
     }
     let _ = db::admin_audit::record(&state.pool, audit).await;
 
+    let voided_action_label = humanize_mod_action(&voided.action);
     let mut log_card = ModLogCard::new(format!("↩️ Case #{case_id} Voided"), Color::TEAL)
-        .field("Original Action", format!("`{}`", voided.action))
+        .field("Original Action", voided_action_label.as_ref())
         .field("Voided By", format!("<@{actor_id}>"))
         .field("Discord Reversal", &reversal_status);
     if let Some(wid) = outcome.resolved_warning_id {
@@ -1032,8 +1044,7 @@ pub async fn modundo(
         None => String::new(),
     };
     ctx.say(format!(
-        "↩️ Voided Case **#{case_id}** (`{}`) · {reversal_status}{appeal_suffix}.",
-        voided.action
+        "↩️ Voided Case **#{case_id}** ({voided_action_label}) · {reversal_status}{appeal_suffix}."
     ))
     .await?;
     Ok(())
@@ -1401,7 +1412,14 @@ pub fn spawn_appeal_timeout_task(state: AppState) {
                                 format!("⏰ Appeal #{} Auto-Upheld (72h Window Elapsed)", appeal.id),
                                 Color::ORANGE,
                             )
-                            .field("Case", format!("#{} (`{}`)", appeal.case_id, appeal.action))
+                            .field(
+                                "Case",
+                                format!(
+                                    "#{} ({})",
+                                    appeal.case_id,
+                                    humanize_mod_action(&appeal.action)
+                                ),
+                            )
                             .field("Member", format!("<@{}> (`{}`)", appeal.appellant_id, appeal.appellant_id));
                             send_mod_log_v2(&handle.http, &state, guild_id, card).await;
                         }

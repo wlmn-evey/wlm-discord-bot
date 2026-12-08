@@ -1,5 +1,6 @@
 pub mod engine;
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
@@ -388,41 +389,149 @@ fn format_discord_ts(iso: &str) -> String {
         .unwrap_or_else(|_| iso.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn send_automod_dm(
-    http: &serenity::Http,
-    user_id: UserId,
-    guild_name: &str,
+fn title_case_snake(raw: &str) -> String {
+    let mut out = String::new();
+    for word in raw.split(['_', '-']).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    if out.is_empty() {
+        "Moderation Action".to_string()
+    } else {
+        out
+    }
+}
+
+/// Convert a raw database moderation action key (e.g. `"warn_yellow"`, `"tempban"`)
+/// into a plain-English label safe for member DMs, slash commands, and autocomplete.
+pub fn humanize_mod_action(action: &str) -> Cow<'static, str> {
+    let normalized = action.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" => Cow::Borrowed("Moderation Action"),
+        "warn" | "warn_yellow" => Cow::Borrowed("Yellow Warning"),
+        "warn_red" => Cow::Borrowed("Red Warning"),
+        "warn_deleted" => Cow::Borrowed("Warning Deleted"),
+        "flag_yellow" | "channel_flag_yellow" => Cow::Borrowed("Channel Yellow Flag"),
+        "flag_red" | "channel_flag_red" => Cow::Borrowed("Channel Red Flag"),
+        "flag_resolved" => Cow::Borrowed("Flag Resolved"),
+        "flag_reopened" => Cow::Borrowed("Flag Reopened"),
+        "flag_deleted" => Cow::Borrowed("Flag Deleted"),
+        "flag_velocity_escalated" => Cow::Borrowed("Channel Velocity Escalation"),
+        "flag_pattern_alert" => Cow::Borrowed("Flag Pattern Alert"),
+        "flag_restricted" => Cow::Borrowed("Channel Flag Access Paused"),
+        "flag_unrestricted" => Cow::Borrowed("Channel Flag Access Restored"),
+        "timeout" => Cow::Borrowed("Timeout"),
+        "untimeout" => Cow::Borrowed("Timeout Lifted"),
+        "kick" => Cow::Borrowed("Kick"),
+        "ban" => Cow::Borrowed("Ban"),
+        "tempban" => Cow::Borrowed("Temporary Ban"),
+        "softban" => Cow::Borrowed("Softban"),
+        "unban" => Cow::Borrowed("Unban"),
+        "case_voided" => Cow::Borrowed("Case Voided"),
+        "appeal_resolved" => Cow::Borrowed("Appeal Resolved"),
+        "lock" => Cow::Borrowed("Channel Lock"),
+        "unlock" => Cow::Borrowed("Channel Unlock"),
+        "purge" => Cow::Borrowed("Messages Cleared"),
+        "slowmode" => Cow::Borrowed("Slowmode Updated"),
+        "note" => Cow::Borrowed("Staff Note"),
+        "note_deleted" => Cow::Borrowed("Staff Note Deleted"),
+        "role_update" => Cow::Borrowed("Roles Updated"),
+        "promote" => Cow::Borrowed("Promotion"),
+        "demote" => Cow::Borrowed("Demotion"),
+        "raid_mode_on" => Cow::Borrowed("Raid Mode Activated"),
+        "raid_mode_off" => Cow::Borrowed("Raid Mode Deactivated"),
+        other => Cow::Owned(title_case_snake(other)),
+    }
+}
+
+/// Build a member-safe action description for Automod DMs that never leaks staff-only
+/// diagnostics (API errors, role-hierarchy skips, or message delete failures).
+fn build_automod_member_action_summary(
+    effective_action: &str,
+    deleted: bool,
+    timeout_mins: Option<i64>,
+) -> String {
+    match effective_action {
+        "timeout" => {
+            let mins = timeout_mins.unwrap_or(10).max(1);
+            let unit = if mins == 1 { "minute" } else { "minutes" };
+            if deleted {
+                format!("Your message was removed and you were timed out for {mins} {unit}.")
+            } else {
+                format!("You were timed out for {mins} {unit}.")
+            }
+        }
+        "kick" => {
+            if deleted {
+                "Your message was removed and you were kicked from the server.".to_string()
+            } else {
+                "You were kicked from the server.".to_string()
+            }
+        }
+        "ban" => {
+            if deleted {
+                "Your message was removed and you were banned from the server.".to_string()
+            } else {
+                "You were banned from the server.".to_string()
+            }
+        }
+        _ => {
+            if deleted {
+                "Your message was removed and a formal warning was recorded.".to_string()
+            } else {
+                "A formal warning was recorded.".to_string()
+            }
+        }
+    }
+}
+
+fn build_automod_dm_body(
     hit: &RuleMatch,
-    applied_summary: &str,
+    member_action_summary: &str,
     case_id: Option<i64>,
     is_removal: bool,
     escalation: Option<&EscalationTrackPreview>,
-    public_dsr_url: Option<&str>,
-) -> bool {
+) -> String {
     let is_enforce = hit.tier == "enforce";
-    let (color, title) = if is_enforce {
-        (
-            Color::DARK_ORANGE,
-            format!("🛡️ Automated Moderation Notice from {guild_name}"),
-        )
-    } else {
-        (
-            Color::GOLD,
-            format!("💬 Automated Filter Notice from {guild_name}"),
-        )
-    };
-
-    let mut body = format!("**Rule:** {}\n**Action:** {applied_summary}", hit.rule_name);
+    let mut body = format!(
+        "**Rule:** {}\n**Action:** {member_action_summary}",
+        hit.rule_name
+    );
     if let Some(cid) = case_id {
         body.push_str(&format!("\n**Case ID:** `#{cid}`"));
     }
     if let Some(esc) = escalation
         && let Some(ref next) = esc.next_tier
     {
+        let next_label = next.label.trim();
+        let step_text: Cow<'_, str> = if next_label.is_empty()
+            || matches!(
+                next_label.to_ascii_lowercase().as_str(),
+                "warn"
+                    | "warn_yellow"
+                    | "warn_red"
+                    | "timeout"
+                    | "kick"
+                    | "ban"
+                    | "tempban"
+                    | "softban"
+            ) {
+            humanize_mod_action(if next_label.is_empty() {
+                &next.recommended_action
+            } else {
+                next_label
+            })
+        } else {
+            Cow::Borrowed(next_label)
+        };
         body.push_str(&format!(
-            "\n**Next Escalation Step:** {} (`{}` at score {:.1}; your current {} score is {:.1})",
-            next.label, next.recommended_action, next.severity_threshold, esc.track, esc.score
+            "\n**Heads-up:** Further rule breaks in this category may lead to **{step_text}**."
         ));
     }
     if is_enforce {
@@ -446,6 +555,35 @@ async fn send_automod_dm(
             );
         }
     }
+    body
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_automod_dm(
+    http: &serenity::Http,
+    user_id: UserId,
+    guild_name: &str,
+    hit: &RuleMatch,
+    member_action_summary: &str,
+    case_id: Option<i64>,
+    is_removal: bool,
+    escalation: Option<&EscalationTrackPreview>,
+    public_dsr_url: Option<&str>,
+) -> bool {
+    let is_enforce = hit.tier == "enforce";
+    let (color, title) = if is_enforce {
+        (
+            Color::DARK_ORANGE,
+            format!("🛡️ Automated Moderation Notice from {guild_name}"),
+        )
+    } else {
+        (
+            Color::GOLD,
+            format!("💬 Automated Filter Notice from {guild_name}"),
+        )
+    };
+
+    let body = build_automod_dm_body(hit, member_action_summary, case_id, is_removal, escalation);
 
     let mut children = vec![
         text(format!("## {title}")),
@@ -981,7 +1119,7 @@ pub async fn evaluate_and_enforce_message_with_handles(
             .field("Channel", format!("<#{}>", msg.channel_id.get()))
             .field(
                 "Rule Type",
-                format!("`{}` (shadow mode — no action taken)", hit.rule_type),
+                format!("`{}` (shadow mode: no action taken)", hit.rule_type),
             )
             .field("Match", &hit.matched_detail)
             .block(
@@ -1002,9 +1140,9 @@ pub async fn evaluate_and_enforce_message_with_handles(
             );
             let deleted = msg.delete(http, Some(&delete_reason)).await.is_ok();
             let dm_action_text = if deleted {
-                "Message deleted (soft reminder — no formal moderation strike recorded)"
+                "Your message was removed as a reminder (no formal moderation strike recorded)."
             } else {
-                "Flagged by automated filter (soft reminder — no formal moderation strike recorded)"
+                "Your message was flagged by the automated filter as a reminder (no formal moderation strike recorded)."
             };
             let dm_ok = send_automod_dm(
                 http,
@@ -1076,7 +1214,7 @@ pub async fn evaluate_and_enforce_message_with_handles(
             let mut case_db_failed = false;
             let mut pre_removal_dm_mismatch = false;
 
-            let (case_id, applied_summary, dm_ok) = if !snap.bot_can_act_on_target
+            let (case_id, mod_log_summary, dm_ok) = if !snap.bot_can_act_on_target
                 && requested_action != "warn_yellow"
             {
                 let cid = match db::moderation::record_case(
@@ -1100,9 +1238,11 @@ pub async fn evaluate_and_enforce_message_with_handles(
                         None
                     }
                 };
-                let summary = format!(
+                let mod_log_summary = format!(
                     "{del_prefix} & formal warning recorded (skipped Discord {requested_action} due to role hierarchy)"
                 );
+                let member_dm_summary =
+                    build_automod_member_action_summary("warn_yellow", deleted, None);
                 let escalation =
                     automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
                         .await
@@ -1112,14 +1252,14 @@ pub async fn evaluate_and_enforce_message_with_handles(
                     msg.author.id,
                     &snap.guild_name,
                     &hit,
-                    &summary,
+                    &member_dm_summary,
                     cid,
                     false,
                     escalation.as_ref(),
                     privacy_url.as_deref(),
                 )
                 .await;
-                (cid, summary, dm_ok)
+                (cid, mod_log_summary, dm_ok)
             } else {
                 match requested_action {
                     "timeout" => {
@@ -1147,19 +1287,30 @@ pub async fn evaluate_and_enforce_message_with_handles(
                         } else {
                             false
                         };
-                        let (actual_action, dur_opt, summary) = if timeout_ok {
-                            (
-                                "timeout",
-                                Some(mins),
-                                format!("{del_prefix} & timed out for {mins} minute(s)"),
-                            )
-                        } else {
-                            (
-                                "warn_yellow",
-                                None,
-                                format!("{del_prefix} & warning logged (timeout API failed)"),
-                            )
-                        };
+                        let (actual_action, dur_opt, mod_log_summary, member_dm_summary) =
+                            if timeout_ok {
+                                (
+                                    "timeout",
+                                    Some(mins),
+                                    format!("{del_prefix} & timed out for {mins} minute(s)"),
+                                    build_automod_member_action_summary(
+                                        "timeout",
+                                        deleted,
+                                        Some(mins),
+                                    ),
+                                )
+                            } else {
+                                (
+                                    "warn_yellow",
+                                    None,
+                                    format!("{del_prefix} & warning logged (timeout API failed)"),
+                                    build_automod_member_action_summary(
+                                        "warn_yellow",
+                                        deleted,
+                                        None,
+                                    ),
+                                )
+                            };
                         let cid = match db::moderation::record_case(
                             &state.pool,
                             gid,
@@ -1190,14 +1341,14 @@ pub async fn evaluate_and_enforce_message_with_handles(
                             msg.author.id,
                             &snap.guild_name,
                             &hit,
-                            &summary,
+                            &member_dm_summary,
                             cid,
                             false,
                             escalation.as_ref(),
                             privacy_url.as_deref(),
                         )
                         .await;
-                        (cid, summary, dm_ok)
+                        (cid, mod_log_summary, dm_ok)
                     }
                     "kick" => {
                         let reserved_cid = match db::moderation::reserve_case_id(&state.pool).await
@@ -1212,14 +1363,15 @@ pub async fn evaluate_and_enforce_message_with_handles(
                             automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
                                 .await
                                 .ok();
-                        let dm_summary = format!("{del_prefix} & kicked from the server");
+                        let member_dm_summary =
+                            build_automod_member_action_summary("kick", deleted, None);
                         // Send DM BEFORE kicking so Discord shares a guild and delivers the notice.
                         let dm_ok = send_automod_dm(
                             http,
                             msg.author.id,
                             &snap.guild_name,
                             &hit,
-                            &dm_summary,
+                            &member_dm_summary,
                             reserved_cid,
                             true,
                             pre_escalation.as_ref(),
@@ -1258,13 +1410,13 @@ pub async fn evaluate_and_enforce_message_with_handles(
                         if !kicked && dm_ok {
                             pre_removal_dm_mismatch = true;
                         }
-                        let (actual_action, summary) = if kicked {
-                            ("kick", dm_summary)
+                        let (actual_action, mod_log_summary) = if kicked {
+                            ("kick", format!("{del_prefix} & kicked from the server"))
                         } else if dm_ok {
                             (
                                 "warn_yellow",
                                 format!(
-                                    "{del_prefix} & warning logged (Discord kick API failed AFTER pre-removal DM was sent — manual follow-up needed)"
+                                    "{del_prefix} & warning logged (Discord kick API failed AFTER pre-removal DM was sent; manual follow-up needed)"
                                 ),
                             )
                         } else {
@@ -1325,7 +1477,7 @@ pub async fn evaluate_and_enforce_message_with_handles(
                                 }
                             },
                         };
-                        (cid, summary, dm_ok)
+                        (cid, mod_log_summary, dm_ok)
                     }
                     "ban" => {
                         let reserved_cid = match db::moderation::reserve_case_id(&state.pool).await
@@ -1340,14 +1492,15 @@ pub async fn evaluate_and_enforce_message_with_handles(
                             automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
                                 .await
                                 .ok();
-                        let dm_summary = format!("{del_prefix} & banned from the server");
+                        let member_dm_summary =
+                            build_automod_member_action_summary("ban", deleted, None);
                         // Send DM BEFORE banning so Discord shares a guild and delivers the notice.
                         let dm_ok = send_automod_dm(
                             http,
                             msg.author.id,
                             &snap.guild_name,
                             &hit,
-                            &dm_summary,
+                            &member_dm_summary,
                             reserved_cid,
                             true,
                             pre_escalation.as_ref(),
@@ -1415,13 +1568,13 @@ pub async fn evaluate_and_enforce_message_with_handles(
                         if !banned && dm_ok {
                             pre_removal_dm_mismatch = true;
                         }
-                        let (actual_action, summary) = if banned {
-                            ("ban", dm_summary)
+                        let (actual_action, mod_log_summary) = if banned {
+                            ("ban", format!("{del_prefix} & banned from the server"))
                         } else if dm_ok {
                             (
                                 "warn_yellow",
                                 format!(
-                                    "{del_prefix} & warning logged (Discord ban API failed AFTER pre-removal DM was sent — manual follow-up needed)"
+                                    "{del_prefix} & warning logged (Discord ban API failed AFTER pre-removal DM was sent; manual follow-up needed)"
                                 ),
                             )
                         } else {
@@ -1482,7 +1635,7 @@ pub async fn evaluate_and_enforce_message_with_handles(
                                 }
                             },
                         };
-                        (cid, summary, dm_ok)
+                        (cid, mod_log_summary, dm_ok)
                     }
                     _ => {
                         let cid = match db::moderation::record_case(
@@ -1506,7 +1659,9 @@ pub async fn evaluate_and_enforce_message_with_handles(
                                 None
                             }
                         };
-                        let summary = format!("{del_prefix} & formal warning recorded");
+                        let mod_log_summary = format!("{del_prefix} & formal warning recorded");
+                        let member_dm_summary =
+                            build_automod_member_action_summary("warn_yellow", deleted, None);
                         let escalation =
                             automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
                                 .await
@@ -1516,14 +1671,14 @@ pub async fn evaluate_and_enforce_message_with_handles(
                             msg.author.id,
                             &snap.guild_name,
                             &hit,
-                            &summary,
+                            &member_dm_summary,
                             cid,
                             false,
                             escalation.as_ref(),
                             privacy_url.as_deref(),
                         )
                         .await;
-                        (cid, summary, dm_ok)
+                        (cid, mod_log_summary, dm_ok)
                     }
                 }
             };
@@ -1533,7 +1688,7 @@ pub async fn evaluate_and_enforce_message_with_handles(
                 .ok();
 
             let dm_notice_label = if pre_removal_dm_mismatch {
-                "Sent (pre-removal notice — Discord action failed!)"
+                "Sent (pre-removal notice; Discord action failed!)"
             } else if dm_ok {
                 "Sent"
             } else {
@@ -1546,7 +1701,7 @@ pub async fn evaluate_and_enforce_message_with_handles(
             .field("Member", format!("<@{uid}> (`{uid}`)"))
             .field("Channel", format!("<#{}>", msg.channel_id.get()))
             .field("Match", &hit.matched_detail)
-            .field("Action", &applied_summary)
+            .field("Action", &mod_log_summary)
             .field("DM Notice", dm_notice_label);
             if let Some(cid) = case_id {
                 card = card.field("Case", format!("#{cid}"));
@@ -1601,7 +1756,7 @@ async fn send_raid_join_batch_card(
     let mut lines: Vec<String> = joins
         .iter()
         .take(15)
-        .map(|(uid, created_unix)| format!("• <@{uid}> (`{uid}`) — created <t:{created_unix}:R>"))
+        .map(|(uid, created_unix)| format!("• <@{uid}> (`{uid}`), created <t:{created_unix}:R>"))
         .collect();
     if joins.len() > 15 {
         lines.push(format!(
@@ -2448,5 +2603,74 @@ mod tests {
             resolve_automod_guild_id_from_parts(Some(denied), false, Some(denied), allow_two),
             None
         );
+    }
+
+    #[test]
+    fn humanize_mod_action_maps_known_enums_and_falls_back_cleanly() {
+        assert_eq!(humanize_mod_action("warn_yellow"), "Yellow Warning");
+        assert_eq!(humanize_mod_action("WARN_RED"), "Red Warning");
+        assert_eq!(humanize_mod_action("tempban"), "Temporary Ban");
+        assert_eq!(humanize_mod_action("softban"), "Softban");
+        assert_eq!(humanize_mod_action("timeout"), "Timeout");
+        assert_eq!(
+            humanize_mod_action("flag_restricted"),
+            "Channel Flag Access Paused"
+        );
+        assert_eq!(humanize_mod_action("custom_mod_step"), "Custom Mod Step");
+        assert_eq!(humanize_mod_action(""), "Moderation Action");
+    }
+
+    #[test]
+    fn automod_member_dm_never_leaks_api_failures_role_hierarchy_or_numeric_scores() {
+        let hit = RuleMatch {
+            rule_id: 7,
+            rule_name: "Spam Guard".to_string(),
+            rule_type: "spam_rate".to_string(),
+            tier: "enforce".to_string(),
+            action: "timeout".to_string(),
+            action_duration_minutes: Some(15),
+            track: "content".to_string(),
+            matched_detail: "6 messages in 10s".to_string(),
+        };
+        let esc = EscalationTrackPreview {
+            track: "content".to_string(),
+            window_days: 90,
+            score: 1.5,
+            infraction_count: 2,
+            matched_tier: None,
+            next_tier: Some(automod::EscalationTierRow {
+                id: 3,
+                guild_id: 100,
+                track: "content".to_string(),
+                tier_order: 2,
+                severity_threshold: 3.0,
+                recommended_action: "tempban".to_string(),
+                duration_minutes: Some(1440),
+                label: "tempban".to_string(),
+                created_at: "2026-12-07T00:00:00Z".to_string(),
+                updated_at: "2026-12-07T00:00:00Z".to_string(),
+            }),
+        };
+
+        let warn_summary = build_automod_member_action_summary("warn_yellow", false, None);
+        assert_eq!(warn_summary, "A formal warning was recorded.");
+        assert!(!warn_summary.contains("API failed"));
+        assert!(!warn_summary.contains("role hierarchy"));
+        assert!(!warn_summary.contains("delete failed"));
+
+        let timeout_summary = build_automod_member_action_summary("timeout", true, Some(15));
+        assert_eq!(
+            timeout_summary,
+            "Your message was removed and you were timed out for 15 minutes."
+        );
+
+        let dm_body = build_automod_dm_body(&hit, &warn_summary, Some(42), false, Some(&esc));
+        assert!(dm_body.contains("Temporary Ban"));
+        assert!(dm_body.contains("**Heads-up:**"));
+        assert!(!dm_body.contains("score"));
+        assert!(!dm_body.contains("1.5"));
+        assert!(!dm_body.contains("3.0"));
+        assert!(!dm_body.contains("`tempban`"));
+        assert!(!dm_body.contains('—'));
     }
 }

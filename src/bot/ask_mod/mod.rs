@@ -201,17 +201,19 @@ pub async fn open_ask_mod_inquiry(
     }
 
     // Discord strictly forbids `ChannelType::PrivateThread` inside Announcement (`News`) channels (`QA-05`).
-    let host_kind = cache
-        .and_then(|c| {
-            c.guild(GuildId::new(guild_id))
-                .and_then(|g| g.viewable_channels.get(&parent_cid).map(|ch| ch.base.kind))
-        })
-        .or(match parent_cid.widen().to_channel(http, None).await {
+    let cached_host_kind = cache.and_then(|c| {
+        c.guild(GuildId::new(guild_id))
+            .and_then(|g| g.viewable_channels.get(&parent_cid).map(|ch| ch.base.kind))
+    });
+    let host_kind = match cached_host_kind {
+        Some(kind) => Some(kind),
+        None => match parent_cid.widen().to_channel(http, None).await {
             Ok(serenity::Channel::GuildViewable(ch)) if ch.base.guild_id.get() == guild_id => {
                 Some(ch.base.kind)
             }
             _ => None,
-        });
+        },
+    };
     if let Some(kind) = host_kind
         && kind != ChannelType::Text
     {

@@ -188,7 +188,7 @@ pub(super) async fn handle_framework_error(error: poise::FrameworkError<'_, AppS
             );
             send_ephemeral_error(
                 ctx,
-                "I'm still warming up server permission cache right now — please try that command again in a few seconds.",
+                "I'm still finishing startup and loading server permissions. Please try again in a few seconds.",
             )
             .await;
         }

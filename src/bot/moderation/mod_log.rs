@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, ChannelId, Color, CreateAllowedMentions, CreateButton, CreateComponent, GuildId,
@@ -5,6 +7,7 @@ use serenity::{
 };
 use tracing::warn;
 
+use crate::bot::automod::humanize_mod_action;
 use crate::bot::ui::{
     button_row, container, divider, enforce_v2_text_budget, safe_v2_text, text, v2_channel_message,
 };
@@ -367,11 +370,42 @@ pub async fn send_ban_dm_v2(
         .is_ok()
 }
 
-/// Send a clear, plain-English Components V2 DM when a moderation appeal is resolved or times out.
+/// Convert a raw database moderation appeal status (e.g. `"pending"`, `"timed_out"`)
+/// into a plain-English label safe for member DMs and `/appeal status`.
+pub fn humanize_appeal_status(status: &str) -> Cow<'static, str> {
+    let normalized = status.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" => Cow::Borrowed("Unknown"),
+        "pending" => Cow::Borrowed("Pending Review"),
+        "upheld" => Cow::Borrowed("Upheld"),
+        "reduced" => Cow::Borrowed("Reduced"),
+        "overturned" => Cow::Borrowed("Overturned"),
+        "timed_out" => Cow::Borrowed("Closed (Review Window Expired)"),
+        "withdrawn" => Cow::Borrowed("Withdrawn"),
+        other => {
+            let mut out = String::new();
+            for word in other.split(['_', '-']).filter(|w| !w.is_empty()) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                let mut chars = word.chars();
+                if let Some(first) = chars.next() {
+                    out.extend(first.to_uppercase());
+                    out.push_str(chars.as_str());
+                }
+            }
+            if out.is_empty() {
+                Cow::Borrowed("Unknown")
+            } else {
+                Cow::Owned(out)
+            }
+        }
+    }
+}
+
+/// Build the Components V2 DM card for a resolved or timed-out moderation appeal.
 #[allow(clippy::too_many_arguments)]
-pub async fn send_appeal_resolution_dm_v2(
-    http: &serenity::Http,
-    user_id: UserId,
+fn build_appeal_resolution_dm_components(
     guild_name: &str,
     appeal_id: i64,
     case_id: i64,
@@ -379,8 +413,9 @@ pub async fn send_appeal_resolution_dm_v2(
     status: &str,
     reason: &str,
     public_dsr_url: Option<&str>,
-) -> bool {
-    let (color, emoji, headline) = match status {
+) -> Vec<CreateComponent<'static>> {
+    let normalized_status = status.trim().to_ascii_lowercase();
+    let (color, emoji, headline) = match normalized_status.as_str() {
         "overturned" => (
             Color::DARK_GREEN,
             "✅",
@@ -391,15 +426,27 @@ pub async fn send_appeal_resolution_dm_v2(
             "⚖️",
             format!("Appeal #{appeal_id} Reduced in {guild_name}"),
         ),
+        "timed_out" => (
+            Color::ORANGE,
+            "⏱️",
+            format!("Appeal #{appeal_id} Closed in {guild_name}"),
+        ),
+        "withdrawn" => (
+            Color::BLURPLE,
+            "📋",
+            format!("Appeal #{appeal_id} Withdrawn in {guild_name}"),
+        ),
         _ => (
             Color::ORANGE,
             "📋",
             format!("Appeal #{appeal_id} Upheld in {guild_name}"),
         ),
     };
+    let action_label = humanize_mod_action(action);
+    let status_label = humanize_appeal_status(status);
     let mut children = vec![
         text(format!(
-            "## {emoji} {headline}\nYour appeal for **Case #{case_id}** (`{action}`) has been reviewed and marked **{status}**."
+            "## {emoji} {headline}\nYour appeal for **Case #{case_id}** ({action_label}) has been reviewed and marked **{status_label}**."
         )),
         divider(),
         text(safe_v2_text(
@@ -414,7 +461,31 @@ pub async fn send_appeal_resolution_dm_v2(
         children.push(divider());
         children.push(text(safe_v2_text(&pointer, 600)));
     }
-    let card = vec![container(color, children)];
+    vec![container(color, children)]
+}
+
+/// Send a clear, plain-English Components V2 DM when a moderation appeal is resolved or times out.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_appeal_resolution_dm_v2(
+    http: &serenity::Http,
+    user_id: UserId,
+    guild_name: &str,
+    appeal_id: i64,
+    case_id: i64,
+    action: &str,
+    status: &str,
+    reason: &str,
+    public_dsr_url: Option<&str>,
+) -> bool {
+    let card = build_appeal_resolution_dm_components(
+        guild_name,
+        appeal_id,
+        case_id,
+        action,
+        status,
+        reason,
+        public_dsr_url,
+    );
     let Ok(dm) = user_id.create_dm_channel(http).await else {
         return false;
     };
@@ -506,5 +577,39 @@ mod tests {
         assert_eq!(arr[0]["type"], 17);
         let children = arr[0]["components"].as_array().expect("children");
         assert!(children.len() >= 5);
+    }
+
+    #[test]
+    fn humanize_appeal_status_maps_known_and_unknown_values() {
+        assert_eq!(humanize_appeal_status("pending"), "Pending Review");
+        assert_eq!(humanize_appeal_status("upheld"), "Upheld");
+        assert_eq!(humanize_appeal_status("reduced"), "Reduced");
+        assert_eq!(humanize_appeal_status("overturned"), "Overturned");
+        assert_eq!(
+            humanize_appeal_status("timed_out"),
+            "Closed (Review Window Expired)"
+        );
+        assert_eq!(humanize_appeal_status("withdrawn"), "Withdrawn");
+        assert_eq!(humanize_appeal_status("custom_status"), "Custom Status");
+        assert_eq!(humanize_appeal_status(""), "Unknown");
+    }
+
+    #[test]
+    fn appeal_resolution_dm_humanizes_action_and_status_without_raw_enums() {
+        let comps = build_appeal_resolution_dm_components(
+            "WLMN Community",
+            12,
+            45,
+            "warn_yellow",
+            "timed_out",
+            "The 72-hour review window elapsed.",
+            None,
+        );
+        let serialized = serde_json::to_string(&comps).expect("serialize appeal DM");
+        assert!(serialized.contains("Yellow Warning"));
+        assert!(serialized.contains("Closed (Review Window Expired)"));
+        assert!(!serialized.contains("warn_yellow"));
+        assert!(!serialized.contains("timed_out"));
+        assert!(!serialized.contains('—'));
     }
 }

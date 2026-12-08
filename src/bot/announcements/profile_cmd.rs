@@ -2,6 +2,7 @@ use poise::serenity_prelude as serenity;
 use serenity::{Color, CreateAllowedMentions, CreateButton, CreateModal, GuildId, InputTextStyle};
 use tracing::warn;
 
+use crate::bot::privacy::humanize_restriction_type;
 use crate::bot::ui::{
     ModalValues, button_row, container, defer_modal_ephemeral, divider, modal_checkbox, modal_note,
     modal_text_input, open_command_modal, reply_modal_ephemeral, safe_v2_text, section_thumb,
@@ -149,13 +150,14 @@ pub async fn view(ctx: BotContext<'_>) -> Result<(), BotError> {
         .is_privacy_restricted(guild_id.get(), uid, "profile_data")
         .await
     {
+        let profile_label = humanize_restriction_type("profile_data");
         send_v2_deferred(
             ctx,
             vec![container(
                 Color::GOLD,
-                vec![text(
-                    "## 🛡️ Community Profile Paused\nYou have paused or revoked `profile_data` consent for this server. Your profile is hidden from views and birthday announcements, and edits are blocked.\n\nRe-enable `profile_data` in **Member Privacy Settings** or via `/privacy consent` to view or edit your profile again (you can still permanently delete it anytime with `/profile clear`).",
-                )],
+                vec![text(format!(
+                    "## 🛡️ Community Profile Paused\nYou have paused or revoked **{profile_label}** consent for this server. Your profile is hidden from views and birthday announcements, and edits are blocked.\n\nRe-enable **{profile_label}** in **Privacy Settings** or via `/privacy consent` to view or edit your profile again (you can still permanently delete it anytime with `/profile clear`)."
+                ))],
             )],
             CreateAllowedMentions::new(),
         )
@@ -292,11 +294,12 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
         .is_privacy_restricted(guild_id.get(), uid, "profile_data")
         .await
     {
+        let profile_label = humanize_restriction_type("profile_data");
         ctx.send(
             poise::CreateReply::default()
-                .content(
-                    "🛡️ Profile editing is disabled while your `profile_data` consent is revoked or paused. Re-enable `profile_data` via `/privacy consent` or **Member Privacy Settings** first.",
-                )
+                .content(format!(
+                    "🛡️ Profile editing is disabled while **{profile_label}** is paused. Re-enable it via `/privacy consent` or **Privacy Settings** first."
+                ))
                 .ephemeral(true),
         )
         .await?;
@@ -454,11 +457,11 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Set or clear your IANA timezone (e.g. America/New_York, Europe/London, UTC).
+/// Set or clear your timezone (for example, America/New_York, Europe/London, or UTC).
 #[poise::command(slash_command, guild_only)]
 pub async fn timezone(
     ctx: BotContext<'_>,
-    #[description = "IANA timezone name (leave blank to clear)"]
+    #[description = "Timezone name, e.g. America/New_York or UTC (leave blank to clear)"]
     #[autocomplete = "autocomplete_timezone"]
     #[max_length = 50]
     timezone: Option<String>,
@@ -479,9 +482,10 @@ pub async fn timezone(
         .is_privacy_restricted(guild_id.get(), uid, "profile_data")
         .await
     {
-        ctx.say(
-            "🛡️ Profile timezone updates are disabled while your `profile_data` consent is revoked or paused. Re-enable `profile_data` via `/privacy consent` or **Member Privacy Settings** first.",
-        )
+        let profile_label = humanize_restriction_type("profile_data");
+        ctx.say(format!(
+            "🛡️ Profile timezone updates are disabled while **{profile_label}** is paused. Re-enable it via `/privacy consent` or **Privacy Settings** first."
+        ))
         .await?;
         return Ok(());
     }
@@ -580,7 +584,7 @@ pub async fn clear(ctx: BotContext<'_>) -> Result<(), BotError> {
         reply_modal_ephemeral(
             ctx.http(),
             &modal_sub,
-            "Cancelled — your profile was not changed.",
+            "Cancelled. Your profile was not changed.",
         )
         .await;
         return Ok(());
