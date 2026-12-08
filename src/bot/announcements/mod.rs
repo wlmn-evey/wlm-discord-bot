@@ -20,7 +20,6 @@ pub use profile_cmd::profile;
 pub const JOB_SCHEDULED_MESSAGES: &str = "scheduled_messages";
 pub const JOB_BIRTHDAY_ANNOUNCEMENTS: &str = "birthday_announcements";
 
-const ADVISORY_LOCK_TAG_SCHEDULED: u64 = 0x574C_4D53_4348_4544;
 const ADVISORY_LOCK_TAG_BIRTHDAYS: u64 = 0x574C_4D42_4441_5953;
 const ANNOUNCEMENT_GUILD_CONCURRENCY: usize = 4;
 const STALE_CLAIM_TIMEOUT_MINS: i64 = 10;
@@ -147,30 +146,10 @@ fn is_explicit_discord_rejection(err: &serenity::Error) -> bool {
     )
 }
 
-async fn try_advisory_lock(
-    pool: &sqlx::PgPool,
-    lock_key: i64,
-) -> Option<sqlx::pool::PoolConnection<sqlx::Postgres>> {
-    let mut conn = pool.acquire().await.ok()?;
-    let acquired: (bool,) = sqlx::query_as("SELECT pg_try_advisory_lock($1)")
-        .bind(lock_key)
-        .fetch_one(&mut *conn)
-        .await
-        .ok()?;
-    if acquired.0 { Some(conn) } else { None }
-}
-
-async fn release_advisory_lock(
-    mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
-    lock_key: i64,
-) {
-    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(lock_key)
-        .execute(&mut *conn)
-        .await;
-}
-
 /// Process all due pending scheduled messages for `guild_id`.
+/// Cross-replica coordination is handled atomically at the row level by
+/// `claim_due_scheduled_messages` (`FOR UPDATE SKIP LOCKED`), so no `PgPool` connection or
+/// advisory lock is ever held across Discord HTTP I/O or nested pool queries.
 pub async fn run_scheduled_messages_sweep(
     state: &AppState,
     guild_id: u64,
@@ -186,79 +165,61 @@ pub async fn run_scheduled_messages_sweep(
 
     let lock = state.scheduled_messages_lock_for(gid);
     let _guard = lock.lock().await;
-    let adv_key = guild_advisory_lock_key(ADVISORY_LOCK_TAG_SCHEDULED, gid);
-    let Some(lock_conn) = try_advisory_lock(&state.pool, adv_key).await else {
-        return summary;
+
+    let settings = match db::announcements::get_settings(&state.pool, gid).await {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(guild_id = gid, error = %err, "Failed to load announcement settings");
+            return summary;
+        }
     };
+    if !settings.scheduled_announcements_enabled {
+        return summary;
+    }
 
-    async {
-        let settings = match db::announcements::get_settings(&state.pool, gid).await {
-            Ok(s) => s,
-            Err(err) => {
-                warn!(guild_id = gid, error = %err, "Failed to load announcement settings");
-                return;
-            }
-        };
-        if !settings.scheduled_announcements_enabled {
-            return;
-        }
-
-        // Fail any stale in-flight claims (>10m old) rather than auto-retrying (at-most-once).
-        let stale_before = Utc::now() - chrono::Duration::minutes(STALE_CLAIM_TIMEOUT_MINS);
-        match db::announcements::fail_stale_claimed_scheduled_messages(
-            &state.pool,
-            gid,
-            stale_before,
-        )
+    // Fail any stale in-flight claims (>10m old) rather than auto-retrying (at-most-once).
+    let stale_before = Utc::now() - chrono::Duration::minutes(STALE_CLAIM_TIMEOUT_MINS);
+    match db::announcements::fail_stale_claimed_scheduled_messages(&state.pool, gid, stale_before)
         .await
-        {
-            Ok(count) if count > 0 => {
-                warn!(
-                    guild_id = gid,
-                    stale_failed = count,
-                    "Marked stale claimed scheduled announcements as failed to prevent duplicate posts"
-                );
-                summary.failed += count;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                warn!(guild_id = gid, error = %err, "Failed to sweep stale claimed scheduled messages");
-            }
+    {
+        Ok(count) if count > 0 => {
+            warn!(
+                guild_id = gid,
+                stale_failed = count,
+                "Marked stale claimed scheduled announcements as failed to prevent duplicate posts"
+            );
+            summary.failed += count;
         }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(guild_id = gid, error = %err, "Failed to sweep stale claimed scheduled messages");
+        }
+    }
 
-        // Atomically claim due pending rows before calling Discord so transient DB errors after
-        // Discord accepts a post can never cause duplicate 60s re-posts (including `@everyone`).
-        let due = match db::announcements::claim_due_scheduled_messages(
-            &state.pool,
-            gid,
-            Utc::now(),
-            25,
-        )
-        .await
+    // Atomically claim due pending rows before calling Discord so transient DB errors after
+    // Discord accepts a post can never cause duplicate 60s re-posts (including `@everyone`).
+    let due =
+        match db::announcements::claim_due_scheduled_messages(&state.pool, gid, Utc::now(), 25)
+            .await
         {
             Ok(rows) => rows,
             Err(err) => {
                 warn!(guild_id = gid, error = %err, "Failed to claim due scheduled messages");
-                return;
+                return summary;
             }
         };
-        summary.checked = due.len() as u64;
+    summary.checked = due.len() as u64;
 
-        for row in due {
-            if state.shutdown.is_cancelled() {
-                // Release unclaimed work that has not been sent to Discord yet.
-                let _ = db::announcements::release_scheduled_message_claim(&state.pool, row.id)
-                    .await;
-                continue;
-            }
-            deliver_single_scheduled_message(state, &handle, gid, &row, &mut summary).await;
+    for row in due {
+        if state.shutdown.is_cancelled() {
+            // Release unclaimed work that has not been sent to Discord yet.
+            let _ = db::announcements::release_scheduled_message_claim(&state.pool, row.id).await;
+            continue;
         }
-
-        let _ = db::jobs::record_run(&state.pool, gid, JOB_SCHEDULED_MESSAGES).await;
+        deliver_single_scheduled_message(state, &handle, gid, &row, &mut summary).await;
     }
-    .await;
 
-    release_advisory_lock(lock_conn, adv_key).await;
+    let _ = db::jobs::record_run(&state.pool, gid, JOB_SCHEDULED_MESSAGES).await;
     summary
 }
 
@@ -397,6 +358,7 @@ pub fn spawn_scheduled_messages_task(state: AppState) {
             _ = tokio::time::sleep(Duration::from_secs(15)) => {}
         }
         let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = state.shutdown.cancelled() => {
@@ -459,8 +421,63 @@ async fn unclaim_birthdays_with_retry(
     false
 }
 
+/// Atomically claim a batch of celebrants for `local_date` inside a brief DB-only transaction
+/// serialized per guild via transaction-scoped `pg_advisory_xact_lock`.
+/// Both the lock and the `PgPool` connection are released immediately on commit — strictly
+/// BEFORE any Discord HTTP I/O — avoiding pool starvation, lock leaks, and PgBouncer breakage.
+async fn claim_birthdays_batch_atomic(
+    pool: &sqlx::PgPool,
+    guild_id: u64,
+    batch: &[u64],
+    local_date: chrono::NaiveDate,
+) -> Result<Vec<u64>, sqlx::Error> {
+    if batch.is_empty() {
+        return Ok(Vec::new());
+    }
+    let date_key = local_date.format("%Y-%m-%d").to_string();
+    let ids_i64: Vec<i64> = batch.iter().map(|&id| id as i64).collect();
+    let lock_key = guild_advisory_lock_key(ADVISORY_LOCK_TAG_BIRTHDAYS, guild_id);
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(lock_key)
+        .execute(&mut *tx)
+        .await?;
+
+    let inserted_ids: Vec<i64> = sqlx::query_scalar(
+        r#"
+        INSERT INTO birthday_announcement_log (guild_id, user_id, announced_date)
+        SELECT $1, u.uid, $2
+        FROM UNNEST($3::bigint[]) WITH ORDINALITY AS u(uid, ord)
+        ORDER BY u.ord
+        ON CONFLICT (guild_id, user_id, announced_date) DO NOTHING
+        RETURNING user_id
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&date_key)
+    .bind(&ids_i64)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    let mut inserted_set: std::collections::HashSet<u64> = inserted_ids
+        .into_iter()
+        .filter_map(|id| from_db_id(id).map(|nz| nz.get()))
+        .collect();
+    Ok(batch
+        .iter()
+        .copied()
+        .filter(|uid| inserted_set.remove(uid))
+        .collect())
+}
+
 /// Run the timezone-aware birthday announcement check for today in `guild_id`.
 /// When `force_now` is `false`, respects `birthday_announce_hour` in the guild's configured timezone.
+/// Cross-replica coordination happens strictly inside a brief DB-only claim transaction
+/// (`pg_advisory_xact_lock` + `INSERT ... ON CONFLICT DO NOTHING`), releasing both the lock and
+/// `PgPool` connection before any Discord HTTP I/O.
 pub async fn run_birthday_announcements_sweep(
     state: &AppState,
     guild_id: u64,
@@ -479,271 +496,245 @@ pub async fn run_birthday_announcements_sweep(
 
     let lock = state.birthday_announce_lock_for(gid);
     let _guard = lock.lock().await;
-    let adv_key = guild_advisory_lock_key(ADVISORY_LOCK_TAG_BIRTHDAYS, gid);
-    let Some(lock_conn) = try_advisory_lock(&state.pool, adv_key).await else {
-        return Ok(BirthdaySweepSummary {
-            skipped_reason: Some("Another birthday sweep is already running.".to_string()),
-            ..Default::default()
-        });
-    };
 
-    let outcome = async {
-        let settings = db::announcements::get_settings(&state.pool, gid)
-            .await
-            .map_err(|e| e.to_string())?;
-        let local_clock = db::announcements::resolve_local_wall_clock(
-            &state.pool,
-            &settings.guild_timezone,
-            Utc::now(),
-        )
-        .await
-        .map_err(|e| format!("Failed to resolve guild timezone clock: {e}"))?;
-        let local_date = local_clock.date;
-        let local_date_str = local_date.format("%Y-%m-%d").to_string();
-
-        let mut summary = BirthdaySweepSummary {
-            local_date: local_date_str,
-            timezone: local_clock.timezone.clone(),
-            eligible_count: 0,
-            announced_count: 0,
-            skipped_reason: None,
-        };
-
-        if !settings.birthday_announcements_enabled {
-            summary.skipped_reason = Some("Birthday announcements are disabled.".to_string());
-            return Ok(summary);
-        }
-
-        let Some(channel_id) = settings.birthday_channel_id.and_then(from_db_id) else {
-            summary.skipped_reason =
-                Some("No birthday announcement channel is configured.".to_string());
-            return Ok(summary);
-        };
-
-        if !force_now && i64::from(local_clock.hour) < settings.birthday_announce_hour {
-            summary.skipped_reason = Some(format!(
-                "Waiting until {:02}:00 {} (currently {:02}:{:02}).",
-                settings.birthday_announce_hour,
-                local_clock.timezone,
-                local_clock.hour,
-                local_clock.minute
-            ));
-            return Ok(summary);
-        }
-
-        // Fail CLOSED when guild cache / member list is not ready (or still receiving initial
-        // startup chunks) so we never ping departed/banned members or split a day's birthdays
-        // across multiple posts.
-        let bot_user_id = handle.cache.current_user().id;
-        let Some((guild_member_ids, cached_total, reported_total, bot_cached)) =
-            handle.cache.guild(GuildId::new(gid)).map(|g| {
-                let ids: std::collections::HashSet<u64> = g
-                    .members
-                    .iter()
-                    .filter(|m| !m.user.bot())
-                    .map(|m| m.user.id.get())
-                    .collect();
-                (
-                    ids,
-                    g.members.len() as u64,
-                    u64::from(g.member_count.get()),
-                    g.members.contains_key(&bot_user_id),
-                )
-            })
-        else {
-            summary.skipped_reason =
-                Some("Waiting for Discord server cache to finish loading.".to_string());
-            return Ok(summary);
-        };
-        if guild_member_ids.is_empty()
-            || (!force_now
-                && (!bot_cached || cached_total.saturating_add(5) < reported_total))
-        {
-            summary.skipped_reason =
-                Some("Waiting for Discord member list to finish syncing.".to_string());
-            return Ok(summary);
-        }
-
-        // Defense-in-depth guild channel ownership verification before posting.
-        if !crate::bot::channel_belongs_to_guild(&handle.cache, gid, channel_id.get()) {
-            warn!(
-                guild_id = gid,
-                channel_id = channel_id.get(),
-                "Refusing to post birthday announcement: channel does not belong to guild"
-            );
-            return Err("Configured birthday channel does not belong to this server.".to_string());
-        }
-
-        let gcfg = state.guild_config(gid).await;
-        let candidates = db::profiles::find_unannounced_birthdays_for_date(
-            &state.pool,
-            gid,
-            &gcfg.privacy_scope_key,
-            local_date,
-        )
+    let settings = db::announcements::get_settings(&state.pool, gid)
         .await
         .map_err(|e| e.to_string())?;
+    let local_clock = db::announcements::resolve_local_wall_clock(
+        &state.pool,
+        &settings.guild_timezone,
+        Utc::now(),
+    )
+    .await
+    .map_err(|e| format!("Failed to resolve guild timezone clock: {e}"))?;
+    let local_date = local_clock.date;
+    let local_date_str = local_date.format("%Y-%m-%d").to_string();
 
-        let mut celebrants: Vec<u64> = Vec::new();
-        for p in candidates {
-            let Some(uid) = from_db_id(p.user_id).map(|nz| nz.get()) else {
-                continue;
-            };
-            if !guild_member_ids.contains(&uid) {
-                continue;
-            }
-            if state
-                .is_privacy_restricted(gid, uid, "birthday_announcements")
-                .await
-            {
-                continue;
-            }
-            celebrants.push(uid);
-        }
+    let mut summary = BirthdaySweepSummary {
+        local_date: local_date_str,
+        timezone: local_clock.timezone.clone(),
+        eligible_count: 0,
+        announced_count: 0,
+        skipped_reason: None,
+    };
 
-        summary.eligible_count = celebrants.len();
-        if celebrants.is_empty() {
-            let _ = db::jobs::record_run(&state.pool, gid, JOB_BIRTHDAY_ANNOUNCEMENTS).await;
-            return Ok(summary);
-        }
+    if !settings.birthday_announcements_enabled {
+        summary.skipped_reason = Some("Birthday announcements are disabled.".to_string());
+        return Ok(summary);
+    }
 
-        let template = if settings.birthday_message_template.trim().is_empty() {
-            DEFAULT_BIRTHDAY_TEMPLATE
-        } else {
-            settings.birthday_message_template.as_str()
-        };
-        let date_pretty = format!(
-            "{} {}",
-            month_name(local_date.month()),
-            local_date.day()
-        );
+    let Some(channel_id) = settings.birthday_channel_id.and_then(from_db_id) else {
+        summary.skipped_reason =
+            Some("No birthday announcement channel is configured.".to_string());
+        return Ok(summary);
+    };
 
-        let batches = chunk_birthday_celebrants(template, &celebrants);
-        let total_batches = batches.len();
+    if !force_now && i64::from(local_clock.hour) < settings.birthday_announce_hour {
+        summary.skipped_reason = Some(format!(
+            "Waiting until {:02}:00 {} (currently {:02}:{:02}).",
+            settings.birthday_announce_hour,
+            local_clock.timezone,
+            local_clock.hour,
+            local_clock.minute
+        ));
+        return Ok(summary);
+    }
 
-        for (batch_idx, batch) in batches.iter().enumerate() {
-            // Atomically claim this batch in `birthday_announcement_log` BEFORE posting to Discord.
-            // If PostgreSQL is unavailable we abort without posting (zero duplicate posts); if
-            // Discord delivery fails we release the claim so the next sweep retries cleanly.
-            let claimed_batch = db::profiles::claim_birthdays_for_announcement(
-                &state.pool,
-                gid,
-                batch,
-                local_date,
+    // Fail CLOSED when guild cache / member list is not ready (or still receiving initial
+    // startup chunks) so we never ping departed/banned members or split a day's birthdays
+    // across multiple posts.
+    let bot_user_id = handle.cache.current_user().id;
+    let Some((guild_member_ids, cached_total, reported_total, bot_cached)) =
+        handle.cache.guild(GuildId::new(gid)).map(|g| {
+            let ids: std::collections::HashSet<u64> = g
+                .members
+                .iter()
+                .filter(|m| !m.user.bot())
+                .map(|m| m.user.id.get())
+                .collect();
+            (
+                ids,
+                g.members.len() as u64,
+                u64::from(g.member_count.get()),
+                g.members.contains_key(&bot_user_id),
             )
+        })
+    else {
+        summary.skipped_reason =
+            Some("Waiting for Discord server cache to finish loading.".to_string());
+        return Ok(summary);
+    };
+    if guild_member_ids.is_empty()
+        || (!force_now && (!bot_cached || cached_total.saturating_add(5) < reported_total))
+    {
+        summary.skipped_reason =
+            Some("Waiting for Discord member list to finish syncing.".to_string());
+        return Ok(summary);
+    }
+
+    // Defense-in-depth guild channel ownership verification before posting.
+    if !crate::bot::channel_belongs_to_guild(&handle.cache, gid, channel_id.get()) {
+        warn!(
+            guild_id = gid,
+            channel_id = channel_id.get(),
+            "Refusing to post birthday announcement: channel does not belong to guild"
+        );
+        return Err("Configured birthday channel does not belong to this server.".to_string());
+    }
+
+    // `find_unannounced_birthdays_for_date` already filters out `birthday_announcements`
+    // processing restrictions in SQL for `gcfg.privacy_scope_key`.
+    let gcfg = state.guild_config(gid).await;
+    let candidates = db::profiles::find_unannounced_birthdays_for_date(
+        &state.pool,
+        gid,
+        &gcfg.privacy_scope_key,
+        local_date,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut celebrants: Vec<u64> = Vec::new();
+    for p in candidates {
+        let Some(uid) = from_db_id(p.user_id).map(|nz| nz.get()) else {
+            continue;
+        };
+        if !guild_member_ids.contains(&uid) {
+            continue;
+        }
+        celebrants.push(uid);
+    }
+
+    summary.eligible_count = celebrants.len();
+    if celebrants.is_empty() {
+        let _ = db::jobs::record_run(&state.pool, gid, JOB_BIRTHDAY_ANNOUNCEMENTS).await;
+        return Ok(summary);
+    }
+
+    let template = if settings.birthday_message_template.trim().is_empty() {
+        DEFAULT_BIRTHDAY_TEMPLATE
+    } else {
+        settings.birthday_message_template.as_str()
+    };
+    let date_pretty = format!("{} {}", month_name(local_date.month()), local_date.day());
+
+    let batches = chunk_birthday_celebrants(template, &celebrants);
+    let total_batches = batches.len();
+
+    for (batch_idx, batch) in batches.iter().enumerate() {
+        // Atomically claim this batch in `birthday_announcement_log` BEFORE posting to Discord.
+        // If PostgreSQL is unavailable we abort without posting (zero duplicate posts); if
+        // Discord delivery fails we release the claim so the next sweep retries cleanly.
+        let claimed_batch = claim_birthdays_batch_atomic(&state.pool, gid, batch, local_date)
             .await
             .map_err(|e| format!("Failed to claim birthday announcement batch: {e}"))?;
-            if claimed_batch.is_empty() {
-                continue;
-            }
-
-            let mentions_str = claimed_batch
-                .iter()
-                .map(|uid| format!("<@{uid}>"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let rendered = render_birthday_body(template, &mentions_str);
-            let heading = if total_batches > 1 {
-                format!(
-                    "## 🎂 Community Birthdays · {date_pretty} ({}/{total_batches})",
-                    batch_idx + 1
-                )
-            } else {
-                format!("## 🎂 Community Birthdays · {date_pretty}")
-            };
-            let card = vec![container(
-                Color::GOLD,
-                vec![
-                    text(heading),
-                    divider(),
-                    text(safe_v2_text(&rendered, 3_400)),
-                    text(
-                        "-# Manage your birthday or opt out anytime with `/profile` or `/privacy opt-out`.",
-                    ),
-                ],
-            )];
-            let user_ids: Vec<UserId> = claimed_batch.iter().copied().map(UserId::new).collect();
-            let mentions = CreateAllowedMentions::new().users(user_ids);
-
-            // Retry up to 3 times with cancellable 2s/4s backoff (respecting shutdown signal).
-            let mut posted = false;
-            let mut last_err = String::new();
-            let mut shutdown_interrupted = false;
-            for attempt in 1..=3u8 {
-                if state.shutdown.is_cancelled() {
-                    warn!("Birthday announcement retry interrupted by shutdown signal");
-                    shutdown_interrupted = true;
-                    break;
-                }
-                let payload = v2_channel_message(card.clone(), mentions.clone());
-                match ChannelId::new(channel_id.get())
-                    .widen()
-                    .send_message(&handle.http, payload)
-                    .await
-                {
-                    Ok(_) => {
-                        posted = true;
-                        break;
-                    }
-                    Err(err) => {
-                        last_err = err.to_string();
-                        if classify_permanent_discord_error(&err).is_some() || attempt == 3 {
-                            warn!(
-                                guild_id = gid,
-                                channel_id = channel_id.get(),
-                                attempt,
-                                error = %err,
-                                "Failed to post daily birthday announcement"
-                            );
-                            break;
-                        }
-                        let delay = Duration::from_secs(2u64 * u64::from(attempt));
-                        tokio::select! {
-                            _ = state.shutdown.cancelled() => {
-                                warn!("Birthday announcement retry sleep cancelled by shutdown");
-                                shutdown_interrupted = true;
-                                break;
-                            }
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                    }
-                }
-            }
-
-            if !posted {
-                if !unclaim_birthdays_with_retry(&state.pool, gid, &claimed_batch, local_date).await
-                {
-                    error!(
-                        guild_id = gid,
-                        batch_size = claimed_batch.len(),
-                        date = %summary.local_date,
-                        "Discord birthday post failed and claim rollback also failed after retries"
-                    );
-                }
-                if shutdown_interrupted {
-                    summary.skipped_reason = Some("Interrupted by shutdown.".to_string());
-                    return Ok(summary);
-                }
-                return Err(format!("Could not send birthday message to Discord: {last_err}"));
-            }
-
-            summary.announced_count += claimed_batch.len();
+        if claimed_batch.is_empty() {
+            continue;
         }
 
-        let _ = db::jobs::record_run(&state.pool, gid, JOB_BIRTHDAY_ANNOUNCEMENTS).await;
-        info!(
-            guild_id = gid,
-            date = %summary.local_date,
-            timezone = %summary.timezone,
-            announced = summary.announced_count,
-            "Posted daily community birthday announcement"
-        );
-        Ok(summary)
-    }
-    .await;
+        let mentions_str = claimed_batch
+            .iter()
+            .map(|uid| format!("<@{uid}>"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rendered = render_birthday_body(template, &mentions_str);
+        let heading = if total_batches > 1 {
+            format!(
+                "## 🎂 Community Birthdays · {date_pretty} ({}/{total_batches})",
+                batch_idx + 1
+            )
+        } else {
+            format!("## 🎂 Community Birthdays · {date_pretty}")
+        };
+        let card = vec![container(
+            Color::GOLD,
+            vec![
+                text(heading),
+                divider(),
+                text(safe_v2_text(&rendered, 3_400)),
+                text(
+                    "-# Manage your birthday or opt out anytime with `/profile` or `/privacy opt-out`.",
+                ),
+            ],
+        )];
+        let user_ids: Vec<UserId> = claimed_batch.iter().copied().map(UserId::new).collect();
+        let mentions = CreateAllowedMentions::new().users(user_ids);
 
-    release_advisory_lock(lock_conn, adv_key).await;
-    outcome
+        // Retry up to 3 times with cancellable 2s/4s backoff (respecting shutdown signal).
+        let mut posted = false;
+        let mut last_err = String::new();
+        let mut shutdown_interrupted = false;
+        for attempt in 1..=3u8 {
+            if state.shutdown.is_cancelled() {
+                warn!("Birthday announcement retry interrupted by shutdown signal");
+                shutdown_interrupted = true;
+                break;
+            }
+            let payload = v2_channel_message(card.clone(), mentions.clone());
+            match ChannelId::new(channel_id.get())
+                .widen()
+                .send_message(&handle.http, payload)
+                .await
+            {
+                Ok(_) => {
+                    posted = true;
+                    break;
+                }
+                Err(err) => {
+                    last_err = err.to_string();
+                    if classify_permanent_discord_error(&err).is_some() || attempt == 3 {
+                        warn!(
+                            guild_id = gid,
+                            channel_id = channel_id.get(),
+                            attempt,
+                            error = %err,
+                            "Failed to post daily birthday announcement"
+                        );
+                        break;
+                    }
+                    let delay = Duration::from_secs(2u64 * u64::from(attempt));
+                    tokio::select! {
+                        _ = state.shutdown.cancelled() => {
+                            warn!("Birthday announcement retry sleep cancelled by shutdown");
+                            shutdown_interrupted = true;
+                            break;
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            }
+        }
+
+        if !posted {
+            if !unclaim_birthdays_with_retry(&state.pool, gid, &claimed_batch, local_date).await {
+                error!(
+                    guild_id = gid,
+                    batch_size = claimed_batch.len(),
+                    date = %summary.local_date,
+                    "Discord birthday post failed and claim rollback also failed after retries"
+                );
+            }
+            if shutdown_interrupted {
+                summary.skipped_reason = Some("Interrupted by shutdown.".to_string());
+                return Ok(summary);
+            }
+            return Err(format!(
+                "Could not send birthday message to Discord: {last_err}"
+            ));
+        }
+
+        summary.announced_count += claimed_batch.len();
+    }
+
+    let _ = db::jobs::record_run(&state.pool, gid, JOB_BIRTHDAY_ANNOUNCEMENTS).await;
+    info!(
+        guild_id = gid,
+        date = %summary.local_date,
+        timezone = %summary.timezone,
+        announced = summary.announced_count,
+        "Posted daily community birthday announcement"
+    );
+    Ok(summary)
 }
 
 fn month_name(m: u32) -> &'static str {
@@ -773,6 +764,7 @@ pub fn spawn_birthday_announcements_task(state: AppState) {
             _ = tokio::time::sleep(Duration::from_secs(45)) => {}
         }
         let mut interval = tokio::time::interval(Duration::from_secs(900));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = state.shutdown.cancelled() => {

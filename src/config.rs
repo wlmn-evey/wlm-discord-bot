@@ -8,6 +8,9 @@ pub const PLACEHOLDER_ID: u64 = 1_234_567_890;
 pub const DEFAULT_PRONOUN_REGEX: &str = r"\([^()]*\/[^()]*\)";
 pub const DEFAULT_BOT_NAME: &str = "WLMNOP";
 pub const MAX_BOT_NICKNAME_LEN: usize = 32;
+pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 16;
+pub const MIN_DB_MAX_CONNECTIONS: u32 = 4;
+pub const MAX_DB_MAX_CONNECTIONS: u32 = 40;
 
 /// IPv4 or IPv6 address / CIDR block for `TRUSTED_PROXY_IPS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +131,9 @@ pub struct AppConfig {
 
     // Database & Logging
     pub database_url: String,
+    /// Maximum PostgreSQL pool connections (`DB_MAX_CONNECTIONS`, default `16`, valid `4..=40`).
+    pub db_max_connections: u32,
+    pub invalid_db_max_connections: Option<String>,
     pub log_dir: String,
 
     // Dashboard HTTP API
@@ -178,6 +184,11 @@ impl fmt::Debug for AppConfig {
             )
             .field("invalid_allowed_guild_ids", &self.invalid_allowed_guild_ids)
             .field("bot_owner_ids", &self.bot_owner_ids)
+            .field("db_max_connections", &self.db_max_connections)
+            .field(
+                "invalid_db_max_connections",
+                &self.invalid_db_max_connections,
+            )
             .field("api_bind_addr", &self.api_bind_addr)
             .field("dashboard_origin", &self.dashboard_origin)
             .field("public_api_origins", &self.public_api_origins)
@@ -316,6 +327,8 @@ impl AppConfig {
 
         let database_url = get("DATABASE_URL")
             .unwrap_or_else(|| "postgres://wlm:wlm@127.0.0.1:5432/wlm_bot".to_string());
+        let (db_max_connections, invalid_db_max_connections) =
+            parse_db_max_connections(get("DB_MAX_CONNECTIONS").as_deref());
         let log_dir = get("LOG_DIR").unwrap_or_else(|| "data".to_string());
 
         let api_bind_addr = get("API_BIND_ADDR")
@@ -392,6 +405,8 @@ impl AppConfig {
             mod_log_channel_id,
             flag_alert_channel_id,
             database_url,
+            db_max_connections,
+            invalid_db_max_connections,
             log_dir,
             api_bind_addr,
             dashboard_origin,
@@ -449,6 +464,12 @@ impl AppConfig {
             missing.push(
                 "ALLOWED_GUILD_IDS (set to non-empty value with no valid guild IDs)".to_string(),
             );
+        }
+        if let Some(raw) = self.invalid_db_max_connections.as_deref() {
+            missing.push(format!(
+                "DB_MAX_CONNECTIONS (must be an integer between {MIN_DB_MAX_CONNECTIONS} and {MAX_DB_MAX_CONNECTIONS}, got '{}')",
+                crate::serde_snowflake::truncate_chars(raw, 40)
+            ));
         }
 
         missing
@@ -592,6 +613,25 @@ impl AppConfig {
             .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
             .map(|origin| format!("{origin}/donate"))
     }
+}
+
+/// Parse `DB_MAX_CONNECTIONS` within the validated `4..=40` range (default `16`).
+/// Returns `(effective_max_connections, invalid_raw_value)`.
+pub fn parse_db_max_connections(raw: Option<&str>) -> (u32, Option<String>) {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (DEFAULT_DB_MAX_CONNECTIONS, None);
+    };
+    match trimmed.parse::<u32>() {
+        Ok(val) if (MIN_DB_MAX_CONNECTIONS..=MAX_DB_MAX_CONNECTIONS).contains(&val) => (val, None),
+        _ => (DEFAULT_DB_MAX_CONNECTIONS, Some(trimmed.to_string())),
+    }
+}
+
+/// Resolve `DB_MAX_CONNECTIONS` from the current process environment using the same validated
+/// `4..=40` envelope (falling back to `DEFAULT_DB_MAX_CONNECTIONS = 16` when unset or invalid).
+pub fn resolve_db_max_connections_from_env() -> u32 {
+    let raw = std::env::var("DB_MAX_CONNECTIONS").ok();
+    parse_db_max_connections(raw.as_deref()).0
 }
 
 fn parse_valid_id(raw: Option<&str>) -> Option<u64> {
@@ -772,5 +812,40 @@ mod tests {
             custom_cfg.discord_api_base_url,
             "http://127.0.0.1:43210/api/v10"
         );
+    }
+
+    #[test]
+    fn db_max_connections_defaults_validates_bounds_and_rejects_invalid() {
+        let default_cfg = AppConfig::from_map(&HashMap::new());
+        assert_eq!(default_cfg.db_max_connections, DEFAULT_DB_MAX_CONNECTIONS);
+        assert!(default_cfg.invalid_db_max_connections.is_none());
+
+        for valid in ["4", "16", "24", "40"] {
+            let mut env = HashMap::new();
+            env.insert("DISCORD_BOT_TOKEN".into(), "valid-token".into());
+            env.insert("DB_MAX_CONNECTIONS".into(), valid.into());
+            let cfg = AppConfig::from_map(&env);
+            assert_eq!(cfg.db_max_connections, valid.parse::<u32>().unwrap());
+            assert!(cfg.invalid_db_max_connections.is_none());
+            assert!(cfg.validate().is_empty(), "expected valid for {valid}");
+        }
+
+        for invalid in ["0", "3", "41", "100", "-4", "not-a-number"] {
+            let mut env = HashMap::new();
+            env.insert("DISCORD_BOT_TOKEN".into(), "valid-token".into());
+            env.insert("DB_MAX_CONNECTIONS".into(), invalid.into());
+            let cfg = AppConfig::from_map(&env);
+            assert_eq!(cfg.db_max_connections, DEFAULT_DB_MAX_CONNECTIONS);
+            assert_eq!(
+                cfg.invalid_db_max_connections.as_deref(),
+                Some(invalid),
+                "expected invalid tracking for {invalid}"
+            );
+            let errors = cfg.validate();
+            assert!(
+                errors.iter().any(|e| e.starts_with("DB_MAX_CONNECTIONS")),
+                "expected DB_MAX_CONNECTIONS validation error for {invalid}, got {errors:?}"
+            );
+        }
     }
 }
