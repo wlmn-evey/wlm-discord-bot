@@ -16,8 +16,8 @@ use crate::api::auth::{AdminAuth, ApiError};
 use crate::bot::levels::format_with_commas;
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2, send_tomato_gift_dm_v2};
 use crate::bot::tomato_game::{
-    SHOP_UMBRELLA_MAX, TomatoKind, apply_splatted_status, clear_splatted_role_or_queue_retry,
-    roll_unit,
+    SHOP_UMBRELLA_MAX, TomatoKind, apply_splatted_status, clear_splatted_across_tomato_network,
+    clear_splatted_role_or_queue_retry, resolve_tomato_network_guild_ids, roll_unit,
 };
 use crate::db;
 use crate::db::admin_audit::AuditCategory;
@@ -199,6 +199,19 @@ pub(super) async fn build_member_tomato_dossier(
     Ok(dto)
 }
 
+/// Returns `true` for strictly clearing / privacy-respecting admin actions permitted even when a
+/// member has an active GDPR `game_participation` restriction (`PRIV-10 / GAME-10`).
+fn is_clearing_tomato_admin_action(action: &TomatoAdminAction) -> bool {
+    match action {
+        TomatoAdminAction::SetSplatted { splatted: false } => true,
+        TomatoAdminAction::SetPlayMode { mode } => matches!(
+            mode.trim().to_ascii_lowercase().as_str(),
+            "opted_out" | "optout"
+        ),
+        _ => false,
+    }
+}
+
 /// Admin endpoint to grant/adjust Tomato Coins, tomatoes/items, bonus lootboxes, splat status,
 /// play mode, or daily streaks for an individual member.
 pub async fn manage_member_tomato(
@@ -212,20 +225,80 @@ pub async fn manage_member_tomato(
     let gid = staff.require_guild_id()?;
     let scope_key = state.tomato_scope_key(gid).await;
     let uid = uid_nz.get();
+    let is_clearing = is_clearing_tomato_admin_action(&payload.action);
 
     let handle = state.discord_handle().await;
+    let mut target_label = format!("User {uid}");
     if let Some(ref h) = handle {
-        let is_bot = h
+        // Verify live guild membership & non-bot status via cache + REST fallback BEFORE
+        // mutating balances/inventory or sending DMs (`GAME-10`).
+        let guild_id = GuildId::new(gid);
+        let target_id = UserId::new(uid);
+        let cached_member = h
             .cache
-            .guild(GuildId::new(gid))
-            .and_then(|g| g.members.get(&UserId::new(uid)).map(|m| m.user.bot()))
-            .unwrap_or(false);
-        if is_bot {
+            .guild(guild_id)
+            .and_then(|g| g.members.get(&target_id).cloned());
+        let member = match cached_member {
+            Some(m) => {
+                state.clear_member_not_found(gid, uid);
+                m
+            }
+            None => {
+                if state.is_member_negatively_cached(gid, uid) {
+                    return Err(ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "That user is not currently a member of this server.",
+                    ));
+                }
+                match guild_id.member(&h.http, target_id).await {
+                    Ok(m) => {
+                        state.clear_member_not_found(gid, uid);
+                        m
+                    }
+                    Err(serenity::Error::Http(ref e))
+                        if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+                    {
+                        state.record_member_not_found(gid, uid);
+                        return Err(ApiError::new(
+                            StatusCode::NOT_FOUND,
+                            "That user is not currently a member of this server.",
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_GATEWAY,
+                            "Could not verify server membership from Discord right now. Please try again.",
+                        ));
+                    }
+                }
+            }
+        };
+        if member.user.bot() {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "Bots do not participate in the Tomato Game.",
             ));
         }
+        target_label = member.display_name().to_string();
+    } else if !is_clearing && state.config.discord_bot_token.is_some() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Discord bot is currently offline; reconnect the bot before verifying server membership for Tomato Game updates.",
+        ));
+    }
+
+    // Fail-closed GDPR Art. 21 check (`PRIV-10 / GAME-10`): block all non-clearing Tomato Game
+    // admin mutations while the member has an active `game_participation` restriction.
+    if !is_clearing
+        && state
+            .is_privacy_restricted(gid, uid, "game_participation")
+            .await
+    {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "game_participation_restricted",
+            "This member has opted out of game participation under their privacy settings. Only clearing actions (clearing Splatted or setting Opted Out) are permitted.",
+        ));
     }
 
     let raw_note = payload
@@ -451,6 +524,15 @@ pub async fn manage_member_tomato(
                         UserId::new(uid),
                     )
                     .await;
+                } else if let Err(err) =
+                    db::tomato::mark_splatted_retry_pending(&state.pool, gid, uid).await
+                {
+                    tracing::warn!(
+                        guild_id = gid,
+                        user_id = uid,
+                        error = %err,
+                        "Failed to queue offline splatted role removal retry"
+                    );
                 }
                 let summary = "Cleared 🍅 Splatted status & role".to_string();
                 let dm_body = "🧽 Staff wiped your **🍅 Splatted** status clean!".to_string();
@@ -470,20 +552,50 @@ pub async fn manage_member_tomato(
                     ));
                 }
             };
+            let offline_splatted_guilds: Vec<u64> =
+                if parsed_mode != TomatoPlayMode::Full && handle.is_none() {
+                    let network_guilds = resolve_tomato_network_guild_ids(&state, gid).await;
+                    let splatted_set: std::collections::HashSet<u64> =
+                        db::tomato::list_user_splatted_guilds(&state.pool, uid)
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .collect();
+                    network_guilds
+                        .into_iter()
+                        .filter(|peer_gid| splatted_set.contains(peer_gid))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             db::tomato::set_play_mode(&state.pool, &scope_key, gid, uid, parsed_mode)
                 .await
                 .map_err(|err| internal_db_error("set_play_mode", err))?;
-            if parsed_mode != TomatoPlayMode::Full
-                && let Some(ref h) = handle
-            {
-                clear_splatted_role_or_queue_retry(
-                    &h.http,
-                    &h.cache,
-                    &state,
-                    GuildId::new(gid),
-                    UserId::new(uid),
-                )
-                .await;
+            if parsed_mode != TomatoPlayMode::Full {
+                if let Some(ref h) = handle {
+                    clear_splatted_across_tomato_network(
+                        &h.http,
+                        &h.cache,
+                        &state,
+                        gid,
+                        UserId::new(uid),
+                    )
+                    .await;
+                } else {
+                    for peer_gid in offline_splatted_guilds {
+                        if let Err(err) =
+                            db::tomato::mark_splatted_retry_pending(&state.pool, peer_gid, uid)
+                                .await
+                        {
+                            tracing::warn!(
+                                guild_id = peer_gid,
+                                user_id = uid,
+                                error = %err,
+                                "Failed to queue offline cross-network splatted role retry"
+                            );
+                        }
+                    }
+                }
             }
             let summary = format!("Play mode set to {}", parsed_mode.label());
             let dm_body = format!(
@@ -545,7 +657,7 @@ pub async fn manage_member_tomato(
             "community.tomato_adjusted",
             format!("Adjusted Tomato Game state: {summary}"),
         )
-        .target_member(uid, format!("User {uid}"))
+        .target_member(uid, target_label)
         .details(serde_json::json!({
             "reason": safe_reason,
             "dm_user": payload.dm_user,

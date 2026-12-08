@@ -92,9 +92,9 @@ fn render_tomato_info_card<'a>(
             format!(
                 "• **⚡ Perfect Catch (≤1.75s):** Target snatches the tomato out of mid-air and **keeps it** (0 coins, +1 Perfect Catch).\n\
                  • **💨 Dodge:** Target earns **+{DODGE_COINS} coins** (+10c extra with Fresh Basil Buff!) and builds a Dodge Streak.\n\
-                 • **🔥 Hot-Hand Streak:** Thrower's 3+ hits in a row earn **+5 to +25 bonus coins**!\n\
+                 • **🔥 Hot-Hand Streak:** Thrower's 3+ hits in a row earn **+5 to +15 bonus coins**!\n\
                  • **🍅 Throw Back!:** Tap the button after any throw to kick off a live food-fight rally.\n\
-                 • **☂️ `/tomato-shop`:** Grab **Tomato Umbrellas** (120c), **Regular 3-Packs** (120c), **Spicy Tomatoes** (85c), **Fresh Basil 3-Packs** (90c), **Mystery Tomatoes** (150c), or **Gift Crates** (150c).\n\
+                 • **☂️ `/tomato-shop`:** Grab **Tomato Umbrellas** (120c), **Regular 3-Packs** (120c), **Spicy Tomatoes** (85c), **Fresh Basil 3-Packs** (105c), **Mystery Tomatoes** (150c), or **Gift Crates** (150c).\n\
                  • **🎁 `/give`:** Gift Tomato Coins, tomatoes, Fresh Basil, or umbrellas to friends.\n\
                  • **🤠 `/tomato-duel`:** High-Noon quick-draw showdown with optional coin wagers and instant rematches!"
             ),

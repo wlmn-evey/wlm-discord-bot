@@ -378,6 +378,62 @@ pub async fn get_goose_settings_api(
     Ok(Json(settings))
 }
 
+/// Validate a Goose target/default channel (`GAME-11`): rejects waiting-room, mod-log,
+/// flag-alert, and staff report channels, runs strict guild/type/send checks, and verifies
+/// public visibility when Discord cache is connected.
+async fn validate_goose_target_channel(
+    state: &AppState,
+    guild_id: u64,
+    channel_id: u64,
+    label: &str,
+    require_send_permissions: bool,
+    require_live_cache: bool,
+) -> Result<(), ApiError> {
+    let gcfg = state.guild_config(guild_id).await;
+    if gcfg.approval_waiting_room_channel_id == Some(channel_id) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{label} cannot be set to the server's waiting-room channel."),
+        ));
+    }
+    if gcfg.mod_log_channel_id == Some(channel_id)
+        || gcfg.flag_alert_channel_id == Some(channel_id)
+        || gcfg.welcome_wagon_report_channel_id == Some(channel_id)
+        || gcfg.sam_report_channel_id == Some(channel_id)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{label} cannot be set to a moderation or staff log channel."),
+        ));
+    }
+    validate_guild_channel_strict(
+        state,
+        guild_id,
+        channel_id,
+        label,
+        AllowedChannelKinds::TextOrNews,
+        require_send_permissions,
+        require_live_cache,
+    )
+    .await?;
+    if let Some(handle) = state.discord_handle().await
+        && !crate::bot::goose::is_public_community_channel(
+            &handle.cache,
+            &gcfg,
+            guild_id,
+            channel_id,
+        )
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{label} must be a public community channel (not private, staff-only, or XP-excluded)."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// `PUT /api/goose/settings` — Update Goose Chaos Event configuration (Admin only).
 pub async fn update_goose_settings_api(
     AdminAuth(staff): AdminAuth,
@@ -406,6 +462,23 @@ pub async fn update_goose_settings_api(
     };
 
     if let Some(Some(cid)) = parsed_channel {
+        let gcfg = state.guild_config(gid).await;
+        if gcfg.approval_waiting_room_channel_id == Some(cid) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Goose event channel cannot be set to the server's waiting-room channel.",
+            ));
+        }
+        if gcfg.mod_log_channel_id == Some(cid)
+            || gcfg.flag_alert_channel_id == Some(cid)
+            || gcfg.welcome_wagon_report_channel_id == Some(cid)
+            || gcfg.sam_report_channel_id == Some(cid)
+        {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Goose event channel cannot be set to a moderation or staff log channel.",
+            ));
+        }
         let prev_cid = db::goose::get_settings(&state.pool, gid)
             .await
             .map_err(|e| map_goose_error("get_goose_settings", e))?
@@ -413,16 +486,8 @@ pub async fn update_goose_settings_api(
             .and_then(from_db_id)
             .map(|n| n.get());
         if prev_cid != Some(cid) {
-            validate_guild_channel_strict(
-                &state,
-                gid,
-                cid,
-                "Goose event channel",
-                AllowedChannelKinds::TextOrNews,
-                false,
-                false,
-            )
-            .await?;
+            validate_goose_target_channel(&state, gid, cid, "Goose event channel", false, false)
+                .await?;
         }
     }
 
@@ -514,12 +579,11 @@ pub async fn force_spawn_goose_api(
                 )
             })?;
             let target_cid = nz.get();
-            validate_guild_channel_strict(
+            validate_goose_target_channel(
                 &state,
                 gid,
                 target_cid,
                 "Goose target channel",
-                AllowedChannelKinds::TextOrNews,
                 true,
                 true,
             )
@@ -527,23 +591,32 @@ pub async fn force_spawn_goose_api(
             Some(target_cid)
         }
         _ => {
-            // Defense in depth: also verify the configured default channel belongs to this guild
-            // before spawning into it (in production or when Discord is connected).
+            // Require an enabled Goose configuration and a resolved public default channel so
+            // force-spawning never launches a silent "ghost" rampage with channel_id = NULL (`GAME-11`).
             let settings = db::goose::get_settings(&state.pool, gid)
                 .await
                 .map_err(|e| map_goose_error("get_goose_settings", e))?;
-            if let Some(saved_cid) = settings.channel_id.and_then(from_db_id).map(|n| n.get()) {
-                validate_guild_channel_strict(
-                    &state,
-                    gid,
-                    saved_cid,
-                    "Goose default channel",
-                    AllowedChannelKinds::TextOrNews,
-                    true,
-                    false,
-                )
-                .await?;
+            if !settings.enabled {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "Goose Chaos Events are currently paused. Enable them in Settings before force-spawning.",
+                ));
             }
+            let Some(saved_cid) = settings.channel_id.and_then(from_db_id).map(|n| n.get()) else {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "Select a target channel or configure a default Goose channel first.",
+                ));
+            };
+            validate_goose_target_channel(
+                &state,
+                gid,
+                saved_cid,
+                "Goose default channel",
+                true,
+                false,
+            )
+            .await?;
             None
         }
     };

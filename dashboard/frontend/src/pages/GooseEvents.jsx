@@ -340,7 +340,12 @@ function GooseEvents({ user }) {
     if (!form) return;
     try {
       setSavingSettings(true);
-      const pct = Number(form.spawn_chance_pct);
+      const rawSpawnChance = String(form.spawn_chance_pct ?? '');
+      if (rawSpawnChance.trim() === '') {
+        toast.error('Spawn chance is required (enter a value between 0% and 100%).');
+        return;
+      }
+      const pct = Number(rawSpawnChance);
       if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
         toast.error('Spawn chance must be between 0% and 100%.');
         return;
@@ -1266,6 +1271,7 @@ function GooseEvents({ user }) {
                     step="0.1"
                     min="0"
                     max="100"
+                    required
                     disabled={!isAdmin}
                     value={form.spawn_chance_pct}
                     onChange={(e) => setForm({ ...form, spawn_chance_pct: e.target.value })}

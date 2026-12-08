@@ -18,18 +18,19 @@ use crate::state::AppState;
 use super::cards::{action_card, update_or_edit_v2};
 use super::splatted::clear_splatted_role_or_queue_retry;
 use super::throw::spawn_ephemeral_notice;
+use super::tomato_runtime_scope_bucket_from_key;
 
 pub(super) const CAPRESE_TARGET_COOLDOWN_SECS: u64 = 180;
 
 pub(super) fn is_target_on_caprese_cooldown(
     state: &AppState,
-    guild_id: u64,
+    scope_bucket: u64,
     target_id: u64,
 ) -> bool {
     let now = Instant::now();
     state
         .caprese_target_cooldowns
-        .get(&(guild_id, target_id))
+        .get(&(scope_bucket, target_id))
         .is_some_and(|until| *until > now)
 }
 
@@ -37,7 +38,7 @@ pub(super) fn is_target_on_caprese_cooldown(
 /// Returns `true` if the cooldown was acquired, or `false` if the target is still cooling down.
 pub(super) fn try_claim_target_caprese_cooldown(
     state: &AppState,
-    guild_id: u64,
+    scope_bucket: u64,
     target_id: u64,
 ) -> bool {
     let now = Instant::now();
@@ -47,7 +48,10 @@ pub(super) fn try_claim_target_caprese_cooldown(
             .retain(|_, until| *until > now);
     }
     let next_until = now + Duration::from_secs(CAPRESE_TARGET_COOLDOWN_SECS);
-    match state.caprese_target_cooldowns.entry((guild_id, target_id)) {
+    match state
+        .caprese_target_cooldowns
+        .entry((scope_bucket, target_id))
+    {
         dashmap::mapref::entry::Entry::Occupied(mut occ) => {
             if *occ.get() > now {
                 false
@@ -155,6 +159,7 @@ pub(super) async fn handle_caprese_combo_click(
 
     let state = ctx.data();
     let pool = &state.pool;
+    let scope_bucket = tomato_runtime_scope_bucket_from_key(scope_key, gid);
 
     if state
         .is_privacy_restricted(gid, comp.user.id.get(), "game_participation")
@@ -254,9 +259,7 @@ pub(super) async fn handle_caprese_combo_click(
                 wiped_splat,
                 ..
             }) => {
-                state
-                    .tomato_target_cooldowns
-                    .remove(&(gid, defender.0.get()));
+                // Keep the 30s anti-dogpile `tomato_target_cooldowns` shield intact (`GAME-06`).
                 let hero_tag = if wiped_splat {
                     " *(incl. +5c cleanup hero bonus!)*"
                 } else {
@@ -333,7 +336,7 @@ pub(super) async fn handle_caprese_combo_click(
                 extend_deadline: false,
             });
         }
-        if is_target_on_caprese_cooldown(&state, gid, defender.0.get()) {
+        if is_target_on_caprese_cooldown(state, scope_bucket, defender.0.get()) {
             spawn_ephemeral_notice(
                 ctx.serenity_context().http.clone(),
                 comp,
@@ -452,7 +455,7 @@ pub(super) async fn handle_caprese_combo_click(
         });
     }
 
-    if !try_claim_target_caprese_cooldown(&state, gid, defender.0.get()) {
+    if !try_claim_target_caprese_cooldown(state, scope_bucket, defender.0.get()) {
         spawn_ephemeral_notice(
             ctx.serenity_context().http.clone(),
             comp,
@@ -504,7 +507,7 @@ pub(super) async fn handle_caprese_combo_click(
     if chef_ids.is_empty() {
         state
             .caprese_target_cooldowns
-            .remove(&(gid, defender.0.get()));
+            .remove(&(scope_bucket, defender.0.get()));
         spawn_ephemeral_notice(
             ctx.serenity_context().http.clone(),
             comp,
@@ -518,9 +521,6 @@ pub(super) async fn handle_caprese_combo_click(
     match db::tomato::record_caprese_combo(pool, scope_key, gid, &chef_ids, defender.0.get()).await
     {
         Ok(res) => {
-            state
-                .tomato_target_cooldowns
-                .remove(&(gid, defender.0.get()));
             let plated = build_caprese_plated_card(base_text, &chef_names, &defender.1, &res);
             update_or_edit_v2(ctx.http(), &comp, msg, plated, CreateAllowedMentions::new()).await;
             clear_splatted_role_or_queue_retry(
@@ -562,7 +562,7 @@ pub(super) async fn handle_caprese_combo_click(
         Err(_) => {
             state
                 .caprese_target_cooldowns
-                .remove(&(gid, defender.0.get()));
+                .remove(&(scope_bucket, defender.0.get()));
             spawn_ephemeral_notice(
                 ctx.serenity_context().http.clone(),
                 comp,

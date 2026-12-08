@@ -751,23 +751,33 @@ pub async fn record_activity_and_check_recharge(
     }
 
     let now_iso = format_utc_iso(now);
-    let window_cutoff = format_utc_iso(now - Duration::seconds(ACTIVITY_WINDOW_SECONDS));
+    let window_cutoff_dt = now - Duration::seconds(ACTIVITY_WINDOW_SECONDS);
+    let window_cutoff = format_utc_iso(window_cutoff_dt);
     sqlx::query(
         r#"
-        INSERT INTO goose_activity (guild_id, user_id, last_active_at, counted_for_recharge)
-        VALUES ($1, $2, $3, FALSE)
+        INSERT INTO goose_activity (
+            guild_id, user_id, last_active_at, counted_for_recharge, recharge_window_started_at
+        )
+        VALUES ($1, $2, $3, FALSE, $4)
         ON CONFLICT (guild_id, user_id) DO UPDATE SET
             last_active_at = EXCLUDED.last_active_at,
             counted_for_recharge = CASE
-                WHEN goose_activity.last_active_at < $4 THEN FALSE
+                WHEN goose_activity.recharge_window_started_at IS NULL
+                    OR goose_activity.recharge_window_started_at <= $5 THEN FALSE
                 ELSE goose_activity.counted_for_recharge
+            END,
+            recharge_window_started_at = CASE
+                WHEN goose_activity.recharge_window_started_at IS NULL
+                    OR goose_activity.recharge_window_started_at <= $5 THEN EXCLUDED.recharge_window_started_at
+                ELSE goose_activity.recharge_window_started_at
             END
         "#,
     )
     .bind(guild_id as i64)
     .bind(user_id as i64)
     .bind(&now_iso)
-    .bind(&window_cutoff)
+    .bind(now)
+    .bind(window_cutoff_dt)
     .execute(pool)
     .await?;
 
@@ -855,10 +865,19 @@ pub async fn record_activity_and_check_recharge(
         });
     }
 
-    sqlx::query("UPDATE goose_activity SET counted_for_recharge = TRUE WHERE guild_id = $1")
-        .bind(guild_id as i64)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        r#"
+        UPDATE goose_activity
+        SET counted_for_recharge = TRUE,
+            recharge_window_started_at = $2
+        WHERE guild_id = $1 AND NOT counted_for_recharge AND last_active_at >= $3
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(now)
+    .bind(&window_cutoff)
+    .execute(&mut *tx)
+    .await?;
 
     let started_dt = parse_utc_iso(&rampage.started_at).unwrap_or(now);
     let current_exp = parse_utc_iso(&rampage.expires_at).unwrap_or(now);

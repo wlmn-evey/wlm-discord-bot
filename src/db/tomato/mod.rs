@@ -11,9 +11,9 @@ use crate::serde_snowflake;
 pub use basil_caprese::{
     BasilGarnishResult, CapreseComboResult, CapreseRushChefPayout, TomatoPlayMode,
     clear_expired_user_splatted, clear_user_splatted, get_user_splatted_until, has_expired_splat,
-    list_active_splatted_users, list_expired_splatted_users, mark_splatted_retry_pending,
-    mark_user_splatted, record_basil_garnish, record_caprese_combo, record_caprese_rush_payouts,
-    set_play_mode, toggle_opt_out,
+    list_active_splatted_users, list_expired_splatted_users, list_user_splatted_guilds,
+    mark_splatted_retry_pending, mark_user_splatted, record_basil_garnish, record_caprese_combo,
+    record_caprese_rush_payouts, set_play_mode, toggle_opt_out,
 };
 pub use economy::{
     ActivityMilestoneProgress, CoinAdjustMode, CoinAdjustment, CoinTransferResult,
@@ -31,10 +31,12 @@ pub use inventory::{
     remove_from_inventory, transfer_item,
 };
 pub use outcomes::{
-    DodgeOutcome, DuelSettlement, PerfectCatchOutcome, ThrowHitOutcome, escrow_duel_wager,
+    DodgeOutcome, DuelEscrowResult, DuelEscrowRow, DuelSettlement, MAX_HIT_STREAK_BONUS_COINS,
+    PerfectCatchOutcome, ThrowHitOutcome, escrow_duel_wager, escrow_duel_wager_persisted,
     record_backfire, record_boomerang, record_confetti_dud, record_duel_result,
     record_mystery_pinata, record_perfect_catch, record_throw_dodge, record_throw_hit,
-    record_umbrella_block, refund_duel_wager, settle_escrowed_duel,
+    record_umbrella_block, refund_duel_escrow, refund_duel_wager, refund_stale_duel_escrows,
+    settle_duel_escrow, settle_escrowed_duel,
 };
 pub use shop::{
     AdminLootboxGrantResult, LootboxPurchaseResult, LootboxRollResult, ShopPurchaseResult,

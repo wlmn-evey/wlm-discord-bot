@@ -50,10 +50,11 @@ pub use player_stats::tomatostats;
 pub(crate) use shop::SHOP_UMBRELLA_MAX;
 pub use shop::tomato_shop;
 pub use splatted::{
-    GuildRoleRankInfo, clear_splatted_across_tomato_network, clear_user_splatted_across_guilds,
-    compute_target_splatted_role_position, filter_public_splatted_rows, is_reserved_splatted_role,
-    resolve_tomato_network_guild_ids, spawn_old_splatted_role_cleanup, spawn_splatted_cleanup_task,
-    splatted, validate_cosmetic_splatted_role, validate_cosmetic_splatted_role_attrs,
+    GuildRoleRankInfo, clear_splatted_across_tomato_network, clear_splatted_for_erased_guilds,
+    clear_user_splatted_across_guilds, compute_target_splatted_role_position,
+    filter_public_splatted_rows, is_reserved_splatted_role, resolve_tomato_network_guild_ids,
+    spawn_old_splatted_role_cleanup, spawn_splatted_cleanup_task, splatted,
+    validate_cosmetic_splatted_role, validate_cosmetic_splatted_role_attrs,
 };
 pub(crate) use splatted::{apply_splatted_status, clear_splatted_role_or_queue_retry};
 pub use stats::{
@@ -107,6 +108,64 @@ pub(super) fn target_can_view_current_channel(
             )
         })
         .unwrap_or(false)
+}
+
+/// High-bit tag separating Community Network IDs (`net:<id>`) from Discord guild snowflakes
+/// (which are stored as positive `i64` in PostgreSQL, so bit 63 is always `0`) when keying
+/// `u64`-based cooldown and lock maps in `AppState` across shared-economy networks (`GAME-07`).
+const NETWORK_SCOPE_BUCKET_TAG: u64 = 1u64 << 63;
+
+/// Derive a collision-free `u64` runtime lock/cooldown bucket from a guild's `tomato_scope_key`:
+/// - Shared Community Networks (`"net:<id>"`) share `NETWORK_SCOPE_BUCKET_TAG | id` across every
+///   participating server so hopping guilds cannot bypass cooldowns or active locks (`GAME-07`).
+/// - Standalone guilds (`"guild:<id>"`) use `guild_id`.
+pub fn tomato_runtime_scope_bucket(gcfg: &ResolvedGuildConfig) -> u64 {
+    tomato_runtime_scope_bucket_from_key(&gcfg.tomato_scope_key, gcfg.guild_id)
+}
+
+/// Pure helper parsing `scope_key` (`"net:<id>"` vs `"guild:<id>"`) into a collision-free `u64`
+/// runtime lock/cooldown bucket (`GAME-07`).
+pub fn tomato_runtime_scope_bucket_from_key(scope_key: &str, fallback_guild_id: u64) -> u64 {
+    if let Some(net_id) = scope_key
+        .strip_prefix("net:")
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|&id| id > 0)
+    {
+        return NETWORK_SCOPE_BUCKET_TAG | (net_id & !NETWORK_SCOPE_BUCKET_TAG);
+    }
+    fallback_guild_id
+}
+
+/// Shared channel guard (`GAME-11`) blocking Tomato Game commands inside `#waiting-room` or
+/// private Ask a Mod inquiry threads, refunding the caller's command cooldown cleanly.
+pub(super) async fn ensure_game_channel_allowed(
+    ctx: BotContext<'_>,
+    gid: u64,
+    gcfg: &ResolvedGuildConfig,
+) -> Result<bool, crate::bot::BotError> {
+    let cid = ctx.channel_id().get();
+    if gcfg.approval_waiting_room_channel_id == Some(cid) {
+        reject_with_cooldown_refund(
+            ctx,
+            "Tomato Game commands can't be used in the waiting room.",
+        )
+        .await?;
+        return Ok(false);
+    }
+    if db::ask_mod::get_inquiry_by_thread(&ctx.data().pool, gid, cid)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        reject_with_cooldown_refund(
+            ctx,
+            "Tomato Game commands can't be used inside a private Ask a Mod thread.",
+        )
+        .await?;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Reply ephemerally and refund the caller's command cooldown on early validation rejection.
@@ -405,16 +464,23 @@ pub async fn on_message_with_config(
     if !gcfg.tomato_chat_drops_enabled {
         return;
     }
-    if gcfg.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
+    if !crate::bot::goose::is_public_community_channel(
+        &ctx.cache,
+        gcfg,
+        gid,
+        message.channel_id.get(),
+    ) {
         return;
     }
 
     let user_id = message.author.id.get();
     // Check the in-memory 45s per-user chat-drop cooldown BEFORE any database queries
-    // (`get_inquiry_by_thread`, `is_privacy_restricted`) to avoid hot-path DB load.
+    // (`get_inquiry_by_thread`, `is_privacy_restricted`) to avoid hot-path DB load, keyed by the
+    // shared network scope bucket when `share_tomato_economy = true` (`GAME-07`).
     let now_inst = Instant::now();
     let cooldown_dur = Duration::from_secs(TOMATO_MSG_COOLDOWN_SECS);
-    let cd_key = (gid, user_id);
+    let scope_bucket = tomato_runtime_scope_bucket(gcfg);
+    let cd_key = (scope_bucket, user_id);
     if let Some(last) = state.tomato_msg_cooldowns.get(&cd_key)
         && now_inst.duration_since(*last) < cooldown_dur
     {
@@ -444,7 +510,7 @@ pub async fn on_message_with_config(
     {
         return;
     }
-    state.record_tomato_msg_cooldown(gid, user_id, now_inst, cooldown_dur);
+    state.record_tomato_msg_cooldown(scope_bucket, user_id, now_inst, cooldown_dur);
 
     let scope_key = gcfg.tomato_scope_key.as_str();
     let next_gap = roll_range(15, 30);
