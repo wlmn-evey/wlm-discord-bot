@@ -317,7 +317,7 @@ describe('discoveryUtils & dynamic resolveServerLabels', () => {
           human_members: 2487,
           roles_above_bot_count: 3,
           roles_above_bot_sample: ['Admin', 'Moderator', 'Member'],
-          reinvite_url: 'https://discord.com/oauth2/authorize?client_id=123&permissions=1633093494998',
+          reinvite_url: 'https://discord.com/oauth2/authorize?client_id=123&permissions=1633094593750',
         },
       },
       meta
@@ -330,6 +330,118 @@ describe('discoveryUtils & dynamic resolveServerLabels', () => {
     ]);
     expect(preflight.rolesAboveBotCount).toBe(3);
     expect(preflight.rolesAboveBotSample).toContain('Member');
+  });
+
+  it('surfaces all 18 backend missing_permissions labels without duplicating Timeout / Moderate Members', () => {
+    const meta = makeGuildMeta();
+    const preflight = normalizePreflight(
+      {
+        preflight: {
+          permissions: {
+            manage_roles: true,
+            manage_channels: true,
+            manage_nicknames: true,
+            create_private_threads: true,
+            manage_threads: true,
+            moderate_members: false,
+            embed_links: true,
+            view_audit_log: true,
+          },
+          missing_permissions: [
+            'Timeout / Moderate Members',
+            'Manage Messages',
+            'Kick Members',
+            'Attach Files',
+          ],
+        },
+      },
+      meta
+    );
+
+    expect(preflight.extraMissingPermissions.map((p) => p.label)).toEqual([
+      'Manage Messages',
+      'Kick Members',
+      'Attach Files',
+    ]);
+    expect(preflight.missingPermissions.map((p) => p.key)).toEqual([
+      'moderate_members',
+      'manage_messages',
+      'kick_members',
+      'attach_files',
+    ]);
+  });
+
+  it('reads backend SuggestionCandidate.manageable and SuggestionSlot.current_id', () => {
+    const discovery = {
+      suggestions: {
+        approval_member_role_id: {
+          entity_type: 'role',
+          multi: false,
+          current_id: '202',
+          status: 'configured',
+          candidates: [
+            {
+              id: '203',
+              name: 'High Role',
+              confidence: 'high',
+              score: 90,
+              reason: 'Held by many members',
+              manageable: false,
+            },
+          ],
+        },
+      },
+    };
+
+    const sug = extractSuggestion(discovery.suggestions, 'approval_member_role_id');
+    expect(sug.manageable).toBe(false);
+    expect(sug.alreadyBoundId).toBe('202');
+
+    // Also verifies buildAutoFillPatch flags unmanageable BE candidate when guildMeta is null
+    const { skippedWarnings } = buildAutoFillPatch(makeBaseForm(), discovery, null);
+    expect(skippedWarnings.some((w) => w.includes('sits above the bot role'))).toBe(true);
+  });
+
+  it('normalizes backend OnboardingModuleReadinessDto payloads (issues, ready, xp/birthdays routes, filters core steps)', () => {
+    const guildId = '999000111222333444';
+    const mods = normalizeModules(
+      {
+        modules: [
+          // Core wizard steps should be filtered out of Step 6 Optional Modules Hub
+          { key: 'approval', label: 'Member Approval', enabled: true, configured: false, ready: false, issues: ['Waiting room channel not selected'] },
+          { key: 'welcome_wagon', label: 'Welcome Wagon', enabled: false, configured: false, ready: false, issues: [] },
+          { key: 'moderation', label: 'Moderation', enabled: true, configured: false, ready: false, issues: ['Moderation log channel not selected'] },
+          { key: 'sam', label: 'SAM Channel Health', enabled: false, configured: false, ready: false, issues: [] },
+          { key: 'tomato', label: 'Tomato Game', enabled: false, configured: true, ready: false, issues: [] },
+          // Optional modules in backend shape
+          { key: 'ask_mod', label: 'Ask a Mod', enabled: true, configured: true, ready: false, issues: ['Bot is missing Create Private Threads permission'] },
+          { key: 'qa', label: 'Community Q&A', enabled: true, configured: false, ready: false, issues: ['Default Q&A Forum channel not selected'] },
+          { key: 'suggestions', label: 'Suggestion Box', enabled: false, configured: true, ready: false, issues: [] },
+          { key: 'xp', label: 'XP & Leveling', enabled: true, configured: true, ready: true, issues: [] },
+          { key: 'birthdays', label: 'Birthdays & Announcements', enabled: true, configured: false, ready: false, issues: ['Birthday announcement channel not selected'] },
+        ],
+      },
+      guildId
+    );
+
+    expect(mods.map((m) => m.id)).toEqual(['ask_mod', 'qa', 'suggestions', 'xp', 'birthdays']);
+    const byId = Object.fromEntries(mods.map((m) => [m.id, m]));
+
+    expect(byId.ask_mod.status).toBe('needs_setup');
+    expect(byId.ask_mod.missingSummary).toContain('Create Private Threads');
+    expect(byId.qa.status).toBe('needs_setup');
+    expect(byId.suggestions.status).toBe('off');
+    expect(byId.xp.status).toBe('configured');
+    expect(byId.xp.href).toBe(`/g/${guildId}/community?tab=xp-settings`);
+    expect(byId.xp.description).toBeTruthy();
+    expect(byId.birthdays.status).toBe('needs_setup');
+    expect(byId.birthdays.href).toBe(`/g/${guildId}/announcements`);
+    expect(byId.birthdays.description).toBeTruthy();
+
+    // Ensure zero module cards fall back to bare /g/{guildId}
+    for (const m of mods) {
+      expect(m.href).not.toBe(`/g/${guildId}`);
+    }
   });
 
   it('hides donations module when share_givebutter_supporters is false', () => {

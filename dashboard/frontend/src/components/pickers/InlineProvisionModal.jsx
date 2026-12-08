@@ -101,9 +101,12 @@ export default function InlineProvisionModal({
   const [errorMsg, setErrorMsg] = useState('');
   const [duplicateConflict, setDuplicateConflict] = useState(null);
   const [communityError, setCommunityError] = useState(null);
+  const prevOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!open || wasOpen) return;
     setErrorMsg('');
     setDuplicateConflict(null);
     setCommunityError(null);
@@ -241,7 +244,11 @@ export default function InlineProvisionModal({
             : null,
         topic: activeKind === 'category' ? null : topic.trim() || null,
         privacy_preset: privacyPreset,
-        staff_role_ids: provisionContext?.staff_role_ids || undefined,
+        staff_role_ids:
+          Array.isArray(provisionContext?.staff_role_ids) &&
+          provisionContext.staff_role_ids.length > 0
+            ? provisionContext.staff_role_ids
+            : undefined,
         unapproved_role_id: provisionContext?.unapproved_role_id || undefined,
         member_role_id: provisionContext?.member_role_id || undefined,
         forum_tags: parsedTags && parsedTags.length > 0 ? parsedTags : undefined,
@@ -439,20 +446,28 @@ export default function InlineProvisionModal({
                   <div className="space-y-1">
                     <p className="font-semibold text-ink">Discord Community Mode required</p>
                     <p>{communityError.message}</p>
+                    {!effectiveAllowedKinds.includes(communityError.fallbackKind || 'text') && (
+                      <p className="text-ink-secondary">
+                        This setting requires a Forum channel. Enable Community Mode in Discord
+                        Server Settings, then try again.
+                      </p>
+                    )}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={submitting}
-                  onClick={() => {
-                    const fallback = communityError.fallbackKind || 'text';
-                    setKind(fallback);
-                    submitProvision({ overrideKind: fallback });
-                  }}
-                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
-                >
-                  Create as Standard Text Channel (#{previewChannelName})
-                </button>
+                {effectiveAllowedKinds.includes(communityError.fallbackKind || 'text') && (
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => {
+                      const fallback = communityError.fallbackKind || 'text';
+                      setKind(fallback);
+                      submitProvision({ overrideKind: fallback });
+                    }}
+                    className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
+                  >
+                    Create as Standard Text Channel (#{previewChannelName})
+                  </button>
+                )}
               </div>
             )}
 

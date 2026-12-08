@@ -103,7 +103,7 @@ const SAMPLE_DISCOVERY = {
       { key: 'create_private_threads', label: 'Create Private Threads', severity: 'warning' },
       { key: 'manage_threads', label: 'Manage Threads', severity: 'warning' },
     ],
-    reinvite_url: 'https://discord.com/oauth2/authorize?client_id=999&permissions=1633093494998',
+    reinvite_url: 'https://discord.com/oauth2/authorize?client_id=999&permissions=1633094593750',
   },
   suggestions: {
     approval_waiting_room_channel_id: {
@@ -387,15 +387,20 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
           return makeJsonResponse({
             ok: true,
             strategy: 'set_cutoff_only',
-            approval_grandfathered_before: '2026-12-08T15:05:00Z',
-            affected_members: 2469,
+            cutoff_before: '2026-12-08T15:05:00Z',
+            policy: 'new_joins_only',
+            marked_approved_count: 2469,
           });
         }
         return makeJsonResponse({
           ok: true,
+          cutoff_before: '2026-12-08T15:06:00Z',
+          policy: 'new_joins_only',
+          marked_approved_count: 0,
           job: {
             id: 'job-42',
             status: 'running',
+            cutoff_before: '2026-12-08T15:06:00Z',
             total_targets: 359,
             processed: 40,
             succeeded: 38,
@@ -455,13 +460,25 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
       await within(safetySection).findByText(/Preview: Instant Grandfather Cutoff/i)
     ).toBeInTheDocument();
 
-    // Apply Instant Grandfather Cutoff (0 Discord calls)
+    const previewCall = globalThis.fetch.mock.calls.find(
+      ([u]) => u.endsWith('/onboarding/grandfather/preview')
+    );
+    expect(JSON.parse(previewCall[1].body)).toEqual(
+      expect.objectContaining({
+        exclude_unapproved: true,
+        unapproved_role_id: '201',
+      })
+    );
+    expect(JSON.parse(previewCall[1].body)).not.toHaveProperty('exclude_unapproved_role');
+
+    // Apply Instant Grandfather Cutoff (0 Discord calls) -> reads marked_approved_count
     await user.click(
       within(safetySection).getByRole('button', {
         name: /Grandfather Existing Members \(Instant, 0 Discord Calls\)/i,
       })
     );
     expect(await within(safetySection).findByText(/Grandfathered before/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Grandfathered 2,469 existing members/i)).toBeInTheDocument();
 
     // Launch paced backfill job via ConfirmDialog & cancel it
     await user.click(
@@ -480,7 +497,7 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
       ).toBe(true);
     });
 
-    // One-click Save & Post Pronoun Panel saves dirty config first then posts panel
+    // One-click Save & Post Pronoun Panel saves dirty config first (preserving backfill cutoff_before!) then posts panel
     await user.click(screen.getByRole('button', { name: /Save & Post Pronoun Panel/i }));
     await waitFor(() => {
       expect(
@@ -489,6 +506,128 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
         )
       ).toBe(true);
     });
+    const saveCall = globalThis.fetch.mock.calls.find(
+      ([u, opts]) => u.endsWith('/config') && opts?.method === 'PUT'
+    );
+    expect(saveCall).toBeTruthy();
+    expect(JSON.parse(saveCall[1].body).approval_grandfathered_before).toBe('2026-12-08T15:06:00Z');
+  });
+
+  it('hydrates active_job, displays hierarchy_warning, resets stale preview on role change, and surfaces extra missing permissions', async () => {
+    const user = userEvent.setup();
+    const extraPermDiscovery = {
+      ...SAMPLE_DISCOVERY,
+      preflight: {
+        ...SAMPLE_DISCOVERY.preflight,
+        permissions: {
+          manage_roles: true,
+          manage_channels: true,
+          manage_nicknames: true,
+          create_private_threads: true,
+          manage_threads: true,
+          moderate_members: true,
+          embed_links: true,
+          view_audit_log: true,
+        },
+        missing_permissions: ['Manage Messages', 'Kick Members'],
+      },
+    };
+
+    globalThis.fetch.mockImplementation(async (url, init) => {
+      const method = init?.method || 'GET';
+      if (url.endsWith('/config') && method === 'GET') {
+        return makeJsonResponse({
+          ...BASE_CONFIG,
+          approval_enabled: true,
+          approval_waiting_room_channel_id: '101',
+          approval_unapproved_role_id: '201',
+          approval_member_role_id: '203', // Above bot role
+        });
+      }
+      if (url.endsWith('/onboarding/discovery')) {
+        return makeJsonResponse(extraPermDiscovery);
+      }
+      if (url.endsWith('/onboarding/grandfather/preview')) {
+        return makeJsonResponse({
+          affected_members: 359,
+          already_have_role: 10,
+          skipped_unapproved: 2,
+          skipped_staff: 4,
+          estimated_duration_seconds: 120,
+          hierarchy_ok: false,
+          hierarchy_warning: 'Bot needs the Manage Roles permission before backfilling member roles.',
+          active_job: {
+            id: 'job-resumed',
+            status: 'running',
+            cutoff_before: '2026-12-08T14:00:00Z',
+            total_targets: 100,
+            processed: 25,
+            succeeded: 25,
+            skipped: 0,
+            failed: 0,
+          },
+        });
+      }
+      if (url.endsWith('/onboarding/grandfather/job-resumed') && method === 'GET') {
+        return makeJsonResponse({
+          id: 'job-resumed',
+          status: 'completed',
+          cutoff_before: '2026-12-08T14:00:00Z',
+          total_targets: 100,
+          processed: 100,
+          succeeded: 100,
+          skipped: 0,
+          failed: 0,
+        });
+      }
+      if (url.endsWith('/onboarding/grandfather/job-resumed') && method === 'DELETE') {
+        return makeJsonResponse({ ok: true, status: 'cancelled' });
+      }
+      return makeJsonResponse({});
+    });
+
+    renderConfiguration();
+
+    // Extra missing recommended permissions appear in OnboardingPreflightCard
+    expect(await screen.findByText(/Additional recommended permissions missing:/i)).toBeInTheDocument();
+    expect(screen.getByText('Manage Messages')).toBeInTheDocument();
+    expect(screen.getByText('Kick Members')).toBeInTheDocument();
+    expect(screen.getByText(/2 missing/i)).toBeInTheDocument();
+
+    const safetySection = screen.getByRole('region', {
+      name: /Existing-member safety and grandfathering/i,
+    });
+
+    // Preview hydrates active_job and shows exact hierarchy_warning
+    await user.click(
+      within(safetySection).getByRole('button', { name: /Preview @Moderator Backfill/i })
+    );
+    expect(
+      await within(safetySection).findByText(
+        /Bot needs the Manage Roles permission before backfilling member roles\./i
+      )
+    ).toBeInTheDocument();
+    expect(within(safetySection).getByText(/Role Backfill Job:/i)).toBeInTheDocument();
+    expect(within(safetySection).getByText(/25 \/ 100 \(25%\)/i)).toBeInTheDocument();
+
+    // Cancel resumed job so only hierarchy_ok: false blocks backfill button
+    await user.click(within(safetySection).getByRole('button', { name: /Cancel Job/i }));
+    const backfillBtn = within(safetySection).getByRole('button', {
+      name: /Backfill @Moderator Role/i,
+    });
+    expect(backfillBtn).toBeDisabled();
+
+    // Switching Approved Member Role resets stale grandfatherPreview and re-enables Backfill
+    const memberRoleCombo = screen.getByRole('combobox', { name: /Approved Member Role/i });
+    await user.click(memberRoleCombo);
+    await user.click(screen.getByRole('option', { name: /@Verified Maker/i }));
+
+    expect(
+      within(safetySection).queryByText(/Bot needs the Manage Roles permission/i)
+    ).not.toBeInTheDocument();
+    expect(
+      within(safetySection).getByRole('button', { name: /Backfill @Verified Maker Role/i })
+    ).not.toBeDisabled();
   });
 
   it('displays Optional Modules Hub and completes setup explicitly via POST /api/onboarding/complete', async () => {
@@ -586,6 +725,10 @@ describe('ServerPicker first-run CTA priority and focus auto-refresh', () => {
 
       const openDashLink = screen.getByRole('link', { name: /Open Dashboard/i });
       expect(openDashLink).toHaveAttribute('href', `/g/${configuredGuild.guild_id}`);
+
+      // Generic Discord invite link uses the exact backend RECOMMENDED_BOT_PERMISSIONS bitmask
+      const genericInviteLink = screen.getByRole('link', { name: /Open Discord Invite Link/i });
+      expect(genericInviteLink.getAttribute('href')).toContain('permissions=1633094593750');
 
       // Trigger window focus -> debounced refreshGuilds fires
       fireEvent(window, new Event('focus'));

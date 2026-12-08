@@ -57,6 +57,7 @@ function extractJob(res) {
     succeeded: Number(job.succeeded ?? 0),
     skipped: Number(job.skipped ?? 0),
     failed: Number(job.failed ?? 0),
+    cutoff_before: job.cutoff_before || null,
     last_error: job.last_error || null,
   };
 }
@@ -102,6 +103,10 @@ export default function ExistingMemberSafetyCard({
     };
   }, []);
 
+  useEffect(() => {
+    setGrandfatherPreview(null);
+  }, [form.approval_member_role_id, form.approval_unapproved_role_id]);
+
   const memberRoleObj = form.approval_member_role_id
     ? getRole(form.approval_member_role_id)
     : null;
@@ -137,7 +142,10 @@ export default function ExistingMemberSafetyCard({
                 parsed.skipped
               )} skipped.`
             );
-            onGrandfathered?.();
+            if (parsed.cutoff_before) {
+              updateField('approval_grandfathered_before', parsed.cutoff_before);
+            }
+            onGrandfathered?.(parsed.cutoff_before || undefined);
           } else if (parsed.status === 'cancelled') {
             toast.info('Member role backfill was cancelled.');
           } else if (parsed.status === 'failed') {
@@ -150,7 +158,7 @@ export default function ExistingMemberSafetyCard({
         toast.error(err.message || 'Could not poll role backfill progress.');
       }
     },
-    [guildId, stopPolling, toast, onGrandfathered]
+    [guildId, stopPolling, toast, onGrandfathered, updateField]
   );
 
   const handleRunLiveImpact = async () => {
@@ -186,12 +194,24 @@ export default function ExistingMemberSafetyCard({
           member_role_id: form.approval_member_role_id || null,
           unapproved_role_id: form.approval_unapproved_role_id || null,
           strategy,
-          exclude_unapproved_role: true,
+          exclude_unapproved: true,
           skip_bots: true,
         },
         guildId
       );
       setGrandfatherPreview({ ...res, strategy });
+      const existingJob = extractJob(res?.active_job);
+      if (existingJob) {
+        setActiveJob(existingJob);
+        if (existingJob.cutoff_before && existingJob.cutoff_before !== form.approval_grandfathered_before) {
+          updateField('approval_grandfathered_before', existingJob.cutoff_before);
+          onGrandfathered?.(existingJob.cutoff_before);
+        }
+        if (existingJob.status === 'running' || existingJob.status === 'pending') {
+          stopPolling();
+          pollTimerRef.current = window.setTimeout(() => pollJob(existingJob.id), 1500);
+        }
+      }
     } catch (err) {
       toast.error(err.message || 'Could not preview existing-member grandfathering.');
     } finally {
@@ -207,7 +227,7 @@ export default function ExistingMemberSafetyCard({
           member_role_id: form.approval_member_role_id || null,
           unapproved_role_id: form.approval_unapproved_role_id || null,
           strategy: 'set_cutoff_only',
-          exclude_unapproved_role: true,
+          exclude_unapproved: true,
           skip_bots: true,
         },
         guildId
@@ -215,10 +235,10 @@ export default function ExistingMemberSafetyCard({
       const cutoff =
         res.approval_grandfathered_before || res.cutoff_before || new Date().toISOString();
       updateField('approval_grandfathered_before', cutoff);
-      updateField('approval_existing_member_policy', 'new_joins_only');
+      updateField('approval_existing_member_policy', res.policy || 'new_joins_only');
       toast.success(
         `Grandfathered ${formatNumber(
-          res.affected_members ?? res.grandfathered_count ?? humanMembers
+          res.marked_approved_count ?? res.affected_members ?? res.grandfathered_count ?? humanMembers
         )} existing members with 0 Discord API calls.`
       );
       onGrandfathered?.(cutoff);
@@ -241,23 +261,30 @@ export default function ExistingMemberSafetyCard({
           member_role_id: form.approval_member_role_id,
           unapproved_role_id: form.approval_unapproved_role_id || null,
           strategy: 'grant_member_role',
-          exclude_unapproved_role: true,
+          exclude_unapproved: true,
           skip_bots: true,
         },
         guildId
       );
       setConfirmBackfillOpen(false);
+      const cutoff =
+        res.approval_grandfathered_before || res.cutoff_before || res.job?.cutoff_before || null;
+      if (cutoff) {
+        updateField('approval_grandfathered_before', cutoff);
+        updateField('approval_existing_member_policy', res.policy || 'new_joins_only');
+      }
       const job = extractJob(res);
       if (job) {
         setActiveJob(job);
         toast.info(`Started paced @${memberRoleName} backfill job.`);
+        onGrandfathered?.(cutoff);
         if (job.status === 'running' || job.status === 'pending') {
           stopPolling();
           pollTimerRef.current = window.setTimeout(() => pollJob(job.id), 1500);
         }
       } else {
         toast.success(`Completed @${memberRoleName} backfill.`);
-        onGrandfathered?.();
+        onGrandfathered?.(cutoff);
       }
     } catch (err) {
       toast.error(err.message || 'Could not start member role backfill job.');
@@ -494,10 +521,21 @@ export default function ExistingMemberSafetyCard({
               </span>
               {grandfatherPreview.hierarchy_ok === false && (
                 <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-clay-bg text-clay-ink border border-clay-border">
-                  Bot role sits below @{memberRoleName}
+                  Role check failed
                 </span>
               )}
             </div>
+            {(grandfatherPreview.hierarchy_ok === false || grandfatherPreview.hierarchy_warning) && (
+              <div
+                role="alert"
+                className="rounded-md bg-clay-bg border border-clay-border px-2.5 py-2 text-xs text-clay-ink flex items-start gap-2"
+              >
+                <ExclamationTriangleIcon className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  {grandfatherPreview.hierarchy_warning || `Bot role sits below @${memberRoleName}.`}
+                </span>
+              </div>
+            )}
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-ink-secondary tabular-nums">
               <span>
                 Affected: <strong className="text-ink">{formatNumber(grandfatherPreview.affected_members)}</strong>
@@ -546,6 +584,7 @@ export default function ExistingMemberSafetyCard({
               launchingBackfill ||
               !form.approval_member_role_id ||
               activeJob?.status === 'running' ||
+              activeJob?.status === 'pending' ||
               grandfatherPreview?.hierarchy_ok === false
             }
             onClick={() => setConfirmBackfillOpen(true)}

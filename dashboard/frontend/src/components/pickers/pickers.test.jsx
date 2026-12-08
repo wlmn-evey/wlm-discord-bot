@@ -652,4 +652,118 @@ describe('InlineProvisionModal & GuildMetadataProvider optimistic upsert', () =>
     );
     expect(onChange).toHaveBeenCalledWith('777');
   });
+
+  it('omits staff_role_ids when provisionContext.staff_role_ids is empty []', async () => {
+    const user = userEvent.setup();
+    const provisionSpy = vi.spyOn(api, 'provisionChannel').mockResolvedValue({
+      ok: true,
+      channel: { id: '960', name: 'ask-mod-alerts', kind: 'text', bot_can_view: true, bot_can_send: true },
+      warnings: [],
+    });
+
+    renderWithMeta(
+      <ChannelPicker
+        id="ask-alert"
+        label="Ask Mod Alerts"
+        value=""
+        onChange={vi.fn()}
+        preset="ask_mod_alert"
+        provisionContext={{ staff_role_ids: [] }}
+      />
+    );
+
+    await user.click(screen.getByRole('combobox', { name: 'Ask Mod Alerts' }));
+    await user.click(screen.getByRole('button', { name: /Let the bot set up #ask-mod-alerts/i }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Create & Select Channel' }));
+
+    await waitFor(() => {
+      expect(provisionSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(provisionSpy.mock.calls[0][0].staff_role_ids).toBeUndefined();
+  });
+
+  it('gates Community-mode fallback button on effectiveAllowedKinds for forum-only Q&A slots', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'provisionChannel').mockRejectedValueOnce(
+      new api.ApiError('Forum channels require Discord Community Mode.', {
+        status: 400,
+        code: 'community_required',
+        data: { code: 'community_required', fallback_kind: 'text' },
+      })
+    );
+
+    renderWithMeta(
+      <ChannelPicker
+        id="qa-forum-only"
+        label="Q&A Forum"
+        value=""
+        onChange={vi.fn()}
+        kind="forum"
+        preset="qa_forum"
+      />,
+      { hasCommunity: false }
+    );
+
+    await user.click(screen.getByRole('combobox', { name: 'Q&A Forum' }));
+    const createButtons = screen.getAllByRole('button', { name: /Let the bot set up 💬community-qa/i });
+    await user.click(createButtons[0]);
+
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Create & Select Channel' }));
+
+    expect(await within(dialog).findByText(/Discord Community Mode required/i)).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/This setting requires a Forum channel/i)
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole('button', { name: /Create as Standard Text Channel/i })
+    ).not.toBeInTheDocument();
+  });
+
+  it('does not wipe user form edits while open when metadata refreshes or inline preset changes reference', async () => {
+    const user = userEvent.setup();
+    const { rerender } = renderWithMeta(
+      <ChannelPicker
+        id="mod-log-stable"
+        label="Mod Log"
+        value=""
+        onChange={vi.fn()}
+        preset={{ purpose: 'mod_log', name: 'mod-log' }}
+      />
+    );
+
+    await user.click(screen.getByRole('combobox', { name: 'Mod Log' }));
+    await user.click(screen.getByRole('button', { name: /Let the bot set up #mod-log/i }));
+
+    const dialog = await screen.findByRole('dialog');
+    const nameInput = within(dialog).getByLabelText('Channel Name');
+    const topicInput = within(dialog).getByLabelText('Channel Topic (optional)');
+
+    await user.clear(nameInput);
+    await user.type(nameInput, 'custom-audit-feed');
+    await user.clear(topicInput);
+    await user.type(topicInput, 'My custom topic');
+
+    // Simulate background metadata refresh (new categories array) + new inline preset object reference
+    const refreshedMeta = makeMetaValue({
+      channels: [...MOCK_CHANNELS],
+    });
+    rerender(
+      <ToastProvider>
+        <GuildMetadataContext.Provider value={refreshedMeta}>
+          <ChannelPicker
+            id="mod-log-stable"
+            label="Mod Log"
+            value=""
+            onChange={vi.fn()}
+            preset={{ purpose: 'mod_log', name: 'mod-log' }}
+          />
+        </GuildMetadataContext.Provider>
+      </ToastProvider>
+    );
+
+    expect(within(dialog).getByLabelText('Channel Name')).toHaveValue('custom-audit-feed');
+    expect(within(dialog).getByLabelText('Channel Topic (optional)')).toHaveValue('My custom topic');
+  });
 });

@@ -268,7 +268,8 @@ function WelcomeWagon({ user }) {
   const selectedMemberObjs = (data?.members || []).filter((m) => selectedIds.includes(m.id));
   const pendingWelcomeCount = queueData?.counts?.pending || 0;
   const fallingOffCount = queueData?.counts?.falling_off || 0;
-  const newInTownCount = data?.members?.length || 0;
+  const welcomeQueueCount = queueData?.total ?? queueData?.items?.length ?? 0;
+  const newInTownCount = data?.total ?? data?.members?.length ?? 0;
   const readyCount = data?.ready_count || 0;
   const waitingRoomCount = waitingRoom?.count || 0;
 
@@ -307,7 +308,7 @@ function WelcomeWagon({ user }) {
       {
         id: 'welcome-queue',
         label: 'Welcome Queue',
-        count: queueData?.items?.length || 0,
+        count: welcomeQueueCount,
         urgent: pendingWelcomeCount > 0,
       },
       {
@@ -342,7 +343,7 @@ function WelcomeWagon({ user }) {
       },
     ],
     [
-      queueData?.items?.length,
+      welcomeQueueCount,
       pendingWelcomeCount,
       newInTownCount,
       readyCount,

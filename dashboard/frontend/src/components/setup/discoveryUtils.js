@@ -40,11 +40,13 @@ function normalizeCandidate(raw) {
     confidence: confidence === 'high' || confidence === 'low' ? confidence : 'medium',
     reason: String(raw.reason || ''),
     manageable:
-      typeof raw.manageable_by_bot === 'boolean'
-        ? raw.manageable_by_bot
-        : typeof raw.bot_can_manage === 'boolean'
-          ? raw.bot_can_manage
-          : true,
+      typeof raw.manageable === 'boolean'
+        ? raw.manageable
+        : typeof raw.manageable_by_bot === 'boolean'
+          ? raw.manageable_by_bot
+          : typeof raw.bot_can_manage === 'boolean'
+            ? raw.bot_can_manage
+            : true,
     memberCount: typeof raw.current_member_count === 'number'
       ? raw.current_member_count
       : typeof raw.member_count === 'number'
@@ -70,11 +72,15 @@ export function extractSuggestion(suggestions, key) {
   if (Array.isArray(slot)) {
     candidates = slot.map(normalizeCandidate).filter(Boolean);
   } else if (typeof slot === 'object') {
-    alreadyBoundId = slot.already_bound_id ? String(slot.already_bound_id) : null;
-    if (Array.isArray(slot.candidates)) {
+    const rawBoundId = slot.already_bound_id ?? slot.current_id ?? null;
+    alreadyBoundId = rawBoundId ? String(rawBoundId) : null;
+    if (Array.isArray(slot.candidates) && slot.candidates.length > 0) {
       candidates = slot.candidates.map(normalizeCandidate).filter(Boolean);
-    } else if (Array.isArray(slot.matches)) {
+    } else if (Array.isArray(slot.matches) && slot.matches.length > 0) {
       candidates = slot.matches.map(normalizeCandidate).filter(Boolean);
+    } else if (slot.top_suggestion && typeof slot.top_suggestion === 'object') {
+      const topSug = normalizeCandidate(slot.top_suggestion);
+      if (topSug) candidates = [topSug];
     } else if (slot.best && typeof slot.best === 'object') {
       const best = normalizeCandidate(slot.best);
       if (best) candidates = [best];
@@ -205,6 +211,34 @@ export function buildAutoFillPatch(form, discovery, guildMeta = null) {
   return { patch, appliedFields, skippedWarnings };
 }
 
+const CORE_PERMISSION_KEY_BY_ALIAS = {
+  manage_roles: 'manage_roles',
+  'manage roles': 'manage_roles',
+  manage_channels: 'manage_channels',
+  'manage channels': 'manage_channels',
+  manage_nicknames: 'manage_nicknames',
+  'manage nicknames': 'manage_nicknames',
+  create_private_threads: 'create_private_threads',
+  'create private threads': 'create_private_threads',
+  manage_threads: 'manage_threads',
+  'manage threads': 'manage_threads',
+  moderate_members: 'moderate_members',
+  'moderate members': 'moderate_members',
+  'timeout / moderate members': 'moderate_members',
+  embed_links: 'embed_links',
+  'embed links': 'embed_links',
+  view_audit_log: 'view_audit_log',
+  'view audit log': 'view_audit_log',
+};
+
+function resolveCorePermissionKey(raw) {
+  const lowered = String(raw || '').trim().toLowerCase();
+  if (!lowered) return null;
+  if (CORE_PERMISSION_KEY_BY_ALIAS[lowered]) return CORE_PERMISSION_KEY_BY_ALIAS[lowered];
+  const underscored = lowered.replace(/[\s/-]+/g, '_').replace(/^_|_$/g, '');
+  return CORE_PERMISSION_KEY_BY_ALIAS[underscored] || null;
+}
+
 /**
  * Merge `discovery.preflight` and live `GuildMetadataProvider` state into a
  * single normalized readiness summary.
@@ -215,12 +249,52 @@ export function normalizePreflight(discovery, guildMeta) {
   const rawPerms = pre.permissions && typeof pre.permissions === 'object' ? pre.permissions : null;
 
   const missingMap = new Map();
+  const extraMissingMap = new Map();
   if (Array.isArray(pre.missing_permissions)) {
     for (const item of pre.missing_permissions) {
       if (typeof item === 'string') {
-        missingMap.set(item.toLowerCase(), { key: item.toLowerCase(), severity: 'warning' });
-      } else if (item && typeof item === 'object' && item.key) {
-        missingMap.set(String(item.key).toLowerCase(), item);
+        const label = item.trim();
+        if (!label) continue;
+        const coreKey = resolveCorePermissionKey(label);
+        if (coreKey) {
+          missingMap.set(coreKey, { key: coreKey, label, severity: 'warning' });
+        } else {
+          const extraKey = label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+          if (extraKey && !extraMissingMap.has(extraKey)) {
+            extraMissingMap.set(extraKey, {
+              key: extraKey,
+              label,
+              granted: false,
+              severity: 'warning',
+              requiredFor: 'Recommended Discord permission for full bot features',
+              extra: true,
+            });
+          }
+        }
+      } else if (item && typeof item === 'object' && (item.key || item.label)) {
+        const rawIdentifier = String(item.key || item.label).trim();
+        const coreKey = resolveCorePermissionKey(rawIdentifier) || resolveCorePermissionKey(item.label);
+        if (coreKey) {
+          missingMap.set(coreKey, { ...item, key: coreKey });
+        } else {
+          const extraKey = rawIdentifier
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '_')
+            .replace(/^_|_$/g, '');
+          if (extraKey && !extraMissingMap.has(extraKey)) {
+            extraMissingMap.set(extraKey, {
+              key: extraKey,
+              label: String(item.label || item.key),
+              granted: false,
+              severity: item.severity || 'warning',
+              requiredFor:
+                Array.isArray(item.required_for) && item.required_for.length > 0
+                  ? item.required_for.join(', ')
+                  : 'Recommended Discord permission for full bot features',
+              extra: true,
+            });
+          }
+        }
       }
     }
   }
@@ -229,10 +303,10 @@ export function normalizePreflight(discovery, guildMeta) {
     let granted = null;
     if (rawPerms && typeof rawPerms[item.key] === 'boolean') {
       granted = rawPerms[item.key];
-    } else if (metaPerms && typeof metaPerms[item.key] === 'boolean') {
-      granted = metaPerms[item.key];
     } else if (missingMap.has(item.key)) {
       granted = false;
+    } else if (metaPerms && typeof metaPerms[item.key] === 'boolean') {
+      granted = metaPerms[item.key];
     }
     const missingInfo = missingMap.get(item.key) || null;
     return {
@@ -246,7 +320,11 @@ export function normalizePreflight(discovery, guildMeta) {
     };
   });
 
-  const missingPermissions = permissionChecks.filter((p) => p.granted === false);
+  const extraMissingPermissions = Array.from(extraMissingMap.values());
+  const missingPermissions = [
+    ...permissionChecks.filter((p) => p.granted === false),
+    ...extraMissingPermissions,
+  ];
 
   const botTopPosition =
     typeof pre.bot_top_role_position === 'number'
@@ -324,6 +402,7 @@ export function normalizePreflight(discovery, guildMeta) {
     rolesAboveBotCount,
     rolesAboveBotSample,
     permissionChecks,
+    extraMissingPermissions,
     missingPermissions,
     reinviteUrl: pre.reinvite_url || null,
     recommendedMode,
@@ -383,9 +462,23 @@ const DEFAULT_MODULE_SPECS = [
 
 const MODULE_PATH_BY_ID = Object.fromEntries(DEFAULT_MODULE_SPECS.map((m) => [m.id, m.path]));
 
+const CORE_WIZARD_MODULE_KEYS = new Set([
+  'approval',
+  'welcome_wagon',
+  'moderation',
+  'sam',
+  'tomato',
+]);
+
+const MODULE_SPEC_ALIASES = {
+  xp: 'xp_rewards',
+  birthdays: 'announcements',
+};
+
 /**
  * Normalize optional module readiness cards returned by `discovery.modules`,
- * falling back cleanly to the standard 8 modules when discovery is unavailable.
+ * filtering out core wizard steps already configured in Steps 1-5 and falling
+ * back cleanly to the standard 8 modules when discovery is unavailable.
  */
 export function normalizeModules(discovery, guildId, activeGuild = null) {
   const donationsAllowed = !activeGuild || activeGuild.share_givebutter_supporters !== false;
@@ -402,17 +495,31 @@ export function normalizeModules(discovery, guildId, activeGuild = null) {
   }
 
   return rawList
-    .filter((item) => item && (donationsAllowed || (item.id || item.key) !== 'donations'))
+    .filter((item) => {
+      if (!item) return false;
+      const key = String(item.id || item.key || '');
+      if (CORE_WIZARD_MODULE_KEYS.has(key)) return false;
+      if (!donationsAllowed && key === 'donations') return false;
+      return true;
+    })
     .map((item) => {
       const id = String(item.id || item.key || 'module');
-      const spec = DEFAULT_MODULE_SPECS.find((s) => s.id === id);
+      const canonicalId = MODULE_SPEC_ALIASES[id] || id;
+      const spec = DEFAULT_MODULE_SPECS.find((s) => s.id === canonicalId);
       const rawStatus = String(item.status || '').toLowerCase();
+      const usesIssues =
+        !Array.isArray(item.missing_fields) &&
+        !Array.isArray(item.missing) &&
+        Array.isArray(item.issues);
       const missingList = Array.isArray(item.missing_fields)
-        ? item.missing_fields
+        ? item.missing_fields.filter(Boolean)
         : Array.isArray(item.missing)
-          ? item.missing
-          : [];
+          ? item.missing.filter(Boolean)
+          : Array.isArray(item.issues)
+            ? item.issues.filter(Boolean)
+            : [];
       const enabled = Boolean(item.enabled);
+      const hasExplicitReady = typeof item.ready === 'boolean';
       const configured = Boolean(
         item.configured ?? (rawStatus === 'configured' || rawStatus === 'ready')
       );
@@ -424,13 +531,15 @@ export function normalizeModules(discovery, guildId, activeGuild = null) {
         status = 'needs_setup';
       } else if (rawStatus === 'off' || rawStatus === 'disabled') {
         status = 'off';
-      } else if (enabled && missingList.length > 0) {
+      } else if (enabled && (missingList.length > 0 || (hasExplicitReady && !item.ready))) {
         status = 'needs_setup';
-      } else if (enabled || configured) {
+      } else if (enabled) {
+        status = 'configured';
+      } else if (!hasExplicitReady && configured) {
         status = 'configured';
       }
 
-      const rawPath = item.path || item.route || MODULE_PATH_BY_ID[id] || '';
+      const rawPath = item.path || item.route || spec?.path || MODULE_PATH_BY_ID[canonicalId] || '';
       const href = rawPath.startsWith('/g/') ? rawPath : guildPath(guildId, rawPath);
 
       return {
@@ -443,10 +552,14 @@ export function normalizeModules(discovery, guildId, activeGuild = null) {
         missingSummary:
           item.missing_summary ||
           (missingList.length > 0
-            ? `Needs: ${missingList.join(', ')}`
-            : status === 'configured'
-              ? 'Channel and role mappings are ready.'
-              : 'Optional module (currently off).'),
+            ? usesIssues
+              ? missingList.join(' · ')
+              : `Needs: ${missingList.join(', ')}`
+            : status === 'needs_setup'
+              ? 'Needs configuration in module settings.'
+              : status === 'configured'
+                ? 'Channel and role mappings are ready.'
+                : 'Optional module (currently off).'),
         href,
       };
     });

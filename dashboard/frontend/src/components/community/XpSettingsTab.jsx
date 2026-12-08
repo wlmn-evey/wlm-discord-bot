@@ -117,6 +117,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
 
   // Level Role Rewards state
   const [levelRewards, setLevelRewards] = useState([]);
+  const [maxRewardLevel, setMaxRewardLevel] = useState(386);
   const [rewardLevel, setRewardLevel] = useState('5');
   const [rewardRoleId, setRewardRoleId] = useState('');
   const [rewardBonusCoins, setRewardBonusCoins] = useState('0');
@@ -170,6 +171,9 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
         setMultipliers(res.multipliers || []);
         setConfigSnapshot(cfg);
         if (rewardsRes) {
+          if (typeof rewardsRes.max_level === 'number' && rewardsRes.max_level >= 2) {
+            setMaxRewardLevel(rewardsRes.max_level);
+          }
           const rows = Array.isArray(rewardsRes)
             ? rewardsRes
             : Array.isArray(rewardsRes.rewards)
@@ -345,28 +349,30 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
     e.preventDefault();
     const levelNum = Number(rewardLevel);
     const coinsNum = Number(rewardBonusCoins || 0);
-    if (!Number.isInteger(levelNum) || levelNum < 1 || levelNum > 1000) {
-      toast.error('Milestone level must be a whole number between 1 and 1,000.');
+    if (!Number.isInteger(levelNum) || levelNum < 2 || levelNum > maxRewardLevel) {
+      toast.error(
+        `Milestone level must be a whole number between 2 and ${formatNumber(maxRewardLevel)}.`
+      );
       return;
     }
     if (!Number.isInteger(coinsNum) || coinsNum < 0 || coinsNum > 100000) {
       toast.error('Bonus coins must be a whole number between 0 and 100,000.');
       return;
     }
-    if (!rewardRoleId && coinsNum <= 0) {
-      toast.error('Choose a reward role or enter bonus coins greater than 0.');
+    if (!rewardRoleId) {
+      toast.error('Select a reward role before saving a level milestone.');
       return;
     }
     try {
       setRewardBusy(true);
       const saved = await saveXpLevelReward({
         level: levelNum,
-        role_id: rewardRoleId || null,
+        role_id: rewardRoleId,
         bonus_coins: coinsNum,
       });
       const row = saved?.reward || saved || {
         level: levelNum,
-        role_id: rewardRoleId || null,
+        role_id: rewardRoleId,
         bonus_coins: coinsNum,
       };
       setLevelRewards((prev) => {
@@ -374,7 +380,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
         return [...filtered, row].sort((a, b) => Number(a.level) - Number(b.level));
       });
       toast.success(`Saved Level ${levelNum} milestone reward.`);
-      setRewardLevel(String(levelNum + 5));
+      setRewardLevel(String(Math.min(maxRewardLevel, Math.max(2, levelNum + 5))));
       setRewardRoleId('');
       setRewardBonusCoins('0');
     } catch (err) {
@@ -868,20 +874,23 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 Level Milestone Role &amp; Coin Rewards
               </h2>
               <p className="text-xs text-ink-muted">
-                Automatically grant a cosmetic Discord role or bonus Tomato Coins when members cross
-                a level milestone. Need a new milestone role? Create it right inside the picker.
+                Automatically grant a cosmetic Discord role (and optional bonus Tomato Coins) when
+                members cross a level milestone. Need a new milestone role? Create it right inside
+                the picker.
               </p>
             </div>
           </div>
 
           <form onSubmit={handleSaveLevelReward} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
             <label className="sm:col-span-2 space-y-1 text-xs">
-              <span className="text-ink-muted font-medium">Level</span>
+              <span className="text-ink-muted font-medium">
+                Level (2-{formatNumber(maxRewardLevel)})
+              </span>
               <input
                 type="number"
                 required
-                min={1}
-                max={1000}
+                min={2}
+                max={maxRewardLevel}
                 value={rewardLevel}
                 onChange={(e) => setRewardLevel(e.target.value)}
                 className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs font-mono tabular-nums text-ink focus-visible:ring-2 focus-visible:ring-accent"
@@ -890,13 +899,13 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
             <div className="sm:col-span-5">
               <RolePicker
                 id="xp-level-reward-role"
-                label="Reward Role (Optional)"
+                label="Reward Role"
                 value={rewardRoleId}
                 onChange={setRewardRoleId}
                 filterMode="cosmetic"
                 mustBeManageable
                 preset="level_reward"
-                emptyLabel="None (bonus coins only)"
+                emptyLabel="Choose a reward role..."
                 compact
               />
             </div>
@@ -914,7 +923,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
             <div className="sm:col-span-2">
               <button
                 type="submit"
-                disabled={rewardBusy || (!rewardRoleId && Number(rewardBonusCoins || 0) <= 0)}
+                disabled={rewardBusy || !rewardRoleId}
                 className="wlm-pressable w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
               >
                 <PlusIcon className="h-4 w-4" aria-hidden="true" />
@@ -927,8 +936,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
         <div className="bg-card overflow-x-auto">
           {levelRewards.length === 0 ? (
             <p className="px-5 py-6 text-xs text-ink-muted">
-              No level milestone rewards configured yet. Add one above to award roles or coins as
-              members level up.
+              No level milestone rewards configured yet. Add one above to award roles and optional
+              bonus coins as members level up.
             </p>
           ) : (
             <table className="w-full text-left text-xs">

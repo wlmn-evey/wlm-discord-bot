@@ -25,6 +25,7 @@ export default function OnboardingPreflightCard({
   onRecheck,
 }) {
   const safeReinviteUrl = safeHttpsUrl(preflight?.reinviteUrl);
+  const extraMissing = preflight?.extraMissingPermissions || [];
   const missingCount = preflight?.missingPermissions?.length || 0;
   const hasHierarchyIssue = Boolean(
     botConnected &&
@@ -164,7 +165,7 @@ export default function OnboardingPreflightCard({
                 ? 'Bot offline'
                 : missingCount > 0
                   ? `${missingCount} missing`
-                  : 'All 8 ready'}
+                  : 'All permissions ready'}
             </span>
           </div>
 
@@ -221,6 +222,26 @@ export default function OnboardingPreflightCard({
             );
           })}
         </div>
+
+        {extraMissing.length > 0 && (
+          <div className="pt-1 space-y-1.5">
+            <p className="text-[11px] font-medium text-ochre-ink">
+              Additional recommended permissions missing:
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {extraMissing.map((perm) => (
+                <span
+                  key={perm.key}
+                  title={perm.requiredFor}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium border bg-ochre-bg text-ochre-ink border-ochre-border"
+                >
+                  <ExclamationTriangleIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  {perm.label}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Bot Role Hierarchy Warning */}
         {hasHierarchyIssue && (
