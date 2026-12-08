@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Duration, Utc};
 use serde::Serialize;
@@ -126,6 +126,113 @@ async fn upsert_report_tx(
     Ok(())
 }
 
+async fn upsert_reports_batch_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    reports: &[UpsertSamReport],
+) -> sqlx::Result<()> {
+    if reports.is_empty() {
+        return Ok(());
+    }
+
+    // Deduplicate by channel_id (last-write-wins, matching sequential upsert semantics) so
+    // PostgreSQL `ON CONFLICT (channel_id) DO UPDATE` never receives duplicate conflict keys.
+    let mut seen_channels: HashSet<u64> = HashSet::with_capacity(reports.len());
+    let mut deduped: Vec<&UpsertSamReport> = Vec::with_capacity(reports.len());
+    for report in reports.iter().rev() {
+        if seen_channels.insert(report.channel_id) {
+            deduped.push(report);
+        }
+    }
+    deduped.reverse();
+
+    let n = deduped.len();
+    let mut channel_ids: Vec<i64> = Vec::with_capacity(n);
+    let mut guild_ids: Vec<i64> = Vec::with_capacity(n);
+    let mut channel_names: Vec<&str> = Vec::with_capacity(n);
+    let mut category_names: Vec<&str> = Vec::with_capacity(n);
+    let mut has_topics: Vec<bool> = Vec::with_capacity(n);
+    let mut has_pinned: Vec<bool> = Vec::with_capacity(n);
+    let mut naming_ok: Vec<bool> = Vec::with_capacity(n);
+    let mut perms_ok: Vec<bool> = Vec::with_capacity(n);
+    let mut last_messages: Vec<Option<&str>> = Vec::with_capacity(n);
+    let mut message_counts: Vec<i64> = Vec::with_capacity(n);
+    let mut underutilized: Vec<bool> = Vec::with_capacity(n);
+    let mut health_scores: Vec<i64> = Vec::with_capacity(n);
+    let mut updated_ats: Vec<&str> = Vec::with_capacity(n);
+
+    for r in deduped {
+        channel_ids.push(r.channel_id as i64);
+        guild_ids.push(r.guild_id as i64);
+        channel_names.push(r.channel_name.as_str());
+        category_names.push(r.category_name.as_str());
+        has_topics.push(r.has_topic);
+        has_pinned.push(r.has_pinned_messages);
+        naming_ok.push(r.naming_convention_ok);
+        perms_ok.push(r.permissions_ok);
+        last_messages.push(r.last_message_at.as_deref());
+        message_counts.push(r.message_count_14d);
+        underutilized.push(r.is_underutilized);
+        health_scores.push(r.health_score);
+        updated_ats.push(r.updated_at.as_str());
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO sam_reports (
+            channel_id, guild_id, channel_name, category_name,
+            has_topic, has_pinned_messages, naming_convention_ok, permissions_ok,
+            last_message_at, message_count_14d, is_underutilized,
+            moderation_actions_14d, health_score, updated_at
+        )
+        SELECT
+            u.channel_id, u.guild_id, u.channel_name, u.category_name,
+            u.has_topic, u.has_pinned_messages, u.naming_convention_ok, u.permissions_ok,
+            u.last_message_at, u.message_count_14d, u.is_underutilized,
+            0, u.health_score, u.updated_at
+        FROM UNNEST(
+            $1::bigint[], $2::bigint[], $3::text[], $4::text[],
+            $5::boolean[], $6::boolean[], $7::boolean[], $8::boolean[],
+            $9::text[], $10::bigint[], $11::boolean[], $12::bigint[], $13::text[]
+        ) AS u(
+            channel_id, guild_id, channel_name, category_name,
+            has_topic, has_pinned_messages, naming_convention_ok, permissions_ok,
+            last_message_at, message_count_14d, is_underutilized, health_score, updated_at
+        )
+        ON CONFLICT(channel_id) DO UPDATE SET
+            guild_id = EXCLUDED.guild_id,
+            channel_name = EXCLUDED.channel_name,
+            category_name = EXCLUDED.category_name,
+            has_topic = EXCLUDED.has_topic,
+            has_pinned_messages = EXCLUDED.has_pinned_messages,
+            naming_convention_ok = EXCLUDED.naming_convention_ok,
+            permissions_ok = EXCLUDED.permissions_ok,
+            last_message_at = EXCLUDED.last_message_at,
+            message_count_14d = EXCLUDED.message_count_14d,
+            is_underutilized = EXCLUDED.is_underutilized,
+            moderation_actions_14d = 0,
+            health_score = EXCLUDED.health_score,
+            updated_at = EXCLUDED.updated_at
+        "#,
+    )
+    .bind(&channel_ids)
+    .bind(&guild_ids)
+    .bind(&channel_names)
+    .bind(&category_names)
+    .bind(&has_topics)
+    .bind(&has_pinned)
+    .bind(&naming_ok)
+    .bind(&perms_ok)
+    .bind(&last_messages)
+    .bind(&message_counts)
+    .bind(&underutilized)
+    .bind(&health_scores)
+    .bind(&updated_ats)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(())
+}
+
 async fn list_reports_exec(
     executor: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
     guild_id: u64,
@@ -208,15 +315,25 @@ async fn delete_stale_channels_tx(
     guild_id: u64,
     active_channel_ids: &[u64],
 ) -> sqlx::Result<()> {
-    let existing = list_reports_exec(&mut **tx, guild_id).await?;
-    for row in existing {
-        if !active_channel_ids.contains(&(row.channel_id as u64)) {
-            sqlx::query("DELETE FROM sam_reports WHERE guild_id = $1 AND channel_id = $2")
-                .bind(guild_id as i64)
-                .bind(row.channel_id)
-                .execute(&mut **tx)
-                .await?;
-        }
+    let active_unique: Vec<i64> = active_channel_ids
+        .iter()
+        .copied()
+        .collect::<HashSet<u64>>()
+        .into_iter()
+        .map(|id| id as i64)
+        .collect();
+
+    if active_unique.is_empty() {
+        sqlx::query("DELETE FROM sam_reports WHERE guild_id = $1")
+            .bind(guild_id as i64)
+            .execute(&mut **tx)
+            .await?;
+    } else {
+        sqlx::query("DELETE FROM sam_reports WHERE guild_id = $1 AND NOT (channel_id = ANY($2))")
+            .bind(guild_id as i64)
+            .bind(&active_unique)
+            .execute(&mut **tx)
+            .await?;
     }
     Ok(())
 }
@@ -266,7 +383,24 @@ async fn insert_appraisal_run_tx(
     .fetch_one(&mut **tx)
     .await?;
 
-    for r in reports {
+    if !reports.is_empty() {
+        let n = reports.len();
+        let mut channel_ids: Vec<i64> = Vec::with_capacity(n);
+        let mut channel_names: Vec<&str> = Vec::with_capacity(n);
+        let mut category_names: Vec<&str> = Vec::with_capacity(n);
+        let mut health_scores: Vec<i64> = Vec::with_capacity(n);
+        let mut message_counts: Vec<i64> = Vec::with_capacity(n);
+        let mut underutilized: Vec<bool> = Vec::with_capacity(n);
+
+        for r in reports {
+            channel_ids.push(r.channel_id);
+            channel_names.push(r.channel_name.as_str());
+            category_names.push(r.category_name.as_str());
+            health_scores.push(r.health_score);
+            message_counts.push(r.message_count_14d);
+            underutilized.push(r.is_underutilized);
+        }
+
         sqlx::query(
             r#"
             INSERT INTO sam_report_history (
@@ -274,18 +408,27 @@ async fn insert_appraisal_run_tx(
                 health_score, message_count_14d, moderation_actions_14d,
                 is_underutilized, recorded_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9)
+            SELECT
+                $1, $2, u.channel_id, u.channel_name, u.category_name,
+                u.health_score, u.message_count_14d, 0,
+                u.is_underutilized, $3
+            FROM UNNEST(
+                $4::bigint[], $5::text[], $6::text[], $7::bigint[], $8::bigint[], $9::boolean[]
+            ) AS u(
+                channel_id, channel_name, category_name,
+                health_score, message_count_14d, is_underutilized
+            )
             "#,
         )
         .bind(run.id)
         .bind(guild_id as i64)
-        .bind(r.channel_id)
-        .bind(&r.channel_name)
-        .bind(&r.category_name)
-        .bind(r.health_score)
-        .bind(r.message_count_14d)
-        .bind(r.is_underutilized)
         .bind(&now_str)
+        .bind(&channel_ids)
+        .bind(&channel_names)
+        .bind(&category_names)
+        .bind(&health_scores)
+        .bind(&message_counts)
+        .bind(&underutilized)
         .execute(&mut **tx)
         .await?;
     }
@@ -314,9 +457,7 @@ pub async fn commit_appraisal_run(
     retention_days: i64,
 ) -> sqlx::Result<(Vec<SamChannelReport>, SamAppraisalRun)> {
     let mut tx = pool.begin().await?;
-    for report in upserts {
-        upsert_report_tx(&mut tx, report).await?;
-    }
+    upsert_reports_batch_tx(&mut tx, upserts).await?;
     delete_stale_channels_tx(&mut tx, guild_id, active_channel_ids).await?;
     let current_reports = list_reports_exec(&mut *tx, guild_id).await?;
     let run = insert_appraisal_run_tx(

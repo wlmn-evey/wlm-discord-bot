@@ -287,19 +287,79 @@ pub fn trigger_missed_join_reconciliation(
     });
 }
 
+/// Lightweight member projection extracted under `cache.guild()` so reconciliation never
+/// deep-clones full `serenity::Member` structs or re-locks Serenity's guild cache per member.
+struct ReconcileMemberProjection {
+    user_id: UserId,
+    roles: Vec<RoleId>,
+    server_nick: Option<String>,
+    is_pending: bool,
+    is_bot: bool,
+    is_guest: bool,
+    joined_at: Option<DateTime<Utc>>,
+}
+
+impl ReconcileMemberProjection {
+    fn from_member(member: &Member) -> Self {
+        Self {
+            user_id: member.user.id,
+            roles: member.roles.to_vec(),
+            server_nick: member
+                .nick
+                .as_deref()
+                .or(member.user.global_name.as_deref())
+                .map(str::to_string),
+            is_pending: member.pending(),
+            is_bot: member.user.bot(),
+            is_guest: member.flags.contains(GuildMemberFlags::IS_GUEST),
+            joined_at: member
+                .joined_at
+                .and_then(|ts| DateTime::from_timestamp(ts.unix_timestamp(), 0)),
+        }
+    }
+}
+
 struct GuildMetaSnapshot {
     owner_id: UserId,
     total_member_count: u64,
+    cached_member_count: usize,
     role_positions: HashMap<RoleId, i16>,
     role_names: HashMap<RoleId, String>,
-    cached_members: Vec<Member>,
+    role_permissions: HashMap<RoleId, Permissions>,
+    cached_members: Vec<ReconcileMemberProjection>,
     bot_cached: bool,
+    cache_incomplete: bool,
+}
+
+fn compute_member_guild_permissions(
+    guild_id: GuildId,
+    owner_id: UserId,
+    user_id: UserId,
+    roles: &[RoleId],
+    role_permissions: &HashMap<RoleId, Permissions>,
+) -> Permissions {
+    if user_id == owner_id {
+        return Permissions::all();
+    }
+    let mut perms = role_permissions
+        .get(&RoleId::new(guild_id.get()))
+        .copied()
+        .unwrap_or_else(Permissions::empty);
+    for rid in roles {
+        if let Some(&rp) = role_permissions.get(rid) {
+            perms |= rp;
+        }
+    }
+    if perms.contains(Permissions::ADMINISTRATOR) {
+        return Permissions::all();
+    }
+    perms
 }
 
 async fn fetch_all_guild_members_rest(
     http: &serenity::Http,
     guild_id: GuildId,
-) -> Result<Vec<Member>, serenity::Error> {
+) -> Result<Vec<ReconcileMemberProjection>, serenity::Error> {
     let mut all = Vec::new();
     let mut after: Option<UserId> = None;
 
@@ -309,7 +369,7 @@ async fn fetch_all_guild_members_rest(
         if let Some(last) = page.last() {
             after = Some(last.user.id);
         }
-        all.extend(page);
+        all.extend(page.iter().map(ReconcileMemberProjection::from_member));
         if page_len < 1000 {
             break;
         }
@@ -323,59 +383,92 @@ struct ReconcileContext<'a> {
     guild_id: GuildId,
     role_positions: &'a HashMap<RoleId, i16>,
     role_names: &'a HashMap<RoleId, String>,
+    role_permissions: &'a HashMap<RoleId, Permissions>,
     bot_top_rank: Option<(i16, Reverse<u64>)>,
     bot_is_owner: bool,
     member_role: RoleId,
     unapproved_role: RoleId,
     config: &'a AppConfig,
     gcfg: &'a ResolvedGuildConfig,
-    cache: &'a serenity::Cache,
 }
 
 impl<'a> ReconcileContext<'a> {
-    fn build_input<'m>(&self, member: &'m Member) -> MemberOnboardingInput<'m> {
-        let perms = self
-            .cache
-            .guild(self.guild_id)
-            .map(|g| g.member_permissions(member))
-            .unwrap_or_else(Permissions::empty);
-        let member_rank = member_top_role_rank(&member.roles, self.role_positions);
-        let has_restricted_role_name = member.roles.iter().any(|rid| {
+    #[allow(clippy::too_many_arguments)]
+    fn build_input_fields<'m>(
+        &self,
+        user_id: UserId,
+        roles: &[RoleId],
+        server_nick: Option<&'m str>,
+        is_pending: bool,
+        is_bot: bool,
+        is_guest: bool,
+        joined_at: Option<DateTime<Utc>>,
+    ) -> MemberOnboardingInput<'m> {
+        let perms = compute_member_guild_permissions(
+            self.guild_id,
+            self.owner_id,
+            user_id,
+            roles,
+            self.role_permissions,
+        );
+        let member_rank = member_top_role_rank(roles, self.role_positions);
+        let has_restricted_role_name = roles.iter().any(|rid| {
             self.role_names
                 .get(rid)
                 .is_some_and(|name| is_restricted_role_name(name))
         });
-        let joined_at = member
-            .joined_at
-            .and_then(|ts| DateTime::from_timestamp(ts.unix_timestamp(), 0));
 
         MemberOnboardingInput {
-            is_bot: member.user.bot(),
-            is_owner: member.user.id == self.owner_id,
-            is_pending: member.pending(),
-            is_guest: member.flags.contains(GuildMemberFlags::IS_GUEST),
-            is_staff: is_staff_member(
-                self.config,
-                self.gcfg,
-                member.user.id.get(),
-                &member.roles,
-                perms,
-            ),
+            is_bot,
+            is_owner: user_id == self.owner_id,
+            is_pending,
+            is_guest,
+            is_staff: is_staff_member(self.config, self.gcfg, user_id.get(), roles, perms),
             above_or_equal_bot: is_member_at_or_above_bot(
                 member_rank,
                 self.bot_top_rank,
                 self.bot_is_owner,
             ),
-            has_member_role: member.roles.contains(&self.member_role),
-            has_unapproved_role: member.roles.contains(&self.unapproved_role),
-            roles_empty: member.roles.is_empty(),
+            has_member_role: roles.contains(&self.member_role),
+            has_unapproved_role: roles.contains(&self.unapproved_role),
+            roles_empty: roles.is_empty(),
             has_restricted_role_name,
             joined_at,
-            server_nick: member
+            server_nick,
+        }
+    }
+
+    fn build_input_from_projection<'m>(
+        &self,
+        proj: &'m ReconcileMemberProjection,
+    ) -> MemberOnboardingInput<'m> {
+        self.build_input_fields(
+            proj.user_id,
+            &proj.roles,
+            proj.server_nick.as_deref(),
+            proj.is_pending,
+            proj.is_bot,
+            proj.is_guest,
+            proj.joined_at,
+        )
+    }
+
+    fn build_input<'m>(&self, member: &'m Member) -> MemberOnboardingInput<'m> {
+        let joined_at = member
+            .joined_at
+            .and_then(|ts| DateTime::from_timestamp(ts.unix_timestamp(), 0));
+        self.build_input_fields(
+            member.user.id,
+            &member.roles,
+            member
                 .nick
                 .as_deref()
                 .or(member.user.global_name.as_deref()),
-        }
+            member.pending(),
+            member.user.bot(),
+            member.flags.contains(GuildMemberFlags::IS_GUEST),
+            joined_at,
+        )
     }
 }
 
@@ -415,44 +508,65 @@ pub async fn reconcile_missed_joins_once(
     let unapproved_role = RoleId::new(unapproved_role_raw);
     let bot_user_id = cache.current_user().id;
 
-    let Some(snapshot) = cache.guild(guild_id).map(|guild| {
-        let role_positions: HashMap<RoleId, i16> =
-            guild.roles.iter().map(|r| (r.id, r.position)).collect();
-        let role_names: HashMap<RoleId, String> = guild
-            .roles
-            .iter()
-            .map(|r| (r.id, r.name.to_string()))
-            .collect();
-        let cached_members: Vec<Member> = guild.members.iter().cloned().collect();
-        let bot_cached = guild.members.contains_key(&bot_user_id);
-        GuildMetaSnapshot {
-            owner_id: guild.owner_id,
-            total_member_count: u64::from(guild.member_count.get()),
-            role_positions,
-            role_names,
-            cached_members,
-            bot_cached,
-        }
-    }) else {
-        return false;
-    };
-
     let missing_tolerance = if trigger == "startup_fallback" {
         0
     } else {
         REST_FALLBACK_MISSING_THRESHOLD
     };
-    let cache_incomplete = !snapshot.bot_cached
-        || (snapshot.cached_members.is_empty() && snapshot.total_member_count > 0)
-        || (allow_rest_fallback
-            && (snapshot.cached_members.len() as u64).saturating_add(missing_tolerance)
-                < snapshot.total_member_count);
 
-    let members: Vec<Member> = if cache_incomplete && allow_rest_fallback {
+    let Some(snapshot) = cache.guild(guild_id).map(|guild| {
+        let total_member_count = u64::from(guild.member_count.get());
+        let cached_member_count = guild.members.len();
+        let bot_cached = guild.members.contains_key(&bot_user_id);
+        let cache_incomplete = !bot_cached
+            || (cached_member_count == 0 && total_member_count > 0)
+            || (allow_rest_fallback
+                && (cached_member_count as u64).saturating_add(missing_tolerance)
+                    < total_member_count);
+
+        let mut role_positions: HashMap<RoleId, i16> = HashMap::with_capacity(guild.roles.len());
+        let mut role_names: HashMap<RoleId, String> = HashMap::with_capacity(guild.roles.len());
+        let mut role_permissions: HashMap<RoleId, Permissions> =
+            HashMap::with_capacity(guild.roles.len());
+        for r in guild.roles.iter() {
+            role_positions.insert(r.id, r.position);
+            role_names.insert(r.id, r.name.to_string());
+            role_permissions.insert(r.id, r.permissions);
+        }
+
+        // Only project cached members when we will actually scan them locally (no full `Member` cloning).
+        let cached_members = if !(cache_incomplete && allow_rest_fallback) && bot_cached {
+            guild
+                .members
+                .iter()
+                .map(ReconcileMemberProjection::from_member)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        GuildMetaSnapshot {
+            owner_id: guild.owner_id,
+            total_member_count,
+            cached_member_count,
+            role_positions,
+            role_names,
+            role_permissions,
+            cached_members,
+            bot_cached,
+            cache_incomplete,
+        }
+    }) else {
+        return false;
+    };
+
+    let members: Vec<ReconcileMemberProjection> = if snapshot.cache_incomplete
+        && allow_rest_fallback
+    {
         info!(
             guild_id = gid,
             trigger,
-            cached = snapshot.cached_members.len(),
+            cached = snapshot.cached_member_count,
             total = snapshot.total_member_count,
             bot_cached = snapshot.bot_cached,
             "Guild member cache incomplete during onboarding reconciliation; fetching full member list via REST"
@@ -478,7 +592,7 @@ pub async fn reconcile_missed_joins_once(
     let bot_is_owner = bot_user_id == snapshot.owner_id;
     let bot_top_rank = members
         .iter()
-        .find(|m| m.user.id == bot_user_id)
+        .find(|m| m.user_id == bot_user_id)
         .and_then(|bm| member_top_role_rank(&bm.roles, &snapshot.role_positions));
 
     if !bot_is_owner && bot_top_rank.is_none() {
@@ -502,22 +616,22 @@ pub async fn reconcile_missed_joins_once(
         guild_id,
         role_positions: &snapshot.role_positions,
         role_names: &snapshot.role_names,
+        role_permissions: &snapshot.role_permissions,
         bot_top_rank,
         bot_is_owner,
         member_role,
         unapproved_role,
         config: &state.config,
         gcfg: &gcfg,
-        cache,
     };
 
     let mut candidates: Vec<(UserId, Option<DateTime<Utc>>, MissedJoinAction)> = members
         .iter()
         .filter_map(|m| {
-            let input = reconcile_ctx.build_input(m);
+            let input = reconcile_ctx.build_input_from_projection(m);
             let action =
                 classify_member_for_reconciliation(&input, &pronoun_re, last_reconciled_at, now);
-            (action != MissedJoinAction::Skip).then_some((m.user.id, input.joined_at, action))
+            (action != MissedJoinAction::Skip).then_some((m.user_id, input.joined_at, action))
         })
         .collect();
 
@@ -1057,6 +1171,46 @@ mod tests {
         assert_eq!(
             member_top_role_rank(&[RoleId::new(10), RoleId::new(30)], &positions),
             Some((8, Reverse(30)))
+        );
+    }
+
+    #[test]
+    fn compute_member_guild_permissions_matches_owner_everyone_and_admin_semantics() {
+        let guild_id = GuildId::new(1000);
+        let owner_id = UserId::new(1);
+        let regular_id = UserId::new(2);
+        let admin_id = UserId::new(3);
+
+        let mut role_perms = HashMap::new();
+        role_perms.insert(RoleId::new(1000), Permissions::VIEW_CHANNEL);
+        role_perms.insert(RoleId::new(10), Permissions::MODERATE_MEMBERS);
+        role_perms.insert(RoleId::new(20), Permissions::ADMINISTRATOR);
+
+        // Guild owner always receives full permissions without querying cache.
+        assert_eq!(
+            compute_member_guild_permissions(guild_id, owner_id, owner_id, &[], &role_perms),
+            Permissions::all()
+        );
+        // Regular member inherits @everyone OR'd with assigned roles.
+        let reg_perms = compute_member_guild_permissions(
+            guild_id,
+            owner_id,
+            regular_id,
+            &[RoleId::new(10)],
+            &role_perms,
+        );
+        assert!(reg_perms.contains(Permissions::VIEW_CHANNEL | Permissions::MODERATE_MEMBERS));
+        assert!(!reg_perms.contains(Permissions::ADMINISTRATOR));
+        // Administrator role expands to Permissions::all().
+        assert_eq!(
+            compute_member_guild_permissions(
+                guild_id,
+                owner_id,
+                admin_id,
+                &[RoleId::new(20)],
+                &role_perms,
+            ),
+            Permissions::all()
         );
     }
 }

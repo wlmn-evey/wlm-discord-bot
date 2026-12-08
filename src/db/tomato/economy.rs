@@ -409,6 +409,50 @@ pub async fn get_user_rank(
     Ok(Some(rank))
 }
 
+/// Check whether `user_id` has an active `game_participation` GDPR restriction in ANY of
+/// `privacy_scope_keys` (used for shared Tomato networks with per-guild privacy settings).
+pub async fn is_game_participation_restricted_any_scope(
+    pool: &PgPool,
+    privacy_scope_keys: &[String],
+    user_id: u64,
+) -> sqlx::Result<bool> {
+    if privacy_scope_keys.is_empty() {
+        return Ok(false);
+    }
+    let (restricted,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS(
+            SELECT 1 FROM processing_restrictions
+            WHERE scope_key = ANY($1) AND user_id = $2
+              AND restriction_type = 'game_participation' AND lifted_at IS NULL
+        )",
+    )
+    .bind(privacy_scope_keys)
+    .bind(user_id as i64)
+    .fetch_one(pool)
+    .await?;
+    Ok(restricted)
+}
+
+/// Privacy-filtered paginated public Tomato leaderboard excluding `opted_out = TRUE` players
+/// and anyone with an active `game_participation` GDPR restriction in ANY scope of
+/// `privacy_scope_keys`.
+pub async fn get_public_leaderboard_page_for_scopes(
+    pool: &PgPool,
+    scope_key: &str,
+    privacy_scope_keys: &[String],
+    field: TomatoStatField,
+    limit: i64,
+    offset: i64,
+) -> sqlx::Result<Vec<TomatoStats>> {
+    sqlx::query_as(field.public_leaderboard_sql())
+        .bind(scope_key)
+        .bind(privacy_scope_keys)
+        .bind(limit.clamp(1, 100))
+        .bind(offset.max(0))
+        .fetch_all(pool)
+        .await
+}
+
 /// Privacy-filtered paginated public Tomato leaderboard excluding `opted_out = TRUE` players
 /// and anyone with an active `game_participation` GDPR restriction in `privacy_scope_key`.
 pub async fn get_public_leaderboard_page(
@@ -419,13 +463,22 @@ pub async fn get_public_leaderboard_page(
     limit: i64,
     offset: i64,
 ) -> sqlx::Result<Vec<TomatoStats>> {
-    sqlx::query_as(field.public_leaderboard_sql())
+    let scopes = [privacy_scope_key.to_string()];
+    get_public_leaderboard_page_for_scopes(pool, scope_key, &scopes, field, limit, offset).await
+}
+
+pub async fn count_public_leaderboard_players_for_scopes(
+    pool: &PgPool,
+    scope_key: &str,
+    privacy_scope_keys: &[String],
+    field: TomatoStatField,
+) -> sqlx::Result<i64> {
+    let (count,): (i64,) = sqlx::query_as(field.public_count_sql())
         .bind(scope_key)
-        .bind(privacy_scope_key)
-        .bind(limit.clamp(1, 100))
-        .bind(offset.max(0))
-        .fetch_all(pool)
-        .await
+        .bind(privacy_scope_keys)
+        .fetch_one(pool)
+        .await?;
+    Ok(count)
 }
 
 pub async fn count_public_leaderboard_players(
@@ -434,33 +487,18 @@ pub async fn count_public_leaderboard_players(
     privacy_scope_key: &str,
     field: TomatoStatField,
 ) -> sqlx::Result<i64> {
-    let (count,): (i64,) = sqlx::query_as(field.public_count_sql())
-        .bind(scope_key)
-        .bind(privacy_scope_key)
-        .fetch_one(pool)
-        .await?;
-    Ok(count)
+    let scopes = [privacy_scope_key.to_string()];
+    count_public_leaderboard_players_for_scopes(pool, scope_key, &scopes, field).await
 }
 
-pub async fn get_public_user_rank(
+pub async fn get_public_user_rank_for_scopes(
     pool: &PgPool,
     scope_key: &str,
-    privacy_scope_key: &str,
+    privacy_scope_keys: &[String],
     user_id: u64,
     field: TomatoStatField,
 ) -> sqlx::Result<Option<(i64, i64)>> {
-    let (restricted,): (bool,) = sqlx::query_as(
-        "SELECT EXISTS(
-            SELECT 1 FROM processing_restrictions
-            WHERE scope_key = $1 AND user_id = $2
-              AND restriction_type = 'game_participation' AND lifted_at IS NULL
-        )",
-    )
-    .bind(privacy_scope_key)
-    .bind(user_id as i64)
-    .fetch_one(pool)
-    .await?;
-    if restricted {
+    if is_game_participation_restricted_any_scope(pool, privacy_scope_keys, user_id).await? {
         return Ok(None);
     }
 
@@ -487,12 +525,23 @@ pub async fn get_public_user_rank(
     }
     let (rank,): (i64,) = sqlx::query_as(field.public_rank_sql())
         .bind(scope_key)
-        .bind(privacy_scope_key)
+        .bind(privacy_scope_keys)
         .bind(val)
         .bind(user_id as i64)
         .fetch_one(pool)
         .await?;
     Ok(Some((rank, val)))
+}
+
+pub async fn get_public_user_rank(
+    pool: &PgPool,
+    scope_key: &str,
+    privacy_scope_key: &str,
+    user_id: u64,
+    field: TomatoStatField,
+) -> sqlx::Result<Option<(i64, i64)>> {
+    let scopes = [privacy_scope_key.to_string()];
+    get_public_user_rank_for_scopes(pool, scope_key, &scopes, user_id, field).await
 }
 
 /// Atomically transfer Tomato Coins from `sender_id` to `recipient_id` within `scope_key`.

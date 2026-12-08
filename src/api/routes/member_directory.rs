@@ -1,24 +1,136 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration as StdDuration, Instant};
 
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
+use dashmap::DashMap;
 use poise::serenity_prelude as serenity;
 use serde::{Deserialize, Serialize};
-use serenity::{GuildId, OnlineStatus, Permissions, RoleId};
+use serenity::{GuildId, OnlineStatus, Permissions};
 
 use super::{internal_db_error, resolve_graduation_threshold};
-use crate::api::auth::{ApiError, StaffAuth};
+use crate::api::auth::{ApiError, StaffAuth, StaffCapabilities, StaffSession};
 use crate::bot::approval::{matches_pronoun_policy, resolve_pronoun_config};
 use crate::bot::moderation::role_guard::is_privileged_or_staff_role;
 use crate::db;
 use crate::serde_snowflake::{from_db_id, parse_snowflake};
-use crate::state::AppState;
+use crate::state::{AppState, DiscordHandle};
 
 const MAX_DIRECTORY_LIMIT: usize = 100;
 const MAX_CSV_EXPORT_ROWS: usize = 10_000;
+const DIRECTORY_SNAPSHOT_CACHE_TTL: StdDuration = StdDuration::from_secs(10);
+const DIRECTORY_SNAPSHOT_CACHE_MAX_ENTRIES: usize = 32;
+const DIRECTORY_SNAPSHOT_PRUNE_INTERVAL: StdDuration = StdDuration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DirectorySnapshotCacheKey {
+    state_scope: u64,
+    guild_id: u64,
+    include_moderation_counts: bool,
+}
+
+struct CachedDirectorySnapshot {
+    inserted_at: Instant,
+    bundle: Arc<GuildSnapshotBundle>,
+}
+
+struct DirectorySnapshotCacheStore {
+    entries: DashMap<DirectorySnapshotCacheKey, CachedDirectorySnapshot>,
+    last_prune: Mutex<Option<Instant>>,
+}
+
+fn directory_snapshot_cache() -> &'static DirectorySnapshotCacheStore {
+    static CACHE: OnceLock<DirectorySnapshotCacheStore> = OnceLock::new();
+    CACHE.get_or_init(|| DirectorySnapshotCacheStore {
+        entries: DashMap::new(),
+        last_prune: Mutex::new(None),
+    })
+}
+
+fn state_cache_scope(state: &AppState) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (Arc::as_ptr(&state.runtime) as usize).hash(&mut hasher);
+    if let Some(db_name) = state.pool.connect_options().get_database() {
+        db_name.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn should_prune_directory_cache(
+    last_prune: &Mutex<Option<Instant>>,
+    now: Instant,
+    min_interval: StdDuration,
+) -> bool {
+    let Ok(mut guard) = last_prune.try_lock() else {
+        return false;
+    };
+    if guard.is_none_or(|prev| now.saturating_duration_since(prev) >= min_interval) {
+        *guard = Some(now);
+        true
+    } else {
+        false
+    }
+}
+
+fn get_cached_directory_snapshot(
+    key: &DirectorySnapshotCacheKey,
+) -> Option<Arc<GuildSnapshotBundle>> {
+    let store = directory_snapshot_cache();
+    let now = Instant::now();
+    if let Some(entry) = store.entries.get(key) {
+        if now.saturating_duration_since(entry.inserted_at) < DIRECTORY_SNAPSHOT_CACHE_TTL {
+            return Some(Arc::clone(&entry.bundle));
+        }
+        drop(entry);
+        store.entries.remove(key);
+    }
+    None
+}
+
+fn insert_cached_directory_snapshot(
+    key: DirectorySnapshotCacheKey,
+    bundle: Arc<GuildSnapshotBundle>,
+) {
+    let store = directory_snapshot_cache();
+    let now = Instant::now();
+
+    if !store.entries.contains_key(&key)
+        && store.entries.len() >= DIRECTORY_SNAPSHOT_CACHE_MAX_ENTRIES
+    {
+        if should_prune_directory_cache(&store.last_prune, now, DIRECTORY_SNAPSHOT_PRUNE_INTERVAL) {
+            store.entries.retain(|_, v| {
+                now.saturating_duration_since(v.inserted_at) < DIRECTORY_SNAPSHOT_CACHE_TTL
+            });
+        }
+        if store.entries.len() >= DIRECTORY_SNAPSHOT_CACHE_MAX_ENTRIES {
+            let target_len = (DIRECTORY_SNAPSHOT_CACHE_MAX_ENTRIES * 3) / 4;
+            let to_evict = store.entries.len().saturating_sub(target_len).max(1);
+            let mut oldest: Vec<(Instant, DirectorySnapshotCacheKey)> = store
+                .entries
+                .iter()
+                .map(|e| (e.value().inserted_at, *e.key()))
+                .collect();
+            oldest.sort_by_key(|(ts, _)| *ts);
+            for (_, evict_key) in oldest.into_iter().take(to_evict) {
+                store.entries.remove(&evict_key);
+            }
+        }
+    }
+
+    store.entries.insert(
+        key,
+        CachedDirectorySnapshot {
+            inserted_at: now,
+            bundle,
+        },
+    );
+}
 
 #[derive(Debug, Deserialize, Default, Clone)]
 pub struct MemberDirectoryQuery {
@@ -242,11 +354,181 @@ pub(crate) struct MemberSnapshot {
 pub(crate) struct GuildSnapshotBundle {
     pub bot_connected: bool,
     pub guild_name: Option<String>,
+    pub owner_id: Option<u64>,
     pub total_guild_members: u64,
     pub cached_members: usize,
     pub graduation_threshold: i64,
     pub roles: HashMap<u64, RoleSnapshot>,
     pub members: Vec<MemberSnapshot>,
+}
+
+/// Lightweight projection of a guild member extracted quickly while holding Serenity's
+/// `cache.guild()` shard read guard, so sorting, regex checks, and DB joins run lock-free.
+struct RawCachedMember {
+    user_id: u64,
+    username: String,
+    display_name: String,
+    nick: Option<String>,
+    global_name: Option<String>,
+    avatar_url: String,
+    is_bot: bool,
+    is_owner: bool,
+    perms: Permissions,
+    role_ids: Vec<u64>,
+    joined_at_unix: Option<i64>,
+    account_created_unix: i64,
+    premium_since_unix: Option<i64>,
+    communication_disabled_until_unix: Option<i64>,
+}
+
+struct RawCachedGuild {
+    guild_name: String,
+    owner_id: u64,
+    total_guild_members: u64,
+    cached_members: usize,
+    roles: HashMap<u64, RoleSnapshot>,
+    presences: HashMap<u64, &'static str>,
+    members: Vec<RawCachedMember>,
+}
+
+/// Minimal `users` projection for the Member Directory that intentionally omits legacy
+/// `users.notes` free-text bodies.
+#[derive(sqlx::FromRow)]
+struct DirectoryUserProfileRow {
+    user_id: i64,
+    xp: i64,
+    level: i64,
+    is_approved: bool,
+    last_xp_at: Option<String>,
+}
+
+fn capabilities_from_projection(
+    uid: u64,
+    is_owner: bool,
+    perms: Permissions,
+    role_ids: &[u64],
+    config: &crate::config::AppConfig,
+    gcfg: &db::guilds::ResolvedGuildConfig,
+) -> StaffCapabilities {
+    if config.bot_owner_ids.contains(&uid) {
+        return StaffCapabilities {
+            is_admin: true,
+            is_moderator: true,
+            is_welcome_wagon: true,
+        };
+    }
+
+    let is_admin = is_owner || perms.administrator() || perms.contains(Permissions::MANAGE_GUILD);
+    let is_moderator = is_admin
+        || perms.contains(Permissions::MODERATE_MEMBERS)
+        || role_ids
+            .iter()
+            .any(|r| gcfg.flag_moderator_role_ids.contains(r));
+    let is_welcome_wagon = is_admin
+        || gcfg
+            .welcome_wagon_role_id
+            .is_some_and(|ww| role_ids.contains(&ww));
+    StaffCapabilities {
+        is_admin,
+        is_moderator,
+        is_welcome_wagon,
+    }
+}
+
+/// Pure snapshot-based confidentiality check matching `super::members::should_hide_dossier_notes`:
+/// non-admin moderators may not observe private staff note counts on themselves or equal/higher
+/// ranked staff members (or the server owner).
+pub(crate) fn should_hide_directory_note_count(
+    roles: &HashMap<u64, RoleSnapshot>,
+    members: &[MemberSnapshot],
+    owner_id: Option<u64>,
+    bot_owner_ids: &HashSet<u64>,
+    staff: &StaffSession,
+    staff_uid: u64,
+    target: &MemberSnapshot,
+) -> bool {
+    if staff_uid == 0 || staff.capabilities.is_admin || bot_owner_ids.contains(&staff_uid) {
+        return false;
+    }
+    if staff_uid == target.user_id {
+        return true;
+    }
+    if owner_id == Some(staff_uid) {
+        return false;
+    }
+    if target.is_owner || owner_id == Some(target.user_id) {
+        return true;
+    }
+    if target.is_bot {
+        return false;
+    }
+
+    let top_rank = |role_ids: &[u64]| -> (i16, std::cmp::Reverse<u64>) {
+        role_ids
+            .iter()
+            .filter_map(|rid| {
+                roles
+                    .get(rid)
+                    .map(|r| (r.position, std::cmp::Reverse(r.id)))
+            })
+            .max()
+            .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)))
+    };
+
+    let Some(actor_member) = members.iter().find(|m| m.user_id == staff_uid) else {
+        return true;
+    };
+    top_rank(&actor_member.role_ids) <= top_rank(&target.role_ids)
+}
+
+/// Apply per-viewer `[COMM-05]` private staff note count redaction (setting `note_count = 0`)
+/// against an immutable cached `GuildSnapshotBundle` BEFORE `status=noted` filtering,
+/// `members_with_notes` stats, pagination, and CSV export.
+///
+/// Admins and Bot Owners receive a zero-copy borrowed slice. Non-admin moderators receive a
+/// viewer-redacted copy cross-checked with `super::members::should_hide_dossier_notes(...)` so
+/// cached snapshots never leak private note presence across viewers.
+fn redact_members_for_viewer<'a>(
+    bundle: &'a GuildSnapshotBundle,
+    state: &AppState,
+    handle: Option<&DiscordHandle>,
+    gid: Option<u64>,
+    staff: &StaffSession,
+    can_moderate: bool,
+) -> Cow<'a, [MemberSnapshot]> {
+    if !can_moderate {
+        return Cow::Borrowed(&bundle.members);
+    }
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    if staff_uid == 0
+        || staff.capabilities.is_admin
+        || state.config.bot_owner_ids.contains(&staff_uid)
+    {
+        return Cow::Borrowed(&bundle.members);
+    }
+
+    let mut redacted = bundle.members.clone();
+    for m in &mut redacted {
+        if m.note_count <= 0 {
+            continue;
+        }
+        let hide_from_snapshot = should_hide_directory_note_count(
+            &bundle.roles,
+            &bundle.members,
+            bundle.owner_id,
+            &state.config.bot_owner_ids,
+            staff,
+            staff_uid,
+            m,
+        );
+        let hide_from_live = gid.is_some_and(|g| {
+            super::members::should_hide_dossier_notes(state, handle, g, staff, staff_uid, m.user_id)
+        });
+        if hide_from_snapshot || hide_from_live {
+            m.note_count = 0;
+        }
+    }
+    Cow::Owned(redacted)
 }
 
 fn parse_rfc3339_utc(raw: Option<&str>) -> Option<DateTime<Utc>> {
@@ -308,40 +590,154 @@ async fn load_guild_snapshot(
     guild_id_opt: Option<u64>,
     include_moderation_counts: bool,
     now: DateTime<Utc>,
-) -> Result<GuildSnapshotBundle, ApiError> {
+) -> Result<(Arc<GuildSnapshotBundle>, Option<DiscordHandle>), ApiError> {
     let Some(gid) = guild_id_opt else {
-        return Ok(GuildSnapshotBundle {
-            bot_connected: false,
-            guild_name: None,
-            total_guild_members: 0,
-            cached_members: 0,
-            graduation_threshold: state.config.welcome_graduation_threshold,
-            roles: HashMap::new(),
-            members: vec![],
-        });
+        return Ok((
+            Arc::new(GuildSnapshotBundle {
+                bot_connected: false,
+                guild_name: None,
+                owner_id: None,
+                total_guild_members: 0,
+                cached_members: 0,
+                graduation_threshold: state.config.welcome_graduation_threshold,
+                roles: HashMap::new(),
+                members: vec![],
+            }),
+            None,
+        ));
     };
+
+    let handle = state.discord_handle().await;
+    let cache_key = DirectorySnapshotCacheKey {
+        state_scope: state_cache_scope(state),
+        guild_id: gid,
+        include_moderation_counts,
+    };
+    if let Some(cached) = get_cached_directory_snapshot(&cache_key) {
+        return Ok((cached, handle));
+    }
 
     let gcfg = state.guild_config(gid).await;
     let threshold = resolve_graduation_threshold(state, gid).await;
-    let Some(handle) = state.discord_handle().await else {
-        return Ok(GuildSnapshotBundle {
-            bot_connected: false,
-            guild_name: gcfg.guild_name.clone(),
-            total_guild_members: 0,
-            cached_members: 0,
-            graduation_threshold: threshold,
-            roles: HashMap::new(),
-            members: vec![],
-        });
+    let Some(ref discord_handle) = handle else {
+        return Ok((
+            Arc::new(GuildSnapshotBundle {
+                bot_connected: false,
+                guild_name: gcfg.guild_name.clone(),
+                owner_id: None,
+                total_guild_members: 0,
+                cached_members: 0,
+                graduation_threshold: threshold,
+                roles: HashMap::new(),
+                members: vec![],
+            }),
+            None,
+        ));
     };
 
     let guild_id = GuildId::new(gid);
+
+    // Phase 1: Acquire Serenity's `cache.guild()` shard read guard ONLY long enough to extract
+    // minimal lightweight projections (calling `member_permissions(m)` strictly once per member),
+    // then drop the guard BEFORE running DB queries, role sorting, regex checks, or timestamp parsing.
+    let raw_guild = discord_handle.cache.guild(guild_id).map(|g| {
+        let mut roles_map: HashMap<u64, RoleSnapshot> = HashMap::with_capacity(g.roles.len());
+        for r in g.roles.iter() {
+            if r.id.get() == gid {
+                continue;
+            }
+            roles_map.insert(
+                r.id.get(),
+                RoleSnapshot {
+                    id: r.id.get(),
+                    name: r.name.to_string(),
+                    color: r.colour.0,
+                    position: r.position,
+                    is_staff: is_privileged_or_staff_role(r.id.get(), r.permissions, &gcfg),
+                },
+            );
+        }
+
+        let mut presence_map: HashMap<u64, &'static str> =
+            HashMap::with_capacity(g.presences.len());
+        for p in g.presences.iter() {
+            let status_str = match p.status {
+                OnlineStatus::Online => "online",
+                OnlineStatus::Idle => "idle",
+                OnlineStatus::DoNotDisturb => "dnd",
+                _ => "offline",
+            };
+            presence_map.insert(p.user.id.get(), status_str);
+        }
+
+        let owner_id = g.owner_id.get();
+        let mut raw_members = Vec::with_capacity(g.members.len());
+        for m in g.members.iter() {
+            let uid = m.user.id.get();
+            raw_members.push(RawCachedMember {
+                user_id: uid,
+                username: m.user.name.to_string(),
+                display_name: m.display_name().to_string(),
+                nick: m.nick.as_ref().map(|n| n.to_string()),
+                global_name: m.user.global_name.as_ref().map(|gn| gn.to_string()),
+                avatar_url: m.face(),
+                is_bot: m.user.bot(),
+                is_owner: uid == owner_id,
+                perms: g.member_permissions(m),
+                role_ids: m.roles.iter().map(|r| r.get()).collect(),
+                joined_at_unix: m.joined_at.map(|ts| ts.unix_timestamp()),
+                account_created_unix: m.user.id.created_at().unix_timestamp(),
+                premium_since_unix: m.premium_since.map(|ts| ts.unix_timestamp()),
+                communication_disabled_until_unix: m
+                    .communication_disabled_until
+                    .map(|ts| ts.unix_timestamp()),
+            });
+        }
+
+        RawCachedGuild {
+            guild_name: g.name.to_string(),
+            owner_id,
+            total_guild_members: u64::from(g.member_count.get()),
+            cached_members: g.members.len(),
+            roles: roles_map,
+            presences: presence_map,
+            members: raw_members,
+        }
+    });
+
+    let Some(raw) = raw_guild else {
+        return Ok((
+            Arc::new(GuildSnapshotBundle {
+                bot_connected: false,
+                guild_name: None,
+                owner_id: None,
+                total_guild_members: 0,
+                cached_members: 0,
+                graduation_threshold: threshold,
+                roles: HashMap::new(),
+                members: vec![],
+            }),
+            handle,
+        ));
+    };
+
+    // Phase 2: All DB enrichments, role sorting, regex checks, and DTO joins run completely
+    // outside Serenity's guild cache lock.
     let (pronoun_re, _) = resolve_pronoun_config(state, guild_id).await;
 
-    // Bulk-load DB enrichments up front (zero N+1 queries).
-    let profiles = db::levels::get_all_guild_user_profiles(&state.pool, gid)
-        .await
-        .map_err(|err| internal_db_error("get_all_guild_user_profiles", err))?;
+    // Fetch minimal `users` columns (intentionally excluding legacy `users.notes` text bodies).
+    let profile_rows: Vec<DirectoryUserProfileRow> = sqlx::query_as(
+        "SELECT user_id, xp, level, is_approved, last_xp_at FROM users WHERE guild_id = $1",
+    )
+    .bind(gid as i64)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|err| internal_db_error("directory_user_profiles", err))?;
+    let profiles: HashMap<u64, DirectoryUserProfileRow> = profile_rows
+        .into_iter()
+        .filter_map(|r| Some((from_db_id(r.user_id)?.get(), r)))
+        .collect();
+
     let activity = db::activity::get_all_activity_snapshots(&state.pool, gid)
         .await
         .map_err(|err| internal_db_error("get_all_activity_snapshots", err))?;
@@ -374,236 +770,191 @@ async fn load_guild_snapshot(
     };
 
     let now_unix = now.timestamp();
-    let unapproved_role = gcfg.approval_unapproved_role_id.map(RoleId::new);
-    let member_role = gcfg.approval_member_role_id.map(RoleId::new);
-    let new_in_town_role = gcfg.welcome_new_in_town_role_id.map(RoleId::new);
-    let ww_role = gcfg.welcome_wagon_role_id.map(RoleId::new);
+    let unapproved_role = gcfg.approval_unapproved_role_id;
+    let member_role = gcfg.approval_member_role_id;
+    let new_in_town_role = gcfg.welcome_new_in_town_role_id;
+    let ww_role = gcfg.welcome_wagon_role_id;
 
-    let extracted = handle.cache.guild(guild_id).map(|g| {
-        let mut roles_map: HashMap<u64, RoleSnapshot> = HashMap::with_capacity(g.roles.len());
-        for r in g.roles.iter() {
-            if r.id.get() == gid {
-                continue;
-            }
-            roles_map.insert(
-                r.id.get(),
-                RoleSnapshot {
-                    id: r.id.get(),
-                    name: r.name.to_string(),
-                    color: r.colour.0,
-                    position: r.position,
-                    is_staff: is_privileged_or_staff_role(r.id.get(), r.permissions, &gcfg),
-                },
-            );
-        }
+    let mut snapshots = Vec::with_capacity(raw.members.len());
+    for m in raw.members {
+        let uid = m.user_id;
+        let is_bot = m.is_bot;
+        let is_owner = m.is_owner;
 
-        let mut presence_map: HashMap<u64, &'static str> =
-            HashMap::with_capacity(g.presences.len());
-        for p in g.presences.iter() {
-            let status_str = match p.status {
-                OnlineStatus::Online => "online",
-                OnlineStatus::Idle => "idle",
-                OnlineStatus::DoNotDisturb => "dnd",
-                _ => "offline",
-            };
-            presence_map.insert(p.user.id.get(), status_str);
-        }
+        // Sort member's role IDs by Discord role hierarchy (highest position first, lower ID tiebreak).
+        let mut sorted_roles: Vec<(i16, u64, u32)> = m
+            .role_ids
+            .iter()
+            .filter_map(|rid| {
+                let role = raw.roles.get(rid)?;
+                Some((role.position, role.id, role.color))
+            })
+            .collect();
+        sorted_roles.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let highest_role_color = sorted_roles
+            .iter()
+            .find(|(_, _, color)| *color != 0)
+            .map(|(_, _, color)| *color)
+            .unwrap_or(0);
+        let role_ids: Vec<u64> = sorted_roles.into_iter().map(|(_, id, _)| id).collect();
 
-        let mut snapshots = Vec::with_capacity(g.members.len());
-        for m in g.members.iter() {
-            let uid = m.user.id.get();
-            let is_bot = m.user.bot();
-            let is_owner = uid == g.owner_id.get();
-
-            // Sort member's role IDs by Discord role hierarchy (highest position first).
-            let mut sorted_roles: Vec<(i16, u64, u32)> = m
-                .roles
-                .iter()
-                .filter_map(|rid| {
-                    let role = roles_map.get(&rid.get())?;
-                    Some((role.position, role.id, role.color))
-                })
-                .collect();
-            sorted_roles.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let highest_role_color = sorted_roles
-                .iter()
-                .find(|(_, _, color)| *color != 0)
-                .map(|(_, _, color)| *color)
-                .unwrap_or(0);
-            let role_ids: Vec<u64> = sorted_roles.into_iter().map(|(_, id, _)| id).collect();
-
-            let perms = g.member_permissions(m);
-            let caps = crate::api::auth::capabilities_from_member_with_guild_config(
-                &g,
-                m,
-                &state.config,
-                &gcfg,
-            );
-            let (is_admin_member, is_moderator_member, is_welcome_wagon_member, staff_tier) =
-                classify_directory_staff_membership(
-                    is_bot,
-                    is_owner,
-                    caps,
-                    perms,
-                    m.roles
-                        .iter()
-                        .any(|r| gcfg.flag_moderator_role_ids.contains(&r.get())),
-                    ww_role.is_some_and(|wr| m.roles.contains(&wr)),
-                );
-
-            let profile = profiles.get(&uid);
-            let xp = profile.map(|p| p.xp).unwrap_or(0);
-            let level = if xp > 0 {
-                db::levels::level_for_total_xp(xp)
-            } else {
-                profile.map(|p| p.level.max(1)).unwrap_or(1)
-            };
-            let db_approved = profile.is_some_and(|p| p.is_approved);
-
-            let act = activity.get(&uid);
-            let message_count = act.map(|a| a.message_count).unwrap_or(0);
-            let act_dt = act.and_then(|a| parse_rfc3339_utc(a.updated_at.as_deref()));
-            let xp_dt = profile.and_then(|p| parse_rfc3339_utc(p.last_xp_at.as_deref()));
-            let last_active_at = match (act_dt, xp_dt) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-
-            let is_waiting_room =
-                !is_bot && unapproved_role.is_some_and(|ur| m.roles.contains(&ur));
-            let is_new_in_town =
-                !is_bot && new_in_town_role.is_some_and(|nr| m.roles.contains(&nr));
-            let is_approved = if is_bot {
-                false
-            } else if let (Some(mr), Some(ur)) = (member_role, unapproved_role) {
-                m.roles.contains(&mr) && !m.roles.contains(&ur)
-            } else if let Some(mr) = member_role {
-                m.roles.contains(&mr)
-            } else {
-                db_approved
-            };
-            let ready_for_graduation = is_new_in_town && message_count >= threshold;
-            let onboarding_status = if is_bot {
-                "bot"
-            } else if is_waiting_room {
-                "waiting_room"
-            } else if ready_for_graduation {
-                "ready_to_graduate"
-            } else if is_new_in_town {
-                "new_in_town"
-            } else if is_approved {
-                "member"
-            } else {
-                "unassigned"
-            }
-            .to_string();
-
-            let display_name = m.display_name().to_string();
-            let pronoun_compliant = if is_bot {
-                None
-            } else {
-                let enforceable = m
-                    .nick
-                    .as_deref()
-                    .or(m.user.global_name.as_deref())
-                    .unwrap_or(&display_name);
-                Some(matches_pronoun_policy(enforceable, &pronoun_re))
-            };
-
-            let joined_at = m
-                .joined_at
-                .and_then(|ts| DateTime::from_timestamp(ts.unix_timestamp(), 0));
-            let account_created_at =
-                DateTime::from_timestamp(m.user.id.created_at().unix_timestamp(), 0).unwrap_or(now);
-            let premium_since = m
-                .premium_since
-                .and_then(|ts| DateTime::from_timestamp(ts.unix_timestamp(), 0));
-            let communication_disabled_until = m
-                .communication_disabled_until
-                .filter(|ts| ts.unix_timestamp() > now_unix)
-                .and_then(|ts| DateTime::from_timestamp(ts.unix_timestamp(), 0));
-
-            let tom = tomato.get(&uid);
-            let tomato_coins = tom.map(|t| t.coins).unwrap_or(0);
-            let tomato_play_mode = match tom {
-                Some(t) if t.opted_out => "opted_out",
-                Some(t) if t.basil_only => "basil_only",
-                _ => "full",
-            }
-            .to_string();
-            let is_splatted = tom
-                .and_then(|t| parse_rfc3339_utc(t.splatted_until.as_deref()))
-                .is_some_and(|until| until > now);
-
-            let warns = warning_counts.get(&uid).copied().unwrap_or_default();
-            let notes = note_counts.get(&uid).copied().unwrap_or(0);
-
-            snapshots.push(MemberSnapshot {
-                user_id: uid,
-                username: m.user.name.to_string(),
-                display_name,
-                nick: m.nick.as_ref().map(|n| n.to_string()),
-                avatar_url: m.face(),
+        let caps =
+            capabilities_from_projection(uid, is_owner, m.perms, &m.role_ids, &state.config, &gcfg);
+        let (is_admin_member, is_moderator_member, is_welcome_wagon_member, staff_tier) =
+            classify_directory_staff_membership(
                 is_bot,
                 is_owner,
-                presence: presence_map
-                    .get(&uid)
-                    .copied()
-                    .unwrap_or("offline")
-                    .to_string(),
-                joined_at,
-                account_created_at,
-                premium_since,
-                communication_disabled_until,
-                role_ids,
-                highest_role_color,
-                is_admin_member,
-                is_moderator_member,
-                is_welcome_wagon_member,
-                staff_tier,
-                onboarding_status,
-                is_approved,
-                is_waiting_room,
-                is_new_in_town,
-                ready_for_graduation,
-                graduation_queued: queued_set.contains(&uid),
-                pronoun_compliant,
-                xp,
-                level,
-                message_count,
-                last_active_at,
-                tomato_coins,
-                tomato_play_mode,
-                is_splatted,
-                active_warnings: warns.active,
-                total_warnings: warns.total,
-                active_red_warnings: warns.active_red,
-                note_count: notes,
-            });
-        }
+                caps,
+                m.perms,
+                m.role_ids
+                    .iter()
+                    .any(|r| gcfg.flag_moderator_role_ids.contains(r)),
+                ww_role.is_some_and(|wr| m.role_ids.contains(&wr)),
+            );
 
-        GuildSnapshotBundle {
-            bot_connected: true,
-            guild_name: Some(g.name.to_string()),
-            total_guild_members: u64::from(g.member_count.get()),
-            cached_members: g.members.len(),
-            graduation_threshold: threshold,
-            roles: roles_map,
-            members: snapshots,
-        }
-    });
+        let profile = profiles.get(&uid);
+        let xp = profile.map(|p| p.xp).unwrap_or(0);
+        let level = if xp > 0 {
+            db::levels::level_for_total_xp(xp)
+        } else {
+            profile.map(|p| p.level.max(1)).unwrap_or(1)
+        };
+        let db_approved = profile.is_some_and(|p| p.is_approved);
 
-    Ok(extracted.unwrap_or(GuildSnapshotBundle {
-        bot_connected: false,
-        guild_name: None,
-        total_guild_members: 0,
-        cached_members: 0,
+        let act = activity.get(&uid);
+        let message_count = act.map(|a| a.message_count).unwrap_or(0);
+        let act_dt = act.and_then(|a| parse_rfc3339_utc(a.updated_at.as_deref()));
+        let xp_dt = profile.and_then(|p| parse_rfc3339_utc(p.last_xp_at.as_deref()));
+        let last_active_at = match (act_dt, xp_dt) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        let is_waiting_room = !is_bot && unapproved_role.is_some_and(|ur| m.role_ids.contains(&ur));
+        let is_new_in_town = !is_bot && new_in_town_role.is_some_and(|nr| m.role_ids.contains(&nr));
+        let is_approved = if is_bot {
+            false
+        } else if let (Some(mr), Some(ur)) = (member_role, unapproved_role) {
+            m.role_ids.contains(&mr) && !m.role_ids.contains(&ur)
+        } else if let Some(mr) = member_role {
+            m.role_ids.contains(&mr)
+        } else {
+            db_approved
+        };
+        let ready_for_graduation = is_new_in_town && message_count >= threshold;
+        let onboarding_status = if is_bot {
+            "bot"
+        } else if is_waiting_room {
+            "waiting_room"
+        } else if ready_for_graduation {
+            "ready_to_graduate"
+        } else if is_new_in_town {
+            "new_in_town"
+        } else if is_approved {
+            "member"
+        } else {
+            "unassigned"
+        }
+        .to_string();
+
+        let pronoun_compliant = if is_bot {
+            None
+        } else {
+            let enforceable = m
+                .nick
+                .as_deref()
+                .or(m.global_name.as_deref())
+                .unwrap_or(&m.display_name);
+            Some(matches_pronoun_policy(enforceable, &pronoun_re))
+        };
+
+        let joined_at = m
+            .joined_at_unix
+            .and_then(|ts| DateTime::from_timestamp(ts, 0));
+        let account_created_at = DateTime::from_timestamp(m.account_created_unix, 0).unwrap_or(now);
+        let premium_since = m
+            .premium_since_unix
+            .and_then(|ts| DateTime::from_timestamp(ts, 0));
+        let communication_disabled_until = m
+            .communication_disabled_until_unix
+            .filter(|&ts| ts > now_unix)
+            .and_then(|ts| DateTime::from_timestamp(ts, 0));
+
+        let tom = tomato.get(&uid);
+        let tomato_coins = tom.map(|t| t.coins).unwrap_or(0);
+        let tomato_play_mode = match tom {
+            Some(t) if t.opted_out => "opted_out",
+            Some(t) if t.basil_only => "basil_only",
+            _ => "full",
+        }
+        .to_string();
+        let is_splatted = tom
+            .and_then(|t| parse_rfc3339_utc(t.splatted_until.as_deref()))
+            .is_some_and(|until| until > now);
+
+        let warns = warning_counts.get(&uid).copied().unwrap_or_default();
+        let notes = note_counts.get(&uid).copied().unwrap_or(0);
+
+        snapshots.push(MemberSnapshot {
+            user_id: uid,
+            username: m.username,
+            display_name: m.display_name,
+            nick: m.nick,
+            avatar_url: m.avatar_url,
+            is_bot,
+            is_owner,
+            presence: raw
+                .presences
+                .get(&uid)
+                .copied()
+                .unwrap_or("offline")
+                .to_string(),
+            joined_at,
+            account_created_at,
+            premium_since,
+            communication_disabled_until,
+            role_ids,
+            highest_role_color,
+            is_admin_member,
+            is_moderator_member,
+            is_welcome_wagon_member,
+            staff_tier,
+            onboarding_status,
+            is_approved,
+            is_waiting_room,
+            is_new_in_town,
+            ready_for_graduation,
+            graduation_queued: queued_set.contains(&uid),
+            pronoun_compliant,
+            xp,
+            level,
+            message_count,
+            last_active_at,
+            tomato_coins,
+            tomato_play_mode,
+            is_splatted,
+            active_warnings: warns.active,
+            total_warnings: warns.total,
+            active_red_warnings: warns.active_red,
+            note_count: notes,
+        });
+    }
+
+    let bundle = Arc::new(GuildSnapshotBundle {
+        bot_connected: true,
+        guild_name: Some(raw.guild_name),
+        owner_id: Some(raw.owner_id),
+        total_guild_members: raw.total_guild_members,
+        cached_members: raw.cached_members,
         graduation_threshold: threshold,
-        roles: HashMap::new(),
-        members: vec![],
-    }))
+        roles: raw.roles,
+        members: snapshots,
+    });
+    insert_cached_directory_snapshot(cache_key, Arc::clone(&bundle));
+
+    Ok((bundle, handle))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -936,12 +1287,21 @@ fn snapshot_to_dto(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compute_member_stats(
     bundle: &GuildSnapshotBundle,
     can_moderate: bool,
     now: DateTime<Utc>,
 ) -> MemberStatsResponse {
-    let members = &bundle.members;
+    compute_member_stats_with_members(bundle, &bundle.members, can_moderate, now)
+}
+
+fn compute_member_stats_with_members(
+    bundle: &GuildSnapshotBundle,
+    members: &[MemberSnapshot],
+    can_moderate: bool,
+    now: DateTime<Utc>,
+) -> MemberStatsResponse {
     let roles = &bundle.roles;
     let bot_connected = bundle.bot_connected;
     let guild_name = bundle.guild_name.clone();
@@ -1407,13 +1767,21 @@ pub async fn get_member_directory(
     let _ = validate_directory_query(&query, can_moderate)?;
 
     let now = Utc::now();
-    let bundle = load_guild_snapshot(&state, staff.guild_id_u64, can_moderate, now).await?;
+    let (bundle, handle) =
+        load_guild_snapshot(&state, staff.guild_id_u64, can_moderate, now).await?;
+    let members = redact_members_for_viewer(
+        &bundle,
+        &state,
+        handle.as_ref(),
+        staff.guild_id_u64,
+        &staff,
+        can_moderate,
+    );
 
     let limit = query.limit.unwrap_or(25).clamp(1, MAX_DIRECTORY_LIMIT);
     let offset = query.offset.unwrap_or(0);
 
-    let filtered =
-        filter_and_sort_members(&bundle.members, &bundle.roles, &query, can_moderate, now)?;
+    let filtered = filter_and_sort_members(&members, &bundle.roles, &query, can_moderate, now)?;
     let filtered_count = filtered.len();
     let page: Vec<MemberDirectoryEntryDto> = filtered
         .into_iter()
@@ -1424,7 +1792,7 @@ pub async fn get_member_directory(
 
     Ok(Json(MemberDirectoryResponse {
         bot_connected: bundle.bot_connected,
-        guild_name: bundle.guild_name,
+        guild_name: bundle.guild_name.clone(),
         total_guild_members: bundle.total_guild_members,
         cached_members: bundle.cached_members,
         filtered_count,
@@ -1445,9 +1813,18 @@ pub async fn get_member_stats(
 ) -> Result<Json<MemberStatsResponse>, ApiError> {
     let can_moderate = staff.capabilities.can_moderate();
     let now = Utc::now();
-    let bundle = load_guild_snapshot(&state, staff.guild_id_u64, can_moderate, now).await?;
+    let (bundle, handle) =
+        load_guild_snapshot(&state, staff.guild_id_u64, can_moderate, now).await?;
+    let members = redact_members_for_viewer(
+        &bundle,
+        &state,
+        handle.as_ref(),
+        staff.guild_id_u64,
+        &staff,
+        can_moderate,
+    );
 
-    let stats = compute_member_stats(&bundle, can_moderate, now);
+    let stats = compute_member_stats_with_members(&bundle, &members, can_moderate, now);
     Ok(Json(stats))
 }
 
@@ -1461,9 +1838,17 @@ pub async fn export_member_directory_csv(
     let _ = validate_directory_query(&query, can_moderate)?;
 
     let now = Utc::now();
-    let bundle = load_guild_snapshot(&state, staff.guild_id_u64, can_moderate, now).await?;
-    let filtered =
-        filter_and_sort_members(&bundle.members, &bundle.roles, &query, can_moderate, now)?;
+    let (bundle, handle) =
+        load_guild_snapshot(&state, staff.guild_id_u64, can_moderate, now).await?;
+    let members = redact_members_for_viewer(
+        &bundle,
+        &state,
+        handle.as_ref(),
+        staff.guild_id_u64,
+        &staff,
+        can_moderate,
+    );
+    let filtered = filter_and_sort_members(&members, &bundle.roles, &query, can_moderate, now)?;
 
     let csv = render_directory_csv(&filtered, &bundle.roles, can_moderate);
     let mut resp = (StatusCode::OK, csv).into_response();
@@ -1780,6 +2165,7 @@ mod tests {
         let bundle = GuildSnapshotBundle {
             bot_connected: true,
             guild_name: Some("WLM Test".into()),
+            owner_id: None,
             total_guild_members: 4,
             cached_members: 4,
             graduation_threshold: 50,

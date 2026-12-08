@@ -1,14 +1,20 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serenity::model::id::{GuildId, UserId};
 
 use crate::api::auth::{AdminAuth, ApiError, OptionalMemberAuth, RequiredGuild};
+use crate::api::{OptionalConnectInfo, extract_client_rate_limit_key};
 use crate::bot::tomato_game::flavor::player_title;
 use crate::db;
 use crate::db::tomato::TomatoStatField;
@@ -17,6 +23,285 @@ use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
 use super::internal_db_error;
+
+const PUBLIC_LEADERBOARD_CACHE_TTL: Duration = Duration::from_secs(20);
+const PUBLIC_LEADERBOARD_CACHE_MAX_ENTRIES: usize = 256;
+const PUBLIC_LEADERBOARD_PRUNE_INTERVAL: Duration = Duration::from_secs(10);
+const PUBLIC_LEADERBOARD_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const PUBLIC_LEADERBOARD_RATE_LIMIT_MAX_REQUESTS: usize = 60;
+const PUBLIC_LEADERBOARD_RATE_LIMIT_MAX_KEYS: usize = 2_048;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PublicLeaderboardCacheKey {
+    Xp {
+        state_scope: u64,
+        guild_id: u64,
+        privacy_scope: String,
+        window: &'static str,
+        limit: i64,
+        offset: i64,
+    },
+    Tomato {
+        state_scope: u64,
+        guild_id: u64,
+        tomato_scope: String,
+        privacy_scopes_hash: u64,
+        category: &'static str,
+        limit: i64,
+        offset: i64,
+    },
+}
+
+impl PublicLeaderboardCacheKey {
+    fn matches_guild(&self, target_scope: u64, target_guild: u64) -> bool {
+        match self {
+            Self::Xp {
+                state_scope,
+                guild_id,
+                ..
+            }
+            | Self::Tomato {
+                state_scope,
+                guild_id,
+                ..
+            } => *state_scope == target_scope && *guild_id == target_guild,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PublicLeaderboardCacheValue {
+    Xp {
+        total_ranked: i64,
+        entries: Vec<(u64, PublicXpLeaderDto)>,
+    },
+    Tomato {
+        tomato_scope_shared: bool,
+        network_name: Option<String>,
+        total_ranked: i64,
+        entries: Vec<(u64, PublicTomatoLeaderDto)>,
+    },
+}
+
+struct CachedLeaderboardEntry {
+    inserted_at: Instant,
+    value: PublicLeaderboardCacheValue,
+}
+
+struct PublicLeaderboardCacheStore {
+    entries: DashMap<PublicLeaderboardCacheKey, CachedLeaderboardEntry>,
+    last_prune: Mutex<Option<Instant>>,
+}
+
+struct PublicLeaderboardRateLimiter {
+    buckets: DashMap<(u64, String), VecDeque<Instant>>,
+    last_prune: Mutex<Option<Instant>>,
+}
+
+fn leaderboard_cache() -> &'static PublicLeaderboardCacheStore {
+    static CACHE: OnceLock<PublicLeaderboardCacheStore> = OnceLock::new();
+    CACHE.get_or_init(|| PublicLeaderboardCacheStore {
+        entries: DashMap::new(),
+        last_prune: Mutex::new(None),
+    })
+}
+
+fn leaderboard_rate_limiter() -> &'static PublicLeaderboardRateLimiter {
+    static LIMITER: OnceLock<PublicLeaderboardRateLimiter> = OnceLock::new();
+    LIMITER.get_or_init(|| PublicLeaderboardRateLimiter {
+        buckets: DashMap::new(),
+        last_prune: Mutex::new(None),
+    })
+}
+
+fn state_cache_scope(state: &AppState) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (Arc::as_ptr(&state.runtime) as usize).hash(&mut hasher);
+    if let Some(db_name) = state.pool.connect_options().get_database() {
+        db_name.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn hash_scope_list(scopes: &[String]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for s in scopes {
+        s.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn should_prune(last_prune: &Mutex<Option<Instant>>, now: Instant, min_interval: Duration) -> bool {
+    let Ok(mut guard) = last_prune.try_lock() else {
+        return false;
+    };
+    if guard.is_none_or(|prev| now.saturating_duration_since(prev) >= min_interval) {
+        *guard = Some(now);
+        true
+    } else {
+        false
+    }
+}
+
+fn get_cached_leaderboard(key: &PublicLeaderboardCacheKey) -> Option<PublicLeaderboardCacheValue> {
+    let store = leaderboard_cache();
+    let now = Instant::now();
+    if let Some(entry) = store.entries.get(key) {
+        if now.saturating_duration_since(entry.inserted_at) < PUBLIC_LEADERBOARD_CACHE_TTL {
+            return Some(entry.value.clone());
+        }
+        drop(entry);
+        store.entries.remove(key);
+    }
+    None
+}
+
+fn insert_cached_leaderboard(key: PublicLeaderboardCacheKey, value: PublicLeaderboardCacheValue) {
+    let store = leaderboard_cache();
+    let now = Instant::now();
+
+    if !store.entries.contains_key(&key)
+        && store.entries.len() >= PUBLIC_LEADERBOARD_CACHE_MAX_ENTRIES
+    {
+        if should_prune(&store.last_prune, now, PUBLIC_LEADERBOARD_PRUNE_INTERVAL) {
+            store.entries.retain(|_, v| {
+                now.saturating_duration_since(v.inserted_at) < PUBLIC_LEADERBOARD_CACHE_TTL
+            });
+        }
+        if store.entries.len() >= PUBLIC_LEADERBOARD_CACHE_MAX_ENTRIES {
+            let target_len = (PUBLIC_LEADERBOARD_CACHE_MAX_ENTRIES * 3) / 4;
+            let to_evict = store.entries.len().saturating_sub(target_len).max(1);
+            let mut oldest: Vec<(Instant, PublicLeaderboardCacheKey)> = store
+                .entries
+                .iter()
+                .map(|e| (e.value().inserted_at, e.key().clone()))
+                .collect();
+            oldest.sort_by_key(|(ts, _)| *ts);
+            for (_, evict_key) in oldest.into_iter().take(to_evict) {
+                store.entries.remove(&evict_key);
+            }
+        }
+    }
+
+    store.entries.insert(
+        key,
+        CachedLeaderboardEntry {
+            inserted_at: now,
+            value,
+        },
+    );
+}
+
+/// Purge cached public leaderboard pages for `guild_id` in this `AppState` (called when settings
+/// change so disabling or toggling a board takes effect immediately).
+pub fn invalidate_public_leaderboard_cache_for_guild(state: &AppState, guild_id: u64) {
+    let scope = state_cache_scope(state);
+    leaderboard_cache()
+        .entries
+        .retain(|k, _| !k.matches_guild(scope, guild_id));
+}
+
+fn check_unauthenticated_leaderboard_rate_limit(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> Result<(), ApiError> {
+    let limiter = leaderboard_rate_limiter();
+    let now = Instant::now();
+    let scope = state_cache_scope(state);
+    let client_key = extract_client_rate_limit_key(headers, peer_addr, &state.config);
+    let bucket_key = (scope, client_key);
+
+    if !limiter.buckets.contains_key(&bucket_key)
+        && limiter.buckets.len() >= PUBLIC_LEADERBOARD_RATE_LIMIT_MAX_KEYS
+    {
+        if should_prune(&limiter.last_prune, now, PUBLIC_LEADERBOARD_PRUNE_INTERVAL) {
+            limiter.buckets.retain(|_, q| {
+                q.back().is_some_and(|ts| {
+                    now.saturating_duration_since(*ts) < PUBLIC_LEADERBOARD_RATE_LIMIT_WINDOW
+                })
+            });
+        }
+        if limiter.buckets.len() >= PUBLIC_LEADERBOARD_RATE_LIMIT_MAX_KEYS {
+            let target_len = (PUBLIC_LEADERBOARD_RATE_LIMIT_MAX_KEYS * 3) / 4;
+            let to_evict = limiter.buckets.len().saturating_sub(target_len).max(1);
+            let mut candidates: Vec<(bool, Instant, (u64, String))> = limiter
+                .buckets
+                .iter()
+                .map(|e| {
+                    let q = e.value();
+                    let last = q.back().copied().unwrap_or(now);
+                    let active_offender = q.len() >= PUBLIC_LEADERBOARD_RATE_LIMIT_MAX_REQUESTS;
+                    (active_offender, last, e.key().clone())
+                })
+                .collect();
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, _, evict_key) in candidates.into_iter().take(to_evict) {
+                limiter.buckets.remove(&evict_key);
+            }
+        }
+    }
+
+    let mut entry = limiter.buckets.entry(bucket_key).or_default();
+    while entry.front().is_some_and(|ts| {
+        now.saturating_duration_since(*ts) >= PUBLIC_LEADERBOARD_RATE_LIMIT_WINDOW
+    }) {
+        entry.pop_front();
+    }
+    if entry.len() >= PUBLIC_LEADERBOARD_RATE_LIMIT_MAX_REQUESTS {
+        return Err(ApiError::with_code(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many public leaderboard requests from your IP. Please try again in a minute.",
+        ));
+    }
+    entry.push_back(now);
+    Ok(())
+}
+
+/// Resolve peer guild IDs and ALL privacy scope keys that must suppress a member from the public
+/// Tomato leaderboard (`COMM-01`).
+///
+/// When a Community Network shares the Tomato economy (`share_tomato_economy = true`) while
+/// keeping privacy preferences per-guild (`share_privacy_preferences = false`), a member who
+/// opted out of `game_participation` in Guild B (stored under `guild:<B>`) must be excluded
+/// everywhere the shared Tomato ledger is publicly displayed — including Guild A's leaderboard.
+async fn resolve_tomato_network_privacy_scopes(
+    state: &AppState,
+    gid: u64,
+    gcfg: &db::guilds::ResolvedGuildConfig,
+) -> (Vec<u64>, Vec<String>) {
+    let peer_gids: Vec<u64> = if gcfg.share_tomato_economy
+        && let Some(nid) = gcfg.network_id
+    {
+        db::networks::list_network_guild_ids(&state.pool, nid)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut scopes: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_unique = |scope: String| {
+        if seen.insert(scope.clone()) {
+            scopes.push(scope);
+        }
+    };
+
+    push_unique(gcfg.privacy_scope_key.clone());
+    if gcfg.share_tomato_economy && !gcfg.share_privacy_preferences {
+        if let Some(nid) = gcfg.network_id {
+            push_unique(db::networks::network_scope_key(nid));
+        }
+        push_unique(db::networks::guild_scope_key(gid));
+        for &pgid in &peer_gids {
+            push_unique(db::networks::guild_scope_key(pgid));
+        }
+    }
+
+    (peer_gids, scopes)
+}
 
 fn attach_public_cache_headers(mut resp: Response, is_authenticated: bool) -> Response {
     resp.headers_mut().insert(
@@ -243,7 +528,7 @@ pub struct PublicXpLeaderboardQuery {
     pub offset: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PublicXpLeaderDto {
     pub rank: usize,
     pub display_name: String,
@@ -283,7 +568,7 @@ pub struct PublicTomatoLeaderboardQuery {
     pub offset: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PublicTomatoLeaderDto {
     pub rank: usize,
     pub display_name: String,
@@ -336,8 +621,14 @@ pub struct UpdatePublicLeaderboardSettingsRequest {
 
 /// Unauthenticated list of active servers that opted into Public Web Leaderboards.
 pub async fn list_public_leaderboard_guilds(
+    headers: HeaderMap,
+    OptionalConnectInfo(peer_addr): OptionalConnectInfo,
+    OptionalMemberAuth(member): OptionalMemberAuth,
     State(state): State<AppState>,
 ) -> Result<Response, ApiError> {
+    if member.is_none() {
+        check_unauthenticated_leaderboard_rate_limit(&state, &headers, peer_addr)?;
+    }
     let active_ids: HashSet<u64> = state.active_guild_ids().await.into_iter().collect();
     let primary_gid = state.primary_guild_id().await;
     let enabled_rows = db::xp_ledger::list_public_leaderboard_enabled_settings(&state.pool)
@@ -395,10 +686,15 @@ pub async fn list_public_leaderboard_guilds(
 }
 
 pub async fn get_public_leaderboard_meta(
+    headers: HeaderMap,
+    OptionalConnectInfo(peer_addr): OptionalConnectInfo,
     RequiredGuild(gid): RequiredGuild,
     OptionalMemberAuth(member): OptionalMemberAuth,
     State(state): State<AppState>,
 ) -> Result<Response, ApiError> {
+    if member.is_none() {
+        check_unauthenticated_leaderboard_rate_limit(&state, &headers, peer_addr)?;
+    }
     let settings = db::xp_ledger::get_public_leaderboard_settings(&state.pool, gid)
         .await
         .map_err(|err| internal_db_error("get_public_leaderboard_settings", err))?;
@@ -456,10 +752,12 @@ pub async fn get_public_leaderboard_meta(
         0
     };
     let tomato_ranked_count = if settings.show_tomato {
-        db::tomato::count_public_leaderboard_players(
+        let (_, tomato_privacy_scopes) =
+            resolve_tomato_network_privacy_scopes(&state, gid, &gcfg).await;
+        db::tomato::count_public_leaderboard_players_for_scopes(
             &state.pool,
             &gcfg.tomato_scope_key,
-            &gcfg.privacy_scope_key,
+            &tomato_privacy_scopes,
             TomatoStatField::TomatoesThrown,
         )
         .await
@@ -488,11 +786,17 @@ pub async fn get_public_leaderboard_meta(
 }
 
 pub async fn get_public_xp_leaderboard(
+    headers: HeaderMap,
+    OptionalConnectInfo(peer_addr): OptionalConnectInfo,
     RequiredGuild(gid): RequiredGuild,
     OptionalMemberAuth(member): OptionalMemberAuth,
     State(state): State<AppState>,
     Query(query): Query<PublicXpLeaderboardQuery>,
 ) -> Result<Response, ApiError> {
+    if member.is_none() {
+        check_unauthenticated_leaderboard_rate_limit(&state, &headers, peer_addr)?;
+    }
+
     let settings = db::xp_ledger::get_public_leaderboard_settings(&state.pool, gid)
         .await
         .map_err(|err| internal_db_error("get_public_leaderboard_settings", err))?;
@@ -510,59 +814,98 @@ pub async fn get_public_xp_leaderboard(
     let offset = query.offset.unwrap_or(0).clamp(0, 100_000);
     let now = Utc::now();
 
-    let rows = db::xp_ledger::get_public_leaderboard_window(
-        &state.pool,
-        gid,
-        &gcfg.privacy_scope_key,
-        window,
+    let cache_key = PublicLeaderboardCacheKey::Xp {
+        state_scope: state_cache_scope(&state),
+        guild_id: gid,
+        privacy_scope: gcfg.privacy_scope_key.clone(),
+        window: window.as_str(),
         limit,
         offset,
-        now,
-    )
-    .await
-    .map_err(|err| internal_db_error("get_public_leaderboard_window", err))?;
-    let total_ranked = db::xp_ledger::count_public_ranked_users_window(
-        &state.pool,
-        gid,
-        &gcfg.privacy_scope_key,
-        window,
-        now,
-    )
-    .await
-    .map_err(|err| internal_db_error("count_public_ranked_users_window", err))?;
+    };
+
+    let (total_ranked, cached_entries) = match get_cached_leaderboard(&cache_key) {
+        Some(PublicLeaderboardCacheValue::Xp {
+            total_ranked,
+            entries,
+        }) => (total_ranked, entries),
+        _ => {
+            let rows = db::xp_ledger::get_public_leaderboard_window(
+                &state.pool,
+                gid,
+                &gcfg.privacy_scope_key,
+                window,
+                limit,
+                offset,
+                now,
+            )
+            .await
+            .map_err(|err| internal_db_error("get_public_leaderboard_window", err))?;
+            let total_ranked = db::xp_ledger::count_public_ranked_users_window(
+                &state.pool,
+                gid,
+                &gcfg.privacy_scope_key,
+                window,
+                now,
+            )
+            .await
+            .map_err(|err| internal_db_error("count_public_ranked_users_window", err))?;
+
+            let user_ids: HashSet<u64> = rows
+                .iter()
+                .filter_map(|r| from_db_id(r.user_id).map(|n| n.get()))
+                .collect();
+            let identities = resolve_public_member_identities(&state, gid, &[], &user_ids).await;
+
+            let entries: Vec<(u64, PublicXpLeaderDto)> = rows
+                .into_iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    let uid = from_db_id(row.user_id).map(|n| n.get()).unwrap_or(0);
+                    let (display_name, avatar_url) = identities
+                        .get(&uid)
+                        .cloned()
+                        .unwrap_or_else(|| ("Community Member".to_string(), None));
+                    let (level, xp_into_level, xp_for_next_level) =
+                        db::levels::level_progress(row.total_xp);
+                    (
+                        uid,
+                        PublicXpLeaderDto {
+                            rank: (offset as usize).saturating_add(i).saturating_add(1),
+                            display_name,
+                            avatar_url,
+                            level,
+                            total_xp: row.total_xp,
+                            period_xp: row.period_xp,
+                            xp_into_level,
+                            xp_for_next_level,
+                            is_self: false,
+                        },
+                    )
+                })
+                .collect();
+
+            insert_cached_leaderboard(
+                cache_key,
+                PublicLeaderboardCacheValue::Xp {
+                    total_ranked,
+                    entries: entries.clone(),
+                },
+            );
+            (total_ranked, entries)
+        }
+    };
 
     let caller_uid = member
         .as_ref()
         .and_then(|m| m.user_id.parse::<u64>().ok())
         .filter(|&id| id > 0);
-    let user_ids: HashSet<u64> = rows
-        .iter()
-        .filter_map(|r| from_db_id(r.user_id).map(|n| n.get()))
-        .collect();
-    let identities = resolve_public_member_identities(&state, gid, &[], &user_ids).await;
 
-    let entries: Vec<PublicXpLeaderDto> = rows
+    // Personalize `is_self` per caller without ever storing caller-specific state in the cache.
+    let entries: Vec<PublicXpLeaderDto> = cached_entries
         .into_iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let uid = from_db_id(row.user_id).map(|n| n.get()).unwrap_or(0);
-            let (display_name, avatar_url) = identities
-                .get(&uid)
-                .cloned()
-                .unwrap_or_else(|| ("Community Member".to_string(), None));
-            let (level, xp_into_level, xp_for_next_level) =
-                db::levels::level_progress(row.total_xp);
-            PublicXpLeaderDto {
-                rank: (offset as usize).saturating_add(i).saturating_add(1),
-                display_name,
-                avatar_url,
-                level,
-                total_xp: row.total_xp,
-                period_xp: row.period_xp,
-                xp_into_level,
-                xp_for_next_level,
-                is_self: caller_uid.is_some() && caller_uid == Some(uid),
-            }
+        .map(|(uid, mut dto)| {
+            dto.is_self = caller_uid.is_some() && caller_uid == Some(uid);
+            dto
         })
         .collect();
 
@@ -618,11 +961,17 @@ pub async fn get_public_xp_leaderboard(
 }
 
 pub async fn get_public_tomato_leaderboard(
+    headers: HeaderMap,
+    OptionalConnectInfo(peer_addr): OptionalConnectInfo,
     RequiredGuild(gid): RequiredGuild,
     OptionalMemberAuth(member): OptionalMemberAuth,
     State(state): State<AppState>,
     Query(query): Query<PublicTomatoLeaderboardQuery>,
 ) -> Result<Response, ApiError> {
+    if member.is_none() {
+        check_unauthenticated_leaderboard_rate_limit(&state, &headers, peer_addr)?;
+    }
+
     let settings = db::xp_ledger::get_public_leaderboard_settings(&state.pool, gid)
         .await
         .map_err(|err| internal_db_error("get_public_leaderboard_settings", err))?;
@@ -639,85 +988,134 @@ pub async fn get_public_tomato_leaderboard(
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).clamp(0, 100_000);
 
-    let rows = db::tomato::get_public_leaderboard_page(
-        &state.pool,
-        &gcfg.tomato_scope_key,
-        &gcfg.privacy_scope_key,
-        field,
+    let (peer_gids, privacy_scopes) =
+        resolve_tomato_network_privacy_scopes(&state, gid, &gcfg).await;
+
+    let cache_key = PublicLeaderboardCacheKey::Tomato {
+        state_scope: state_cache_scope(&state),
+        guild_id: gid,
+        tomato_scope: gcfg.tomato_scope_key.clone(),
+        privacy_scopes_hash: hash_scope_list(&privacy_scopes),
+        category: cat_key,
         limit,
         offset,
-    )
-    .await
-    .map_err(|err| internal_db_error("get_public_tomato_leaderboard", err))?;
-    let total_ranked = db::tomato::count_public_leaderboard_players(
-        &state.pool,
-        &gcfg.tomato_scope_key,
-        &gcfg.privacy_scope_key,
-        field,
-    )
-    .await
-    .map_err(|err| internal_db_error("count_public_tomato_players", err))?;
-
-    let peer_gids: Vec<u64> = if gcfg.share_tomato_economy
-        && let Some(nid) = gcfg.network_id
-    {
-        db::networks::list_network_guild_ids(&state.pool, nid)
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
     };
+
+    let (tomato_scope_shared, network_name, total_ranked, cached_entries) =
+        match get_cached_leaderboard(&cache_key) {
+            Some(PublicLeaderboardCacheValue::Tomato {
+                tomato_scope_shared,
+                network_name,
+                total_ranked,
+                entries,
+            }) => (tomato_scope_shared, network_name, total_ranked, entries),
+            _ => {
+                let rows = db::tomato::get_public_leaderboard_page_for_scopes(
+                    &state.pool,
+                    &gcfg.tomato_scope_key,
+                    &privacy_scopes,
+                    field,
+                    limit,
+                    offset,
+                )
+                .await
+                .map_err(|err| internal_db_error("get_public_tomato_leaderboard", err))?;
+                let total_ranked = db::tomato::count_public_leaderboard_players_for_scopes(
+                    &state.pool,
+                    &gcfg.tomato_scope_key,
+                    &privacy_scopes,
+                    field,
+                )
+                .await
+                .map_err(|err| internal_db_error("count_public_tomato_players", err))?;
+
+                let user_ids: HashSet<u64> = rows
+                    .iter()
+                    .filter_map(|r| from_db_id(r.user_id).map(|n| n.get()))
+                    .collect();
+                let identities =
+                    resolve_public_member_identities(&state, gid, &peer_gids, &user_ids).await;
+
+                let entries: Vec<(u64, PublicTomatoLeaderDto)> = rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, row)| {
+                        let uid = from_db_id(row.user_id).map(|n| n.get()).unwrap_or(0);
+                        let (display_name, avatar_url) = identities
+                            .get(&uid)
+                            .cloned()
+                            .unwrap_or_else(|| ("Community Member".to_string(), None));
+                        let title = player_title(&row);
+                        let metric_value = field.value_of(&row);
+                        (
+                            uid,
+                            PublicTomatoLeaderDto {
+                                rank: (offset as usize).saturating_add(i).saturating_add(1),
+                                display_name,
+                                avatar_url,
+                                title,
+                                metric_value,
+                                metric_unit: unit,
+                                thrown: row.tomatoes_thrown,
+                                landed: row.tomatoes_landed,
+                                dodged: row.tomatoes_dodged,
+                                times_hit: row.times_hit,
+                                coins: row.coins,
+                                perfect_catches: row.perfect_catches,
+                                best_hit_streak: row.best_hit_streak,
+                                duels_won: row.duels_won,
+                                duels_lost: row.duels_lost,
+                                fastest_dodge_ms: row.fastest_dodge_ms,
+                                basil_given: row.basil_given,
+                                caprese_plated: row.caprese_plated,
+                                is_self: false,
+                            },
+                        )
+                    })
+                    .collect();
+
+                let tomato_scope_shared = gcfg.share_tomato_economy;
+                let network_name = gcfg
+                    .share_tomato_economy
+                    .then_some(gcfg.network_name.clone())
+                    .flatten();
+
+                insert_cached_leaderboard(
+                    cache_key,
+                    PublicLeaderboardCacheValue::Tomato {
+                        tomato_scope_shared,
+                        network_name: network_name.clone(),
+                        total_ranked,
+                        entries: entries.clone(),
+                    },
+                );
+                (tomato_scope_shared, network_name, total_ranked, entries)
+            }
+        };
 
     let caller_uid = member
         .as_ref()
         .and_then(|m| m.user_id.parse::<u64>().ok())
         .filter(|&id| id > 0);
-    let user_ids: HashSet<u64> = rows
-        .iter()
-        .filter_map(|r| from_db_id(r.user_id).map(|n| n.get()))
-        .collect();
-    let identities = resolve_public_member_identities(&state, gid, &peer_gids, &user_ids).await;
 
-    let entries: Vec<PublicTomatoLeaderDto> = rows
+    // Personalize `is_self` per caller without ever storing caller-specific state in the cache.
+    let entries: Vec<PublicTomatoLeaderDto> = cached_entries
         .into_iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let uid = from_db_id(row.user_id).map(|n| n.get()).unwrap_or(0);
-            let (display_name, avatar_url) = identities
-                .get(&uid)
-                .cloned()
-                .unwrap_or_else(|| ("Community Member".to_string(), None));
-            let title = player_title(&row);
-            let metric_value = field.value_of(&row);
-            PublicTomatoLeaderDto {
-                rank: (offset as usize).saturating_add(i).saturating_add(1),
-                display_name,
-                avatar_url,
-                title,
-                metric_value,
-                metric_unit: unit,
-                thrown: row.tomatoes_thrown,
-                landed: row.tomatoes_landed,
-                dodged: row.tomatoes_dodged,
-                times_hit: row.times_hit,
-                coins: row.coins,
-                perfect_catches: row.perfect_catches,
-                best_hit_streak: row.best_hit_streak,
-                duels_won: row.duels_won,
-                duels_lost: row.duels_lost,
-                fastest_dodge_ms: row.fastest_dodge_ms,
-                basil_given: row.basil_given,
-                caprese_plated: row.caprese_plated,
-                is_self: caller_uid.is_some() && caller_uid == Some(uid),
-            }
+        .map(|(uid, mut dto)| {
+            dto.is_self = caller_uid.is_some() && caller_uid == Some(uid);
+            dto
         })
         .collect();
 
     let mut my_opted_out = false;
     let my_standing = if let Some(uid) = caller_uid {
-        let privacy_opt = state
-            .is_privacy_restricted(gid, uid, "game_participation")
-            .await;
+        let privacy_opt = db::tomato::is_game_participation_restricted_any_scope(
+            &state.pool,
+            &privacy_scopes,
+            uid,
+        )
+        .await
+        .unwrap_or(false);
         let game_opt = db::tomato::get_stats(&state.pool, &gcfg.tomato_scope_key, uid)
             .await
             .ok()
@@ -727,10 +1125,10 @@ pub async fn get_public_tomato_leaderboard(
             my_opted_out = true;
             None
         } else {
-            db::tomato::get_public_user_rank(
+            db::tomato::get_public_user_rank_for_scopes(
                 &state.pool,
                 &gcfg.tomato_scope_key,
-                &gcfg.privacy_scope_key,
+                &privacy_scopes,
                 uid,
                 field,
             )
@@ -750,11 +1148,8 @@ pub async fn get_public_tomato_leaderboard(
     let payload = PublicTomatoLeaderboardResponse {
         guild_id: gid.to_string(),
         category: cat_key.to_string(),
-        tomato_scope_shared: gcfg.share_tomato_economy,
-        network_name: gcfg
-            .share_tomato_economy
-            .then_some(gcfg.network_name.clone())
-            .flatten(),
+        tomato_scope_shared,
+        network_name,
         total_ranked,
         limit,
         offset,
@@ -796,6 +1191,7 @@ pub async fn update_public_leaderboard_settings_api(
     )
     .await
     .map_err(|err| internal_db_error("upsert_public_leaderboard_settings", err))?;
+    invalidate_public_leaderboard_cache_for_guild(&state, gid);
     db::admin_audit::record(
         &state.pool,
         super::audit_log::staff_audit_entry(

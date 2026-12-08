@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use chrono::{Duration, Utc};
 use regex::Regex;
 use serde::Serialize;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use tracing::warn;
 
 use crate::serde_snowflake::truncate_chars;
@@ -719,25 +719,116 @@ pub async fn record(pool: &PgPool, entry: AuditEntry) -> Option<i64> {
     }
 }
 
+struct CleanAuditFilter<'a> {
+    guild_id: i64,
+    include_global: bool,
+    category: Option<&'a str>,
+    action: Option<&'a str>,
+    actor_id: Option<i64>,
+    target_type: Option<&'a str>,
+    target_id: Option<&'a str>,
+    target_user_id: Option<i64>,
+    source: Option<&'a str>,
+    search_escaped: Option<String>,
+    from: Option<&'a str>,
+    to: Option<&'a str>,
+    before_id: Option<i64>,
+}
+
+impl<'a> CleanAuditFilter<'a> {
+    fn from_filter(guild_id: u64, filter: &'a AdminAuditFilter<'a>) -> Self {
+        Self {
+            guild_id: guild_id as i64,
+            include_global: filter.include_global,
+            category: filter.category.map(str::trim).filter(|s| !s.is_empty()),
+            action: filter.action.map(str::trim).filter(|s| !s.is_empty()),
+            actor_id: filter.actor_id.map(|id| id as i64),
+            target_type: filter.target_type.map(str::trim).filter(|s| !s.is_empty()),
+            target_id: filter.target_id.map(str::trim).filter(|s| !s.is_empty()),
+            target_user_id: filter.target_user_id.map(|id| id as i64),
+            source: filter.source.map(str::trim).filter(|s| !s.is_empty()),
+            search_escaped: filter
+                .search
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::db::escape_like_pattern),
+            from: filter.from.map(str::trim).filter(|s| !s.is_empty()),
+            to: filter.to.map(str::trim).filter(|s| !s.is_empty()),
+            before_id: filter.before_id,
+        }
+    }
+}
+
+fn push_audit_filter_predicates(
+    qb: &mut QueryBuilder<Postgres>,
+    f: &CleanAuditFilter<'_>,
+    include_before_id: bool,
+) {
+    if f.include_global && f.guild_id != 0 {
+        qb.push(" WHERE guild_id IN (")
+            .push_bind(f.guild_id)
+            .push(", 0)");
+    } else {
+        qb.push(" WHERE guild_id = ").push_bind(f.guild_id);
+    }
+
+    if let Some(cat) = f.category {
+        qb.push(" AND category = ").push_bind(cat.to_string());
+    }
+    if let Some(act) = f.action {
+        qb.push(" AND action = ").push_bind(act.to_string());
+    }
+    if let Some(aid) = f.actor_id {
+        qb.push(" AND actor_id = ").push_bind(aid);
+    }
+    if let Some(tt) = f.target_type {
+        qb.push(" AND target_type = ").push_bind(tt.to_string());
+    }
+    if let Some(tid) = f.target_id {
+        qb.push(" AND target_id = ").push_bind(tid.to_string());
+    }
+    if let Some(tuid) = f.target_user_id {
+        qb.push(" AND target_user_id = ").push_bind(tuid);
+    }
+    if let Some(src) = f.source {
+        qb.push(" AND source = ").push_bind(src.to_string());
+    }
+    if let Some(ref s) = f.search_escaped {
+        qb.push(" AND (LOWER(summary) LIKE '%' || LOWER(")
+            .push_bind(s.clone())
+            .push(r") || '%' ESCAPE '\' OR LOWER(action) LIKE '%' || LOWER(")
+            .push_bind(s.clone())
+            .push(r") || '%' ESCAPE '\' OR LOWER(actor_name) LIKE '%' || LOWER(")
+            .push_bind(s.clone())
+            .push(r") || '%' ESCAPE '\' OR LOWER(target_label) LIKE '%' || LOWER(")
+            .push_bind(s.clone())
+            .push(r") || '%' ESCAPE '\' OR LOWER(COALESCE(target_id, '')) LIKE '%' || LOWER(")
+            .push_bind(s.clone())
+            .push(r") || '%' ESCAPE '\' OR LOWER(details::text) LIKE '%' || LOWER(")
+            .push_bind(s.clone())
+            .push(r") || '%' ESCAPE '\')");
+    }
+    if let Some(from) = f.from {
+        qb.push(" AND created_at >= ").push_bind(from.to_string());
+    }
+    if let Some(to) = f.to {
+        qb.push(" AND created_at <= ").push_bind(to.to_string());
+    }
+    if include_before_id && let Some(before_id) = f.before_id {
+        qb.push(" AND id < ").push_bind(before_id);
+    }
+}
+
 /// Query filtered `admin_audit_logs` rows with total matching count (independent of pagination).
+/// Uses dynamic `sqlx::QueryBuilder` so PostgreSQL keeps specialized composite/partial B-tree
+/// indexes active instead of falling back to generic-plan `($N IS NULL OR ...)` scans.
 /// Returns `(rows, total_count, has_more)`.
 pub async fn list_filtered(
     pool: &PgPool,
     guild_id: u64,
     filter: &AdminAuditFilter<'_>,
 ) -> sqlx::Result<(Vec<AdminAuditRow>, i64, bool)> {
-    let category_clean = filter.category.map(str::trim).filter(|s| !s.is_empty());
-    let action_clean = filter.action.map(str::trim).filter(|s| !s.is_empty());
-    let target_type_clean = filter.target_type.map(str::trim).filter(|s| !s.is_empty());
-    let target_id_clean = filter.target_id.map(str::trim).filter(|s| !s.is_empty());
-    let source_clean = filter.source.map(str::trim).filter(|s| !s.is_empty());
-    let search_escaped = filter
-        .search
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(crate::db::escape_like_pattern);
-    let from_clean = filter.from.map(str::trim).filter(|s| !s.is_empty());
-    let to_clean = filter.to.map(str::trim).filter(|s| !s.is_empty());
+    let clean = CleanAuditFilter::from_filter(guild_id, filter);
     let limit = filter.limit.clamp(1, 200);
     let offset = if filter.before_id.is_some() {
         0
@@ -746,94 +837,28 @@ pub async fn list_filtered(
     };
     let fetch_limit = limit + 1;
 
-    let (total_count,): (i64,) = sqlx::query_as(
-        r#"
-        SELECT COUNT(*)
-        FROM admin_audit_logs
-        WHERE (guild_id = $1 OR ($2 AND guild_id = 0))
-          AND ($3::text IS NULL OR category = $3)
-          AND ($4::text IS NULL OR action = $4)
-          AND ($5::bigint IS NULL OR actor_id = $5)
-          AND ($6::text IS NULL OR target_type = $6)
-          AND ($7::text IS NULL OR target_id = $7)
-          AND ($8::bigint IS NULL OR target_user_id = $8)
-          AND ($9::text IS NULL OR source = $9)
-          AND (
-              $10::text IS NULL
-              OR LOWER(summary) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(action) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(actor_name) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(target_label) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(COALESCE(target_id, '')) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(details::text) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-          )
-          AND ($11::text IS NULL OR created_at >= $11)
-          AND ($12::text IS NULL OR created_at <= $12)
-        "#,
-    )
-    .bind(guild_id as i64)
-    .bind(filter.include_global)
-    .bind(category_clean)
-    .bind(action_clean)
-    .bind(filter.actor_id.map(|id| id as i64))
-    .bind(target_type_clean)
-    .bind(target_id_clean)
-    .bind(filter.target_user_id.map(|id| id as i64))
-    .bind(source_clean)
-    .bind(search_escaped.as_deref())
-    .bind(from_clean)
-    .bind(to_clean)
-    .fetch_one(pool)
-    .await?;
+    let mut count_qb = QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM admin_audit_logs");
+    push_audit_filter_predicates(&mut count_qb, &clean, false);
+    let (total_count,): (i64,) = count_qb.build_query_as().fetch_one(pool).await?;
 
-    let mut rows: Vec<AdminAuditRow> = sqlx::query_as(
-        r#"
-        SELECT
-            id, guild_id, actor_id, actor_name, category, action,
-            target_type, target_id, target_user_id, target_label,
-            summary, details::text AS details_json, source, created_at
-        FROM admin_audit_logs
-        WHERE (guild_id = $1 OR ($2 AND guild_id = 0))
-          AND ($3::text IS NULL OR category = $3)
-          AND ($4::text IS NULL OR action = $4)
-          AND ($5::bigint IS NULL OR actor_id = $5)
-          AND ($6::text IS NULL OR target_type = $6)
-          AND ($7::text IS NULL OR target_id = $7)
-          AND ($8::bigint IS NULL OR target_user_id = $8)
-          AND ($9::text IS NULL OR source = $9)
-          AND (
-              $10::text IS NULL
-              OR LOWER(summary) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(action) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(actor_name) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(target_label) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(COALESCE(target_id, '')) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(details::text) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-          )
-          AND ($11::text IS NULL OR created_at >= $11)
-          AND ($12::text IS NULL OR created_at <= $12)
-          AND ($13::bigint IS NULL OR id < $13)
-        ORDER BY created_at DESC, id DESC
-        LIMIT $14 OFFSET $15
-        "#,
-    )
-    .bind(guild_id as i64)
-    .bind(filter.include_global)
-    .bind(category_clean)
-    .bind(action_clean)
-    .bind(filter.actor_id.map(|id| id as i64))
-    .bind(target_type_clean)
-    .bind(target_id_clean)
-    .bind(filter.target_user_id.map(|id| id as i64))
-    .bind(source_clean)
-    .bind(search_escaped.as_deref())
-    .bind(from_clean)
-    .bind(to_clean)
-    .bind(filter.before_id)
-    .bind(fetch_limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await?;
+    if total_count == 0 {
+        return Ok((Vec::new(), 0, false));
+    }
+
+    let mut rows_qb = QueryBuilder::<Postgres>::new(
+        "SELECT id, guild_id, actor_id, actor_name, category, action, \
+         target_type, target_id, target_user_id, target_label, \
+         summary, details::text AS details_json, source, created_at \
+         FROM admin_audit_logs",
+    );
+    push_audit_filter_predicates(&mut rows_qb, &clean, true);
+    rows_qb
+        .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+        .push_bind(fetch_limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
+
+    let mut rows: Vec<AdminAuditRow> = rows_qb.build_query_as().fetch_all(pool).await?;
 
     let has_more = rows.len() > limit as usize;
     if has_more {
@@ -850,66 +875,21 @@ pub async fn list_for_export(
     filter: &AdminAuditFilter<'_>,
     max_rows: usize,
 ) -> sqlx::Result<(Vec<AdminAuditRow>, bool)> {
-    let category_clean = filter.category.map(str::trim).filter(|s| !s.is_empty());
-    let action_clean = filter.action.map(str::trim).filter(|s| !s.is_empty());
-    let target_type_clean = filter.target_type.map(str::trim).filter(|s| !s.is_empty());
-    let target_id_clean = filter.target_id.map(str::trim).filter(|s| !s.is_empty());
-    let source_clean = filter.source.map(str::trim).filter(|s| !s.is_empty());
-    let search_escaped = filter
-        .search
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(crate::db::escape_like_pattern);
-    let from_clean = filter.from.map(str::trim).filter(|s| !s.is_empty());
-    let to_clean = filter.to.map(str::trim).filter(|s| !s.is_empty());
+    let clean = CleanAuditFilter::from_filter(guild_id, filter);
     let capped = max_rows.clamp(1, AUDIT_CSV_MAX_ROWS);
     let fetch_limit = (capped + 1) as i64;
 
-    let mut rows: Vec<AdminAuditRow> = sqlx::query_as(
-        r#"
-        SELECT
-            id, guild_id, actor_id, actor_name, category, action,
-            target_type, target_id, target_user_id, target_label,
-            summary, details::text AS details_json, source, created_at
-        FROM admin_audit_logs
-        WHERE (guild_id = $1 OR ($2 AND guild_id = 0))
-          AND ($3::text IS NULL OR category = $3)
-          AND ($4::text IS NULL OR action = $4)
-          AND ($5::bigint IS NULL OR actor_id = $5)
-          AND ($6::text IS NULL OR target_type = $6)
-          AND ($7::text IS NULL OR target_id = $7)
-          AND ($8::bigint IS NULL OR target_user_id = $8)
-          AND ($9::text IS NULL OR source = $9)
-          AND (
-              $10::text IS NULL
-              OR LOWER(summary) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(action) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(actor_name) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(target_label) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(COALESCE(target_id, '')) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-              OR LOWER(details::text) LIKE '%' || LOWER($10) || '%' ESCAPE '\'
-          )
-          AND ($11::text IS NULL OR created_at >= $11)
-          AND ($12::text IS NULL OR created_at <= $12)
-        ORDER BY created_at DESC, id DESC
-        LIMIT $13
-        "#,
-    )
-    .bind(guild_id as i64)
-    .bind(filter.include_global)
-    .bind(category_clean)
-    .bind(action_clean)
-    .bind(filter.actor_id.map(|id| id as i64))
-    .bind(target_type_clean)
-    .bind(target_id_clean)
-    .bind(filter.target_user_id.map(|id| id as i64))
-    .bind(source_clean)
-    .bind(search_escaped.as_deref())
-    .bind(from_clean)
-    .bind(to_clean)
-    .bind(fetch_limit)
-    .fetch_all(pool)
-    .await?;
+    let mut qb = QueryBuilder::<Postgres>::new(
+        "SELECT id, guild_id, actor_id, actor_name, category, action, \
+         target_type, target_id, target_user_id, target_label, \
+         summary, details::text AS details_json, source, created_at \
+         FROM admin_audit_logs",
+    );
+    push_audit_filter_predicates(&mut qb, &clean, false);
+    qb.push(" ORDER BY created_at DESC, id DESC LIMIT ")
+        .push_bind(fetch_limit);
+
+    let mut rows: Vec<AdminAuditRow> = qb.build_query_as().fetch_all(pool).await?;
 
     let truncated = rows.len() > capped;
     if truncated {
@@ -944,7 +924,8 @@ pub async fn get_by_id(
     .await
 }
 
-/// Compute dashboard summary counters and facet lists for `guild_id` (and optionally `guild_id = 0`).
+/// Compute dashboard summary counters and facet lists for `guild_id` (and optionally `guild_id = 0`)
+/// in a single materialized CTE scan instead of four separate full-guild table scans.
 pub async fn get_facets_and_summary(
     pool: &PgPool,
     guild_id: u64,
@@ -954,68 +935,77 @@ pub async fn get_facets_and_summary(
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
 
-    let (total_all, last_24h, distinct_actors_24h): (i64, i64, i64) = sqlx::query_as(
-        r#"
-        SELECT
-            COUNT(*)::bigint,
-            COUNT(*) FILTER (WHERE created_at >= $3)::bigint,
-            COUNT(DISTINCT actor_id) FILTER (WHERE created_at >= $3 AND actor_id IS NOT NULL)::bigint
-        FROM admin_audit_logs
-        WHERE guild_id = $1 OR ($2 AND guild_id = 0)
-        "#,
-    )
-    .bind(guild_id as i64)
-    .bind(include_global)
-    .bind(&cutoff_24h)
-    .fetch_one(pool)
-    .await?;
+    let mut qb = QueryBuilder::<Postgres>::new(
+        "WITH scoped AS MATERIALIZED ( \
+             SELECT actor_id, category, source, action, created_at \
+             FROM admin_audit_logs \
+             WHERE ",
+    );
+    if include_global && guild_id != 0 {
+        qb.push("guild_id IN (")
+            .push_bind(guild_id as i64)
+            .push(", 0)");
+    } else {
+        qb.push("guild_id = ").push_bind(guild_id as i64);
+    }
+    qb.push(
+        "), summary AS ( \
+             SELECT \
+                 COUNT(*)::bigint AS total_all, \
+                 COUNT(*) FILTER (WHERE created_at >= ",
+    );
+    qb.push_bind(cutoff_24h.clone());
+    qb.push(
+        ")::bigint AS last_24h, \
+                 COUNT(DISTINCT actor_id) FILTER (WHERE created_at >= ",
+    );
+    qb.push_bind(cutoff_24h);
+    qb.push(
+        " AND actor_id IS NOT NULL)::bigint AS distinct_actors_24h \
+             FROM scoped \
+         ), cats AS ( \
+             SELECT category, COUNT(*)::bigint AS cnt \
+             FROM scoped \
+             GROUP BY category \
+         ), srcs AS ( \
+             SELECT source, COUNT(*)::bigint AS cnt \
+             FROM scoped \
+             GROUP BY source \
+         ), acts AS ( \
+             SELECT DISTINCT action \
+             FROM scoped \
+         ) \
+         SELECT \
+             s.total_all, \
+             s.last_24h, \
+             s.distinct_actors_24h, \
+             COALESCE((SELECT jsonb_object_agg(category, cnt) FROM cats), '{}'::jsonb)::text, \
+             COALESCE((SELECT jsonb_object_agg(source, cnt) FROM srcs), '{}'::jsonb)::text, \
+             COALESCE((SELECT array_agg(action ORDER BY action ASC) FROM acts), ARRAY[]::text[]) \
+         FROM summary s",
+    );
 
-    let category_rows: Vec<(String, i64)> = sqlx::query_as(
-        r#"
-        SELECT category, COUNT(*)::bigint
-        FROM admin_audit_logs
-        WHERE guild_id = $1 OR ($2 AND guild_id = 0)
-        GROUP BY category
-        "#,
-    )
-    .bind(guild_id as i64)
-    .bind(include_global)
-    .fetch_all(pool)
-    .await?;
+    let (
+        total_all,
+        last_24h,
+        distinct_actors_24h,
+        by_category_json,
+        by_source_json,
+        available_actions,
+    ): (i64, i64, i64, String, String, Vec<String>) = qb.build_query_as().fetch_one(pool).await?;
 
-    let source_rows: Vec<(String, i64)> = sqlx::query_as(
-        r#"
-        SELECT source, COUNT(*)::bigint
-        FROM admin_audit_logs
-        WHERE guild_id = $1 OR ($2 AND guild_id = 0)
-        GROUP BY source
-        "#,
-    )
-    .bind(guild_id as i64)
-    .bind(include_global)
-    .fetch_all(pool)
-    .await?;
-
-    let action_rows: Vec<(String,)> = sqlx::query_as(
-        r#"
-        SELECT DISTINCT action
-        FROM admin_audit_logs
-        WHERE guild_id = $1 OR ($2 AND guild_id = 0)
-        ORDER BY action ASC
-        "#,
-    )
-    .bind(guild_id as i64)
-    .bind(include_global)
-    .fetch_all(pool)
-    .await?;
+    let by_category: BTreeMap<String, i64> =
+        serde_json::from_str(&by_category_json).unwrap_or_default();
+    let by_source: BTreeMap<String, i64> =
+        serde_json::from_str(&by_source_json).unwrap_or_default();
 
     Ok(AdminAuditFacets {
         total_all,
         last_24h,
         distinct_actors_24h,
-        by_category: category_rows.into_iter().collect(),
-        by_source: source_rows.into_iter().collect(),
-        available_actions: action_rows.into_iter().map(|(a,)| a).collect(),
+        by_category,
+        by_source,
+        available_actions,
     })
 }
 

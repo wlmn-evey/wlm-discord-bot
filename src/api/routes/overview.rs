@@ -179,13 +179,25 @@ pub async fn get_overview(
     let ready_for_graduation_count = if let Some(gid) = guild_id_raw
         && !new_member_ids.is_empty()
     {
-        let counts = db::activity::get_all_message_counts(&state.pool, gid)
+        if threshold <= 0 {
+            new_in_town_count
+        } else {
+            let new_ids_i64: Vec<i64> = new_member_ids.iter().map(|&id| id as i64).collect();
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint
+                 FROM activity
+                 WHERE guild_id = $1
+                   AND user_id = ANY($2)
+                   AND message_count >= $3",
+            )
+            .bind(gid as i64)
+            .bind(&new_ids_i64)
+            .bind(threshold)
+            .fetch_one(&state.pool)
             .await
-            .unwrap_or_default();
-        new_member_ids
-            .iter()
-            .filter(|uid| counts.get(uid).copied().unwrap_or(0) >= threshold)
-            .count()
+            .unwrap_or(0);
+            usize::try_from(count).unwrap_or(0)
+        }
     } else {
         0
     };
