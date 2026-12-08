@@ -5,6 +5,7 @@ import {
   ArrowPathIcon,
   CheckBadgeIcon,
   Cog6ToothIcon,
+  ExclamationTriangleIcon,
   ShieldCheckIcon,
   TrashIcon,
   XMarkIcon,
@@ -370,7 +371,13 @@ export default function PrivacyAdmin() {
       const report = await apiFetch('/api/admin/privacy/retention/run', { method: 'POST' });
       setConfirmRetention(false);
       setRetentionReport(report);
-      toast.success('Retention cleanup sweep finished.');
+      if (report.dsr_archive_skipped_missing_secret) {
+        toast.warning(
+          'Daily retention cleanup finished for operational tables, but DSR compliance archiving was skipped because PRIVACY_ARCHIVE_HASH_SECRET (32+ chars) is not configured.'
+        );
+      } else {
+        toast.success('Retention cleanup sweep finished.');
+      }
       await Promise.all([
         loadDsrs().catch(() => {}),
         loadArchive().catch(() => {}),
@@ -388,6 +395,7 @@ export default function PrivacyAdmin() {
 
   const retentionDays = settings?.retention_days ?? settingsForm.retention_days;
   const archiveDays = settings?.dsr_archive_days ?? settingsForm.dsr_archive_days;
+  const archiveSecretMissing = settings?.archive_hash_secret_configured === false;
 
   const ribbonMetrics = useMemo(
     () => [
@@ -536,6 +544,30 @@ export default function PrivacyAdmin() {
             </div>
           </section>
         </div>
+
+        {/* Missing Archive Hash Secret Warning Banner (Decision 4A / PRIV-02) */}
+        {archiveSecretMissing && (
+          <div
+            role="alert"
+            className="rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink px-4 py-3.5 sm:px-5 flex items-start gap-3"
+          >
+            <ExclamationTriangleIcon className="h-5 w-5 shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="text-xs sm:text-sm space-y-1 leading-relaxed">
+              <p className="font-semibold">
+                DSR Compliance Archiving Paused — Missing{' '}
+                <code className="font-mono text-xs">PRIVACY_ARCHIVE_HASH_SECRET</code>
+              </p>
+              <p>
+                Daily retention cleanup still runs automatically for operational tables (expired
+                sessions, lifted opt-outs, revoked consents, abandoned DSR scrubbing, old audit
+                logs, and SAM snapshots), but finalized Data Subject Requests cannot be moved into
+                the hashed compliance archive until a 32+ character{' '}
+                <code className="font-mono text-xs">PRIVACY_ARCHIVE_HASH_SECRET</code> is set in the
+                bot environment.
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* Architectural Bottom-Border Hairline Tab Strip */}
         <div
@@ -963,8 +995,16 @@ export default function PrivacyAdmin() {
 
                 {retentionReport && (
                   <dl className="rounded-xl bg-card border border-line divide-y divide-line text-xs">
+                    {retentionReport.dsr_archive_skipped_missing_secret && (
+                      <div className="px-4 py-2.5 bg-ochre-bg text-ochre-ink font-medium">
+                        DSR compliance archiving was skipped because{' '}
+                        <code className="font-mono">PRIVACY_ARCHIVE_HASH_SECRET</code> (32+ chars)
+                        is not configured; operational cleanup steps still completed.
+                      </div>
+                    )}
                     {[
                       ['DSRs archived', retentionReport.dsrs_archived],
+                      ['Abandoned DSRs scrubbed (>90d)', retentionReport.abandoned_dsrs_scrubbed],
                       [
                         'DSRs skipped (archive integrity mismatch)',
                         retentionReport.dsrs_skipped_integrity,
@@ -979,6 +1019,7 @@ export default function PrivacyAdmin() {
                       ],
                       ['Stale sessions pruned', retentionReport.stale_sessions_pruned],
                       ['Old SAM history rows pruned', retentionReport.sam_history_pruned],
+                      ['Old admin audit logs pruned', retentionReport.admin_audit_logs_pruned],
                     ].map(([label, val]) => (
                       <div key={label} className="px-4 py-2.5 flex items-center justify-between gap-3">
                         <dt className="text-ink-secondary">{label}</dt>

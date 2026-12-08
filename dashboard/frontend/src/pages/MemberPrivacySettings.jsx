@@ -23,6 +23,13 @@ const AUTH_ERROR_MESSAGES = {
   unauthorized: 'Could not verify your Discord account. Please try signing in again.',
 };
 
+const PROFILE_CENSUS_DESCRIPTIONS = {
+  profile_data:
+    'Controls your optional community profile (bio, pronouns, timezone, and birthday). Pausing blocks /profile edits, hides your profile, and skips birthday announcements.',
+  census_data:
+    'Controls your optional Onboarding Census responses. Pausing blocks new /census submissions and immediately clears any saved census responses.',
+};
+
 function formatStepBreakdown(steps, actions) {
   const matches = (steps || []).filter((s) => actions.includes(s.action) && s.row_count > 0);
   if (matches.length === 0) return 'None found';
@@ -101,15 +108,20 @@ export default function MemberPrivacySettings() {
     setSearchParams(next, { replace: true });
   }, [searchParams, setSearchParams]);
 
-  const resetSessionState = useCallback(() => {
-    cancelPendingPreview();
-    setMember(null);
-    setState(null);
-    setErasurePreview(null);
-    setConfirmErasureOpen(false);
-    setErasureDone(null);
-    setError(null);
-  }, [cancelPendingPreview]);
+  const resetSessionState = useCallback(
+    ({ preserveErasureDone = false } = {}) => {
+      cancelPendingPreview();
+      setMember(null);
+      setState(null);
+      setErasurePreview(null);
+      setConfirmErasureOpen(false);
+      if (!preserveErasureDone) {
+        setErasureDone(null);
+      }
+      setError(null);
+    },
+    [cancelPendingPreview]
+  );
 
   const handleMutationError = useCallback(
     (err, fallback) => {
@@ -124,7 +136,7 @@ export default function MemberPrivacySettings() {
   );
 
   const loadAll = useCallback(
-    async ({ silent = false } = {}) => {
+    async ({ silent = false, preserveErasureDone = false } = {}) => {
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -153,7 +165,7 @@ export default function MemberPrivacySettings() {
       } catch (err) {
         if (err?.name === 'AbortError' || seq !== requestSeqRef.current) return;
         if (err.status === 401) {
-          resetSessionState();
+          resetSessionState({ preserveErasureDone });
         } else if (err.status === 403) {
           setState(null);
           setErasurePreview(null);
@@ -213,17 +225,21 @@ export default function MemberPrivacySettings() {
     }
   };
 
-  const toggleConsent = async (option) => {
+  const setConsentState = async (option, enable) => {
     if (busyKey) return;
     setBusyKey(`c:${option.key}`);
     try {
-      if (option.active) {
+      if (!enable) {
         await apiFetch(`/api/member/privacy/consents/${encodeURIComponent(option.key)}`, {
           method: 'DELETE',
           suppressUnauthorized: true,
           guildId: selectedGuildId,
         });
-        toast.success(`Revoked ${option.label}.`);
+        if (option.key === 'census_data') {
+          toast.success(`Paused ${option.label} and cleared any saved census responses.`);
+        } else {
+          toast.success(`Paused ${option.label}.`);
+        }
       } else {
         await apiFetch('/api/member/privacy/consents', {
           method: 'POST',
@@ -313,16 +329,23 @@ export default function MemberPrivacySettings() {
         guildId: targetGuildId,
         body: JSON.stringify({ confirm: true, scope: scopeToExecute }),
       });
-      setErasureDone({ summary: res.summary, scope: scopeToExecute });
+      const sessionCleared = Boolean(res.session_cleared);
+      setErasureDone({ summary: res.summary, scope: scopeToExecute, sessionCleared });
       setErasurePreview(null);
       setConfirmErasureOpen(false);
-      if (scopeToExecute === 'guild') {
+      if (scopeToExecute === 'guild' && !sessionCleared) {
         toast.success('Your personal data for this server has been erased.');
-        await loadAll({ silent: true });
+        await loadAll({ silent: true, preserveErasureDone: true });
+      } else if (scopeToExecute === 'guild') {
+        resetSessionState({ preserveErasureDone: true });
+        toast.success(
+          'Your personal data for this server has been erased and your session was signed out.'
+        );
       } else {
-        setMember(null);
-        setState(null);
-        toast.success('Your personal data across all servers has been erased and you have been signed out.');
+        resetSessionState({ preserveErasureDone: true });
+        toast.success(
+          'Your personal data across all servers has been erased and you have been signed out.'
+        );
       }
     } catch (err) {
       handleMutationError(err, 'Deletion failed.');
@@ -417,8 +440,9 @@ export default function MemberPrivacySettings() {
                 Removed {erasureDone.summary.total_deleted} personal record(s), redacted/anonymized{' '}
                 {erasureDone.summary.total_anonymized} community contribution(s), and kept{' '}
                 {erasureDone.summary.total_exempt} safety/moderation record(s).
-                {erasureDone.scope === 'guild' &&
-                  ' You remain signed in so you can manage other servers or adjust opt-outs.'}
+                {erasureDone.scope === 'guild' && !erasureDone.sessionCleared
+                  ? ' You remain signed in so you can manage other servers or adjust opt-outs.'
+                  : ' Your session has been signed out.'}
               </p>
             </div>
           )}
@@ -495,40 +519,43 @@ export default function MemberPrivacySettings() {
                     </p>
                   </div>
                   <div className="space-y-2.5">
-                    {(state.restriction_options || []).map((opt) => {
-                      const isBusy = busyKey === `r:${opt.key}`;
-                      return (
-                        <div
-                          key={opt.key}
-                          className="wlm-inset p-4 flex flex-wrap items-center justify-between gap-3"
-                        >
-                          <div>
-                            <p className="text-sm font-semibold text-ink">{opt.label}</p>
-                            <p className="text-xs text-ink-muted">
-                              {opt.active
-                                ? 'Paused — no new data is being collected.'
-                                : 'Active — normal participation.'}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={Boolean(busyKey)}
-                            onClick={() => toggleRestriction(opt)}
-                            className={`wlm-pressable rounded-xl px-3.5 py-2 text-xs font-semibold transition-opacity disabled:opacity-60 ${
-                              opt.active
-                                ? 'bg-sage-fill hover:opacity-90 text-on-accent'
-                                : 'bg-ochre-fill hover:opacity-90 text-on-accent'
-                            }`}
+                    {(state.restriction_options || [])
+                      .filter((opt) => opt.key !== 'profile_data' && opt.key !== 'census_data')
+                      .map((opt) => {
+                        const isBusy = busyKey === `r:${opt.key}`;
+                        const isPaused = Boolean(opt.paused || opt.active);
+                        return (
+                          <div
+                            key={opt.key}
+                            className="wlm-inset p-4 flex flex-wrap items-center justify-between gap-3"
                           >
-                            {isBusy
-                              ? 'Saving...'
-                              : opt.active
-                                ? 'Resume Collection'
-                                : 'Opt Out / Pause'}
-                          </button>
-                        </div>
-                      );
-                    })}
+                            <div>
+                              <p className="text-sm font-semibold text-ink">{opt.label}</p>
+                              <p className="text-xs text-ink-muted">
+                                {isPaused
+                                  ? 'Paused — no new data is being collected.'
+                                  : 'Active — normal participation.'}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={Boolean(busyKey)}
+                              onClick={() => toggleRestriction({ ...opt, active: isPaused })}
+                              className={`wlm-pressable rounded-xl px-3.5 py-2 text-xs font-semibold transition-opacity disabled:opacity-60 ${
+                                isPaused
+                                  ? 'bg-sage-fill hover:opacity-90 text-on-accent'
+                                  : 'bg-ochre-fill hover:opacity-90 text-on-accent'
+                              }`}
+                            >
+                              {isBusy
+                                ? 'Saving...'
+                                : isPaused
+                                  ? 'Resume Collection'
+                                  : 'Opt Out / Pause'}
+                            </button>
+                          </div>
+                        );
+                      })}
                   </div>
                   {state.opt_out_persistence_notice && (
                     <div className="rounded-xl bg-accent-soft border border-accent-border p-3.5 text-xs text-accent-ink flex gap-2.5">
@@ -538,47 +565,87 @@ export default function MemberPrivacySettings() {
                   )}
                 </section>
 
-                {/* Consents */}
+                {/* Profile & Census Controls (Decision 5A / PRIV-03 — real runtime enforcement, zero overlap) */}
                 <section className="space-y-3 border-t border-line pt-6">
                   <div>
-                    <h2 className="font-display text-lg font-semibold text-ink">Optional Consents</h2>
+                    <h2 className="font-display text-lg font-semibold text-ink">
+                      Profile &amp; Census Controls
+                    </h2>
                     <p className="text-xs text-ink-muted mt-0.5">
-                      Control optional sharing and visibility choices across WLM community features.
+                      Control optional community profile and onboarding census processing with
+                      immediate enforcement in Discord and the web dashboard.
                     </p>
                   </div>
                   <div className="space-y-2.5">
-                    {(state.consent_options || []).map((opt) => {
-                      const isBusy = busyKey === `c:${opt.key}`;
-                      return (
-                        <div
-                          key={opt.key}
-                          className="wlm-inset p-4 flex flex-wrap items-center justify-between gap-3"
-                        >
-                          <div>
-                            <p className="text-sm font-semibold text-ink">{opt.label}</p>
-                            <p className="text-xs text-ink-muted">
-                              {opt.active ? 'Enabled' : 'Not enabled'}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={Boolean(busyKey)}
-                            onClick={() => toggleConsent(opt)}
-                            className={`wlm-pressable rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-60 ${
-                              opt.active
-                                ? 'bg-card hover:bg-hover border border-line text-ink'
-                                : 'bg-accent hover:bg-accent-hover text-on-accent'
-                            }`}
+                    {(state.consent_options || [])
+                      .filter((opt) => opt.key === 'profile_data' || opt.key === 'census_data')
+                      .map((opt) => {
+                        const isBusy = busyKey === `c:${opt.key}`;
+                        const isPaused = Boolean(opt.paused);
+                        const isGranted = Boolean(opt.active) && !isPaused;
+                        return (
+                          <div
+                            key={opt.key}
+                            className="wlm-inset p-4 flex flex-wrap items-center justify-between gap-3"
                           >
-                            {isBusy
-                              ? 'Saving...'
-                              : opt.active
-                                ? 'Revoke Consent'
-                                : 'Grant Consent'}
-                          </button>
-                        </div>
-                      );
-                    })}
+                            <div className="max-w-xl space-y-0.5">
+                              <p className="text-sm font-semibold text-ink">{opt.label}</p>
+                              <p className="text-xs text-ink-muted">
+                                {isPaused
+                                  ? 'Paused — submissions and edits are blocked.'
+                                  : isGranted
+                                    ? 'Enabled — active consent recorded.'
+                                    : 'Optional — not yet explicitly enabled or paused.'}
+                              </p>
+                              {PROFILE_CENSUS_DESCRIPTIONS[opt.key] && (
+                                <p className="text-xs text-ink-muted/90 leading-relaxed">
+                                  {PROFILE_CENSUS_DESCRIPTIONS[opt.key]}
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              {isPaused ? (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(busyKey)}
+                                  onClick={() => setConsentState(opt, true)}
+                                  className="wlm-pressable rounded-xl px-3.5 py-2 text-xs font-semibold bg-sage-fill hover:opacity-90 text-on-accent transition-opacity disabled:opacity-60"
+                                >
+                                  {isBusy ? 'Saving...' : 'Re-enable'}
+                                </button>
+                              ) : isGranted ? (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(busyKey)}
+                                  onClick={() => setConsentState(opt, false)}
+                                  className="wlm-pressable rounded-xl px-3.5 py-2 text-xs font-semibold bg-ochre-fill hover:opacity-90 text-on-accent transition-opacity disabled:opacity-60"
+                                >
+                                  {isBusy ? 'Saving...' : 'Pause & Revoke'}
+                                </button>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(busyKey)}
+                                    onClick={() => setConsentState(opt, true)}
+                                    className="wlm-pressable rounded-xl px-3.5 py-2 text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent transition-colors disabled:opacity-60"
+                                  >
+                                    {isBusy ? 'Saving...' : 'Enable'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(busyKey)}
+                                    onClick={() => setConsentState(opt, false)}
+                                    className="wlm-pressable rounded-xl px-3.5 py-2 text-xs font-semibold bg-ochre-fill hover:opacity-90 text-on-accent transition-opacity disabled:opacity-60"
+                                  >
+                                    {isBusy ? 'Saving...' : 'Pause / Block'}
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
                   </div>
                 </section>
 

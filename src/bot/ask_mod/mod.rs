@@ -670,6 +670,10 @@ pub async fn on_thread_message(ctx: &serenity::Context, msg: &Message, state: &A
     let Ok(Some(inquiry)) = ask_mod::get_inquiry_by_thread(&state.pool, guild_id, tid).await else {
         return;
     };
+    // Never ingest new messages into closed or GDPR-erased (`author_id == 0`) Ask-a-Mod threads (`CHAOS-06`).
+    if inquiry.author_id <= 0 || inquiry.status == "closed" {
+        return;
+    }
 
     let uid = msg.author.id;
     let gcfg = state.guild_config(guild_id).await;
@@ -754,6 +758,12 @@ pub async fn on_thread_message_update(ctx: &serenity::Context, msg: &Message, st
         return;
     }
     if is_known_non_thread_channel(&ctx.cache, GuildId::new(guild_id), msg.channel_id.get()) {
+        return;
+    }
+    if let Ok(Some(inquiry)) =
+        ask_mod::get_inquiry_by_thread(&state.pool, guild_id, msg.channel_id.get()).await
+        && (inquiry.author_id <= 0 || inquiry.status == "closed")
+    {
         return;
     }
     let _ =

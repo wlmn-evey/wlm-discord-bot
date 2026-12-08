@@ -28,6 +28,10 @@ pub enum RestrictionChoice {
     BirthdayAnnouncements,
     #[name = "Onboarding check-in DMs"]
     CheckinDms,
+    #[name = "Community profile & details"]
+    ProfileData,
+    #[name = "Onboarding census responses"]
+    CensusData,
 }
 
 impl RestrictionChoice {
@@ -38,14 +42,14 @@ impl RestrictionChoice {
             Self::QaParticipation => "qa_participation",
             Self::BirthdayAnnouncements => "birthday_announcements",
             Self::CheckinDms => "checkin_dms",
+            Self::ProfileData => "profile_data",
+            Self::CensusData => "census_data",
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum ConsentChoice {
-    #[name = "General data processing"]
-    DataProcessing,
     #[name = "XP & leveling tracking"]
     XpTracking,
     #[name = "Community game participation"]
@@ -61,7 +65,6 @@ pub enum ConsentChoice {
 impl ConsentChoice {
     fn as_key(self) -> &'static str {
         match self {
-            Self::DataProcessing => "data_processing",
             Self::XpTracking => "xp_tracking",
             Self::GameParticipation => "game_participation",
             Self::QaParticipation => "qa_participation",
@@ -526,18 +529,29 @@ pub async fn revoke_consent(
     let revoked = privacy::revoke_consent(&state.pool, scope_key, uid, key).await?;
 
     let (color, title, body) = if revoked {
+        let effect = match key {
+            "census_data" => {
+                "Your saved Onboarding Census responses have been cleared and new `/census` submissions are blocked until you grant consent again."
+            }
+            "profile_data" => {
+                "Your community profile is now hidden, `/profile` editing is paused, and birthday announcements are skipped until you grant consent again."
+            }
+            _ => {
+                "The corresponding feature opt-out has been activated immediately so new processing is paused until you opt back in or grant consent again."
+            }
+        };
         (
             Color::ORANGE,
             format!("### ✅ Consent Revoked — {label}"),
             format!(
-                "Your recorded consent for **{label}** has been revoked.\n\n\
-                 -# Note: consent records are kept for transparency and accountability. To immediately pause XP tracking, Tomato/Goose games, Community Q&A, birthday announcements, or onboarding check-in DMs, run `/privacy opt-out`."
+                "Your consent for **{label}** has been revoked.\n\n{effect}\n\n\
+                 -# Re-enable anytime with `/privacy consent` or `/privacy opt-in`."
             ),
         )
     } else {
         (
             Color::BLURPLE,
-            format!("### ℹ️ No Active Consent — {label}"),
+            format!("### ℹ️ Already Revoked — {label}"),
             format!("You did not have an active consent grant for **{label}**."),
         )
     };
@@ -620,6 +634,33 @@ pub async fn retention_target_guild_ids(state: &AppState) -> Vec<u64> {
     out
 }
 
+/// Best-effort lock and archive Discord Ask-a-Mod private threads closed during GDPR erasure
+/// so pre-erasure Discord history cannot continue accepting replies or re-ingesting PII.
+pub async fn lock_and_archive_erased_ask_mod_threads(state: &AppState, threads: &[(u64, u64)]) {
+    if threads.is_empty() {
+        return;
+    }
+    let Some(handle) = state.discord_handle().await else {
+        return;
+    };
+    for &(guild_id, thread_id) in threads {
+        let tid = serenity::ThreadId::new(thread_id);
+        if let Err(err) = serenity::EditThread::new()
+            .locked(true)
+            .archived(true)
+            .execute(&handle.http, tid)
+            .await
+        {
+            warn!(
+                guild_id,
+                thread_id,
+                error = %err,
+                "Best-effort lock/archive of erased Ask a Mod thread failed"
+            );
+        }
+    }
+}
+
 /// Daily background worker that archives expired DSRs (with integrity verification),
 /// anonymizes aged privacy metadata, and prunes stale sessions across all registered guilds
 /// (both active and inactive).
@@ -651,12 +692,13 @@ pub fn spawn_privacy_retention_task(state: AppState) {
                     continue;
                 }
 
-                let Some(secret) = state.config.valid_privacy_archive_hash_secret() else {
+                let secret = state.config.valid_privacy_archive_hash_secret();
+                if secret.is_none() {
                     warn!(
-                        "Skipping daily GDPR privacy retention sweep: PRIVACY_ARCHIVE_HASH_SECRET (min 32 chars) is not configured"
+                        guild_id = gid,
+                        "PRIVACY_ARCHIVE_HASH_SECRET (min 32 chars) is not configured; skipping Step 1 (DSR compliance archiving) while running daily GDPR retention Steps 2–12"
                     );
-                    break;
-                };
+                }
 
                 match privacy::run_retention_cleanup(&state.pool, gid, secret).await {
                     Ok(report) => {
@@ -664,6 +706,9 @@ pub fn spawn_privacy_retention_task(state: AppState) {
                             guild_id = gid,
                             dsrs_archived = report.dsrs_archived,
                             dsrs_skipped = report.dsrs_skipped_integrity,
+                            dsr_archive_skipped_missing_secret =
+                                report.dsr_archive_skipped_missing_secret,
+                            abandoned_dsrs_scrubbed = report.abandoned_dsrs_scrubbed,
                             lifted_restrictions_anonymized = report.lifted_restrictions_anonymized,
                             revoked_consents_scrubbed = report.revoked_consents_scrubbed,
                             stale_sessions_pruned = report.stale_sessions_pruned,

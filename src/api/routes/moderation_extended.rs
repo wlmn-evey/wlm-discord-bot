@@ -371,6 +371,12 @@ pub async fn list_my_appeals(
     let cases_rows = moderation_cases::list_user_appealable_cases(&state.pool, gid, uid)
         .await
         .map_err(map_case_error)?;
+    let case_ids: Vec<i64> = cases_rows.iter().map(|c| c.id).collect();
+    // Join appeals by `case_id` so GDPR-erased/withdrawn appeals (`appellant_id = 0`) still
+    // mark the case as `already_appealed` instead of trapping the UI in a 409 Conflict loop (`CHAOS-01`).
+    let case_appeals = moderation_cases::list_appeals_for_case_ids(&state.pool, gid, &case_ids)
+        .await
+        .map_err(map_case_error)?;
     let appeal_rows = moderation_cases::list_user_appeals(&state.pool, gid, uid)
         .await
         .map_err(map_case_error)?;
@@ -378,7 +384,7 @@ pub async fn list_my_appeals(
     let cases = cases_rows
         .into_iter()
         .map(|c| {
-            let existing = appeal_rows.iter().find(|a| a.case_id == c.id);
+            let existing = case_appeals.iter().find(|a| a.case_id == c.id);
             MemberAppealCaseDto {
                 id: c.id,
                 action: c.action,
@@ -884,16 +890,17 @@ pub async fn resolve_staff_appeal(
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let guild_id = GuildId::new(gid);
 
-    let existing = moderation_cases::get_appeal(&state.pool, gid, appeal_id)
-        .await
-        .map_err(map_case_error)?
-        .ok_or_else(|| {
-            ApiError::with_code(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!("Appeal #{appeal_id} was not found."),
-            )
-        })?;
+    let (existing, target_uid, effective_orig_mod_id) =
+        moderation_cases::get_appeal_with_case_target(&state.pool, gid, appeal_id)
+            .await
+            .map_err(map_case_error)?
+            .ok_or_else(|| {
+                ApiError::with_code(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!("Appeal #{appeal_id} was not found."),
+                )
+            })?;
     if existing.status != "pending" {
         return Err(ApiError::with_code(
             StatusCode::CONFLICT,
@@ -905,15 +912,16 @@ pub async fn resolve_staff_appeal(
         ));
     }
 
-    // Strict conflict-of-interest pre-checks (also enforced atomically inside DB UPDATE).
-    if staff_uid > 0 && existing.appellant_id == staff_uid as i64 {
+    // Strict conflict-of-interest pre-checks using COALESCE(NULLIF(a.appellant_id, 0), ml.target_user_id)
+    // and COALESCE(NULLIF(a.original_moderator_id, 0), ml.moderator_id) (also enforced atomically inside DB UPDATE).
+    if staff_uid > 0 && target_uid == Some(staff_uid) {
         return Err(ApiError::with_code(
             StatusCode::FORBIDDEN,
             "forbidden",
             "Conflict of interest: you cannot review an appeal for a moderation action against your own account.",
         ));
     }
-    if staff_uid > 0 && existing.original_moderator_id == staff_uid as i64 {
+    if staff_uid > 0 && effective_orig_mod_id == staff_uid as i64 {
         return Err(ApiError::with_code(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -922,7 +930,6 @@ pub async fn resolve_staff_appeal(
     }
 
     let clean_status = payload.status.trim().to_ascii_lowercase();
-    let target_uid = from_db_id(existing.appellant_id).map(|n| n.get());
     let will_reverse =
         clean_status == "overturned" && payload.reverse_action && target_uid.is_some();
     let check_orig_mod = matches!(clean_status.as_str(), "overturned" | "reduced");
@@ -933,7 +940,7 @@ pub async fn resolve_staff_appeal(
         &staff,
         staff_uid,
         target_uid,
-        existing.original_moderator_id,
+        effective_orig_mod_id,
         &existing.action,
         will_reverse,
         check_orig_mod,
@@ -1017,7 +1024,10 @@ pub async fn resolve_staff_appeal(
         )
         .field(
             "Appellant",
-            format!("<@{}> (`{}`)", resolved.appellant_id, resolved.appellant_id),
+            match target_uid {
+                Some(uid) => format!("<@{uid}> (`{uid}`)"),
+                None => "Erased Member (`0`)".to_string(),
+            },
         )
         .field(
             "Reviewer",

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -5,7 +7,8 @@ use url::Url;
 
 use crate::db::announcements::{AnnouncementError, validate_iana_timezone_db};
 use crate::db::escape_like_pattern;
-use crate::db::privacy::sanitize_control_chars;
+use crate::db::networks;
+use crate::db::privacy::{is_restricted_for_guild_fail_closed, sanitize_control_chars};
 use crate::serde_snowflake;
 
 pub const DISPLAY_NAME_MAX_LEN: usize = 100;
@@ -263,12 +266,19 @@ pub fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }
 
+const PROFILE_DATA_PAUSED_ERROR: &str = "Your community profile is currently paused by your privacy settings (Profile details). Re-enable Profile details via /privacy consent, /privacy opt-in, or Privacy Settings before editing your profile.";
+
 pub async fn upsert_profile(
     pool: &PgPool,
     guild_id: u64,
     user_id: u64,
     input: &UpsertMemberProfileInput,
 ) -> ProfileResult<MemberProfileRow> {
+    if is_restricted_for_guild_fail_closed(pool, guild_id, user_id, "profile_data").await {
+        return Err(ProfileError::Validation(
+            PROFILE_DATA_PAUSED_ERROR.to_string(),
+        ));
+    }
     let display_name = clean_opt_field(
         Some(&input.display_name),
         DISPLAY_NAME_MAX_LEN,
@@ -351,6 +361,11 @@ pub async fn upsert_profile_modal_fields(
     user_id: u64,
     input: &UpsertProfileModalInput,
 ) -> ProfileResult<MemberProfileRow> {
+    if is_restricted_for_guild_fail_closed(pool, guild_id, user_id, "profile_data").await {
+        return Err(ProfileError::Validation(
+            PROFILE_DATA_PAUSED_ERROR.to_string(),
+        ));
+    }
     let display_name = clean_opt_field(
         Some(&input.display_name),
         DISPLAY_NAME_MAX_LEN,
@@ -413,6 +428,9 @@ pub async fn get_profile(
     guild_id: u64,
     user_id: u64,
 ) -> ProfileResult<Option<MemberProfileRow>> {
+    if is_restricted_for_guild_fail_closed(pool, guild_id, user_id, "profile_data").await {
+        return Ok(None);
+    }
     let row: Option<MemberProfileRow> = sqlx::query_as(
         r#"
         SELECT
@@ -440,6 +458,7 @@ pub async fn delete_profile(pool: &PgPool, guild_id: u64, user_id: u64) -> Profi
 
 /// Paginated, PII-hidden admin list of member profiles with optional literal-safe search on
 /// `display_name` (case-insensitive substring) OR exact `user_id` match.
+/// Automatically hides members who have opted out of or revoked `profile_data` consent.
 pub async fn list_profiles_admin(
     pool: &PgPool,
     guild_id: u64,
@@ -449,6 +468,7 @@ pub async fn list_profiles_admin(
 ) -> ProfileResult<(Vec<MemberProfileListItem>, i64)> {
     let clamped_limit = limit.clamp(1, 100);
     let clamped_offset = offset.clamp(0, 100_000);
+    let privacy_scope = networks::resolve_privacy_scope_key(pool, guild_id).await?;
 
     let trimmed = search.map(str::trim).filter(|s| !s.is_empty());
     if let Some(term) = trimmed
@@ -466,36 +486,84 @@ pub async fn list_profiles_admin(
         let (total,): (i64,) = sqlx::query_as(
             r#"
             SELECT COUNT(*)
-            FROM member_profiles
-            WHERE guild_id = $1
+            FROM member_profiles mp
+            WHERE mp.guild_id = $1
               AND (
-                  display_name ILIKE $2 ESCAPE '\'
-                  OR ($3::bigint IS NOT NULL AND user_id = $3)
+                  mp.display_name ILIKE $2 ESCAPE '\'
+                  OR ($3::bigint IS NOT NULL AND mp.user_id = $3)
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM processing_restrictions pr
+                  WHERE pr.user_id = mp.user_id
+                    AND pr.scope_key = $4
+                    AND pr.restriction_type = 'profile_data'
+                    AND pr.lifted_at IS NULL
+              )
+              AND NOT (
+                  EXISTS (
+                      SELECT 1 FROM privacy_consents pc_rev
+                      WHERE pc_rev.user_id = mp.user_id
+                        AND pc_rev.scope_key = $4
+                        AND pc_rev.consent_type = 'profile_data'
+                        AND pc_rev.revoked_at IS NOT NULL
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM privacy_consents pc_act
+                      WHERE pc_act.user_id = mp.user_id
+                        AND pc_act.scope_key = $4
+                        AND pc_act.consent_type = 'profile_data'
+                        AND pc_act.revoked_at IS NULL
+                  )
               )
             "#,
         )
         .bind(guild_id as i64)
         .bind(&escaped)
         .bind(exact_uid)
+        .bind(&privacy_scope)
         .fetch_one(pool)
         .await?;
 
         let rows: Vec<MemberProfileListItem> = sqlx::query_as(
             r#"
-            SELECT id, user_id, display_name, avatar_url, created_at, updated_at
-            FROM member_profiles
-            WHERE guild_id = $1
+            SELECT mp.id, mp.user_id, mp.display_name, mp.avatar_url, mp.created_at, mp.updated_at
+            FROM member_profiles mp
+            WHERE mp.guild_id = $1
               AND (
-                  display_name ILIKE $2 ESCAPE '\'
-                  OR ($3::bigint IS NOT NULL AND user_id = $3)
+                  mp.display_name ILIKE $2 ESCAPE '\'
+                  OR ($3::bigint IS NOT NULL AND mp.user_id = $3)
               )
-            ORDER BY LOWER(display_name) ASC, id ASC
-            LIMIT $4 OFFSET $5
+              AND NOT EXISTS (
+                  SELECT 1 FROM processing_restrictions pr
+                  WHERE pr.user_id = mp.user_id
+                    AND pr.scope_key = $4
+                    AND pr.restriction_type = 'profile_data'
+                    AND pr.lifted_at IS NULL
+              )
+              AND NOT (
+                  EXISTS (
+                      SELECT 1 FROM privacy_consents pc_rev
+                      WHERE pc_rev.user_id = mp.user_id
+                        AND pc_rev.scope_key = $4
+                        AND pc_rev.consent_type = 'profile_data'
+                        AND pc_rev.revoked_at IS NOT NULL
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM privacy_consents pc_act
+                      WHERE pc_act.user_id = mp.user_id
+                        AND pc_act.scope_key = $4
+                        AND pc_act.consent_type = 'profile_data'
+                        AND pc_act.revoked_at IS NULL
+                  )
+              )
+            ORDER BY LOWER(mp.display_name) ASC, mp.id ASC
+            LIMIT $5 OFFSET $6
             "#,
         )
         .bind(guild_id as i64)
         .bind(&escaped)
         .bind(exact_uid)
+        .bind(&privacy_scope)
         .bind(clamped_limit)
         .bind(clamped_offset)
         .fetch_all(pool)
@@ -503,22 +571,75 @@ pub async fn list_profiles_admin(
 
         Ok((rows, total))
     } else {
-        let (total,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM member_profiles WHERE guild_id = $1")
-                .bind(guild_id as i64)
-                .fetch_one(pool)
-                .await?;
-
-        let rows: Vec<MemberProfileListItem> = sqlx::query_as(
+        let (total,): (i64,) = sqlx::query_as(
             r#"
-            SELECT id, user_id, display_name, avatar_url, created_at, updated_at
-            FROM member_profiles
-            WHERE guild_id = $1
-            ORDER BY LOWER(display_name) ASC, id ASC
-            LIMIT $2 OFFSET $3
+            SELECT COUNT(*)
+            FROM member_profiles mp
+            WHERE mp.guild_id = $1
+              AND NOT EXISTS (
+                  SELECT 1 FROM processing_restrictions pr
+                  WHERE pr.user_id = mp.user_id
+                    AND pr.scope_key = $2
+                    AND pr.restriction_type = 'profile_data'
+                    AND pr.lifted_at IS NULL
+              )
+              AND NOT (
+                  EXISTS (
+                      SELECT 1 FROM privacy_consents pc_rev
+                      WHERE pc_rev.user_id = mp.user_id
+                        AND pc_rev.scope_key = $2
+                        AND pc_rev.consent_type = 'profile_data'
+                        AND pc_rev.revoked_at IS NOT NULL
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM privacy_consents pc_act
+                      WHERE pc_act.user_id = mp.user_id
+                        AND pc_act.scope_key = $2
+                        AND pc_act.consent_type = 'profile_data'
+                        AND pc_act.revoked_at IS NULL
+                  )
+              )
             "#,
         )
         .bind(guild_id as i64)
+        .bind(&privacy_scope)
+        .fetch_one(pool)
+        .await?;
+
+        let rows: Vec<MemberProfileListItem> = sqlx::query_as(
+            r#"
+            SELECT mp.id, mp.user_id, mp.display_name, mp.avatar_url, mp.created_at, mp.updated_at
+            FROM member_profiles mp
+            WHERE mp.guild_id = $1
+              AND NOT EXISTS (
+                  SELECT 1 FROM processing_restrictions pr
+                  WHERE pr.user_id = mp.user_id
+                    AND pr.scope_key = $2
+                    AND pr.restriction_type = 'profile_data'
+                    AND pr.lifted_at IS NULL
+              )
+              AND NOT (
+                  EXISTS (
+                      SELECT 1 FROM privacy_consents pc_rev
+                      WHERE pc_rev.user_id = mp.user_id
+                        AND pc_rev.scope_key = $2
+                        AND pc_rev.consent_type = 'profile_data'
+                        AND pc_rev.revoked_at IS NOT NULL
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM privacy_consents pc_act
+                      WHERE pc_act.user_id = mp.user_id
+                        AND pc_act.scope_key = $2
+                        AND pc_act.consent_type = 'profile_data'
+                        AND pc_act.revoked_at IS NULL
+                  )
+              )
+            ORDER BY LOWER(mp.display_name) ASC, mp.id ASC
+            LIMIT $3 OFFSET $4
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(&privacy_scope)
         .bind(clamped_limit)
         .bind(clamped_offset)
         .fetch_all(pool)
@@ -530,7 +651,8 @@ pub async fn list_profiles_admin(
 
 /// Find members whose birthday matches `local_date` (celebrating Feb 29 birthdays on Feb 28 in
 /// non-leap years), excluding anyone already announced for `local_date` and excluding anyone with
-/// an active GDPR `birthday_announcements` processing restriction in `privacy_scope_key`.
+/// an active GDPR `birthday_announcements` or `profile_data` restriction (or revoked `profile_data`
+/// consent) in `privacy_scope_key`.
 pub async fn find_unannounced_birthdays_for_date(
     pool: &PgPool,
     guild_id: u64,
@@ -566,8 +688,26 @@ pub async fn find_unannounced_birthdays_for_date(
               FROM processing_restrictions pr
               WHERE pr.user_id = mp.user_id
                 AND pr.scope_key = $6
-                AND pr.restriction_type = 'birthday_announcements'
+                AND pr.restriction_type IN ('birthday_announcements', 'profile_data')
                 AND pr.lifted_at IS NULL
+          )
+          AND NOT (
+              EXISTS (
+                  SELECT 1
+                  FROM privacy_consents pc_rev
+                  WHERE pc_rev.user_id = mp.user_id
+                    AND pc_rev.scope_key = $6
+                    AND pc_rev.consent_type = 'profile_data'
+                    AND pc_rev.revoked_at IS NOT NULL
+              )
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM privacy_consents pc_act
+                  WHERE pc_act.user_id = mp.user_id
+                    AND pc_act.scope_key = $6
+                    AND pc_act.consent_type = 'profile_data'
+                    AND pc_act.revoked_at IS NULL
+              )
           )
         ORDER BY LOWER(mp.display_name) ASC, mp.user_id ASC
         "#,
@@ -586,7 +726,8 @@ pub async fn find_unannounced_birthdays_for_date(
 
 /// Atomically claim unannounced celebrants in `birthday_announcement_log` BEFORE posting to
 /// Discord so a post-send database outage can never cause duplicate birthday posts on retry.
-/// Returns the subset of `user_ids` newly claimed by this call (preserving input order).
+/// Uses a single `UNNEST` bulk insert and returns the subset of `user_ids` newly claimed by this
+/// call (preserving input order).
 pub async fn claim_birthdays_for_announcement(
     pool: &PgPool,
     guild_id: u64,
@@ -597,28 +738,33 @@ pub async fn claim_birthdays_for_announcement(
         return Ok(Vec::new());
     }
     let date_key = local_date.format("%Y-%m-%d").to_string();
-    let mut tx = pool.begin().await?;
-    let mut claimed = Vec::with_capacity(user_ids.len());
-    for &uid in user_ids {
-        let inserted: Option<i64> = sqlx::query_scalar(
-            r#"
-            INSERT INTO birthday_announcement_log (guild_id, user_id, announced_date)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (guild_id, user_id, announced_date) DO NOTHING
-            RETURNING user_id
-            "#,
-        )
-        .bind(guild_id as i64)
-        .bind(uid as i64)
-        .bind(&date_key)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if inserted.is_some() {
-            claimed.push(uid);
-        }
-    }
-    tx.commit().await?;
-    Ok(claimed)
+    let ids_i64: Vec<i64> = user_ids.iter().map(|&id| id as i64).collect();
+    let inserted: Vec<i64> = sqlx::query_scalar(
+        r#"
+        INSERT INTO birthday_announcement_log (guild_id, user_id, announced_date)
+        SELECT $1, uid, $3
+        FROM UNNEST($2::bigint[]) AS uid
+        ON CONFLICT (guild_id, user_id, announced_date) DO NOTHING
+        RETURNING user_id
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&ids_i64)
+    .bind(&date_key)
+    .fetch_all(pool)
+    .await?;
+
+    let claimed_set: HashSet<u64> = inserted
+        .into_iter()
+        .filter_map(|id| u64::try_from(id).ok())
+        .collect();
+    let mut seen = HashSet::with_capacity(claimed_set.len());
+    let ordered: Vec<u64> = user_ids
+        .iter()
+        .copied()
+        .filter(|uid| claimed_set.contains(uid) && seen.insert(*uid))
+        .collect();
+    Ok(ordered)
 }
 
 /// Release previously claimed birthday rows when Discord delivery fails so the next tick retries.
@@ -649,7 +795,7 @@ pub async fn unclaim_birthdays_for_announcement(
     Ok(res.rows_affected())
 }
 
-/// Record that birthday announcements were sent for `user_ids` on `local_date` (idempotent).
+/// Record that birthday announcements were sent for `user_ids` on `local_date` (idempotent, batched).
 pub async fn record_birthdays_announced(
     pool: &PgPool,
     guild_id: u64,
@@ -660,39 +806,61 @@ pub async fn record_birthdays_announced(
         return Ok(0);
     }
     let date_key = local_date.format("%Y-%m-%d").to_string();
-    let mut tx = pool.begin().await?;
-    let mut inserted = 0u64;
-    for &uid in user_ids {
-        let res = sqlx::query(
-            r#"
-            INSERT INTO birthday_announcement_log (guild_id, user_id, announced_date)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (guild_id, user_id, announced_date) DO NOTHING
-            "#,
-        )
-        .bind(guild_id as i64)
-        .bind(uid as i64)
-        .bind(&date_key)
-        .execute(&mut *tx)
-        .await?;
-        inserted += res.rows_affected();
-    }
-    tx.commit().await?;
-    Ok(inserted)
+    let ids_i64: Vec<i64> = user_ids.iter().map(|&id| id as i64).collect();
+    let res = sqlx::query(
+        r#"
+        INSERT INTO birthday_announcement_log (guild_id, user_id, announced_date)
+        SELECT $1, uid, $3
+        FROM UNNEST($2::bigint[]) AS uid
+        ON CONFLICT (guild_id, user_id, announced_date) DO NOTHING
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&ids_i64)
+    .bind(&date_key)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }
 
-/// Count profiles with a birthday configured (non-PII aggregate metric for staff overview).
+/// Count visible profiles with a birthday configured (non-PII aggregate metric for staff overview),
+/// excluding members who have opted out of or revoked `profile_data`.
 pub async fn count_profiles_summary(pool: &PgPool, guild_id: u64) -> ProfileResult<(i64, i64)> {
+    let privacy_scope = networks::resolve_privacy_scope_key(pool, guild_id).await?;
     let (total, with_bday): (i64, i64) = sqlx::query_as(
         r#"
         SELECT
             COUNT(*),
-            COUNT(*) FILTER (WHERE birthday_month IS NOT NULL AND birthday_day IS NOT NULL)
-        FROM member_profiles
-        WHERE guild_id = $1
+            COUNT(*) FILTER (WHERE mp.birthday_month IS NOT NULL AND mp.birthday_day IS NOT NULL)
+        FROM member_profiles mp
+        WHERE mp.guild_id = $1
+          AND NOT EXISTS (
+              SELECT 1 FROM processing_restrictions pr
+              WHERE pr.user_id = mp.user_id
+                AND pr.scope_key = $2
+                AND pr.restriction_type = 'profile_data'
+                AND pr.lifted_at IS NULL
+          )
+          AND NOT (
+              EXISTS (
+                  SELECT 1 FROM privacy_consents pc_rev
+                  WHERE pc_rev.user_id = mp.user_id
+                    AND pc_rev.scope_key = $2
+                    AND pc_rev.consent_type = 'profile_data'
+                    AND pc_rev.revoked_at IS NOT NULL
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM privacy_consents pc_act
+                  WHERE pc_act.user_id = mp.user_id
+                    AND pc_act.scope_key = $2
+                    AND pc_act.consent_type = 'profile_data'
+                    AND pc_act.revoked_at IS NULL
+              )
+          )
         "#,
     )
     .bind(guild_id as i64)
+    .bind(&privacy_scope)
     .fetch_one(pool)
     .await?;
     Ok((total, with_bday))

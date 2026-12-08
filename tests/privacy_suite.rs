@@ -973,7 +973,9 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
             .unwrap();
     assert_eq!(guild_b_runs, 1);
 
-    // 4. Retention fails closed (503) when PRIVACY_ARCHIVE_HASH_SECRET is unset!
+    // 4. Decision 4A (`PRIV-02`): When PRIVACY_ARCHIVE_HASH_SECRET is unset, retention succeeds
+    //    (200 OK) with `dsr_archive_skipped_missing_secret = true` while operational cleanup Steps
+    //    2–12 still execute, and settings reports `archive_hash_secret_configured = false`!
     let mut no_secret_env = HashMap::new();
     no_secret_env.insert("GUILD_ID".into(), GUILD_ID.to_string());
     no_secret_env.insert(
@@ -996,7 +998,35 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
     )
     .await;
     let no_secret_app = build_router(no_secret_state);
-    let (st_no_secret, _, _) = send_req(
+    let (st_cfg, _, cfg_body) = send_req(
+        &no_secret_app,
+        Method::GET,
+        "/api/admin/privacy/settings",
+        Some(&no_secret_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK);
+    let cfg_json: serde_json::Value = serde_json::from_str(&cfg_body).unwrap();
+    assert_eq!(cfg_json["archive_hash_secret_configured"], false);
+
+    // Seed an old SAM history row to prove operational cleanup Steps 2-12 still run without secret!
+    let (old_run_id_2,): (i64,) = sqlx::query_as(
+        "INSERT INTO sam_appraisal_runs (guild_id, summary_json, created_at) VALUES ($1, '{}', '2020-01-01T00:00:00Z') RETURNING id",
+    )
+    .bind(GUILD_ID as i64)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sam_channel_history (run_id, channel_id, channel_name, health_score) VALUES ($1, 102, 'old-channel-4a', 55)",
+    )
+    .bind(old_run_id_2)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let (st_no_secret, _, no_secret_body) = send_req(
         &no_secret_app,
         Method::POST,
         "/api/admin/privacy/retention/run",
@@ -1004,7 +1034,11 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
         None,
     )
     .await;
-    assert_eq!(st_no_secret, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(st_no_secret, StatusCode::OK);
+    let no_secret_report: serde_json::Value = serde_json::from_str(&no_secret_body).unwrap();
+    assert_eq!(no_secret_report["dsr_archive_skipped_missing_secret"], true);
+    assert_eq!(no_secret_report["dsrs_archived"], 0);
+    assert!(no_secret_report["sam_history_pruned"].as_i64().unwrap() >= 1);
 
     // 5. Untrusted proxy cannot bypass public DSR rate limit by spoofing X-Forwarded-For!
     for i in 0..4 {

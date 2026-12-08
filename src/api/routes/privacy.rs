@@ -316,6 +316,7 @@ pub struct PrivacyOptionDto {
     pub key: &'static str,
     pub label: &'static str,
     pub active: bool,
+    pub paused: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -357,22 +358,36 @@ pub async fn get_member_privacy_state(
         .await
         .map_err(map_privacy_error)?;
 
-    let restriction_options = ACTIVE_RESTRICTION_TYPES
-        .iter()
-        .map(|&(key, label)| PrivacyOptionDto {
+    let mut restriction_options = Vec::with_capacity(ACTIVE_RESTRICTION_TYPES.len());
+    for &(key, label) in ACTIVE_RESTRICTION_TYPES {
+        let active = restrictions.iter().any(|r| r.restriction_type == key);
+        let paused = if active {
+            true
+        } else {
+            privacy::is_restricted(&state.pool, &gcfg.privacy_scope_key, uid, key)
+                .await
+                .unwrap_or(false)
+        };
+        restriction_options.push(PrivacyOptionDto {
             key,
             label,
-            active: restrictions.iter().any(|r| r.restriction_type == key),
-        })
-        .collect();
-    let consent_options = ACTIVE_CONSENT_TYPES
-        .iter()
-        .map(|&(key, label)| PrivacyOptionDto {
+            active,
+            paused,
+        });
+    }
+    let mut consent_options = Vec::with_capacity(ACTIVE_CONSENT_TYPES.len());
+    for &(key, label) in ACTIVE_CONSENT_TYPES {
+        let active = consents.iter().any(|c| c.consent_type == key);
+        let paused = privacy::is_restricted(&state.pool, &gcfg.privacy_scope_key, uid, key)
+            .await
+            .unwrap_or(false);
+        consent_options.push(PrivacyOptionDto {
             key,
             label,
-            active: consents.iter().any(|c| c.consent_type == key),
-        })
-        .collect();
+            active,
+            paused,
+        });
+    }
 
     Ok(Json(MemberPrivacyStateResponse {
         user_id: member.user_id,
@@ -434,6 +449,7 @@ pub struct MemberSelfDeleteRequest {
 #[derive(Debug, Serialize)]
 pub struct MemberSelfDeleteResponse {
     pub deleted: bool,
+    pub session_cleared: bool,
     pub summary: ErasureSummary,
 }
 
@@ -465,32 +481,52 @@ pub async fn delete_my_data(
             plain_jar,
             Json(MemberSelfDeleteResponse {
                 deleted: false,
+                session_cleared: false,
                 summary: preview,
             }),
         ));
     }
 
-    let (summary, verified_donor_guilds) =
-        privacy::execute_member_erasure_scoped(&state.pool, uid, &target_scope)
-            .await
-            .map_err(map_privacy_error)?;
+    let options = privacy::ErasureExecutionOptions {
+        preserve_session_id: guild_only.then_some(member.session_id.as_deref()).flatten(),
+    };
+    let outcome = privacy::execute_member_erasure_scoped_with_options(
+        &state.pool,
+        uid,
+        &target_scope,
+        options,
+    )
+    .await
+    .map_err(map_privacy_error)?;
+    let summary = outcome.summary;
+    let verified_donor_guilds = outcome.verified_donor_guilds;
+    let closed_ask_mod_threads = outcome.closed_ask_mod_threads;
+    let session_cleared = outcome.session_cleared;
 
-    // Evict in-memory voice XP session state so erased members never accrue retroactive voice XP.
+    // Evict in-memory voice XP session state and guild config cache (in case flag_notify_user_ids
+    // was scrubbed) so erased members never accrue retroactive voice XP or receive stale alerts.
     match &target_scope {
         PrivacyScope::Guild { guild_id, .. } => {
             state.voice_xp_sessions.remove(&(*guild_id, uid));
+            state.invalidate_guild_config(*guild_id);
         }
         PrivacyScope::PlatformAll => {
             state
                 .voice_xp_sessions
                 .retain(|&(_, session_uid), _| session_uid != uid);
+            state.invalidate_all_guild_configs();
         }
         PrivacyScope::Network { guild_ids, .. } => {
             for &gid in guild_ids {
                 state.voice_xp_sessions.remove(&(gid, uid));
+                state.invalidate_guild_config(gid);
             }
         }
     }
+
+    // Best-effort lock & archive open Ask-a-Mod Discord threads closed during erasure (`CHAOS-06`).
+    crate::bot::privacy::lock_and_archive_erased_ask_mod_threads(&state, &closed_ask_mod_threads)
+        .await;
 
     // Revoke Discord Supporter role if the member held any active verified donor links so
     // erasing donor_member_links cannot be used to bypass future refund revocation.
@@ -526,11 +562,12 @@ pub async fn delete_my_data(
         .await;
     }
 
-    if guild_only {
+    if !session_cleared {
         return Ok((
             plain_jar,
             Json(MemberSelfDeleteResponse {
                 deleted: true,
+                session_cleared: false,
                 summary,
             }),
         ));
@@ -552,6 +589,7 @@ pub async fn delete_my_data(
         plain_jar.add(removal),
         Json(MemberSelfDeleteResponse {
             deleted: true,
+            session_cleared: true,
             summary,
         }),
     ))
@@ -992,13 +1030,21 @@ pub async fn execute_admin_dsr_erasure(
         }));
     }
 
-    let (_updated, summary, verified_donor_guilds) =
-        privacy::execute_dsr_erasure_with_audit(&state.pool, guild_id, dsr_id, admin_id)
+    let (_updated, outcome) =
+        privacy::execute_dsr_erasure_with_audit_outcome(&state.pool, guild_id, dsr_id, admin_id)
             .await
             .map_err(map_privacy_error)?;
+    let summary = outcome.summary;
+    let verified_donor_guilds = outcome.verified_donor_guilds;
+    let closed_ask_mod_threads = outcome.closed_ask_mod_threads;
 
-    // Evict in-memory voice XP session state for the erased member in this guild.
+    // Evict in-memory voice XP session state and cached guild settings for the erased member.
     state.voice_xp_sessions.remove(&(guild_id, uid));
+    state.invalidate_guild_config(guild_id);
+
+    // Best-effort lock & archive open Ask-a-Mod Discord threads closed during erasure (`CHAOS-06`).
+    crate::bot::privacy::lock_and_archive_erased_ask_mod_threads(&state, &closed_ask_mod_threads)
+        .await;
 
     // Revoke Discord Supporter role if the member held any active verified donor links so
     // erasing donor_member_links cannot be used to bypass future refund revocation.
@@ -1077,10 +1123,17 @@ pub async fn list_admin_dsr_archive(
     }))
 }
 
+#[derive(Debug, Serialize)]
+pub struct AdminPrivacySettingsResponse {
+    #[serde(flatten)]
+    pub settings: PrivacySettingsRow,
+    pub archive_hash_secret_configured: bool,
+}
+
 pub async fn get_admin_privacy_settings(
     AdminAuth(admin): AdminAuth,
     State(state): State<AppState>,
-) -> Result<Json<PrivacySettingsRow>, ApiError> {
+) -> Result<Json<AdminPrivacySettingsResponse>, ApiError> {
     let guild_id = admin.require_guild_id()?;
     let mut row = privacy::get_privacy_settings(&state.pool, guild_id)
         .await
@@ -1088,7 +1141,10 @@ pub async fn get_admin_privacy_settings(
     if row.public_dsr_url.is_none() {
         row.public_dsr_url = state.config.public_dsr_form_url.clone();
     }
-    Ok(Json(row))
+    Ok(Json(AdminPrivacySettingsResponse {
+        settings: row,
+        archive_hash_secret_configured: state.config.valid_privacy_archive_hash_secret().is_some(),
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1102,7 +1158,7 @@ pub async fn update_admin_privacy_settings(
     AdminAuth(admin): AdminAuth,
     State(state): State<AppState>,
     Json(payload): Json<UpdatePrivacySettingsRequest>,
-) -> Result<Json<PrivacySettingsRow>, ApiError> {
+) -> Result<Json<AdminPrivacySettingsResponse>, ApiError> {
     let guild_id = admin.require_guild_id()?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
     let updated = privacy::upsert_privacy_settings(
@@ -1155,7 +1211,10 @@ pub async fn update_admin_privacy_settings(
     )
     .await;
 
-    Ok(Json(updated))
+    Ok(Json(AdminPrivacySettingsResponse {
+        settings: updated,
+        archive_hash_secret_configured: state.config.valid_privacy_archive_hash_secret().is_some(),
+    }))
 }
 
 pub async fn run_admin_privacy_retention(
@@ -1164,13 +1223,10 @@ pub async fn run_admin_privacy_retention(
 ) -> Result<Json<RetentionRunReport>, ApiError> {
     let guild_id = admin.require_guild_id()?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
-    let Some(secret) = state.config.valid_privacy_archive_hash_secret() else {
-        return Err(ApiError::with_code(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "archive_secret_not_configured",
-            "PRIVACY_ARCHIVE_HASH_SECRET (minimum 32 characters) must be configured before running privacy retention archiving.",
-        ));
-    };
+    // Decision 4A (`PRIV-02`): if `PRIVACY_ARCHIVE_HASH_SECRET` is unset or <32 chars, Step 1b
+    // (DSR compliance archiving) is skipped with `dsr_archive_skipped_missing_secret = true`,
+    // while Steps 1a and 2-12 still execute normally.
+    let secret = state.config.valid_privacy_archive_hash_secret();
 
     let report = privacy::run_retention_cleanup(&state.pool, guild_id, secret)
         .await
@@ -1190,8 +1246,12 @@ pub async fn run_admin_privacy_retention(
         None,
         admin_id,
         &format!(
-            "Manual retention sweep (archived={}, skipped={}, sessions={})",
-            report.dsrs_archived, report.dsrs_skipped_integrity, report.stale_sessions_pruned
+            "Manual retention sweep (archived={}, archive_skipped_missing_secret={}, abandoned_scrubbed={}, skipped={}, sessions={})",
+            report.dsrs_archived,
+            report.dsr_archive_skipped_missing_secret,
+            report.abandoned_dsrs_scrubbed,
+            report.dsrs_skipped_integrity,
+            report.stale_sessions_pruned
         ),
     )
     .await;
@@ -1203,8 +1263,10 @@ pub async fn run_admin_privacy_retention(
             db::admin_audit::AuditCategory::Privacy,
             "privacy.retention_run",
             format!(
-                "Ran manual privacy retention sweep (archived={}, audit_pruned={})",
-                report.dsrs_archived, report.admin_audit_logs_pruned
+                "Ran manual privacy retention sweep (archived={}, archive_skipped={}, audit_pruned={})",
+                report.dsrs_archived,
+                report.dsr_archive_skipped_missing_secret,
+                report.admin_audit_logs_pruned
             ),
         )
         .target(
@@ -1214,6 +1276,8 @@ pub async fn run_admin_privacy_retention(
         )
         .details(serde_json::json!({
             "dsrs_archived": report.dsrs_archived,
+            "dsr_archive_skipped_missing_secret": report.dsr_archive_skipped_missing_secret,
+            "abandoned_dsrs_scrubbed": report.abandoned_dsrs_scrubbed,
             "dsrs_skipped_integrity": report.dsrs_skipped_integrity,
             "stale_sessions_pruned": report.stale_sessions_pruned,
             "admin_audit_logs_pruned": report.admin_audit_logs_pruned,

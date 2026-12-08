@@ -3,7 +3,10 @@ use sqlx::{PgPool, Postgres, Transaction};
 use crate::db::admin_audit::{AuditCategory, AuditEntry, AuditSource, AuditTargetType};
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 
-use super::erasure::{ErasureSummary, PrivacyScope, execute_member_erasure_in_tx};
+use super::erasure::{
+    ErasureExecutionOptions, ErasureExecutionOutcome, ErasureSummary, PrivacyScope,
+    execute_member_erasure_in_tx_with_options,
+};
 use super::{
     DSR_TYPE_METADATA, DsrArchiveRow, DsrRow, NOTES_MAX_LEN, PrivacyError, PrivacyResult,
     PrivacySettingsRow, USERNAME_MAX_LEN, sanitize_control_chars,
@@ -567,15 +570,15 @@ pub async fn mark_erasure_dsr_completed(
     })
 }
 
-/// Atomically lock the erasure DSR (`FOR UPDATE`), execute platform-wide member erasure,
-/// mark the DSR `completed`, and write the GDPR `moderation_logs` accountability entry in ONE
-/// PostgreSQL transaction. Returns `(updated_dsr, summary, verified_donor_guild_ids)`.
-pub async fn execute_dsr_erasure_with_audit(
+/// Atomically validate, execute right-to-erasure, mark a DSR `completed`, and write the
+/// `moderation_logs` GDPR audit entry inside ONE PostgreSQL transaction, returning the updated
+/// DSR row and full [`ErasureExecutionOutcome`] (including closed Ask-a-Mod threads & donor guilds).
+pub async fn execute_dsr_erasure_with_audit_outcome(
     pool: &PgPool,
     guild_id: u64,
     dsr_id: i64,
     admin_id: u64,
-) -> PrivacyResult<(DsrRow, ErasureSummary, Vec<u64>)> {
+) -> PrivacyResult<(DsrRow, ErasureExecutionOutcome)> {
     let mut tx = pool.begin().await?;
 
     let row: DsrRow = sqlx::query_as(
@@ -618,8 +621,14 @@ pub async fn execute_dsr_erasure_with_audit(
     // Enforce strict guild-scoped erasure for Guild Admin DSRs so one server cannot erase
     // a member's data from another server (resolved on `&mut tx` to avoid nested pool checkout).
     let scope = PrivacyScope::for_guild_in_tx(&mut tx, guild_id).await?;
-    let (summary, verified_donor_guilds) =
-        execute_member_erasure_in_tx(&mut tx, uid, &scope).await?;
+    let outcome = execute_member_erasure_in_tx_with_options(
+        &mut tx,
+        uid,
+        &scope,
+        ErasureExecutionOptions::default(),
+    )
+    .await?;
+    let summary = &outcome.summary;
 
     let summary_note = truncate_chars(
         &sanitize_control_chars(&format!(
@@ -637,6 +646,8 @@ pub async fn execute_dsr_erasure_with_audit(
         r#"
         UPDATE data_subject_requests
         SET status = 'completed',
+            discord_username = NULL,
+            requester_notes = CASE WHEN requester_notes <> '' THEN '[redacted]' ELSE '' END,
             admin_notes = CASE
                 WHEN admin_notes = '' THEN $4
                 ELSE admin_notes || E'\n' || $4
@@ -698,7 +709,20 @@ pub async fn execute_dsr_erasure_with_audit(
     .await?;
 
     tx.commit().await?;
-    Ok((updated, summary, verified_donor_guilds))
+    Ok((updated, outcome))
+}
+
+/// Atomically validate, execute right-to-erasure, mark a DSR `completed`, and write the
+/// `moderation_logs` GDPR audit entry inside ONE PostgreSQL transaction.
+pub async fn execute_dsr_erasure_with_audit(
+    pool: &PgPool,
+    guild_id: u64,
+    dsr_id: i64,
+    admin_id: u64,
+) -> PrivacyResult<(DsrRow, ErasureSummary, Vec<u64>)> {
+    let (updated, outcome) =
+        execute_dsr_erasure_with_audit_outcome(pool, guild_id, dsr_id, admin_id).await?;
+    Ok((updated, outcome.summary, outcome.verified_donor_guilds))
 }
 
 pub async fn list_dsr_archive(
