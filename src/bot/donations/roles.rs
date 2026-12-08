@@ -309,13 +309,23 @@ pub async fn grant_supporter_role_with_options(
             );
 
             if send_dm {
+                let org_name = gcfg.effective_organization_name(&state.config);
+                let role_label = crate::bot::role_display_name(
+                    &handle.cache,
+                    gid,
+                    Some(role_nz.get()),
+                    "Supporter",
+                );
+                let dm_body = format!(
+                    "Your Givebutter donation has been verified and your **{role_label}** role is now active in the server.\n\n\
+                     Thank you for helping sustain {org_name}! Remember: we only keep an irreversible cryptographic hash of your email — never your plaintext address."
+                );
                 send_supporter_dm(
                     &handle,
                     uid,
                     Color::GOLD,
                     "## 💛 Thank You — Supporter Role Active!",
-                    "Your Givebutter donation has been verified and your **Supporter** role is now active in the server.\n\n\
-                     Thank you for helping sustain the Wanna Learn More Network! Remember: we only keep an irreversible cryptographic hash of your email — never your plaintext address.",
+                    &dm_body,
                 )
                 .await;
             }

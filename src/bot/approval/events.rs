@@ -281,10 +281,24 @@ pub async fn on_member_update(
     // cache-miss where `before` is `None` and the member is roleless & no longer pending)
     // and has neither Member nor Unapproved role yet, greet & place them in waiting room —
     // unless they already set a compliant nickname/global name (in which case fall through to
-    // auto-approval below).
+    // auto-approval below). Protect pre-existing grandfathered veterans and `audit_only` guilds!
+    let policy = super::ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy);
+    let grandfather_cutoff =
+        super::resolve_effective_grandfather_cutoff(&state.pool, gid, &gcfg).await;
+    let member_joined_at = after
+        .joined_at
+        .and_then(|ts| chrono::DateTime::from_timestamp(ts.unix_timestamp(), 0));
+    let is_grandfathered =
+        super::is_member_grandfathered(member_joined_at, policy, grandfather_cutoff);
+
     let completed_screening = before.is_some_and(|prev| prev.pending() && !after.pending())
-        || (before.is_none() && !after.pending() && after.roles.is_empty());
+        || (before.is_none()
+            && !after.pending()
+            && after.roles.is_empty()
+            && policy != super::ExistingMemberPolicy::AuditOnly
+            && !is_grandfathered);
     if completed_screening
+        && policy != super::ExistingMemberPolicy::AuditOnly
         && let (Some(unapproved_id), Some(member_id)) = (
             gcfg.approval_unapproved_role_id,
             gcfg.approval_member_role_id,
@@ -315,16 +329,25 @@ pub async fn on_member_update(
     let needs_approval = !after.roles.contains(&member_role)
         || unapproved_role.is_some_and(|u| after.roles.contains(&u));
     if !needs_approval {
-        // If an already-approved member removes their pronouns from their nickname, send one
-        // friendly grace-window DM reminder so they can fix it before the hourly check reverts them.
-        if let Some(prev) = before
+        // If an already-approved non-staff, non-grandfathered member removes their pronouns from
+        // their nickname (and enforcement is active, not `audit_only`), send one friendly
+        // grace-window DM reminder so they can fix it before the hourly check reverts them.
+        if policy != super::ExistingMemberPolicy::AuditOnly
+            && !is_grandfathered
+            && let Some(prev) = before
             && prev.nick != after.nick
         {
-            let is_owner = ctx
-                .cache
-                .guild(after.guild_id)
-                .is_some_and(|g| g.owner_id == after.user.id);
-            if !is_owner {
+            let is_exempt = ctx.cache.guild(after.guild_id).is_some_and(|g| {
+                g.owner_id == after.user.id
+                    || super::is_staff_member(
+                        &state.config,
+                        &gcfg,
+                        after.user.id.get(),
+                        &after.roles,
+                        g.member_permissions(after),
+                    )
+            });
+            if !is_exempt {
                 let (re, format_hint) = resolve_pronoun_config(state, after.guild_id).await;
                 let before_name = prev.nick.as_deref().or(prev.user.global_name.as_deref());
                 let after_name = after.nick.as_deref().or(after.user.global_name.as_deref());
@@ -402,7 +425,7 @@ pub async fn on_member_update(
     // Never auto-approve quarantined/restricted accounts or accounts with non-onboarding roles
     // (unless they just completed Membership Screening with Discord Server Onboarding roles).
     let has_restricted =
-        super::member_has_restricted_role(&ctx.cache, after.guild_id, &after.roles);
+        super::member_has_restricted_role(&ctx.cache, after.guild_id, &after.roles, &gcfg);
     let has_unapproved = unapproved_role.is_some_and(|u| after.roles.contains(&u));
     let Some(approval_policy) = evaluate_member_update_auto_approve_policy(
         completed_screening,

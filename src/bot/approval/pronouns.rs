@@ -843,7 +843,7 @@ pub(super) async fn apply_pronouns_and_approve(
                 "Temporary guest accounts cannot be self-approved for the Member role.".to_string(),
             );
         }
-        if super::member_has_restricted_role(&ctx.cache, guild_id, &member.roles) {
+        if super::member_has_restricted_role(&ctx.cache, guild_id, &member.roles, &gcfg) {
             return Err(
                 "Your account currently has a moderation restriction role and cannot be self-approved. Please contact staff."
                     .to_string(),

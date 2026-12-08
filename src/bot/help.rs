@@ -39,6 +39,7 @@ const STAFF_MOD_COMMANDS: &[&str] = &[
     "sam-history",
 ];
 const ADMIN_COMMANDS: &[&str] = &[
+    "setup",
     "promote",
     "tomato-admin",
     "sam-update",
@@ -251,43 +252,218 @@ async fn autocomplete_help_commands<'a>(
     serenity::CreateAutocompleteResponse::new().set_choices(choices)
 }
 
+/// Per-guild feature visibility snapshot used to dynamically filter `/help` so unconfigured or
+/// disabled modules are never advertised to members of an existing server.
+#[derive(Debug, Clone)]
+pub struct GuildHelpFeatures {
+    pub approval_enabled: bool,
+    pub welcome_wagon_enabled: bool,
+    pub self_roles_enabled: bool,
+    pub census_enabled: bool,
+    pub qa_enabled: bool,
+    pub suggestions_enabled: bool,
+    pub ask_mod_enabled: bool,
+    pub donations_enabled: bool,
+    pub xp_enabled: bool,
+    pub tomato_enabled: bool,
+    pub goose_enabled: bool,
+    pub sam_enabled: bool,
+    pub organization_name: String,
+}
+
+impl GuildHelpFeatures {
+    pub fn all_enabled() -> Self {
+        Self {
+            approval_enabled: true,
+            welcome_wagon_enabled: true,
+            self_roles_enabled: true,
+            census_enabled: true,
+            qa_enabled: true,
+            suggestions_enabled: true,
+            ask_mod_enabled: true,
+            donations_enabled: true,
+            xp_enabled: true,
+            tomato_enabled: true,
+            goose_enabled: true,
+            sam_enabled: true,
+            organization_name: crate::config::DEFAULT_ORGANIZATION_NAME.to_string(),
+        }
+    }
+
+    fn has_games_category(&self) -> bool {
+        self.tomato_enabled || self.goose_enabled
+    }
+}
+
+async fn load_guild_help_features(
+    state: &crate::state::AppState,
+    guild_id: Option<u64>,
+) -> GuildHelpFeatures {
+    let Some(gid) = guild_id else {
+        return GuildHelpFeatures::all_enabled();
+    };
+    let gcfg = state.guild_config(gid).await;
+    let org_name = gcfg.effective_organization_name(&state.config);
+
+    let self_roles_enabled =
+        crate::db::onboarding::self_roles::list_groups_with_options(&state.pool, gid, true)
+            .await
+            .map(|groups| groups.iter().any(|g| !g.options.is_empty()))
+            .unwrap_or(false);
+    let census_enabled = crate::db::onboarding::census::get_settings(&state.pool, gid)
+        .await
+        .map(|s| s.enabled)
+        .unwrap_or(false);
+    let qa_enabled = crate::db::qa::get_settings(&state.pool, gid)
+        .await
+        .map(|s| s.enabled)
+        .unwrap_or(false);
+    let suggestions_enabled = crate::db::suggestions::get_settings(&state.pool, gid)
+        .await
+        .map(|s| s.enabled)
+        .unwrap_or(false);
+    let ask_mod_enabled = crate::bot::is_ask_mod_ready(&state.pool, gid).await;
+    let xp_enabled = crate::db::xp_ledger::get_xp_settings(&state.pool, gid)
+        .await
+        .map(|s| s.message_xp_enabled || s.voice_xp_enabled || s.reaction_xp_enabled)
+        .unwrap_or(false);
+    let goose_enabled = crate::db::goose::get_settings(&state.pool, gid)
+        .await
+        .map(|s| s.enabled)
+        .unwrap_or(false);
+
+    let donations_enabled = if gcfg.share_givebutter_supporters {
+        let primary_gid = state.primary_guild_id().await.unwrap_or(gid);
+        crate::db::donations::get_settings(
+            &state.pool,
+            primary_gid,
+            &state.config.givebutter_donation_url,
+            None,
+        )
+        .await
+        .map(|s| s.enabled && crate::bot::donations::is_configured_donation_url(&s.donation_url))
+        .unwrap_or(false)
+    } else {
+        false
+    };
+
+    GuildHelpFeatures {
+        approval_enabled: gcfg.approval_enabled,
+        welcome_wagon_enabled: gcfg.welcome_wagon_ready(),
+        self_roles_enabled,
+        census_enabled,
+        qa_enabled,
+        suggestions_enabled,
+        ask_mod_enabled,
+        donations_enabled,
+        xp_enabled,
+        tomato_enabled: gcfg.tomato_enabled,
+        goose_enabled,
+        sam_enabled: gcfg.sam_enabled,
+        organization_name: org_name,
+    }
+}
+
+#[cfg(test)]
 fn render_help_hub<'a>(
     perms: &CallerPerms,
     bot_name: &str,
     category: &str,
     select_id: Option<&str>,
 ) -> Vec<CreateComponent<'a>> {
-    // Enforce permissions even if a manipulated category string is supplied.
+    render_help_hub_with_features(
+        perms,
+        &GuildHelpFeatures::all_enabled(),
+        bot_name,
+        category,
+        select_id,
+    )
+}
+
+fn render_help_hub_with_features<'a>(
+    perms: &CallerPerms,
+    features: &GuildHelpFeatures,
+    bot_name: &str,
+    category: &str,
+    select_id: Option<&str>,
+) -> Vec<CreateComponent<'a>> {
+    // Enforce permissions and enabled module visibility even if a manipulated category string is supplied.
     let active_cat = match category {
-        "welcome" if perms.is_ww => "welcome",
+        "welcome" if perms.is_ww && features.welcome_wagon_enabled => "welcome",
         "mod" if perms.has_mod_category() => "mod",
         "admin" if perms.has_admin_category() => "admin",
-        "core" | "levels" | "tomato" => category,
+        "levels" if features.xp_enabled => "levels",
+        "tomato" if features.has_games_category() => "tomato",
+        "core" => "core",
         _ => "overview",
     };
 
     let (accent, header, body): (Color, String, String) = match active_cat {
-        "core" => (
-            Color::from_rgb(88, 101, 242),
-            "## 🧭 Core & Safety".to_string(),
-            "• `/pronouns` · Set or update your server pronouns\n\
-             • `/roles` · Pick your own optional ping, topic, and interest roles\n\
-             • `/census` · Complete or update your optional server Onboarding Census\n\
-             • `/profile view|edit|timezone|clear` · View or update your private community profile and optional birthday\n\
-             • `/yellow` · `/red` · Anonymously ask chat to pause (`/yellow`) or stop (`/red`) an uncomfortable conversation and alert moderators privately\n\
-             • `/ask-a-mod open|mine` · Open a private thread with moderators or view your threads\n\
-             • `/suggest submit|browse|mine` · Submit ideas, vote on suggestions, or check your submissions\n\
-             • `/qa ask|browse|search|mine` · Community Q&A questions and answers\n\
-             • `/privacy info|opt-out|opt-in|consent|revoke-consent|view-consent` · Manage your data, privacy choices, and opt-outs\n\
-             • `/donate` · Support WLMN on Givebutter and optionally claim your Discord Supporter role\n\
-             • `/appeal submit|status` · Appeal a moderation action on your account or check status\n\
-             • `/warnings` · Check your server warnings\n\
-             • `/serverinfo` · See server stats, channels, boosts, and age\n\
-             • `/ping` · Check how fast the bot is responding\n\
-             • `/about` · See bot version, uptime, and features\n\
-             • `/help [command]` · See details and options for any command"
-                .to_string(),
-        ),
+        "core" => {
+            let mut lines: Vec<String> = Vec::new();
+            if features.approval_enabled {
+                lines.push("• `/pronouns` · Set or update your server pronouns".to_string());
+            }
+            if features.self_roles_enabled {
+                lines.push(
+                    "• `/roles` · Pick your own optional ping, topic, and interest roles"
+                        .to_string(),
+                );
+            }
+            if features.census_enabled {
+                lines.push(
+                    "• `/census` · Complete or update your optional server Onboarding Census"
+                        .to_string(),
+                );
+            }
+            lines.push(
+                "• `/profile view|edit|timezone|clear` · View or update your private community profile and optional birthday"
+                    .to_string(),
+            );
+            lines.push(
+                "• `/yellow` · `/red` · Anonymously ask chat to pause (`/yellow`) or stop (`/red`) an uncomfortable conversation and alert moderators privately"
+                    .to_string(),
+            );
+            if features.ask_mod_enabled {
+                lines.push(
+                    "• `/ask-a-mod open|mine` · Open a private thread with moderators or view your threads"
+                        .to_string(),
+                );
+            }
+            if features.suggestions_enabled {
+                lines.push(
+                    "• `/suggest submit|browse|mine` · Submit ideas, vote on suggestions, or check your submissions"
+                        .to_string(),
+                );
+            }
+            if features.qa_enabled {
+                lines.push("• `/qa ask|browse|search|mine` · Community Q&A questions and answers".to_string());
+            }
+            lines.push(
+                "• `/privacy info|opt-out|opt-in|consent|revoke-consent|view-consent` · Manage your data, privacy choices, and opt-outs"
+                    .to_string(),
+            );
+            if features.donations_enabled {
+                lines.push(format!(
+                    "• `/donate` · Support {} on Givebutter and optionally claim your Discord Supporter role",
+                    features.organization_name
+                ));
+            }
+            lines.push(
+                "• `/appeal submit|status` · Appeal a moderation action on your account or check status"
+                    .to_string(),
+            );
+            lines.push("• `/warnings` · Check your server warnings".to_string());
+            lines.push("• `/serverinfo` · See server stats, channels, boosts, and age".to_string());
+            lines.push("• `/ping` · Check how fast the bot is responding".to_string());
+            lines.push("• `/about` · See bot version, uptime, and features".to_string());
+            lines.push("• `/help [command]` · See details and options for any command".to_string());
+            (
+                Color::from_rgb(88, 101, 242),
+                "## 🧭 Core & Safety".to_string(),
+                lines.join("\n"),
+            )
+        }
         "levels" => (
             Color::from_rgb(99, 102, 241),
             "## ✨ Levels & XP".to_string(),
@@ -297,29 +473,39 @@ fn render_help_hub<'a>(
              *Earn XP from chatting (and Voice / Reactions when enabled by admins), with optional role multipliers and daily anti-farming caps.*"
                 .to_string(),
         ),
-        "tomato" => (
-            Color::RED,
-            "## 🍅 Tomato Game & 🪿 Goose Chaos Events".to_string(),
-            "• `/claim` · Grab your free starter pack (5 Regular Tomatoes + 2 Fresh Basil + 50 coins)\n\
-             • `/daily` · Claim daily coins + 1 Fresh Basil (every 22h) & a free bonus box every 7 days\n\
-             • `/inventory` · Check your bag, open lootboxes, or jump to `/tomato-shop`\n\
-             • `/tomato @member` · Toss a tomato (watch for Perfect Catches, Throw Backs & Caprese combos!)\n\
-             • `/basil @member` · Garnish a friend (or wipe off a 🍅 SPLATTED member for a +5c hero bonus!)\n\
-             • `/splatted` · See who's currently wearing the temporary 🍅 Splatted badge and needs wiping off\n\
-             • `/caprese` · Start a 45-second co-op Caprese Kitchen Rush in chat for coins & Fresh Basil\n\
-             • `/tomato-duel @member [wager]` · Challenge someone to a High-Noon Quick-Draw\n\
-             • `/tomato-optout` · Switch between Full Game, Cozy Basil-Only mode, or Opted Out\n\
-             • `/goose status|feed|use|arsenal|me|history|info` · Wild Goose Chaos Events, collaborative feeding & 72h special ammo!\n\
-             • Also: `/lootbox` · `/tomatostats` · `/tomatoleaderboard` · `/balance` · `/give` · `/tomato-info`\n\
-             • *Right-click shortcut:* `🍅 Toss Tomato` on any member"
-                .to_string(),
-        ),
+        "tomato" => {
+            let mut lines = Vec::new();
+            if features.tomato_enabled {
+                lines.push("• `/claim` · Grab your free starter pack (5 Regular Tomatoes + 2 Fresh Basil + 50 coins)");
+                lines.push("• `/daily` · Claim daily coins + 1 Fresh Basil (every 22h) & a free bonus box every 7 days");
+                lines.push("• `/inventory` · Check your bag, open lootboxes, or jump to `/tomato-shop`");
+                lines.push("• `/tomato @member` · Toss a tomato (watch for Perfect Catches, Throw Backs & Caprese combos!)");
+                lines.push("• `/basil @member` · Garnish a friend (or wipe off a 🍅 SPLATTED member for a +5c hero bonus!)");
+                lines.push("• `/splatted` · See who's currently wearing the temporary 🍅 Splatted badge and needs wiping off");
+                lines.push("• `/caprese` · Start a 45-second co-op Caprese Kitchen Rush in chat for coins & Fresh Basil");
+                lines.push("• `/tomato-duel @member [wager]` · Challenge someone to a High-Noon Quick-Draw");
+                lines.push("• `/tomato-optout` · Switch between Full Game, Cozy Basil-Only mode, or Opted Out");
+            }
+            if features.goose_enabled {
+                lines.push("• `/goose status|feed|use|arsenal|me|history|info` · Wild Goose Chaos Events, collaborative feeding & 72h special ammo!");
+            }
+            if features.tomato_enabled {
+                lines.push("• Also: `/lootbox` · `/tomatostats` · `/tomatoleaderboard` · `/balance` · `/give` · `/tomato-info`");
+                lines.push("• *Right-click shortcut:* `🍅 Toss Tomato` on any member");
+            }
+            let heading = match (features.tomato_enabled, features.goose_enabled) {
+                (true, true) => "## 🍅 Tomato Game & 🪿 Goose Chaos Events",
+                (true, false) => "## 🍅 Tomato Game",
+                _ => "## 🪿 Goose Chaos Events",
+            };
+            (Color::RED, heading.to_string(), lines.join("\n"))
+        }
         "welcome" => (
             Color::DARK_GREEN,
             "## 👋 Welcome Wagon (Staff)".to_string(),
-            "• `/newmembers [ready_only]` · Browse New In Town members, claim/engage in the Welcome Queue, and graduate them right from the list\n\
-             • `/graduate @member [announce] [channel] [note] [dm_member]` · Graduate a member from New In Town\n\
-             • `/ungraduate @member` · Give New In Town back if someone graduated by mistake"
+            "• `/newmembers [ready_only]` · Browse newcomer members, claim/engage in the Welcome Queue, and graduate them right from the list\n\
+             • `/graduate @member [announce] [channel] [note] [dm_member]` · Graduate a member from the newcomer role\n\
+             • `/ungraduate @member` · Restore the newcomer role if someone graduated by mistake"
                 .to_string(),
         ),
         "mod" => {
@@ -327,10 +513,14 @@ fn render_help_hub<'a>(
             if perms.is_mod {
                 lines.push("• `/status` · Check bot health, permissions, channels, and live queues");
                 lines.push("• `/dossier @user` · Single-pane member workstation (overview, warnings, notes, logs, actions)");
-                lines.push("• `/waitingroom` · `/approve @member` · Review and quick-approve waiting members");
+                if features.approval_enabled {
+                    lines.push("• `/waitingroom` · `/approve @member` · Review and quick-approve waiting members");
+                }
                 lines.push("• `/flags` · `/resolve-flag` · `/reopen-flag` · `/flag-restrict` · View, search, resolve channel flags & warnings, and manage temporary flag restrictions");
                 lines.push("• `/warn` · `/warnings` · `/delwarn` · `/note` · `/notes` · `/delnote` · `/modlogs` · `/modundo` · `/raidmode`");
-                lines.push("• `/sam-report` · `/sam-channel` · `/sam-history` · Channel health, categories, and 7d trends");
+                if features.sam_enabled {
+                    lines.push("• `/sam-report` · `/sam-channel` · `/sam-history` · Channel health, categories, and 7d trends");
+                }
                 lines.push("• *Right-click shortcuts:* `Staff Dossier`, `Quick Warn`, `Add Staff Note`, and `Warn & Log Message`");
             }
             if perms.can_moderate_members {
@@ -362,27 +552,48 @@ fn render_help_hub<'a>(
         }
         "admin" => {
             let mut lines = Vec::new();
+            if perms.is_admin {
+                lines.push("• `/setup` · Run a preflight check for hierarchy, permissions, coverage & dashboard setup link");
+            }
             if perms.can_manage_roles {
                 if perms.is_admin {
                     lines.push("• `/role add|remove|hierarchy|move|organize` · Manage member roles, inspect hierarchy/ties, and reorder roles");
                 } else {
                     lines.push("• `/role add|remove|hierarchy` · Manage member roles and inspect server role hierarchy");
                 }
-                lines.push("• `/setup-waiting-room [channel]` · Post the waiting room pronoun panel");
+                if features.approval_enabled {
+                    lines.push("• `/setup-waiting-room [channel]` · Post the waiting room pronoun panel");
+                }
             }
             if perms.is_admin {
                 lines.push("• `/promote @member @role` · Promote a member to a staff or community role");
-                lines.push("• `/tomato-admin give|coins|lootbox|splat` · Manage Tomato Game coins, items, lootboxes, and splatted status");
-                lines.push("• `/setup-qa-panel [channel]` · Post the permanent Community Q&A Hub panel");
-                lines.push("• `/setup-suggestion-panel [channel]` · Post the permanent Suggestion Box panel");
-                lines.push("• `/setup-ask-mod-panel [channel]` · Post the permanent Ask a Mod panel");
-                lines.push("• `/setup-roles-panel [channel]` · Post the permanent self-assignable role picker panel");
-                lines.push("• `/setup-census-panel [channel]` · Post the permanent Onboarding Census panel");
-                lines.push("• `/sam-update` · Run a SAM channel health check right now");
-                lines.push("• `/sam-digest` · Configure automated daily, weekly, or alert-only SAM digests");
-                lines.push("• `/sam-exclude add|remove|list` · Manage channels and categories excluded from SAM");
-                lines.push("• `/xp add|set|set-level|reset|ledger` · Adjust, jump, safely reset, or audit a member's immutable XP ledger");
-                lines.push("• `/xp exclude|settings|multipliers|rewards|reward-add|reward-remove` · Manage no-XP channels, role multipliers, level-up channel, and milestone rewards");
+                if features.tomato_enabled {
+                    lines.push("• `/tomato-admin give|coins|lootbox|splat` · Manage Tomato Game coins, items, lootboxes, and splatted status");
+                }
+                if features.qa_enabled {
+                    lines.push("• `/setup-qa-panel [channel]` · Post the permanent Community Q&A Hub panel");
+                }
+                if features.suggestions_enabled {
+                    lines.push("• `/setup-suggestion-panel [channel]` · Post the permanent Suggestion Box panel");
+                }
+                if features.ask_mod_enabled {
+                    lines.push("• `/setup-ask-mod-panel [channel]` · Post the permanent Ask a Mod panel");
+                }
+                if features.self_roles_enabled {
+                    lines.push("• `/setup-roles-panel [channel]` · Post the permanent self-assignable role picker panel");
+                }
+                if features.census_enabled {
+                    lines.push("• `/setup-census-panel [channel]` · Post the permanent Onboarding Census panel");
+                }
+                if features.sam_enabled {
+                    lines.push("• `/sam-update` · Run a SAM channel health check right now");
+                    lines.push("• `/sam-digest` · Configure automated daily, weekly, or alert-only SAM digests");
+                    lines.push("• `/sam-exclude add|remove|list` · Manage channels and categories excluded from SAM");
+                }
+                if features.xp_enabled {
+                    lines.push("• `/xp add|set|set-level|reset|ledger` · Adjust, jump, safely reset, or audit a member's immutable XP ledger");
+                    lines.push("• `/xp exclude|settings|multipliers|rewards|reward-add|reward-remove` · Manage no-XP channels, role multipliers, level-up channel, and milestone rewards");
+                }
             }
             if perms.is_owner {
                 lines.push("• `/sync` · Refresh global slash commands and clear guild duplicates");
@@ -395,35 +606,121 @@ fn render_help_hub<'a>(
             )
         }
         _ => {
-            let mut sections: Vec<String> = vec![
-                "**🧭 Core & Safety:** `/yellow` · `/red` · `/ask-a-mod` · `/pronouns` · `/roles` · `/census` · `/profile` · `/suggest` · `/qa` · `/privacy` · `/donate` · `/appeal` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
-                "**✨ Levels & XP:** `/rank` · `/leaderboard`".into(),
-                "**🍅 Tomato & 🪿 Goose Games:** `/claim` · `/daily` · `/inventory` · `/tomato-shop` · `/tomato` · `/basil` · `/caprese` · `/tomato-duel` · `/goose` · `/tomatostats` · `/tomatoleaderboard`".into(),
-            ];
-            if perms.is_ww {
+            let mut core_cmds = vec!["`/yellow`", "`/red`"];
+            if features.ask_mod_enabled {
+                core_cmds.push("`/ask-a-mod`");
+            }
+            if features.approval_enabled {
+                core_cmds.push("`/pronouns`");
+            }
+            if features.self_roles_enabled {
+                core_cmds.push("`/roles`");
+            }
+            if features.census_enabled {
+                core_cmds.push("`/census`");
+            }
+            core_cmds.push("`/profile`");
+            if features.suggestions_enabled {
+                core_cmds.push("`/suggest`");
+            }
+            if features.qa_enabled {
+                core_cmds.push("`/qa`");
+            }
+            core_cmds.push("`/privacy`");
+            if features.donations_enabled {
+                core_cmds.push("`/donate`");
+            }
+            core_cmds.extend([
+                "`/appeal`",
+                "`/warnings`",
+                "`/serverinfo`",
+                "`/ping`",
+                "`/about`",
+                "`/help`",
+            ]);
+
+            let mut sections: Vec<String> = vec![format!(
+                "**🧭 Core & Safety:** {}",
+                core_cmds.join(" · ")
+            )];
+            if features.xp_enabled {
+                sections.push("**✨ Levels & XP:** `/rank` · `/leaderboard`".into());
+            }
+            if features.has_games_category() {
+                let mut game_cmds = Vec::new();
+                if features.tomato_enabled {
+                    game_cmds.extend([
+                        "`/claim`",
+                        "`/daily`",
+                        "`/inventory`",
+                        "`/tomato-shop`",
+                        "`/tomato`",
+                        "`/basil`",
+                        "`/caprese`",
+                        "`/tomato-duel`",
+                    ]);
+                }
+                if features.goose_enabled {
+                    game_cmds.push("`/goose`");
+                }
+                if features.tomato_enabled {
+                    game_cmds.extend(["`/tomatostats`", "`/tomatoleaderboard`"]);
+                }
+                let game_label = match (features.tomato_enabled, features.goose_enabled) {
+                    (true, true) => "🍅 Tomato & 🪿 Goose Games",
+                    (true, false) => "🍅 Tomato Game",
+                    _ => "🪿 Goose Chaos Events",
+                };
+                sections.push(format!("**{game_label}:** {}", game_cmds.join(" · ")));
+            }
+            if perms.is_ww && features.welcome_wagon_enabled {
                 sections.push(
                     "**👋 Welcome Wagon:** `/newmembers` · `/graduate` · `/ungraduate`".into(),
                 );
             }
             if perms.has_mod_category() {
-                sections.push(
-                    "**🛡️ Moderation & SAM:** `/dossier` · `/flags` · `/warn` · `/modlogs` · `/locks` · `/sam-report` (+ channel & removal tools)".into(),
-                );
+                let sam_part = if features.sam_enabled {
+                    " · `/sam-report`"
+                } else {
+                    ""
+                };
+                sections.push(format!(
+                    "**🛡️ Moderation{}:** `/dossier` · `/flags` · `/warn` · `/modlogs` · `/locks`{sam_part} (+ channel & removal tools)",
+                    if features.sam_enabled { " & SAM" } else { "" }
+                ));
             }
             if perms.has_admin_category() {
                 let mut ops = Vec::new();
+                if perms.is_admin {
+                    ops.push("`/setup`");
+                }
                 if perms.can_manage_roles {
                     ops.push("`/role`");
-                    ops.push("`/setup-waiting-room`");
+                    if features.approval_enabled {
+                        ops.push("`/setup-waiting-room`");
+                    }
                 }
                 if perms.is_admin {
                     ops.push("`/promote`");
-                    ops.push("`/tomato-admin`");
-                    ops.push("`/setup-*-panel`");
-                    ops.push("`/sam-update`");
-                    ops.push("`/sam-digest`");
-                    ops.push("`/sam-exclude`");
-                    ops.push("`/xp`");
+                    if features.tomato_enabled {
+                        ops.push("`/tomato-admin`");
+                    }
+                    if features.qa_enabled
+                        || features.suggestions_enabled
+                        || features.ask_mod_enabled
+                        || features.self_roles_enabled
+                        || features.census_enabled
+                    {
+                        ops.push("`/setup-*-panel`");
+                    }
+                    if features.sam_enabled {
+                        ops.push("`/sam-update`");
+                        ops.push("`/sam-digest`");
+                        ops.push("`/sam-exclude`");
+                    }
+                    if features.xp_enabled {
+                        ops.push("`/xp`");
+                    }
                 }
                 if perms.is_owner {
                     ops.push("`/sync`");
@@ -452,12 +749,25 @@ fn render_help_hub<'a>(
                 .default_selection(active_cat == "overview"),
             CreateSelectMenuOption::new("🧭 Core & Safety", "core")
                 .default_selection(active_cat == "core"),
-            CreateSelectMenuOption::new("✨ Levels & XP", "levels")
-                .default_selection(active_cat == "levels"),
-            CreateSelectMenuOption::new("🍅 Tomato Game & 🪿 Goose Chaos", "tomato")
-                .default_selection(active_cat == "tomato"),
         ];
-        if perms.is_ww {
+        if features.xp_enabled {
+            options.push(
+                CreateSelectMenuOption::new("✨ Levels & XP", "levels")
+                    .default_selection(active_cat == "levels"),
+            );
+        }
+        if features.has_games_category() {
+            let game_opt_label = match (features.tomato_enabled, features.goose_enabled) {
+                (true, true) => "🍅 Tomato Game & 🪿 Goose Chaos",
+                (true, false) => "🍅 Tomato Game",
+                _ => "🪿 Goose Chaos Events",
+            };
+            options.push(
+                CreateSelectMenuOption::new(game_opt_label, "tomato")
+                    .default_selection(active_cat == "tomato"),
+            );
+        }
+        if perms.is_ww && features.welcome_wagon_enabled {
             options.push(
                 CreateSelectMenuOption::new("👋 Welcome Wagon (Staff)", "welcome")
                     .default_selection(active_cat == "welcome"),
@@ -465,8 +775,15 @@ fn render_help_hub<'a>(
         }
         if perms.has_mod_category() {
             options.push(
-                CreateSelectMenuOption::new("🛡️ Moderation & SAM (Staff)", "mod")
-                    .default_selection(active_cat == "mod"),
+                CreateSelectMenuOption::new(
+                    if features.sam_enabled {
+                        "🛡️ Moderation & SAM (Staff)"
+                    } else {
+                        "🛡️ Moderation (Staff)"
+                    },
+                    "mod",
+                )
+                .default_selection(active_cat == "mod"),
             );
         }
         if perms.has_admin_category() {
@@ -486,7 +803,7 @@ fn render_help_hub<'a>(
             .placeholder("Choose a command category..."),
         ));
         children.push(text(
-            "-# Only showing commands you can use · Menu expires after 2m.",
+            "-# Only showing enabled features & commands you can use · Menu expires after 2m.",
         ));
     } else {
         children.push(text("-# Run `/help` anytime to open the menu again."));
@@ -615,9 +932,11 @@ pub async fn help(
         .data()
         .bot_display_name(ctx.guild_id().map(|g| g.get()))
         .await;
+    let features = load_guild_help_features(&ctx.data(), ctx.guild_id().map(|g| g.get())).await;
     let select_id = format!("help_cat_{}", ctx.id());
     let mut active_cat = "overview".to_string();
-    let initial = render_help_hub(&perms, &bot_name, &active_cat, Some(&select_id));
+    let initial =
+        render_help_hub_with_features(&perms, &features, &bot_name, &active_cat, Some(&select_id));
     send_v2_deferred(ctx, initial, CreateAllowedMentions::new()).await?;
 
     let caller_id = ctx.author().id;
@@ -657,7 +976,13 @@ pub async fn help(
             && let Some(val) = values.first()
         {
             active_cat = val.clone();
-            let updated = render_help_hub(&perms, &bot_name, &active_cat, Some(&select_id));
+            let updated = render_help_hub_with_features(
+                &perms,
+                &features,
+                &bot_name,
+                &active_cat,
+                Some(&select_id),
+            );
             let _ =
                 update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new()).await;
         } else {
@@ -669,7 +994,7 @@ pub async fn help(
         }
     }
 
-    let final_card = render_help_hub(&perms, &bot_name, &active_cat, None);
+    let final_card = render_help_hub_with_features(&perms, &features, &bot_name, &active_cat, None);
     edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
     Ok(())
 }
@@ -787,5 +1112,59 @@ mod tests {
         assert!(!all_pages.contains("player settings"));
         assert!(all_pages.contains("🍅 Toss Tomato"));
         assert!(all_pages.contains("✨ Check Rank"));
+        assert!(!all_pages.contains("Support WLMN"));
+    }
+
+    #[test]
+    fn help_filters_disabled_modules_and_uses_guild_organization_name() {
+        let member = regular_member_perms();
+        let minimal = GuildHelpFeatures {
+            approval_enabled: false,
+            welcome_wagon_enabled: false,
+            self_roles_enabled: false,
+            census_enabled: false,
+            qa_enabled: false,
+            suggestions_enabled: false,
+            ask_mod_enabled: false,
+            donations_enabled: false,
+            xp_enabled: false,
+            tomato_enabled: false,
+            goose_enabled: false,
+            sam_enabled: false,
+            organization_name: "Acme Guild".to_string(),
+        };
+        let overview_json = serde_json::to_string(&render_help_hub_with_features(
+            &member,
+            &minimal,
+            "HelperBot",
+            "overview",
+            Some("sel"),
+        ))
+        .expect("serialize minimal overview");
+        assert!(overview_json.contains("/yellow"));
+        assert!(overview_json.contains("/help"));
+        assert!(!overview_json.contains("/tomato"));
+        assert!(!overview_json.contains("/donate"));
+        assert!(!overview_json.contains("/qa"));
+        assert!(!overview_json.contains("/suggest"));
+        assert!(!overview_json.contains("/ask-a-mod"));
+        assert!(!overview_json.contains("/pronouns"));
+        assert!(!overview_json.contains("/roles"));
+        assert!(!overview_json.contains("/census"));
+        assert!(!overview_json.contains("/rank"));
+        assert!(!overview_json.contains("/goose"));
+
+        let mut with_donations = minimal.clone();
+        with_donations.donations_enabled = true;
+        let core_json = serde_json::to_string(&render_help_hub_with_features(
+            &member,
+            &with_donations,
+            "HelperBot",
+            "core",
+            None,
+        ))
+        .expect("serialize core with donations");
+        assert!(core_json.contains("Support Acme Guild"));
+        assert!(!core_json.contains("WLMN"));
     }
 }

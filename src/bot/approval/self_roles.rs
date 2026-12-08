@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use ::serenity::small_fixed_array::FixedString;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, ChannelId, ChannelType, Color, ComponentInteraction, ComponentInteractionDataKind,
+    ButtonStyle, ChannelId, Color, ComponentInteraction, ComponentInteractionDataKind,
     CreateAllowedMentions, CreateButton, CreateComponent, CreateSelectMenu, CreateSelectMenuKind,
     CreateSelectMenuOption, EditInteractionResponse, EmojiId, Guild, GuildChannel, GuildId,
     GuildMemberFlags, Interaction, Member, MessageFlags, Permissions, ReactionType, Role, RoleId,
@@ -91,6 +91,11 @@ pub fn validate_self_assignable_role_attrs(
     if gcfg.is_system_role(input.role_id) {
         return Err("System, staff, and onboarding access roles cannot be made self-assignable.");
     }
+    if gcfg.restricted_role_ids.contains(&input.role_id) {
+        return Err(
+            "Moderation restriction roles cannot be self-assigned or granted as automatic rewards.",
+        );
+    }
     if input.supporter_role_id == Some(input.role_id) {
         return Err(
             "The Givebutter Supporter role is managed automatically and cannot be self-assigned.",
@@ -149,7 +154,11 @@ pub fn validate_self_assignable_role_in_guild(
     supporter_role_id: Option<u64>,
     splatted_role_id: Option<u64>,
 ) -> Result<(), &'static str> {
-    validate_self_assignable_role_name(&role.name)?;
+    if super::is_restricted_role(role.id.get(), Some(&role.name), gcfg) {
+        return Err(
+            "Moderation restriction roles (such as Muted, Quarantine, or Jailed) cannot be self-assigned or granted as automatic rewards.",
+        );
+    }
     let bot_top_rank = guild.members.get(&bot_id).and_then(|bm| {
         bm.roles
             .iter()
@@ -245,7 +254,7 @@ pub(crate) fn check_member_self_service_eligible(
     config: &crate::config::AppConfig,
     gcfg: &ResolvedGuildConfig,
 ) -> Result<(), &'static str> {
-    let has_restricted = super::member_has_restricted_role(cache, guild_id, &member.roles);
+    let has_restricted = super::member_has_restricted_role(cache, guild_id, &member.roles, gcfg);
     let is_staff_or_owner = config.bot_owner_ids.contains(&member.user.id.get())
         || cache.guild(guild_id).is_some_and(|g| {
             g.owner_id == member.user.id
@@ -577,29 +586,52 @@ pub async fn setup_roles_panel(
         return Ok(());
     }
 
-    let target_channel = match channel {
-        Some(ch) => {
-            if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
-                send_v2_deferred(
-                    ctx,
-                    vec![container(
-                        Color::GOLD,
-                        vec![text(
-                            "### ⚠️ Invalid Channel\nPick a regular text or announcement channel.",
-                        )],
-                    )],
-                    CreateAllowedMentions::new(),
-                )
-                .await?;
-                return Ok(());
-            }
-            ch.id
-        }
-        None => ChannelId::new(ctx.channel_id().get()),
-    };
-
     let state = ctx.data();
     let gid = guild_id.get();
+
+    // Prerequisite check: ensure at least one active self-role group with options is configured.
+    let active_groups = self_roles::list_groups_with_options(&state.pool, gid, true).await?;
+    if !active_groups.iter().any(|g| !g.options.is_empty()) {
+        let setup_link = crate::bot::dashboard_guild_url(&state, gid, "configuration")
+            .map(|u| format!(" ([Open Dashboard]({u}))"))
+            .unwrap_or_default();
+        send_v2_deferred(
+            ctx,
+            vec![container(
+                Color::GOLD,
+                vec![text(format!(
+                    "### ⚠️ No Self-Assignable Roles Configured\nAdd at least one active role group with options in the Staff Dashboard{setup_link} before posting the role picker panel."
+                ))],
+            )],
+            CreateAllowedMentions::new(),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let target_channel = match crate::bot::resolve_panel_target_channel(
+        ctx.cache(),
+        ctx.framework().bot_id(),
+        guild_id,
+        channel.as_ref(),
+        None,
+        ctx.channel_id(),
+    ) {
+        Ok((cid, _)) => cid,
+        Err(msg) => {
+            send_v2_deferred(
+                ctx,
+                vec![container(
+                    Color::GOLD,
+                    vec![text(format!("### ⚠️ Invalid Channel\n{msg}"))],
+                )],
+                CreateAllowedMentions::new(),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
     let guild_name = ctx
         .cache()
         .guild(guild_id)

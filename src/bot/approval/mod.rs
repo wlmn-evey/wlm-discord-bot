@@ -24,7 +24,12 @@ pub use census::{
     post_census_panel, setup_census_panel,
 };
 pub use commands::{approve, pronouns, setup_waiting_room};
-pub use enforcement::spawn_enforce_pronouns_task;
+pub use enforcement::{
+    ENFORCEMENT_CIRCUIT_BREAKER_MAX_COUNT, ENFORCEMENT_CIRCUIT_BREAKER_MAX_PERCENT,
+    ENFORCEMENT_CIRCUIT_BREAKER_MIN_HOLDERS, ENFORCEMENT_DIGEST_THRESHOLD, EnforcementMemberInput,
+    EnforcementSweepDecision, evaluate_enforcement_sweep_decision,
+    should_revert_member_for_pronouns, spawn_enforce_pronouns_task,
+};
 pub use events::{
     evaluate_member_update_auto_approve_policy, on_interaction_create, on_member_join,
     on_member_update,
@@ -34,9 +39,13 @@ pub use pronouns::{
     resolve_pronoun_config,
 };
 pub use reconcile::{
-    JOB_ONBOARDING_RECONCILE, MemberOnboardingInput, MissedJoinAction,
-    classify_member_for_reconciliation, is_member_at_or_above_bot, is_restricted_role_name,
-    is_staff_member, member_top_role_rank, reconcile_missed_joins_once,
+    ExistingMemberPolicy, JOB_ONBOARDING_RECONCILE, MemberOnboardingInput, MissedJoinAction,
+    RECONCILE_CIRCUIT_BREAKER_THRESHOLD, RECONCILE_MAX_BATCH_PER_PASS, ReconcileSweepPlan,
+    classify_member_for_reconciliation, classify_member_for_reconciliation_with_policy,
+    evaluate_reconcile_sweep_plan, is_member_at_or_above_bot, is_member_grandfathered,
+    is_member_stranded_roleless, is_preexisting_member_for_welcome_enrollment, is_restricted_role,
+    is_restricted_role_name, is_staff_member, member_top_role_rank, parse_rfc3339_utc,
+    reconcile_missed_joins_once, resolve_effective_grandfather_cutoff,
     spawn_onboarding_reconcile_task, trigger_missed_join_reconciliation,
 };
 pub use self_roles::{
@@ -281,16 +290,23 @@ pub(super) async fn approve_member_locked(
     .await
 }
 
-/// Check whether any of `roles` matches a restricted/moderation role name (`Muted`, `Quarantine`,
-/// `Jailed`, `Restricted`, etc.) in the cached guild. Fails closed (`true`) if guild cache is
-/// temporarily unavailable and the member holds roles.
+/// Check whether any of `roles` is a moderation restriction role for this guild.
+/// Uses explicit `gcfg.restricted_role_ids` FIRST (zero substring/name guessing when non-empty);
+/// falls back to the tightened `is_restricted_role_name` heuristic ONLY when `restricted_role_ids`
+/// is empty. Fails closed (`true`) in fallback mode if guild cache is temporarily unavailable.
 pub(crate) fn member_has_restricted_role(
     cache: &serenity::Cache,
     guild_id: GuildId,
     roles: &[RoleId],
+    gcfg: &crate::db::guilds::ResolvedGuildConfig,
 ) -> bool {
     if roles.is_empty() {
         return false;
+    }
+    if !gcfg.restricted_role_ids.is_empty() {
+        return roles
+            .iter()
+            .any(|rid| gcfg.restricted_role_ids.contains(&rid.get()));
     }
     cache
         .guild(guild_id)
@@ -526,8 +542,9 @@ async fn approve_member_inner(
 
     // Security guards: never let self-service / auto-approval bypass Membership Screening,
     // temporary Guest accounts, or moderation quarantine/restricted roles.
-    let has_restricted =
-        !bypass_quarantine_guard && member_has_restricted_role(cache, guild_id, &member.roles);
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let has_restricted = !bypass_quarantine_guard
+        && member_has_restricted_role(cache, guild_id, &member.roles, &gcfg);
     validate_approval_eligibility(
         member.pending(),
         member.flags.contains(serenity::GuildMemberFlags::IS_GUEST),
@@ -539,9 +556,10 @@ async fn approve_member_inner(
     )
     .map_err(ApprovalInnerError::Blocked)?;
 
-    // Check prior onboarding history BEFORE recording this approval so returning veterans
-    // (or members reverted by pronoun enforcement) are NOT re-enrolled into `New In Town`,
-    // while explicit `ungraduate` or `pronoun_revert [had_new_in_town]` overrides `users.is_approved`.
+    // Check prior onboarding history AND pre-existing join timestamp BEFORE recording this
+    // approval so returning veterans AND pre-existing server members (joining before the
+    // grandfather cutoff / bot onboarding / >24h on first boot) are NEVER enrolled into
+    // `@New In Town`, `welcome_queue`, Check-In DMs, or `"🎉 Welcome!"` DMs.
     let prior_history =
         db::moderation::has_prior_onboarding_history(&state.pool, guild_id.get(), user_id.get())
             .await
@@ -555,6 +573,23 @@ async fn approve_member_inner(
             .flatten()
             .is_some_and(|u| u.is_approved),
     };
+    let member_joined_at = member
+        .joined_at
+        .and_then(|ts| chrono::DateTime::from_timestamp(ts.unix_timestamp(), 0));
+    let explicit_grandfather_cutoff =
+        parse_rfc3339_utc(gcfg.approval_grandfathered_before.as_deref());
+    let bot_joined_guild_at = db::guilds::get_guild(&state.pool, guild_id.get())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|g| parse_rfc3339_utc(Some(&g.joined_at)));
+    let is_preexisting_veteran = is_preexisting_member_for_welcome_enrollment(
+        member_joined_at,
+        explicit_grandfather_cutoff,
+        bot_joined_guild_at,
+        chrono::Utc::now(),
+    );
+    let skip_newcomer_enrollment = is_returning_veteran || is_preexisting_veteran;
     let already_has_nit = new_in_town_role.is_some_and(|r| member.roles.contains(&r));
 
     // Add Member role BEFORE removing Unapproved role so failures never strand a user roleless.
@@ -564,7 +599,7 @@ async fn approve_member_inner(
     }
 
     let granted_new_in_town = if let Some(nit_role) = new_in_town_role {
-        if !is_returning_veteran && !already_has_nit {
+        if !skip_newcomer_enrollment && !already_has_nit {
             if let Err(err) = http
                 .add_member_role(
                     guild_id,
@@ -574,7 +609,7 @@ async fn approve_member_inner(
                 )
                 .await
             {
-                warn!(guild_id = guild_id.get(), user_id = user_id.get(), error = %err, "Failed to add New In Town role during approval");
+                warn!(guild_id = guild_id.get(), user_id = user_id.get(), error = %err, "Failed to add newcomer role during approval");
                 false
             } else {
                 true
@@ -648,16 +683,20 @@ async fn approve_member_inner(
     .await;
 
     if let Some(staff_id) = approved_by {
+        let nit_mention =
+            crate::bot::role_mention_or_label(new_in_town_role.map(|r| r.get()), "Newcomer");
         let nit_status = if new_in_town_role.is_none() {
-            "Welcome Wagon disabled"
+            "Welcome Wagon disabled".to_string()
         } else if granted_new_in_town {
-            "Added to New In Town"
+            format!("Added to {nit_mention}")
         } else if already_has_nit {
-            "Already in New In Town"
+            format!("Already in {nit_mention}")
+        } else if is_preexisting_veteran {
+            "Existing server veteran (skipped)".to_string()
         } else if is_returning_veteran {
-            "Returning / already graduated"
+            "Returning / already graduated".to_string()
         } else {
-            "Could not add New In Town"
+            format!("Could not add {nit_mention}")
         };
         let approved_by_field = match (staff_id > 0, approved_by_label) {
             (true, Some(label)) => format!("{label} (<@{staff_id}>)"),
@@ -682,10 +721,10 @@ async fn approve_member_inner(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
-    // Post-approval onboarding hooks for brand-new arrivals (never re-queue or double-DM veterans).
+    // Post-approval onboarding hooks for brand-new arrivals (never re-queue, schedule check-ins,
+    // or send `"🎉 Welcome!"` DMs to returning or pre-existing server veterans).
     let mut show_census_button = false;
-    if !is_returning_veteran {
-        let gcfg = state.guild_config(guild_id.get()).await;
+    if !skip_newcomer_enrollment {
         if (gcfg.welcome_wagon_ready() || granted_new_in_town)
             && let Err(err) = db::onboarding::welcome_queue::enqueue_welcome_item(
                 &state.pool,
@@ -732,7 +771,8 @@ async fn approve_member_inner(
         }
     }
 
-    if let Ok(dm) = user_id.create_dm_channel(http).await {
+    // Never send unsolicited "🎉 Welcome!" DMs to pre-existing server veterans.
+    if !is_preexisting_veteran && let Ok(dm) = user_id.create_dm_channel(http).await {
         let heading_body = if is_returning_veteran {
             format!(
                 "## 👋 Welcome Back to {guild_name}!\nYour pronouns are updated and your full access to **{guild_name}** is restored."

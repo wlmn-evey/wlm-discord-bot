@@ -110,10 +110,60 @@ const MANAGED_STATUS_KEYS: &[&str] = &[
 const SUGGESTION_VOTE_SYNC_DEBOUNCE_SECS: u64 = 10;
 
 type SuggestionSyncLockMap = DashMap<(u64, i64), Arc<Mutex<()>>>;
+type SuggestionForumTagLockMap = DashMap<u64, Arc<Mutex<()>>>;
 
 static SUGGESTION_SYNC_LOCKS: OnceLock<SuggestionSyncLockMap> = OnceLock::new();
+static SUGGESTION_FORUM_TAG_LOCKS: OnceLock<SuggestionForumTagLockMap> = OnceLock::new();
 static SUGGESTION_VOTE_SYNC_DEBOUNCE: OnceLock<DashMap<(u64, i64), Instant>> = OnceLock::new();
 static SUGGESTION_VOTE_SYNC_DEBOUNCE_LAST_PRUNE: AtomicU64 = AtomicU64::new(0);
+
+fn suggestion_forum_tag_lock(forum_channel_id: u64) -> Arc<Mutex<()>> {
+    let map = SUGGESTION_FORUM_TAG_LOCKS.get_or_init(DashMap::new);
+    if map.len() > 256 {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    map.entry(forum_channel_id)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn suggestion_status_synonyms(status_key: &str) -> &'static [&'static str] {
+    match status_key {
+        "pending" => &["pending", "new", "triage", "submitted"],
+        "open" => &["open", "voting", "active"],
+        "under_review" => &["under review", "in review", "reviewing", "considering"],
+        "planned" => &["planned", "accepted", "approved", "roadmap", "in progress"],
+        "implemented" => &["implemented", "shipped", "done", "completed", "launched"],
+        "declined" => &["declined", "wont fix", "not planned", "closed"],
+        "rejected" => &["rejected", "declined", "wont fix", "denied"],
+        _ => &[],
+    }
+}
+
+/// Match an existing Suggestion Forum tag for `status` using normalized, emoji-stripped wording
+/// and common synonyms (e.g. `"🚀 Shipped"` or `"Done"` for `implemented`, `"Won't Fix"` for
+/// `declined`). Exact normalized label wins before falling back to synonyms.
+pub fn find_matching_suggestion_status_tag<'a>(
+    available: &'a [ForumTag],
+    status: &str,
+) -> Option<&'a ForumTag> {
+    let exact_norm = crate::bot::qa::forum::normalize_forum_tag_label(status_label(status));
+    if let Some(found) = available
+        .iter()
+        .find(|t| crate::bot::qa::forum::normalize_forum_tag_label(&t.name) == exact_norm)
+    {
+        return Some(found);
+    }
+    for &syn in suggestion_status_synonyms(status) {
+        if let Some(found) = available
+            .iter()
+            .find(|t| crate::bot::qa::forum::normalize_forum_tag_label(&t.name) == syn)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuggestionSyncMode {
@@ -293,6 +343,9 @@ async fn ensure_forum_status_tag(
     forum_cid: ChannelId,
     status: &str,
 ) -> Option<ForumStatusTagResolution> {
+    let lock = suggestion_forum_tag_lock(forum_cid.get());
+    let _guard = lock.lock().await;
+
     let channel = forum_cid.widen().to_channel(http, None).await.ok()?;
     let guild_ch = channel.guild()?;
     if guild_ch.base.guild_id.get() != guild_id {
@@ -310,19 +363,15 @@ async fn ensure_forum_status_tag(
 
     let tag_name = status_label(status);
     let emoji_name = cards::status_emoji(status).to_string();
-    let target_lower = tag_name.to_ascii_lowercase();
+    let target_norm = crate::bot::qa::forum::normalize_forum_tag_label(tag_name);
 
     let mut available: Vec<ForumTag> = guild_ch.available_tags.into_vec();
-    if !available
-        .iter()
-        .any(|t| t.name.trim().to_ascii_lowercase() == target_lower)
-        && available.len() < 20
-    {
+    if find_matching_suggestion_status_tag(&available, status).is_none() && available.len() < 20 {
         let mut seen = HashSet::new();
         let mut patched: Vec<PatchForumTag> = available
             .iter()
             .map(|t| {
-                seen.insert(t.name.trim().to_ascii_lowercase());
+                seen.insert(crate::bot::qa::forum::normalize_forum_tag_label(&t.name));
                 let (emoji_id, emoji_name) = match &t.emoji {
                     Some(ForumEmoji::Id(id)) => (Some(*id), None),
                     Some(ForumEmoji::Name(name)) => (None, Some(name.to_string())),
@@ -337,7 +386,7 @@ async fn ensure_forum_status_tag(
                 }
             })
             .collect();
-        if seen.insert(target_lower.clone()) {
+        if seen.insert(target_norm) {
             patched.push(PatchForumTag {
                 id: None,
                 name: tag_name.to_string(),
@@ -348,33 +397,49 @@ async fn ensure_forum_status_tag(
             let payload = PatchForumTagsPayload {
                 available_tags: patched,
             };
-            if let Ok(updated) = http
+            match http
                 .edit_channel(
                     forum_cid.widen(),
                     &payload,
                     Some("Sync Suggestion Box status Forum tag"),
                 )
                 .await
-                && let Some(g) = updated.guild()
             {
-                available = g.available_tags.into_vec();
+                Ok(updated) => {
+                    if let Some(g) = updated.guild() {
+                        available = g.available_tags.into_vec();
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        guild_id,
+                        channel_id = forum_cid.get(),
+                        status,
+                        error = %err,
+                        "Could not auto-create missing Suggestion Box Forum status tag (check Manage Channels permission); applying existing tags only"
+                    );
+                }
             }
         }
     }
 
-    let managed_names: HashSet<String> = MANAGED_STATUS_KEYS
-        .iter()
-        .map(|k| status_label(k).to_ascii_lowercase())
-        .collect();
+    let mut managed_norm: HashSet<String> = HashSet::new();
+    for &key in MANAGED_STATUS_KEYS {
+        managed_norm.insert(crate::bot::qa::forum::normalize_forum_tag_label(
+            status_label(key),
+        ));
+        for &syn in suggestion_status_synonyms(key) {
+            managed_norm.insert(syn.to_string());
+        }
+    }
     let managed_status_tag_ids: HashSet<ForumTagId> = available
         .iter()
-        .filter(|t| managed_names.contains(&t.name.trim().to_ascii_lowercase()))
+        .filter(|t| {
+            managed_norm.contains(&crate::bot::qa::forum::normalize_forum_tag_label(&t.name))
+        })
         .map(|t| t.id)
         .collect();
-    let target_tag = available
-        .iter()
-        .find(|t| t.name.trim().to_ascii_lowercase() == target_lower)
-        .map(|t| t.id);
+    let target_tag = find_matching_suggestion_status_tag(&available, status).map(|t| t.id);
 
     Some(ForumStatusTagResolution {
         target_tag,
@@ -1193,4 +1258,63 @@ pub async fn notify_author_suggestion_updated(
         .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
         .await
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_forum_tag(id: u64, name: &str) -> ForumTag {
+        serde_json::from_value(serde_json::json!({
+            "id": id.to_string(),
+            "name": name,
+            "moderated": true,
+            "emoji_id": null,
+            "emoji_name": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn suggestion_forum_matches_emoji_and_synonym_status_tags() {
+        let tags = vec![
+            mk_forum_tag(1, "🚀 Shipped"),
+            mk_forum_tag(2, "Won't Fix"),
+            mk_forum_tag(3, "🔍 In Review"),
+            mk_forum_tag(4, "Accepted"),
+            mk_forum_tag(5, "Voting"),
+        ];
+
+        assert_eq!(
+            find_matching_suggestion_status_tag(&tags, "implemented").map(|t| t.id.get()),
+            Some(1)
+        );
+        assert_eq!(
+            find_matching_suggestion_status_tag(&tags, "declined").map(|t| t.id.get()),
+            Some(2)
+        );
+        assert_eq!(
+            find_matching_suggestion_status_tag(&tags, "rejected").map(|t| t.id.get()),
+            Some(2)
+        );
+        assert_eq!(
+            find_matching_suggestion_status_tag(&tags, "under_review").map(|t| t.id.get()),
+            Some(3)
+        );
+        assert_eq!(
+            find_matching_suggestion_status_tag(&tags, "planned").map(|t| t.id.get()),
+            Some(4)
+        );
+        assert_eq!(
+            find_matching_suggestion_status_tag(&tags, "open").map(|t| t.id.get()),
+            Some(5)
+        );
+
+        // Exact normalized match wins over synonyms when both exist.
+        let both = vec![mk_forum_tag(10, "Done"), mk_forum_tag(11, "✅ Implemented")];
+        assert_eq!(
+            find_matching_suggestion_status_tag(&both, "implemented").map(|t| t.id.get()),
+            Some(11)
+        );
+    }
 }

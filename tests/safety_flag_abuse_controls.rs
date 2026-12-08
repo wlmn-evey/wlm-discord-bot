@@ -576,7 +576,35 @@ async fn false_alarm_resolution_triggers_pattern_alert_auto_restrict_and_reopen_
     assert_eq!(restriction.moderator_id, 0);
     assert!(restriction.trigger_summary.is_some());
 
-    // Fail-closed runtime eligibility check blocks member with /ask-a-mod open and hides trigger_summary.
+    // Fail-closed runtime eligibility check hides trigger_summary and omits /ask-a-mod open until Ask a Mod has a host channel.
+    let block_msg_no_am = check_active_restriction_for_member(&state, GUILD_A, MEMBER_ID)
+        .await
+        .expect_err("auto-restricted member must be blocked");
+    assert!(!block_msg_no_am.contains("/ask-a-mod open"));
+    assert!(block_msg_no_am.contains("message a moderator directly"));
+    assert!(
+        !block_msg_no_am.contains(restriction.trigger_summary.as_deref().unwrap()),
+        "member block notice must never expose internal trigger_summary"
+    );
+
+    // Once Ask a Mod is enabled & has a host channel configured, the block notice includes /ask-a-mod open.
+    wlm_discord_bot::db::ask_mod::settings::upsert_settings(
+        &pool,
+        GUILD_A,
+        &wlm_discord_bot::db::ask_mod::settings::AskModSettingsUpdate {
+            enabled: true,
+            parent_channel_id: Some(9_900_001),
+            staff_alert_channel_id: None,
+            ping_role_ids: vec![],
+            max_open_per_user: 2,
+            cooldown_minutes: 5,
+            auto_archive_minutes: 4320,
+            welcome_message: None,
+            dm_on_close: true,
+        },
+    )
+    .await
+    .unwrap();
     let block_msg = check_active_restriction_for_member(&state, GUILD_A, MEMBER_ID)
         .await
         .expect_err("auto-restricted member must be blocked");

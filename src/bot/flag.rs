@@ -83,7 +83,13 @@ pub fn flag_submission_lock_for(guild_id: u64, user_id: u64) -> Arc<tokio::sync:
 const PUBLIC_YELLOW_NOTIFIED: &str = "### 🟨 Gentle Reminder\nHey everyone, quick reminder to keep things kind and respectful in here. Let's take a breath and get the conversation back to a good place. Moderators have also been given a heads-up. Thanks!";
 const PUBLIC_YELLOW_UNNOTIFIED: &str = "### 🟨 Gentle Reminder\nHey everyone, quick reminder to keep things kind and respectful in here. Let's take a breath and get the conversation back to a good place. Thanks!";
 const PUBLIC_RED_NOTIFIED: &str = "### 🚨 Please Stop This Conversation\nThis conversation needs to stop right now. Staff have been alerted and a moderator will be here shortly.";
-const PUBLIC_RED_UNNOTIFIED: &str = "### 🚨 Please Pause This Conversation\nPlease stop this conversation right now. Automatic staff alerts couldn't be delivered—please reach out to a moderator directly or use `/ask-a-mod open`.";
+fn public_red_unnotified_text(ask_mod_ready: bool) -> &'static str {
+    if ask_mod_ready {
+        "### 🚨 Please Pause This Conversation\nPlease stop this conversation right now. Automatic staff alerts couldn't be delivered—please reach out to a moderator directly or use `/ask-a-mod open`."
+    } else {
+        "### 🚨 Please Pause This Conversation\nPlease stop this conversation right now. Automatic staff alerts couldn't be delivered—please reach out to a moderator directly."
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MemberFlagEligibilityInput {
@@ -219,26 +225,58 @@ pub fn check_user_flag_cooldown_window(
     Err((remaining_secs, prev_type))
 }
 
-fn format_user_cooldown_message(remaining_secs: u64, prev_type: FlagType) -> String {
+fn format_user_cooldown_message_with_ask_mod(
+    remaining_secs: u64,
+    prev_type: FlagType,
+    ask_mod_ready: bool,
+) -> String {
     match prev_type {
         FlagType::Yellow => format!(
             "You raised a yellow flag just a moment ago — please wait {remaining_secs}s before flagging another channel (you can still run `/red` right away in that same channel if things got urgent)."
         ),
-        FlagType::Red => format!(
-            "You raised a red flag just a moment ago — moderators have already been alerted. Please wait {remaining_secs}s before flagging again, or use `/ask-a-mod open` to share more details privately."
-        ),
+        FlagType::Red => {
+            if ask_mod_ready {
+                format!(
+                    "You raised a red flag just a moment ago — moderators have already been alerted. Please wait {remaining_secs}s before flagging again, or use `/ask-a-mod open` to share more details privately."
+                )
+            } else {
+                format!(
+                    "You raised a red flag just a moment ago — moderators have already been alerted. Please wait {remaining_secs}s before flagging again, or message a moderator directly to share more details."
+                )
+            }
+        }
     }
 }
 
-fn format_channel_dedup_message(channel_id: u64, prev_type: FlagType) -> String {
+fn format_user_cooldown_message(remaining_secs: u64, prev_type: FlagType) -> String {
+    format_user_cooldown_message_with_ask_mod(remaining_secs, prev_type, true)
+}
+
+fn format_channel_dedup_message_with_ask_mod(
+    channel_id: u64,
+    prev_type: FlagType,
+    ask_mod_ready: bool,
+) -> String {
     match prev_type {
         FlagType::Yellow => format!(
             "A gentle reminder was just posted in <#{channel_id}> and moderators were already notified. If things are urgent and need to stop right now, run `/red`."
         ),
-        FlagType::Red => format!(
-            "An urgent red flag was just posted in <#{channel_id}> and moderators have already been alerted. Use `/ask-a-mod open` if you want to share more context privately with staff."
-        ),
+        FlagType::Red => {
+            if ask_mod_ready {
+                format!(
+                    "An urgent red flag was just posted in <#{channel_id}> and moderators have already been alerted. Use `/ask-a-mod open` if you want to share more context privately with staff."
+                )
+            } else {
+                format!(
+                    "An urgent red flag was just posted in <#{channel_id}> and moderators have already been alerted. Message a moderator directly if you want to share more context privately with staff."
+                )
+            }
+        }
     }
+}
+
+fn format_channel_dedup_message(channel_id: u64, prev_type: FlagType) -> String {
+    format_channel_dedup_message_with_ask_mod(channel_id, prev_type, true)
 }
 
 #[derive(Debug)]
@@ -541,10 +579,7 @@ pub async fn check_member_daily_cap(
                 }
             }
         }
-        let ask_mod_enabled = db::ask_mod::settings::get_settings(&state.pool, guild_id)
-            .await
-            .map(|s| s.enabled)
-            .unwrap_or(false);
+        let ask_mod_enabled = crate::bot::is_ask_mod_ready(&state.pool, guild_id).await;
         let help_clause = if ask_mod_enabled {
             "please use `/ask-a-mod open` or message a moderator directly."
         } else {
@@ -594,14 +629,33 @@ pub async fn acquire_member_flag_submission(
     {
         return MemberFlagPrecheck::Blocked(msg);
     }
+    let ask_mod_ready = crate::bot::is_ask_mod_ready(&state.pool, guild_id).await;
     match claim_member_flag_cooldown(state, guild_id, user_id, channel_id, flag_type, now) {
         Ok(claim) => MemberFlagPrecheck::Allowed {
             claim,
             _submission_guard: submission_guard,
         },
-        Err(CooldownBlock::UserCooldown(msg)) => MemberFlagPrecheck::Blocked(msg),
+        Err(CooldownBlock::UserCooldown(msg)) => {
+            let final_msg = if ask_mod_ready {
+                msg
+            } else {
+                msg.replace(
+                    "or use `/ask-a-mod open` to share more details privately.",
+                    "or message a moderator directly to share more details.",
+                )
+            };
+            MemberFlagPrecheck::Blocked(final_msg)
+        }
         Err(CooldownBlock::ChannelDedup { message, prev_type }) => {
-            MemberFlagPrecheck::ChannelDedup { message, prev_type }
+            let final_msg = if ask_mod_ready {
+                message
+            } else {
+                format_channel_dedup_message_with_ask_mod(channel_id, prev_type, false)
+            };
+            MemberFlagPrecheck::ChannelDedup {
+                message: final_msg,
+                prev_type,
+            }
         }
     }
 }
@@ -849,11 +903,12 @@ async fn resolve_verified_guild_channel(
     }
 }
 
-pub(crate) fn format_yellow_reply(
+pub(crate) fn format_yellow_reply_with_ask_mod(
     flag_id: Option<i64>,
     target_channel_id: u64,
     channel_posted: bool,
     is_staff: bool,
+    ask_mod_ready: bool,
 ) -> String {
     if is_staff {
         let id_tag = flag_id.map(|id| format!(" **#{id}**")).unwrap_or_default();
@@ -880,11 +935,69 @@ pub(crate) fn format_yellow_reply(
         format!(
             "🟨 Thank you for speaking up. An anonymous gentle reminder was posted in <#{target_channel_id}> and moderators have been notified privately (your name and note are never shown in chat). If things escalate, run `/red`."
         )
-    } else {
+    } else if ask_mod_ready {
         format!(
             "🟨 An anonymous gentle reminder was posted in <#{target_channel_id}>, but I couldn't reach a moderator alert channel automatically. If you need staff attention right away, please use `/ask-a-mod open` or message a moderator directly."
         )
+    } else {
+        format!(
+            "🟨 An anonymous gentle reminder was posted in <#{target_channel_id}>, but I couldn't reach a moderator alert channel automatically. If you need staff attention right away, please message a moderator directly."
+        )
     }
+}
+
+#[cfg(test)]
+pub(crate) fn format_yellow_reply(
+    flag_id: Option<i64>,
+    target_channel_id: u64,
+    channel_posted: bool,
+    is_staff: bool,
+) -> String {
+    format_yellow_reply_with_ask_mod(flag_id, target_channel_id, channel_posted, is_staff, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_red_reply_with_ask_mod(
+    flag_id: Option<i64>,
+    target_channel_id: u64,
+    notify_total: usize,
+    notified: usize,
+    channel_posted: bool,
+    role_pinged: bool,
+    is_staff: bool,
+    ask_mod_ready: bool,
+) -> String {
+    if !is_staff {
+        return if channel_posted || notified > 0 {
+            if ask_mod_ready {
+                format!(
+                    "🚨 Thank you for speaking up. An anonymous stop notice was posted in <#{target_channel_id}> and moderators have been alerted right away (your name and note are private to moderators). You can also run `/ask-a-mod open` if you'd like to talk privately with staff."
+                )
+            } else {
+                format!(
+                    "🚨 Thank you for speaking up. An anonymous stop notice was posted in <#{target_channel_id}> and moderators have been alerted right away (your name and note are private to moderators)."
+                )
+            }
+        } else if ask_mod_ready {
+            format!(
+                "🚨 An anonymous stop notice was posted in <#{target_channel_id}>, but I couldn't reach a moderator alert channel or staff DMs automatically. Please message a moderator directly or use `/ask-a-mod open` right away."
+            )
+        } else {
+            format!(
+                "🚨 An anonymous stop notice was posted in <#{target_channel_id}>, but I couldn't reach a moderator alert channel or staff DMs automatically. Please message a moderator directly right away."
+            )
+        };
+    }
+
+    format_red_reply(
+        flag_id,
+        target_channel_id,
+        notify_total,
+        notified,
+        channel_posted,
+        role_pinged,
+        true,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -898,15 +1011,16 @@ pub(crate) fn format_red_reply(
     is_staff: bool,
 ) -> String {
     if !is_staff {
-        return if channel_posted || notified > 0 {
-            format!(
-                "🚨 Thank you for speaking up. An anonymous stop notice was posted in <#{target_channel_id}> and moderators have been alerted right away (your name and note are private to moderators). You can also run `/ask-a-mod open` if you'd like to talk privately with staff."
-            )
-        } else {
-            format!(
-                "🚨 An anonymous stop notice was posted in <#{target_channel_id}>, but I couldn't reach a moderator alert channel or staff DMs automatically. Please message a moderator directly or use `/ask-a-mod open` right away."
-            )
-        };
+        return format_red_reply_with_ask_mod(
+            flag_id,
+            target_channel_id,
+            notify_total,
+            notified,
+            channel_posted,
+            role_pinged,
+            false,
+            true,
+        );
     }
 
     let id_tag = flag_id.map(|id| format!(" **#{id}**")).unwrap_or_default();
@@ -1148,8 +1262,15 @@ async fn execute_yellow_flag(
             .await;
     }
 
+    let ask_mod_ready = crate::bot::is_ask_mod_ready(&ctx.data().pool, guild_id.get()).await;
     Ok(FlagExecution::Posted {
-        reply: format_yellow_reply(flag_id, target_channel.get(), channel_posted, is_staff),
+        reply: format_yellow_reply_with_ask_mod(
+            flag_id,
+            target_channel.get(),
+            channel_posted,
+            is_staff,
+            ask_mod_ready,
+        ),
         flag_id,
     })
 }
@@ -1436,8 +1557,12 @@ async fn execute_red_flag(
         .fold(0usize, |acc, n| async move { acc + n })
         .await;
 
+    let ask_mod_ready = crate::bot::is_ask_mod_ready(&ctx.data().pool, guild_id.get()).await;
     if !channel_posted && notified == 0 {
-        let honest_card = vec![container(Color::RED, vec![text(PUBLIC_RED_UNNOTIFIED)])];
+        let honest_card = vec![container(
+            Color::RED,
+            vec![text(public_red_unnotified_text(ask_mod_ready))],
+        )];
         let _ = sent_msg
             .edit(
                 ctx.http(),
@@ -1450,7 +1575,7 @@ async fn execute_red_flag(
     }
 
     Ok(FlagExecution::Posted {
-        reply: format_red_reply(
+        reply: format_red_reply_with_ask_mod(
             flag_id,
             target_channel.get(),
             notify_ids.len(),
@@ -1458,6 +1583,7 @@ async fn execute_red_flag(
             channel_posted,
             role_pinged,
             is_staff,
+            ask_mod_ready,
         ),
         flag_id,
     })
@@ -2012,6 +2138,17 @@ mod tests {
         assert!(s_yellow_nodb.contains("<#1234>"));
         assert!(!s_yellow_nodb.contains("**#"));
         assert!(s_yellow_nodb.contains("database logging failed"));
+
+        // When Ask a Mod is not enabled/configured, replies and unnotified cards omit `/ask-a-mod open`.
+        let m_yellow_no_am = format_yellow_reply_with_ask_mod(Some(42), 1234, false, false, false);
+        assert!(!m_yellow_no_am.contains("/ask-a-mod open"));
+        assert!(m_yellow_no_am.contains("message a moderator directly"));
+
+        let m_red_no_am =
+            format_red_reply_with_ask_mod(Some(99), 1234, 2, 0, false, false, false, false);
+        assert!(!m_red_no_am.contains("/ask-a-mod open"));
+        assert!(!public_red_unnotified_text(false).contains("/ask-a-mod open"));
+        assert!(public_red_unnotified_text(true).contains("/ask-a-mod open"));
     }
 
     #[tokio::test]

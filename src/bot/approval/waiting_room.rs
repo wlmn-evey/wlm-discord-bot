@@ -51,6 +51,9 @@ async fn collect_waiting_members(
     let gcfg = ctx.data().guild_config(guild_id.get()).await;
     let unapproved_role = gcfg.approval_unapproved_role_id.map(RoleId::new);
     let member_role = gcfg.approval_member_role_id.map(RoleId::new);
+    let policy = super::ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy);
+    let grandfather_cutoff =
+        super::resolve_effective_grandfather_cutoff(&ctx.data().pool, guild_id.get(), &gcfg).await;
     let (re, _) = resolve_pronoun_config(&ctx.data(), guild_id).await;
 
     let mut entries: Vec<WaitingMemberEntry> = ctx
@@ -75,24 +78,41 @@ async fn collect_waiting_members(
                         return None;
                     }
                     let has_restricted = m.roles.iter().any(|rid| {
-                        g.roles
-                            .get(rid)
-                            .is_some_and(|r| super::is_restricted_role_name(&r.name))
+                        super::is_restricted_role(
+                            rid.get(),
+                            g.roles.get(rid).map(|r| r.name.as_str()),
+                            &gcfg,
+                        )
                     });
                     if has_restricted {
                         return None;
                     }
-                    if !has_unapp
-                        && super::is_staff_member(
-                            cfg,
-                            &gcfg,
-                            m.user.id.get(),
-                            &m.roles,
-                            g.member_permissions(m),
-                        )
-                    {
+                    let is_staff = super::is_staff_member(
+                        cfg,
+                        &gcfg,
+                        m.user.id.get(),
+                        &m.roles,
+                        g.member_permissions(m),
+                    );
+                    let joined_dt = m
+                        .joined_at
+                        .and_then(|ts| chrono::DateTime::from_timestamp(ts.unix_timestamp(), 0));
+                    let is_stranded = if has_unapp {
+                        false
+                    } else if super::is_member_stranded_roleless(
+                        has_unapp,
+                        has_member,
+                        m.roles.is_empty(),
+                        is_staff,
+                        has_restricted,
+                        joined_dt,
+                        policy,
+                        grandfather_cutoff,
+                    ) {
+                        true
+                    } else {
                         return None;
-                    }
+                    };
                     let effective = m.nick.as_deref().or(m.user.global_name.as_deref());
                     let matches_pronouns =
                         effective.is_some_and(|n| matches_pronoun_policy(n, &re));
@@ -101,7 +121,7 @@ async fn collect_waiting_members(
                         display_name: m.display_name().to_string(),
                         username: m.user.name.to_string(),
                         joined_unix: m.joined_at.map(|ts| ts.unix_timestamp()),
-                        is_stranded: !has_unapp && !has_member,
+                        is_stranded,
                         matches_pronouns,
                     })
                 })
@@ -614,10 +634,16 @@ async fn process_waiting_room_approve(
                 })),
             )
             .await;
+            let nit_label = crate::bot::role_display_name(
+                ctx.cache(),
+                guild_id,
+                gcfg.welcome_new_in_town_role_id,
+                "Newcomer",
+            );
             let nit = if granted_new_in_town {
-                " and added to **New In Town**"
+                format!(" and added to **{nit_label}**")
             } else {
-                ""
+                String::new()
             };
             let warn_line = if missing_pronouns_after {
                 "\n⚠️ Heads up: their display name doesn't match the pronoun format yet, so the hourly check may revert them unless they run `/pronouns`."

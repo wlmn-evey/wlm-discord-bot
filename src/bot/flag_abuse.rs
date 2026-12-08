@@ -61,7 +61,14 @@ const FIELD_LIFT_REASON: &str = "flag_lift_reason";
 const FIELD_LIFT_DM: &str = "flag_lift_dm";
 
 const PUBLIC_RED_ESCALATED_NOTIFIED: &str = "### 🚨 Please Stop This Conversation\nThis conversation needs to stop right now. Staff have been alerted and a moderator will be here shortly.";
-const PUBLIC_RED_ESCALATED_UNNOTIFIED: &str = "### 🚨 Please Pause This Conversation\nPlease stop this conversation right now. Automatic staff alerts could not be delivered. Please reach out to a moderator directly or use `/ask-a-mod open`.";
+
+fn public_red_escalated_unnotified_text(ask_mod_ready: bool) -> &'static str {
+    if ask_mod_ready {
+        "### 🚨 Please Pause This Conversation\nPlease stop this conversation right now. Automatic staff alerts could not be delivered. Please reach out to a moderator directly or use `/ask-a-mod open`."
+    } else {
+        "### 🚨 Please Pause This Conversation\nPlease stop this conversation right now. Automatic staff alerts could not be delivered. Please reach out to a moderator directly."
+    }
+}
 
 // ── Pure Evaluation Logic (Unit-Testable) ───────────────────────────────────
 
@@ -318,12 +325,18 @@ pub fn format_active_restriction_block_message(restriction: &FlagRestrictionRow)
     format_active_restriction_block_message_with_ask_mod(restriction, true)
 }
 
-pub fn build_restriction_imposed_dm_components(
+pub fn build_restriction_imposed_dm_components_with_ask_mod(
     guild_name: &str,
     restriction: &FlagRestrictionRow,
+    ask_mod_ready: bool,
 ) -> Vec<CreateComponent<'static>> {
     let until = format_expiry_discord_timestamp(&restriction.expires_at);
     let reason = normalize_reason(&restriction.reason, 450);
+    let help_footer = if ask_mod_ready {
+        "-# If you need help from staff or need to report an urgent safety concern, please use `/ask-a-mod open` or message a moderator directly."
+    } else {
+        "-# If you need help from staff or need to report an urgent safety concern, please message a moderator directly."
+    };
     let children = vec![
         text(format!(
             "## ⏸️ Channel Flag Access Paused in {guild_name}\n\
@@ -331,17 +344,23 @@ pub fn build_restriction_imposed_dm_components(
         )),
         divider(),
         text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
-        text(
-            "-# If you need help from staff or need to report an urgent safety concern, please use `/ask-a-mod open` or message a moderator directly.",
-        ),
+        text(help_footer),
     ];
     vec![container(Color::RED, children)]
 }
 
-pub fn build_restriction_restored_dm_components(
+pub fn build_restriction_imposed_dm_components(
+    guild_name: &str,
+    restriction: &FlagRestrictionRow,
+) -> Vec<CreateComponent<'static>> {
+    build_restriction_imposed_dm_components_with_ask_mod(guild_name, restriction, true)
+}
+
+pub fn build_restriction_restored_dm_components_with_ask_mod(
     guild_name: &str,
     automatic: bool,
     lifted_reason: Option<&str>,
+    ask_mod_ready: bool,
 ) -> Vec<CreateComponent<'static>> {
     let intro = if automatic {
         format!(
@@ -364,10 +383,26 @@ pub fn build_restriction_restored_dm_components(
             1_000,
         )));
     }
-    children.push(text(
-        "-# Please reserve `/yellow` and `/red` for genuine channel safety needs, and use `/ask-a-mod open` anytime you want to message staff privately.",
-    ));
+    let footer = if ask_mod_ready {
+        "-# Please reserve `/yellow` and `/red` for genuine channel safety needs, and use `/ask-a-mod open` anytime you want to message staff privately."
+    } else {
+        "-# Please reserve `/yellow` and `/red` for genuine channel safety needs, and message a moderator directly anytime you want to reach staff privately."
+    };
+    children.push(text(footer));
     vec![container(Color::DARK_GREEN, children)]
+}
+
+pub fn build_restriction_restored_dm_components(
+    guild_name: &str,
+    automatic: bool,
+    lifted_reason: Option<&str>,
+) -> Vec<CreateComponent<'static>> {
+    build_restriction_restored_dm_components_with_ask_mod(
+        guild_name,
+        automatic,
+        lifted_reason,
+        true,
+    )
 }
 
 pub async fn send_restriction_imposed_dm_v2(
@@ -376,7 +411,21 @@ pub async fn send_restriction_imposed_dm_v2(
     guild_name: &str,
     restriction: &FlagRestrictionRow,
 ) -> bool {
-    let card = build_restriction_imposed_dm_components(guild_name, restriction);
+    send_restriction_imposed_dm_v2_with_ask_mod(http, user_id, guild_name, restriction, true).await
+}
+
+pub async fn send_restriction_imposed_dm_v2_with_ask_mod(
+    http: &serenity::Http,
+    user_id: UserId,
+    guild_name: &str,
+    restriction: &FlagRestrictionRow,
+    ask_mod_ready: bool,
+) -> bool {
+    let card = build_restriction_imposed_dm_components_with_ask_mod(
+        guild_name,
+        restriction,
+        ask_mod_ready,
+    );
     let Ok(dm) = user_id.create_dm_channel(http).await else {
         return false;
     };
@@ -394,7 +443,31 @@ pub async fn send_restriction_restored_dm_v2(
     automatic: bool,
     lifted_reason: Option<&str>,
 ) -> bool {
-    let card = build_restriction_restored_dm_components(guild_name, automatic, lifted_reason);
+    send_restriction_restored_dm_v2_with_ask_mod(
+        http,
+        user_id,
+        guild_name,
+        automatic,
+        lifted_reason,
+        true,
+    )
+    .await
+}
+
+pub async fn send_restriction_restored_dm_v2_with_ask_mod(
+    http: &serenity::Http,
+    user_id: UserId,
+    guild_name: &str,
+    automatic: bool,
+    lifted_reason: Option<&str>,
+    ask_mod_ready: bool,
+) -> bool {
+    let card = build_restriction_restored_dm_components_with_ask_mod(
+        guild_name,
+        automatic,
+        lifted_reason,
+        ask_mod_ready,
+    );
     let Ok(dm) = user_id.create_dm_channel(http).await else {
         return false;
     };
@@ -437,10 +510,7 @@ pub async fn check_active_restriction_for_member(
 ) -> Result<(), String> {
     match flag_abuse::get_active_restriction(&state.pool, guild_id, user_id).await {
         Ok(Some(row)) => {
-            let ask_mod_enabled = db::ask_mod::settings::get_settings(&state.pool, guild_id)
-                .await
-                .map(|s| s.enabled)
-                .unwrap_or(false);
+            let ask_mod_enabled = crate::bot::is_ask_mod_ready(&state.pool, guild_id).await;
             Err(format_active_restriction_block_message_with_ask_mod(
                 &row,
                 ask_mod_enabled,
@@ -968,9 +1038,10 @@ async fn evaluate_and_trigger_channel_velocity(
         && notified == 0
         && let Some(ref mut sent_pub) = public_msg
     {
+        let ask_mod_ready = crate::bot::is_ask_mod_ready(&state.pool, gid).await;
         let fallback_card = vec![container(
             Color::RED,
-            vec![text(PUBLIC_RED_ESCALATED_UNNOTIFIED)],
+            vec![text(public_red_escalated_unnotified_text(ask_mod_ready))],
         )];
         let _ = sent_pub
             .edit(
@@ -1071,12 +1142,14 @@ async fn apply_auto_restriction(
 
     if let Some(handle) = handle {
         let guild_name = guild_name_from_cache(Some(handle), guild_id);
+        let ask_mod_ready = crate::bot::is_ask_mod_ready(&state.pool, guild_id).await;
         let dm_sent = if settings.dm_on_restriction_change {
-            send_restriction_imposed_dm_v2(
+            send_restriction_imposed_dm_v2_with_ask_mod(
                 &handle.http,
                 UserId::new(user_id),
                 &guild_name,
                 &created,
+                ask_mod_ready,
             )
             .await
         } else {
@@ -1853,8 +1926,16 @@ pub async fn impose_manual_restriction(
         .guild(guild_id)
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
+    let ask_mod_ready = crate::bot::is_ask_mod_ready(&state.pool, gid).await;
     let dm_sent = if dm_member {
-        send_restriction_imposed_dm_v2(http, target_user_id, &guild_name, &created).await
+        send_restriction_imposed_dm_v2_with_ask_mod(
+            http,
+            target_user_id,
+            &guild_name,
+            &created,
+            ask_mod_ready,
+        )
+        .await
     } else {
         false
     };
@@ -1966,13 +2047,15 @@ pub async fn lift_manual_restriction(
         .guild(guild_id)
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
+    let ask_mod_ready = crate::bot::is_ask_mod_ready(&state.pool, gid).await;
     let dm_sent = if dm_member {
-        let sent = send_restriction_restored_dm_v2(
+        let sent = send_restriction_restored_dm_v2_with_ask_mod(
             http,
             target_user_id,
             &guild_name,
             false,
             Some(clean_reason),
+            ask_mod_ready,
         )
         .await;
         if sent {
@@ -2077,13 +2160,15 @@ pub async fn sweep_expired_restrictions_for_guild(
         .await;
 
         if let Some(ref handle) = handle {
+            let ask_mod_ready = crate::bot::is_ask_mod_ready(&state.pool, guild_id).await;
             let dm_sent = if settings.dm_on_restriction_change {
-                let sent = send_restriction_restored_dm_v2(
+                let sent = send_restriction_restored_dm_v2_with_ask_mod(
                     &handle.http,
                     UserId::new(uid),
                     &guild_name,
                     true,
                     None,
+                    ask_mod_ready,
                 )
                 .await;
                 if sent {
