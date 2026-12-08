@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowPathIcon,
@@ -14,6 +14,8 @@ import {
 import { useGuilds } from '../context/GuildContext';
 import { useToast } from '../context/ToastContext';
 import { formatNumber, safeHttpsUrl } from '../utils/format';
+import PageGuideLayout from '../components/PageGuideLayout';
+import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 
 function GuildIcon({ guild }) {
   if (guild.icon_url) {
@@ -51,7 +53,7 @@ export default function ServerPicker() {
   const toast = useToast();
 
   useEffect(() => {
-    document.title = 'Select Server · WLMNOP';
+    document.title = 'Your Discord Servers · WLMN Staff Console';
   }, []);
   const {
     connectedGuilds,
@@ -79,35 +81,46 @@ export default function ServerPicker() {
       )}&permissions=1513962695894&scope=bot%20applications.commands`
     : null;
 
+  const ribbonMetrics = useMemo(
+    () => [
+      {
+        id: 'connected',
+        label: 'Connected',
+        value: formatNumber(connectedGuilds.length),
+        tone: connectedGuilds.length > 0 ? 'success' : 'neutral',
+      },
+      {
+        id: 'invitable',
+        label: 'Invitable',
+        value: formatNumber(invitableGuilds.length),
+        tone: invitableGuilds.length > 0 ? 'accent' : 'neutral',
+      },
+      {
+        id: 'access',
+        label: 'Access',
+        value: allowlistEnabled ? 'Allowlist' : 'Open',
+        tone: allowlistEnabled ? 'warning' : 'neutral',
+      },
+    ],
+    [connectedGuilds.length, invitableGuilds.length, allowlistEnabled]
+  );
+
   return (
-    <div
-      className="max-w-6xl mx-auto space-y-6"
-      style={{ padding: 'var(--wlm-page-pad)' }}
-    >
-      {/* Synthesis Departure Board Header */}
-      <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
-        <section className="wlm-band-lagoon px-6 py-7 sm:px-8 sm:py-8">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="space-y-2 max-w-2xl">
-              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-band-lagoon-accent flex items-center gap-1.5">
-                <ServerStackIcon className="h-4 w-4" aria-hidden="true" />
-                WLMN / SERVER DIRECTORY
-              </p>
-              <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-band-lagoon-ink tracking-tight">
-                Your Discord Servers
-              </h1>
-              <p className="text-sm text-band-lagoon-muted leading-relaxed">
-                Pick a connected server to open its console, or invite the bot to another Discord server
-                where you hold Manage Server or Administrator permission.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+    <PageGuideLayout
+      pageKey="servers"
+      topSlot={({ guideButton }) => (
+        <TelescopingRibbon
+          title="Your Discord Servers"
+          metrics={ribbonMetrics}
+          scrollContainerId="main-content"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
               {isBotOwner && (
                 <Link
                   to="/owner/networks"
-                  className="wlm-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-band-lagoon-surface hover:opacity-90 text-band-lagoon-warm border border-band-lagoon-line"
+                  className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent-soft hover:bg-accent-soft-hover text-accent-ink border border-accent-border"
                 >
-                  <GlobeAltIcon className="h-4 w-4" aria-hidden="true" />
+                  <GlobeAltIcon className="h-3.5 w-3.5" aria-hidden="true" />
                   Community Networks
                 </Link>
               )}
@@ -115,39 +128,70 @@ export default function ServerPicker() {
                 type="button"
                 disabled={loading}
                 onClick={handleRefresh}
-                className="wlm-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-band-lagoon-surface hover:opacity-90 text-band-lagoon-ink border border-band-lagoon-line disabled:opacity-50"
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
               >
                 <ArrowPathIcon
-                  className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`}
+                  className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
                 {loading ? 'Refreshing...' : 'Refresh List'}
               </button>
+              {guideButton}
             </div>
-          </div>
-        </section>
+          }
+        />
+      )}
+    >
+      <div className="space-y-6">
+        {/* Asymmetric Synthesis Dispatch Header */}
+        <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+          <section
+            aria-label="Discord server directory summary"
+            className="grid grid-cols-1 xl:grid-cols-12 divide-y xl:divide-y-0 xl:divide-x divide-line bg-card"
+          >
+            <div className="xl:col-span-6 p-5 sm:p-6 space-y-1.5">
+              <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold text-ink tracking-tight">
+                Your Discord Servers
+              </h1>
+              <p className="text-sm text-ink-secondary leading-relaxed max-w-2xl">
+                Pick a connected server to open its console, or invite the bot to another Discord
+                server where you hold Manage Server or Administrator permission.
+              </p>
+            </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 divide-x divide-line bg-inset/35 text-xs">
-          <div className="px-5 py-3 flex items-baseline justify-between gap-2">
-            <span className="font-mono uppercase tracking-[0.08em] text-ink-muted">Connected</span>
-            <span className="font-mono text-lg font-bold text-ink tabular-nums">
-              {formatNumber(connectedGuilds.length)}
-            </span>
-          </div>
-          <div className="px-5 py-3 flex items-baseline justify-between gap-2">
-            <span className="font-mono uppercase tracking-[0.08em] text-ink-muted">Invitable</span>
-            <span className="font-mono text-lg font-bold text-ink tabular-nums">
-              {formatNumber(invitableGuilds.length)}
-            </span>
-          </div>
-          <div className="hidden sm:flex px-5 py-3 items-baseline justify-between gap-2">
-            <span className="font-mono uppercase tracking-[0.08em] text-ink-muted">Access Mode</span>
-            <span className="font-mono text-xs font-semibold text-accent-ink">
-              {allowlistEnabled ? 'ALLOWLIST' : 'OPEN OAUTH'}
-            </span>
-          </div>
+            <div className="xl:col-span-6 grid grid-cols-2 sm:grid-cols-3 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+              <div className="px-4 py-4 flex flex-col justify-between gap-1.5">
+                <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                  Connected
+                </span>
+                <span className="font-mono text-2xl font-bold text-ink tabular-nums">
+                  {formatNumber(connectedGuilds.length)}
+                </span>
+                <span className="text-xs font-medium text-sage-ink">Ready to manage</span>
+              </div>
+              <div className="px-4 py-4 flex flex-col justify-between gap-1.5">
+                <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                  Invitable
+                </span>
+                <span className="font-mono text-2xl font-bold text-ink tabular-nums">
+                  {formatNumber(invitableGuilds.length)}
+                </span>
+                <span className="text-xs font-medium text-ink-muted">Bot not added yet</span>
+              </div>
+              <div className="col-span-2 sm:col-span-1 px-4 py-4 flex flex-col justify-between gap-1.5">
+                <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                  Access Mode
+                </span>
+                <span className="font-mono text-base font-bold text-accent-ink">
+                  {allowlistEnabled ? 'Allowlist' : 'Open OAuth'}
+                </span>
+                <span className="text-xs font-medium text-ink-muted">
+                  {allowlistEnabled ? 'Pre-approved servers' : 'Any manageable server'}
+                </span>
+              </div>
+            </div>
+          </section>
         </div>
-      </div>
 
       {error && (
         <div
@@ -196,7 +240,7 @@ export default function ServerPicker() {
             <h3 className="font-display text-base font-bold text-ink">No connected servers yet</h3>
             <p className="text-sm text-ink-muted max-w-md mx-auto leading-relaxed">
               Invite the bot to one of your servers below, then select{' '}
-              <span className="text-ink font-medium">Refresh List</span> to open its Setup Wizard.
+              <span className="text-ink font-medium">Refresh List</span> to open Setup &amp; Settings.
             </p>
             {genericInviteUrl && (
               <div className="pt-2">
@@ -231,7 +275,7 @@ export default function ServerPicker() {
                             {g.name}
                           </h3>
                           {g.is_primary && (
-                            <span className="px-1.5 py-0.5 rounded font-mono text-[10px] font-bold bg-accent-soft text-accent-ink border border-accent-border uppercase">
+                            <span className="px-1.5 py-0.5 rounded font-mono text-[11px] font-bold bg-accent-soft text-accent-ink border border-accent-border uppercase">
                               Primary
                             </span>
                           )}
@@ -378,6 +422,7 @@ export default function ServerPicker() {
           </div>
         )}
       </section>
-    </div>
+      </div>
+    </PageGuideLayout>
   );
 }

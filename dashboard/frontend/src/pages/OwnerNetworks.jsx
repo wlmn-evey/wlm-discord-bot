@@ -17,6 +17,7 @@ import { apiDownload, apiFetch, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useGuilds } from '../context/GuildContext';
 import { useToast } from '../context/ToastContext';
+import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import ConfirmDialog from '../components/ConfirmDialog';
 import TimeDisplay from '../components/TimeDisplay';
@@ -92,6 +93,16 @@ export default function OwnerNetworks() {
   const [backingUp, setBackingUp] = useState(false);
   const loadGuard = useAbortableRequest();
 
+  // Synchronous in-flight submission guards (FE-11)
+  const saveNetInFlightRef = useRef(false);
+  const deleteNetInFlightRef = useRef(false);
+  const assignInFlightRef = useRef(false);
+  const primaryInFlightRef = useRef(false);
+  const syncCmdsInFlightRef = useRef(false);
+  const backupInFlightRef = useRef(false);
+  const erasePreviewInFlightRef = useRef(false);
+  const eraseExecInFlightRef = useRef(false);
+
   const tabPrefix = useId();
   const tabRefs = useRef([]);
 
@@ -150,11 +161,13 @@ export default function OwnerNetworks() {
   };
 
   const executeSaveNetwork = async (tomatoDestGuildId = null) => {
+    if (saveNetInFlightRef.current) return;
     const trimmedName = netForm.name.trim();
     if (!trimmedName) {
       toast.error('Network name is required.');
       return;
     }
+    saveNetInFlightRef.current = true;
     try {
       setSavingNet(true);
       if (editingId) {
@@ -194,12 +207,14 @@ export default function OwnerNetworks() {
     } catch (err) {
       toast.error(err.message);
     } finally {
+      saveNetInFlightRef.current = false;
       setSavingNet(false);
     }
   };
 
   const handleSaveNetwork = async (e) => {
     e.preventDefault();
+    if (saveNetInFlightRef.current) return;
     const trimmedName = netForm.name.trim();
     if (!trimmedName) {
       toast.error('Network name is required.');
@@ -227,8 +242,9 @@ export default function OwnerNetworks() {
   };
 
   const handleDeleteNetwork = async () => {
-    if (!deleteTarget?.network) return;
+    if (!deleteTarget?.network || deleteNetInFlightRef.current) return;
     const { network, memberGuilds } = deleteTarget;
+    deleteNetInFlightRef.current = true;
     try {
       setDeletingNet(true);
       const qs =
@@ -246,6 +262,7 @@ export default function OwnerNetworks() {
     } catch (err) {
       toast.error(err.message);
     } finally {
+      deleteNetInFlightRef.current = false;
       setDeletingNet(false);
     }
   };
@@ -269,8 +286,9 @@ export default function OwnerNetworks() {
   };
 
   const executeAssignNetwork = async () => {
-    if (!pendingAssign) return;
+    if (!pendingAssign || assignInFlightRef.current) return;
     const { guild, nextNetId, willMerge } = pendingAssign;
+    assignInFlightRef.current = true;
     try {
       setBusyAction({ guildId: guild.guild_id, action: 'network' });
       const res = await apiFetch(`/api/owner/guilds/${guild.guild_id}/network`, {
@@ -294,13 +312,15 @@ export default function OwnerNetworks() {
     } catch (err) {
       toast.error(err.message);
     } finally {
+      assignInFlightRef.current = false;
       setBusyAction(null);
     }
   };
 
   const executeSetPrimary = async () => {
-    if (!pendingPrimary) return;
+    if (!pendingPrimary || primaryInFlightRef.current) return;
     const guild = pendingPrimary;
+    primaryInFlightRef.current = true;
     try {
       setBusyAction({ guildId: guild.guild_id, action: 'primary' });
       await apiFetch(`/api/owner/guilds/${guild.guild_id}/primary`, { method: 'PUT' });
@@ -310,11 +330,14 @@ export default function OwnerNetworks() {
     } catch (err) {
       toast.error(err.message);
     } finally {
+      primaryInFlightRef.current = false;
       setBusyAction(null);
     }
   };
 
   const handleSyncGlobalCommands = async () => {
+    if (syncCmdsInFlightRef.current) return;
+    syncCmdsInFlightRef.current = true;
     try {
       setSyncingCmds(true);
       const res = await apiFetch('/api/owner/sync-commands', { method: 'POST' });
@@ -322,11 +345,14 @@ export default function OwnerNetworks() {
     } catch (err) {
       toast.error(err.message);
     } finally {
+      syncCmdsInFlightRef.current = false;
       setSyncingCmds(false);
     }
   };
 
   const handleDownloadBackup = async () => {
+    if (backupInFlightRef.current) return;
+    backupInFlightRef.current = true;
     try {
       setBackingUp(true);
       const filename = await apiDownload('/api/owner/backup', {
@@ -337,12 +363,14 @@ export default function OwnerNetworks() {
     } catch (err) {
       toast.error(err.message);
     } finally {
+      backupInFlightRef.current = false;
       setBackingUp(false);
     }
   };
 
   const handlePreviewNetworkErasure = async (e) => {
     e.preventDefault();
+    if (erasePreviewInFlightRef.current) return;
     const cleanedUid = eraseUserId.trim();
     if (!eraseNetworkId) {
       toast.error('Choose a Community Network first.');
@@ -352,6 +380,7 @@ export default function OwnerNetworks() {
       toast.error('Enter a valid numeric Discord User ID (15 to 22 digits).');
       return;
     }
+    erasePreviewInFlightRef.current = true;
     try {
       setErasePreviewBusy(true);
       setEraseDone(null);
@@ -371,12 +400,14 @@ export default function OwnerNetworks() {
     } catch (err) {
       toast.error(err.message || 'Could not preview network-wide GDPR erasure.');
     } finally {
+      erasePreviewInFlightRef.current = false;
       setErasePreviewBusy(false);
     }
   };
 
   const handleExecuteNetworkErasure = async () => {
-    if (!erasePreview) return;
+    if (!erasePreview || eraseExecInFlightRef.current) return;
+    eraseExecInFlightRef.current = true;
     try {
       setEraseExecBusy(true);
       const res = await apiFetch(
@@ -397,6 +428,7 @@ export default function OwnerNetworks() {
     } catch (err) {
       toast.error(err.message || 'Network-wide GDPR erasure failed.');
     } finally {
+      eraseExecInFlightRef.current = false;
       setEraseExecBusy(false);
     }
   };
@@ -561,54 +593,55 @@ export default function OwnerNetworks() {
   );
 
   return (
-    <div className="w-full">
-      <TelescopingRibbon
-        title="Community Networks"
-        metrics={ribbonMetrics}
-        scrollContainerId="main-content"
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={syncingCmds}
-              onClick={handleSyncGlobalCommands}
-              className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
-            >
-              <ArrowPathIcon
-                className={`h-3.5 w-3.5 ${syncingCmds ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              {syncingCmds ? 'Syncing...' : 'Sync Global Commands'}
-            </button>
-            <button
-              type="button"
-              disabled={backingUp}
-              onClick={handleDownloadBackup}
-              className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-50"
-            >
-              <ArrowDownTrayIcon className="h-3.5 w-3.5" aria-hidden="true" />
-              {backingUp ? 'Preparing...' : 'Full Platform Backup'}
-            </button>
-            <button
-              type="button"
-              disabled={loading}
-              onClick={loadData}
-              className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
-            >
-              <ArrowPathIcon
-                className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              Refresh
-            </button>
-          </div>
-        }
-      />
-
-      <div
-        className="max-w-[1520px] mx-auto space-y-5"
-        style={{ padding: 'var(--wlm-page-pad)' }}
-      >
+    <PageGuideLayout
+      pageKey="ownerNetworks"
+      topSlot={({ guideButton }) => (
+        <TelescopingRibbon
+          title="Community Networks"
+          metrics={ribbonMetrics}
+          scrollContainerId="main-content"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={syncingCmds}
+                onClick={handleSyncGlobalCommands}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+              >
+                <ArrowPathIcon
+                  className={`h-3.5 w-3.5 ${syncingCmds ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                {syncingCmds ? 'Syncing...' : 'Sync Global Commands'}
+              </button>
+              <button
+                type="button"
+                disabled={backingUp}
+                onClick={handleDownloadBackup}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-50"
+              >
+                <ArrowDownTrayIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                {backingUp ? 'Preparing...' : 'Full Platform Backup'}
+              </button>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={loadData}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
+              >
+                <ArrowPathIcon
+                  className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                Refresh
+              </button>
+              {guideButton}
+            </div>
+          }
+        />
+      )}
+    >
+      <div className="space-y-5">
         {/* Asymmetric Synthesis Dispatch Header */}
         <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
           <section
@@ -617,11 +650,7 @@ export default function OwnerNetworks() {
           >
             <div className="xl:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-2">
               <div>
-                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-ochre-ink flex items-center gap-1.5">
-                  <GlobeAltIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                  BOT OWNER CONSOLE / NETWORK TOPOLOGY
-                </p>
-                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                   Community Networks &amp; Platform Servers
                 </h1>
                 <p className="text-sm text-ink-secondary mt-1 max-w-xl leading-relaxed">
@@ -950,10 +979,7 @@ export default function OwnerNetworks() {
               >
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-accent-ink">
-                      {editingId ? 'UPDATE TOPOLOGY' : 'NEW TOPOLOGY'}
-                    </p>
-                    <h2 className="font-display text-base font-bold text-ink flex items-center gap-1.5 mt-0.5">
+                    <h2 className="font-display text-base font-bold text-ink flex items-center gap-1.5">
                       {editingId ? (
                         <PencilSquareIcon
                           className="h-4 w-4 text-accent-ink"
@@ -1215,23 +1241,23 @@ export default function OwnerNetworks() {
                                 </span>
                               )}
                               {g.is_primary && (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
                                   <StarIcon className="h-3 w-3" aria-hidden="true" />
                                   Primary
                                 </span>
                               )}
                               {!isAllowed && (
-                                <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold border bg-clay-bg text-clay-ink border-clay-border">
+                                <span className="px-2 py-0.5 rounded-md text-[11px] font-semibold border bg-clay-bg text-clay-ink border-clay-border">
                                   Not in Allowlist
                                 </span>
                               )}
                               {!g.is_active && (
-                                <span className="px-2 py-0.5 rounded-md text-[10px] font-medium border bg-inset text-ink-muted border-line">
+                                <span className="px-2 py-0.5 rounded-md text-[11px] font-medium border bg-inset text-ink-muted border-line">
                                   Inactive
                                 </span>
                               )}
                               <span
-                                className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                                className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border ${
                                   g.connected
                                     ? 'bg-sage-bg text-sage-ink border-sage-border'
                                     : 'bg-inset text-ink-muted border-line'
@@ -1240,14 +1266,14 @@ export default function OwnerNetworks() {
                                 {g.connected ? 'Connected' : 'Offline'}
                               </span>
                               {g.setup_completed && (
-                                <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-sage-ink">
+                                <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-sage-ink">
                                   <CheckCircleIcon className="h-3 w-3" aria-hidden="true" />
                                   Configured
                                 </span>
                               )}
                               {g.bot_nickname && (
                                 <span
-                                  className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-accent-soft text-accent-ink border border-accent-border"
+                                  className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-accent-soft text-accent-ink border border-accent-border"
                                   title="Custom server bot nickname (default: WLMNOP)"
                                 >
                                   Bot: {g.bot_nickname}
@@ -1354,10 +1380,7 @@ export default function OwnerNetworks() {
                   aria-hidden="true"
                 />
                 <div>
-                  <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-clay-ink">
-                    BOT OWNER ONLY / IRREVERSIBLE WORKFLOW
-                  </p>
-                  <h2 className="font-display text-base font-bold text-ink mt-0.5">
+                  <h2 className="font-display text-base font-bold text-ink">
                     Network-Wide GDPR Erasure (Bot Owner)
                   </h2>
                   <p className="text-xs text-ink-secondary mt-1 max-w-3xl leading-relaxed">
@@ -1641,6 +1664,6 @@ export default function OwnerNetworks() {
         onConfirm={handleExecuteNetworkErasure}
         onCancel={() => setConfirmNetworkErase(false)}
       />
-    </div>
+    </PageGuideLayout>
   );
 }

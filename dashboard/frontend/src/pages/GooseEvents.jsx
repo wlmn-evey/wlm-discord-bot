@@ -12,6 +12,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiFetch, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useDossier } from '../context/DossierContext';
 import { useToast } from '../context/ToastContext';
@@ -152,6 +153,9 @@ function GooseEvents({ user }) {
   const searchGuard = useAbortableRequest();
   const arsenalGuard = useAbortableRequest();
 
+  const detailModalRef = useRef(null);
+
+  useFocusTrap(detailModalRef, detailRampageId != null);
   useModalEscape(detailRampageId != null, () => setDetailRampageId(null), false);
 
   const syncSettingsForm = useCallback((cfg) => {
@@ -558,10 +562,7 @@ function GooseEvents({ user }) {
           >
             <div className="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-2">
               <div>
-                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                  STAFF OPERATIONS / LIVE EVENTS &amp; CHAOS
-                </p>
-                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                   Goose Chaos Events
                 </h1>
                 <p className="text-sm text-ink-secondary mt-1 max-w-md leading-relaxed">
@@ -1444,7 +1445,11 @@ function GooseEvents({ user }) {
             onClick={() => setDetailRampageId(null)}
             aria-hidden="true"
           />
-          <div className="wlm-popover relative z-10 w-full max-w-2xl max-h-[85vh] flex flex-col rounded-2xl overflow-hidden">
+          <div
+            ref={detailModalRef}
+            tabIndex={-1}
+            className="wlm-popover relative z-10 w-full max-w-2xl max-h-[85vh] flex flex-col rounded-2xl overflow-hidden focus:outline-none"
+          >
             <div className="px-5 py-4 border-b border-line bg-card flex items-center justify-between gap-3">
               <div>
                 <div className="flex flex-wrap items-center gap-2">

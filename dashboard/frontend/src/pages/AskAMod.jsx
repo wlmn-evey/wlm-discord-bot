@@ -346,9 +346,6 @@ export default function AskAMod({ user }) {
         <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
           <section className="grid grid-cols-1 xl:grid-cols-12 divide-y xl:divide-y-0 xl:divide-x divide-line bg-card">
             <div className="xl:col-span-5 p-5 sm:p-6 space-y-1.5">
-              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                STAFF OPERATIONS / PRIVATE MODMAIL DESK
-              </p>
               <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                 Ask a Mod
               </h1>

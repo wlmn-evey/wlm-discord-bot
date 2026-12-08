@@ -237,7 +237,7 @@ export default function WelcomeQueueTab({
             key={opt.id}
             type="button"
             onClick={() => setFilter(opt.id)}
-            className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
               filter === opt.id
                 ? 'bg-accent text-on-accent border-accent'
                 : 'bg-card border-line text-ink-secondary hover:bg-hover hover:text-ink'
@@ -249,11 +249,11 @@ export default function WelcomeQueueTab({
       </div>
 
       {items.length === 0 ? (
-        <div className="wlm-surface p-8 text-center text-sm text-ink-muted">
+        <div className="wlm-ledger rounded-xl bg-card p-8 text-center text-sm text-ink-muted">
           No newcomers match this filter right now.
         </div>
       ) : (
-        <div className="space-y-3">
+        <div className="wlm-ledger rounded-xl bg-card overflow-hidden divide-y divide-line">
           {items.map((item) => {
             const badge = STATUS_BADGE[item.status] || STATUS_BADGE.pending;
             const busy = busyUserId === item.user_id;
@@ -264,7 +264,7 @@ export default function WelcomeQueueTab({
             return (
               <div
                 key={item.user_id}
-                className="wlm-surface p-4 sm:p-5 space-y-3"
+                className="p-4 sm:p-5 space-y-3"
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="flex items-start gap-3 min-w-0">
@@ -431,7 +431,7 @@ export default function WelcomeQueueTab({
                 {item.escalation_reason && (
                   <div className="rounded-xl bg-clay-bg/70 border border-clay-border px-3.5 py-2.5 text-xs text-clay-ink">
                     <strong>Escalation note:</strong> {item.escalation_reason}
-                    {item.escalated_by_name && ` — by ${item.escalated_by_name}`}
+                    {item.escalated_by_name && ` (by ${item.escalated_by_name})`}
                   </div>
                 )}
 

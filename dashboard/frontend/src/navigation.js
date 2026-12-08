@@ -20,8 +20,8 @@ import {
 } from '@heroicons/react/24/outline';
 
 /**
- * Grouped staff navigation organized into 4 calm sections of 3 to 5 items
- * so staff never face a flat wall of 16 ungrouped choices.
+ * Grouped staff navigation organized into 5 clear sections of 3 to 5 items
+ * so staff never face a long wall of ungrouped choices.
  */
 export const NAV_GROUPS = [
   {
@@ -121,7 +121,7 @@ export const NAV_GROUPS = [
   },
   {
     id: 'admin',
-    label: 'Server Admin',
+    label: 'Server Structure',
     items: [
       {
         name: 'Channel Health',
@@ -144,6 +144,12 @@ export const NAV_GROUPS = [
         keywords: 'channels categories reorder topics slowmode voice forum nsfw sync permissions bulk',
         allowed: (c) => Boolean(c && c.is_admin),
       },
+    ],
+  },
+  {
+    id: 'compliance',
+    label: 'Admin & Compliance',
+    items: [
       {
         name: 'Supporters & Donations',
         href: '/donations',

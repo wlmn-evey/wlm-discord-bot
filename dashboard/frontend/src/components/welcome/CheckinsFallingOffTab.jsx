@@ -4,7 +4,8 @@ import {
   BellAlertIcon,
   EnvelopeIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../../api';
+import { apiFetch, isAbortError } from '../../api';
+import { useAbortableRequest } from '../../hooks/useAbortableRequest';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
@@ -42,11 +43,14 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
   const [fallingOffEnabled, setFallingOffEnabled] = useState(false);
   const [fallingOffDays, setFallingOffDays] = useState(7);
   const [fallingOffChannelId, setFallingOffChannelId] = useState('');
+  const loadGuard = useAbortableRequest();
 
   const loadOverview = useCallback(async () => {
+    const { signal, isCurrent } = loadGuard.begin();
     try {
       setLoading(true);
-      const res = await apiFetch('/api/welcome-wagon/checkins/overview');
+      const res = await apiFetch('/api/welcome-wagon/checkins/overview', { signal });
+      if (!isCurrent()) return;
       setOverview(res);
       const s = res.settings;
       setCheckinEnabled(Boolean(s.checkin_dms_enabled));
@@ -58,11 +62,12 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
       setFallingOffDays(s.falling_off_days || 7);
       setFallingOffChannelId(s.falling_off_channel_id || '');
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       toast.error(err.message);
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [toast]);
+  }, [toast, loadGuard]);
 
   useEffect(() => {
     loadOverview();
@@ -128,13 +133,13 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
   const stats = overview?.stats || {};
 
   if (loading && !overview) {
-    return <div className="text-sm text-ink-muted py-6">Loading check-in &amp; falling-off telemetry...</div>;
+    return <div className="text-sm text-ink-muted py-6">Loading check-in stats...</div>;
   }
 
   return (
     <div className="space-y-5">
       {/* KPI summary */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className="wlm-ledger rounded-xl overflow-hidden bg-card grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 divide-x divide-line">
         {[
           { label: 'Scheduled DMs', value: stats.pending || 0 },
           { label: 'Sent', value: stats.sent || 0 },
@@ -143,9 +148,11 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
           { label: 'DMs Closed', value: stats.dm_closed || 0 },
           { label: 'Paused / Opt-Out', value: (stats.opted_out || 0) + (stats.responded_paused || 0) },
         ].map((card) => (
-          <div key={card.label} className="wlm-surface p-3.5">
-            <p className="text-[11px] font-medium text-ink-muted">{card.label}</p>
-            <p className="font-display text-xl font-bold text-ink tabular-nums mt-1">
+          <div key={card.label} className="p-4">
+            <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-ink-muted">
+              {card.label}
+            </p>
+            <p className="font-mono text-xl font-bold text-ink tabular-nums mt-1">
               {formatNumber(card.value)}
             </p>
           </div>
@@ -153,7 +160,7 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
       </div>
 
       {/* Action bar for Welcome Wagon + Settings form for Admins */}
-      <div className="wlm-surface p-5 space-y-5">
+      <div className="wlm-ledger rounded-xl bg-card p-5 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="font-display text-base font-bold text-ink flex items-center gap-2">
@@ -324,7 +331,7 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
       </div>
 
       {/* Recent Deliveries */}
-      <div className="wlm-surface overflow-hidden">
+      <div className="wlm-ledger rounded-xl bg-card overflow-hidden">
         <div className="px-5 py-3.5 border-b border-line flex items-center justify-between">
           <h4 className="font-display text-sm font-bold text-ink">Recent Check-In Deliveries</h4>
           <button
@@ -363,7 +370,7 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
                       {STATUS_LABEL[row.status] || row.status}
                     </td>
                     <td className="py-2.5 px-4 text-ink-secondary">
-                      {row.member_response ? RESPONSE_LABEL[row.member_response] || row.member_response : '—'}
+                      {row.member_response ? RESPONSE_LABEL[row.member_response] || row.member_response : 'None'}
                     </td>
                     <td className="py-2.5 px-4 text-ink-muted">
                       <TimeDisplay value={row.sent_at || row.scheduled_for} />

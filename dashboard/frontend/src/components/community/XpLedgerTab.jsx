@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ClipboardDocumentListIcon, MagnifyingGlassIcon } from '@heroicons/react/24/outline';
-import { apiFetch } from '../../api';
+import { apiFetch, isAbortError } from '../../api';
+import { useAbortableRequest } from '../../hooks/useAbortableRequest';
 import { useDossier } from '../../context/DossierContext';
 import { formatNumber } from '../../utils/format';
 import { xpSourceBadge } from '../../utils/xp';
@@ -37,8 +38,10 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const ledgerGuard = useAbortableRequest();
 
   const loadLedger = useCallback(async () => {
+    const { signal, isCurrent } = ledgerGuard.begin();
     setLoading(true);
     setError(null);
     try {
@@ -48,14 +51,16 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
       });
       if (sourceFilter !== 'all') params.set('source', sourceFilter);
       if (appliedUserId.trim()) params.set('user_id', appliedUserId.trim());
-      const res = await apiFetch(`/api/xp/ledger?${params.toString()}`);
+      const res = await apiFetch(`/api/xp/ledger?${params.toString()}`, { signal });
+      if (!isCurrent()) return;
       setData(res);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       setError(err.message);
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [sourceFilter, appliedUserId, offset]);
+  }, [sourceFilter, appliedUserId, offset, ledgerGuard]);
 
   useEffect(() => {
     loadLedger();
@@ -78,10 +83,10 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
             <ClipboardDocumentListIcon className="h-5 w-5 text-accent-ink shrink-0" aria-hidden="true" />
             <div>
               <h2 className="font-display text-base font-bold text-ink">
-                Immutable XP Audit Ledger
+                XP Audit Ledger
               </h2>
               <p className="text-xs text-ink-muted">
-                Append-only history of every XP award, deduction, and reset (
+                Full history of every XP award, deduction, and reset (
                 <span className="font-mono tabular-nums">{formatNumber(total)}</span> matching rows).
               </p>
             </div>
@@ -193,7 +198,7 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
 
       <div className="bg-card overflow-x-auto">
         {loading && !data ? (
-          <p className="p-8 text-center text-sm text-ink-muted">Loading immutable XP ledger...</p>
+          <p className="p-8 text-center text-sm text-ink-muted">Loading XP ledger...</p>
         ) : entries.length === 0 ? (
           <p className="p-8 text-center text-sm text-ink-muted">
             No XP ledger entries match the current filters yet.

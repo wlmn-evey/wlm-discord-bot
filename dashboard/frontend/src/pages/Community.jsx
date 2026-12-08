@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowDownTrayIcon,
@@ -16,6 +16,7 @@ import { useDossier } from '../context/DossierContext';
 import { useGuilds } from '../context/GuildContext';
 import { useToast } from '../context/ToastContext';
 import { formatNumber } from '../utils/format';
+import { handleRovingKeyDown } from '../utils/a11y';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import ConfirmDialog from '../components/ConfirmDialog';
@@ -82,6 +83,8 @@ function Community({ user }) {
   const [xpBusy, setXpBusy] = useState(false);
   const statsGuard = useAbortableRequest();
   const publicLbGuard = useAbortableRequest();
+  const tabPrefix = useId();
+  const tabRefs = useRef([]);
 
   const loadStats = useCallback(
     async (isRefresh = false) => {
@@ -312,14 +315,11 @@ function Community({ user }) {
         <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
           <section className="grid grid-cols-1 xl:grid-cols-12 divide-y xl:divide-y-0 xl:divide-x divide-line bg-card">
             <div className="xl:col-span-5 p-5 sm:p-6 space-y-1.5">
-              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                STAFF OPERATIONS / ENGAGEMENT &amp; ECONOMY
-              </p>
               <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                 Community &amp; Games
               </h1>
               <p className="text-sm text-ink-secondary leading-relaxed">
-                Explore server XP rankings across time windows, audit the immutable XP ledger, tune multipliers and caps, and browse Tomato Game standings.
+                Explore server XP rankings across time windows, review the XP history ledger, tune multipliers and caps, and browse Tomato Game standings.
               </p>
             </div>
 
@@ -345,7 +345,7 @@ function Community({ user }) {
               </div>
             ) : (
               <div className="xl:col-span-7 px-5 py-6 flex items-center text-xs text-ink-muted bg-inset/20">
-                Loading community economy telemetry...
+                Loading Tomato Game stats...
               </div>
             )}
           </section>
@@ -363,15 +363,35 @@ function Community({ user }) {
           )}
 
           {/* Hairline Tab Strip */}
-          <div className="bg-card px-4 sm:px-5 flex items-center gap-1 overflow-x-auto wlm-no-scrollbar">
-            {tabs.map((tab) => {
+          <div
+            className="bg-card px-4 sm:px-5 flex items-center gap-1 overflow-x-auto wlm-no-scrollbar"
+            role="tablist"
+            aria-label="Community and games sections"
+          >
+            {tabs.map((tab, idx) => {
               const Icon = tab.icon;
               const active = activeTab === tab.id;
               return (
                 <button
                   key={tab.id}
+                  id={`${tabPrefix}-tab-${tab.id}`}
+                  ref={(el) => {
+                    tabRefs.current[idx] = el;
+                  }}
                   type="button"
-                  aria-pressed={active}
+                  role="tab"
+                  aria-selected={active}
+                  aria-controls={`${tabPrefix}-panel-${tab.id}`}
+                  tabIndex={active ? 0 : -1}
+                  onKeyDown={(e) =>
+                    handleRovingKeyDown(
+                      e,
+                      tabs,
+                      idx,
+                      (next) => setActiveTab(next.id),
+                      tabRefs
+                    )
+                  }
                   onClick={() => setActiveTab(tab.id)}
                   className={`inline-flex items-center gap-1.5 px-3.5 py-3 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
                     active
@@ -387,6 +407,11 @@ function Community({ user }) {
           </div>
         </div>
 
+        <div
+          id={`${tabPrefix}-panel-${activeTab}`}
+          role="tabpanel"
+          aria-labelledby={`${tabPrefix}-tab-${activeTab}`}
+        >
         {activeTab === 'ledger' ? (
           <XpLedgerTab canModerate={canModerate} refreshKey={subTabRefreshKey + refreshTick} />
         ) : activeTab === 'settings' && isAdmin ? (
@@ -773,13 +798,14 @@ function Community({ user }) {
             </section>
           </div>
         ) : null}
+        </div>
       </div>
 
       <ConfirmDialog
         open={Boolean(xpTarget)}
         variant="primary"
         title={`Adjust XP for ${xpTarget?.display_name}`}
-        description={`Current total: ${formatNumber(xpTarget?.xp || 0)} XP (Level ${xpTarget?.level || 1}). All XP changes are recorded in your immutable XP ledger and moderation log.`}
+        description={`Current total: ${formatNumber(xpTarget?.xp || 0)} XP (Level ${xpTarget?.level || 1}). All XP changes are recorded in your XP history and moderation log.`}
         confirmLabel="Save XP Change"
         busy={xpBusy}
         confirmDisabled={

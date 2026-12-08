@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowPathIcon,
   CheckCircleIcon,
@@ -14,6 +14,7 @@ import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import TimeDisplay from '../components/TimeDisplay';
 import { formatNumber } from '../utils/format';
+import { handleRovingKeyDown } from '../utils/a11y';
 import {
   CloseQuestionModal,
   QuestionDetailModal,
@@ -38,6 +39,17 @@ function CommunityQa({ user }) {
   const currentUserId = user?.user_id || user?.id;
 
   const [tab, setTab] = useState(canModerate ? 'queue' : 'questions');
+  const tabPrefix = useId();
+  const tabRefs = useRef([]);
+  const qaTabs = useMemo(
+    () => [
+      ...(canModerate ? [{ id: 'queue', label: 'Moderation Queue' }] : []),
+      { id: 'questions', label: 'All Questions' },
+      { id: 'taxonomy', label: 'Categories & Tags' },
+      ...(isAdmin ? [{ id: 'settings', label: 'Settings & Hub Panel' }] : []),
+    ],
+    [canModerate, isAdmin]
+  );
 
   // Shared taxonomy & settings
   const [categories, setCategories] = useState([]);
@@ -585,9 +597,6 @@ function CommunityQa({ user }) {
         <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
           <section className="grid grid-cols-1 xl:grid-cols-12 divide-y xl:divide-y-0 xl:divide-x divide-line bg-card">
             <div className="xl:col-span-5 p-5 sm:p-6 space-y-1.5">
-              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                STAFF OPERATIONS / KNOWLEDGE EXCHANGE
-              </p>
               <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                 Community Q&amp;A
               </h1>
@@ -661,72 +670,52 @@ function CommunityQa({ user }) {
         <div
           className="flex items-center gap-1 border-b border-line overflow-x-auto wlm-no-scrollbar"
           role="tablist"
+          aria-label="Community Q&A sections"
         >
-          {canModerate && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'queue'}
-              onClick={() => setTab('queue')}
-              className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
-                tab === 'queue'
-                  ? 'border-accent text-accent-ink'
-                  : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
-              }`}
-            >
-              <span>Moderation Queue</span>
-              <span
-                className={`font-mono px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums ${
-                  pendingTotal > 0
-                    ? 'bg-ochre-bg text-ochre-ink border border-ochre-border'
-                    : 'bg-inset text-ink-muted'
+          {qaTabs.map((t, idx) => {
+            const selected = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                id={`${tabPrefix}-tab-${t.id}`}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                tabIndex={selected ? 0 : -1}
+                onKeyDown={(e) =>
+                  handleRovingKeyDown(
+                    e,
+                    qaTabs,
+                    idx,
+                    (next) => setTab(next.id),
+                    tabRefs
+                  )
+                }
+                onClick={() => setTab(t.id)}
+                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
+                  selected
+                    ? 'border-accent text-accent-ink'
+                    : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
                 }`}
               >
-                {formatNumber(pendingTotal)}
-              </span>
-            </button>
-          )}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'questions'}
-            onClick={() => setTab('questions')}
-            className={`px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
-              tab === 'questions'
-                ? 'border-accent text-accent-ink'
-                : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
-            }`}
-          >
-            All Questions
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'taxonomy'}
-            onClick={() => setTab('taxonomy')}
-            className={`px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
-              tab === 'taxonomy'
-                ? 'border-accent text-accent-ink'
-                : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
-            }`}
-          >
-            Categories &amp; Tags
-          </button>
-          {isAdmin && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'settings'}
-              onClick={() => setTab('settings')}
-              className={`px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
-                tab === 'settings'
-                  ? 'border-accent text-accent-ink'
-                  : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
-              }`}
-            >
-              Settings &amp; Hub Panel
-            </button>
-          )}
+                <span>{t.label}</span>
+                {t.id === 'queue' && (
+                  <span
+                    className={`font-mono px-1.5 py-0.5 rounded text-[11px] font-bold tabular-nums ${
+                      pendingTotal > 0
+                        ? 'bg-ochre-bg text-ochre-ink border border-ochre-border'
+                        : 'bg-inset text-ink-muted'
+                    }`}
+                  >
+                    {formatNumber(pendingTotal)}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
         {/* Tab 1: Moderation Queue */}

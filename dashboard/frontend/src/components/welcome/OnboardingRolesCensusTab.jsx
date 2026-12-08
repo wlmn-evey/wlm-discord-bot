@@ -10,7 +10,8 @@ import {
   TrashIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../../api';
+import { apiFetch, isAbortError } from '../../api';
+import { useAbortableRequest } from '../../hooks/useAbortableRequest';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
@@ -50,6 +51,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
   const [editingRoleOpt, setEditingRoleOpt] = useState(null);
   const [editingCategory, setEditingCategory] = useState(null);
   const [editingCensusOpt, setEditingCensusOpt] = useState(null);
+  const loadGuard = useAbortableRequest();
 
   const safeRoles = useMemo(
     () => (roles || []).filter((r) => !r.managed && r.cosmetic_eligible !== false),
@@ -66,12 +68,14 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
   );
 
   const loadAll = useCallback(async () => {
+    const { signal, isCurrent } = loadGuard.begin();
     try {
       setLoading(true);
       const [rolesRes, censusRes] = await Promise.all([
-        apiFetch('/api/onboarding/self-roles'),
-        apiFetch('/api/onboarding/census'),
+        apiFetch('/api/onboarding/self-roles', { signal }),
+        apiFetch('/api/onboarding/census', { signal }),
       ]);
+      if (!isCurrent()) return;
       setRoleGroups(rolesRes.groups || []);
       setCensusData(censusRes);
       if (censusRes?.settings) {
@@ -80,11 +84,12 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
         setCensusIntro(censusRes.settings.intro_text || '');
       }
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       toast.error(err.message);
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [toast]);
+  }, [toast, loadGuard]);
 
   useEffect(() => {
     loadAll();
@@ -546,7 +551,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
           {isAdmin && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {/* Create Group */}
-              <form onSubmit={handleCreateGroup} className="wlm-surface p-5 space-y-3">
+              <form onSubmit={handleCreateGroup} className="wlm-ledger rounded-xl bg-card p-5 space-y-3">
                 <h3 className="font-display text-sm font-bold text-ink">
                   New Self-Role Group (<code className="font-mono text-xs">/roles</code>)
                 </h3>
@@ -608,7 +613,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
               </form>
 
               {/* Post Roles Panel */}
-              <div className="wlm-surface p-5 space-y-3">
+              <div className="wlm-ledger rounded-xl bg-card p-5 space-y-3">
                 <h3 className="font-display text-sm font-bold text-ink">
                   Post Persistent Role Picker Panel
                 </h3>
@@ -657,7 +662,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
 
           {/* Existing Groups */}
           {roleGroups.length === 0 ? (
-            <div className="wlm-surface p-8 text-center text-sm text-ink-muted">
+            <div className="wlm-ledger rounded-xl bg-card p-8 text-center text-sm text-ink-muted">
               No self-assignable role groups configured yet.
             </div>
           ) : (
@@ -670,7 +675,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                   emoji: '',
                 };
                 return (
-                  <div key={group.id} className="wlm-surface p-5 space-y-4">
+                  <div key={group.id} className="wlm-ledger rounded-xl bg-card p-5 space-y-4">
                     {editingGroup?.id === group.id ? (
                       <form onSubmit={handleSaveGroupEdit} className="space-y-2.5 rounded-xl bg-inset border border-line p-3.5">
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -1103,7 +1108,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
       {section === 'census' && (
         <div className="space-y-5">
           {/* Anonymized Aggregate Summary */}
-          <div className="wlm-surface p-5 space-y-4">
+          <div className="wlm-ledger rounded-xl bg-card p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="font-display text-sm font-bold text-ink flex items-center gap-2">
@@ -1111,7 +1116,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                   Anonymized Census Breakdown
                 </h3>
                 <p className="text-xs text-ink-muted mt-0.5">
-                  Aggregate counts only — individual responses stay private to each member&apos;s
+                  Aggregate counts only. Individual responses stay private to each member&apos;s
                   GDPR export.
                 </p>
               </div>
@@ -1165,7 +1170,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
           {isAdmin && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {/* Census Settings */}
-              <form onSubmit={handleSaveCensusSettings} className="wlm-surface p-5 space-y-3">
+              <form onSubmit={handleSaveCensusSettings} className="wlm-ledger rounded-xl bg-card p-5 space-y-3">
                 <h3 className="font-display text-sm font-bold text-ink">Census Settings</h3>
                 <label className="flex items-center gap-2 text-sm text-ink cursor-pointer">
                   <input
@@ -1229,7 +1234,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
               </form>
 
               {/* Create Category */}
-              <form onSubmit={handleCreateCategory} className="wlm-surface p-5 space-y-3">
+              <form onSubmit={handleCreateCategory} className="wlm-ledger rounded-xl bg-card p-5 space-y-3">
                 <h3 className="font-display text-sm font-bold text-ink">New Census Category</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <input
@@ -1299,7 +1304,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
               role_id: '',
             };
             return (
-              <div key={category.id} className="wlm-surface p-5 space-y-3">
+              <div key={category.id} className="wlm-ledger rounded-xl bg-card p-5 space-y-3">
                 {editingCategory?.id === category.id ? (
                   <form
                     onSubmit={handleSaveCategoryEdit}
