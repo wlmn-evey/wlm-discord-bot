@@ -14,6 +14,7 @@ use serenity::model::user::OnlineStatus;
 use super::entities::{WarningDto, enrich_warning_rows};
 use super::{internal_db_error, resolve_graduation_threshold};
 use crate::api::auth::{ApiError, StaffAuth};
+use crate::bot::moderation::role_guard::role_staff_tag;
 use crate::bot::tomato_game::validate_cosmetic_splatted_role_attrs;
 use crate::db;
 use crate::db::guilds::ResolvedGuildConfig;
@@ -130,6 +131,7 @@ pub struct GuildRoleMeta {
     pub hoist: bool,
     pub mentionable: bool,
     pub is_staff: bool,
+    pub staff_tag: Option<String>,
     pub cosmetic_eligible: bool,
     pub cosmetic_ineligible_reason: Option<String>,
 }
@@ -417,6 +419,9 @@ pub(crate) fn build_role_meta(
         gcfg,
     );
 
+    let staff_tag =
+        role_staff_tag(role.id.get(), gcfg.tomato_splatted_role_id, gcfg).map(str::to_string);
+
     GuildRoleMeta {
         id: role.id.get().to_string(),
         name: role.name.to_string(),
@@ -428,6 +433,7 @@ pub(crate) fn build_role_meta(
         hoist: role.hoist(),
         mentionable: role.mentionable(),
         is_staff: is_role_staff(role, gcfg),
+        staff_tag,
         cosmetic_eligible: eligibility.is_ok(),
         cosmetic_ineligible_reason: eligibility.err().map(str::to_string),
     }

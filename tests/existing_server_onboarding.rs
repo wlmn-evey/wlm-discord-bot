@@ -21,8 +21,9 @@ use wlm_discord_bot::db::onboarding::backfill::NewBackfillJob;
 use wlm_discord_bot::state::AppState;
 
 use common::{
-    MockDiscordGuildSpec, MockDiscordServer, create_signed_session_cookie, mock_discord_channel,
-    mock_discord_member, mock_discord_role, test_pool,
+    MockDiscordGuildSpec, MockDiscordServer, create_signed_member_session_cookie,
+    create_signed_session_cookie, mock_discord_channel, mock_discord_member, mock_discord_role,
+    test_pool,
 };
 
 async fn create_admin_cookie_for_guild(
@@ -1089,4 +1090,950 @@ async fn online_discord_discovery_provisioning_conflicts_community_gate_and_fres
             .iter()
             .any(|r| r["id"] == created_role_id)
     );
+}
+
+fn overwrite_has_bits(
+    ows: &[Value],
+    target_id: u64,
+    kind_num: u64,
+    field: &str,
+    bits: Permissions,
+) -> bool {
+    ows.iter().any(|ow| {
+        let id_match = ow.get("id").and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| v.as_u64())
+        }) == Some(target_id);
+        let type_match = ow.get("type").and_then(Value::as_u64) == Some(kind_num);
+        let field_bits = ow
+            .get(field)
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v.as_u64())
+            })
+            .map(Permissions::from_bits_truncate)
+            .unwrap_or_else(Permissions::empty);
+        id_match && type_match && field_bits.contains(bits)
+    })
+}
+
+#[tokio::test]
+async fn empty_staff_role_ids_falls_back_to_guild_moderators_and_parent_category_guards_work() {
+    let pool = test_pool().await;
+    let gid = SECONDARY_GUILD_ID;
+    db::guilds::upsert_guild(&pool, gid, "Guard Test Guild", None, true)
+        .await
+        .unwrap();
+
+    let bot_uid: u64 = 1_510_000_000_000_000_001;
+    let owner_uid: u64 = 1_510_000_000_000_000_002;
+    let role_mod: u64 = 1_520_000_000_000_000_020;
+    let role_bot_top: u64 = 1_520_000_000_000_000_050;
+    let role_admin: u64 = 1_520_000_000_000_000_060;
+
+    let cat_private_no_bot: u64 = 1_530_000_000_000_000_001;
+    let cat_full: u64 = 1_530_000_000_000_000_002;
+
+    // Seed a private category with NO bot member overwrite and a full category with 50 children.
+    let mut channels = vec![
+        mock_discord_channel(
+            gid,
+            cat_private_no_bot,
+            ChannelType::Category,
+            "Private Staff",
+            None,
+            0,
+            vec![
+                PermissionOverwrite {
+                    allow: Permissions::empty(),
+                    deny: Permissions::VIEW_CHANNEL,
+                    kind: PermissionOverwriteType::Role(RoleId::new(gid)),
+                },
+                PermissionOverwrite {
+                    allow: Permissions::VIEW_CHANNEL
+                        | Permissions::SEND_MESSAGES
+                        | Permissions::READ_MESSAGE_HISTORY,
+                    deny: Permissions::empty(),
+                    kind: PermissionOverwriteType::Role(RoleId::new(role_mod)),
+                },
+            ],
+        ),
+        mock_discord_channel(
+            gid,
+            cat_full,
+            ChannelType::Category,
+            "Full Category",
+            None,
+            1,
+            vec![],
+        ),
+    ];
+    for i in 0..50u64 {
+        channels.push(mock_discord_channel(
+            gid,
+            1_530_000_000_000_001_000 + i,
+            ChannelType::Text,
+            &format!("full-child-{i}"),
+            Some(cat_full),
+            (i + 1) as u16,
+            vec![],
+        ));
+    }
+
+    let mock = MockDiscordServer::spawn(
+        bot_uid,
+        vec![MockDiscordGuildSpec {
+            guild_id: gid,
+            name: "Guard Test Guild".to_string(),
+            owner_id: owner_uid,
+            features: vec!["COMMUNITY".to_string()],
+            rules_channel_id: None,
+            roles: vec![
+                mock_discord_role(
+                    gid,
+                    gid,
+                    "@everyone",
+                    0,
+                    Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_mod,
+                    "Moderator",
+                    15,
+                    Permissions::MODERATE_MEMBERS | Permissions::MANAGE_MESSAGES,
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_bot_top,
+                    "Community Bot",
+                    30,
+                    RECOMMENDED_BOT_PERMISSIONS_FLAGS,
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_admin,
+                    "Admin",
+                    40,
+                    Permissions::ADMINISTRATOR,
+                    false,
+                ),
+            ],
+            members: vec![
+                mock_discord_member(gid, bot_uid, "community-bot", &[role_bot_top]),
+                mock_discord_member(gid, owner_uid, "server-owner", &[]),
+                mock_discord_member(gid, ADMIN_USER_ID, "guild-admin", &[role_admin]),
+            ],
+            channels,
+        }],
+    )
+    .await;
+
+    let mut env = HashMap::new();
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    mock.attach_to(&state).await;
+
+    let admin_cookie =
+        create_admin_cookie_for_guild(&state, "sess-onb-guards", ADMIN_USER_ID, gid).await;
+    let router = api::build_router(state.clone());
+
+    // Save guild moderator role in DB config so empty staff_role_ids: [] can fall back to it.
+    let (st_cfg, cfg_body) = send_json(
+        &router,
+        Method::PUT,
+        "/api/config",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "flag_moderator_role_ids": [role_mod.to_string()]
+        })),
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK, "body={cfg_body}");
+
+    // 1. Item #5: Explicit empty `staff_role_ids: []` must fall back to gcfg.flag_moderator_role_ids!
+    mock.clear_requests();
+    let (st_ch, ch_body) = send_json(
+        &router,
+        Method::POST,
+        "/api/onboarding/provision/channel",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "purpose": "ask_mod_staff_alert",
+            "name": "ask-mod-alerts",
+            "kind": "text",
+            "privacy_preset": "staff_only",
+            "staff_role_ids": []
+        })),
+    )
+    .await;
+    assert_eq!(st_ch, StatusCode::CREATED, "body={ch_body}");
+    let create_reqs: Vec<_> = mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/channels"))
+        .collect();
+    assert_eq!(create_reqs.len(), 1);
+    let ows = create_reqs[0].body["permission_overwrites"]
+        .as_array()
+        .expect("permission_overwrites array");
+    assert!(
+        overwrite_has_bits(ows, gid, 0, "deny", Permissions::VIEW_CHANNEL),
+        "@everyone must be denied VIEW_CHANNEL: {ows:?}"
+    );
+    assert!(
+        overwrite_has_bits(
+            ows,
+            role_mod,
+            0,
+            "allow",
+            Permissions::VIEW_CHANNEL
+                | Permissions::SEND_MESSAGES
+                | Permissions::READ_MESSAGE_HISTORY
+        ),
+        "saved moderator role must be allowed when staff_role_ids is []: {ows:?}"
+    );
+    assert!(
+        overwrite_has_bits(ows, bot_uid, 1, "allow", Permissions::VIEW_CHANNEL),
+        "bot must have explicit allow overwrite: {ows:?}"
+    );
+
+    // 2. Item #10: Reusing an existing category that already has MAX_CATEGORY_CHILDREN (50) returns 400!
+    mock.clear_requests();
+    let (st_full, full_body) = send_json(
+        &router,
+        Method::POST,
+        "/api/onboarding/provision/channel",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "purpose": "custom",
+            "name": "overflow-channel",
+            "kind": "text",
+            "privacy_preset": "inherit_category",
+            "create_parent_category": {
+                "name": "Full Category",
+                "private_to_staff": false
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_full, StatusCode::BAD_REQUEST, "body={full_body}");
+    assert!(
+        full_body["error"].as_str().unwrap_or("").contains("50"),
+        "expected 50-channel category limit error, got {full_body}"
+    );
+    assert!(
+        mock.recorded_requests()
+            .iter()
+            .all(|r| !(r.method == "POST" && r.path.ends_with("/channels"))),
+        "must not mutate Discord when reused category is at 50-channel limit"
+    );
+
+    // 3. Item #10: Reusing an existing private category (without bot overwrite) under `inherit_category`
+    // computes overwrites AFTER resolving parent_id and injects bot non-lockout overwrite!
+    mock.clear_requests();
+    let (st_reuse, reuse_body) = send_json(
+        &router,
+        Method::POST,
+        "/api/onboarding/provision/channel",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "purpose": "custom",
+            "name": "staff-notes",
+            "kind": "text",
+            "privacy_preset": "inherit_category",
+            "create_parent_category": {
+                "name": "Private Staff",
+                "private_to_staff": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_reuse, StatusCode::CREATED, "body={reuse_body}");
+    assert!(reuse_body["created_category"].is_null());
+    assert_eq!(
+        reuse_body["channel"]["parent_id"],
+        cat_private_no_bot.to_string()
+    );
+    assert_eq!(reuse_body["channel"]["bot_can_view"], true);
+    let reuse_posts: Vec<_> = mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/channels"))
+        .collect();
+    assert_eq!(reuse_posts.len(), 1);
+    let reuse_ows = reuse_posts[0].body["permission_overwrites"]
+        .as_array()
+        .expect("inherited permission_overwrites");
+    assert!(
+        overwrite_has_bits(reuse_ows, gid, 0, "deny", Permissions::VIEW_CHANNEL),
+        "must inherit @everyone deny VIEW_CHANNEL: {reuse_ows:?}"
+    );
+    assert!(
+        overwrite_has_bits(reuse_ows, bot_uid, 1, "allow", Permissions::VIEW_CHANNEL),
+        "must inject bot non-lockout overwrite when reusing private category: {reuse_ows:?}"
+    );
+
+    // 4. Item #10: Creating a brand-new private parent category + `inherit_category` computes final
+    // channel overwrites from the newly created category (including fallback staff role + bot allow).
+    mock.clear_requests();
+    let (st_new_cat, new_cat_body) = send_json(
+        &router,
+        Method::POST,
+        "/api/onboarding/provision/channel",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "purpose": "custom",
+            "name": "new-staff-feed",
+            "kind": "text",
+            "privacy_preset": "inherit_category",
+            "staff_role_ids": [],
+            "create_parent_category": {
+                "name": "Brand New Staff",
+                "private_to_staff": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_new_cat, StatusCode::CREATED, "body={new_cat_body}");
+    let created_cat_id = new_cat_body["created_category"]["id"]
+        .as_str()
+        .expect("created_category.id");
+    assert_eq!(new_cat_body["created_category"]["is_private"], true);
+    assert_eq!(new_cat_body["channel"]["parent_id"], created_cat_id);
+    assert_eq!(new_cat_body["channel"]["is_private"], true);
+    assert_eq!(new_cat_body["channel"]["bot_can_view"], true);
+
+    let new_cat_posts: Vec<_> = mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/channels"))
+        .collect();
+    assert_eq!(new_cat_posts.len(), 2);
+    let child_ows = new_cat_posts[1].body["permission_overwrites"]
+        .as_array()
+        .expect("child inherited overwrites");
+    assert!(overwrite_has_bits(
+        child_ows,
+        gid,
+        0,
+        "deny",
+        Permissions::VIEW_CHANNEL
+    ));
+    assert!(overwrite_has_bits(
+        child_ows,
+        role_mod,
+        0,
+        "allow",
+        Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES
+    ));
+    assert!(overwrite_has_bits(
+        child_ows,
+        bot_uid,
+        1,
+        "allow",
+        Permissions::VIEW_CHANNEL
+    ));
+}
+
+#[tokio::test]
+async fn create_parent_category_enforces_bot_manage_roles_and_cat_diff_before_discord_mutation() {
+    let pool = test_pool().await;
+    let gid = SECONDARY_GUILD_ID;
+    db::guilds::upsert_guild(&pool, gid, "Limited Bot Guild", None, true)
+        .await
+        .unwrap();
+
+    let bot_uid: u64 = 1_540_000_000_000_000_001;
+    let owner_uid: u64 = 1_540_000_000_000_000_002;
+    let role_mod: u64 = 1_550_000_000_000_000_020;
+    let role_bot_no_manage_roles: u64 = 1_550_000_000_000_000_050;
+    let role_admin: u64 = 1_550_000_000_000_000_060;
+
+    // Bot has MANAGE_CHANNELS + VIEW_CHANNEL + SEND_MESSAGES but deliberately LACKS MANAGE_ROLES!
+    let mock = MockDiscordServer::spawn(
+        bot_uid,
+        vec![MockDiscordGuildSpec {
+            guild_id: gid,
+            name: "Limited Bot Guild".to_string(),
+            owner_id: owner_uid,
+            features: vec![],
+            rules_channel_id: None,
+            roles: vec![
+                mock_discord_role(gid, gid, "@everyone", 0, Permissions::empty(), false),
+                mock_discord_role(
+                    gid,
+                    role_mod,
+                    "Moderator",
+                    15,
+                    Permissions::MODERATE_MEMBERS,
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_bot_no_manage_roles,
+                    "Limited Bot",
+                    30,
+                    Permissions::MANAGE_CHANNELS
+                        | Permissions::VIEW_CHANNEL
+                        | Permissions::SEND_MESSAGES
+                        | Permissions::READ_MESSAGE_HISTORY,
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_admin,
+                    "Admin",
+                    40,
+                    Permissions::ADMINISTRATOR,
+                    false,
+                ),
+            ],
+            members: vec![
+                mock_discord_member(gid, bot_uid, "limited-bot", &[role_bot_no_manage_roles]),
+                mock_discord_member(gid, owner_uid, "server-owner", &[]),
+                mock_discord_member(gid, ADMIN_USER_ID, "guild-admin", &[role_admin]),
+            ],
+            channels: vec![],
+        }],
+    )
+    .await;
+
+    let mut env = HashMap::new();
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    mock.attach_to(&state).await;
+
+    let admin_cookie =
+        create_admin_cookie_for_guild(&state, "sess-onb-bot-guard", ADMIN_USER_ID, gid).await;
+    let router = api::build_router(state.clone());
+
+    mock.clear_requests();
+    let (st, body) = send_json(
+        &router,
+        Method::POST,
+        "/api/onboarding/provision/channel",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "purpose": "custom",
+            "name": "secret-log",
+            "kind": "text",
+            "privacy_preset": "inherit_category",
+            "staff_role_ids": [role_mod.to_string()],
+            "create_parent_category": {
+                "name": "New Private Staff",
+                "private_to_staff": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 not 502: {body}");
+    assert!(
+        mock.recorded_requests()
+            .iter()
+            .all(|r| !(r.method == "POST" && r.path.ends_with("/channels"))),
+        "must not POST to Discord when bot lacks MANAGE_ROLES for parent category"
+    );
+
+    // Also test a bot that HAS MANAGE_ROLES + MANAGE_CHANNELS + VIEW_CHANNEL but LACKS SEND_MESSAGES
+    // (which is required by cat_diff for staff_only overwrites).
+    let gid2 = PRIMARY_GUILD_ID;
+    db::guilds::upsert_guild(&pool, gid2, "Partial Perms Bot Guild", None, true)
+        .await
+        .unwrap();
+    let mock2 = MockDiscordServer::spawn(
+        bot_uid,
+        vec![MockDiscordGuildSpec {
+            guild_id: gid2,
+            name: "Partial Perms Bot Guild".to_string(),
+            owner_id: owner_uid,
+            features: vec![],
+            rules_channel_id: None,
+            roles: vec![
+                mock_discord_role(gid2, gid2, "@everyone", 0, Permissions::empty(), false),
+                mock_discord_role(
+                    gid2,
+                    role_mod,
+                    "Moderator",
+                    15,
+                    Permissions::MODERATE_MEMBERS,
+                    false,
+                ),
+                mock_discord_role(
+                    gid2,
+                    role_bot_no_manage_roles,
+                    "Partial Bot",
+                    30,
+                    Permissions::MANAGE_CHANNELS
+                        | Permissions::MANAGE_ROLES
+                        | Permissions::VIEW_CHANNEL,
+                    false,
+                ),
+                mock_discord_role(
+                    gid2,
+                    role_admin,
+                    "Admin",
+                    40,
+                    Permissions::ADMINISTRATOR,
+                    false,
+                ),
+            ],
+            members: vec![
+                mock_discord_member(gid2, bot_uid, "partial-bot", &[role_bot_no_manage_roles]),
+                mock_discord_member(gid2, owner_uid, "server-owner", &[]),
+                mock_discord_member(gid2, ADMIN_USER_ID, "guild-admin", &[role_admin]),
+            ],
+            channels: vec![],
+        }],
+    )
+    .await;
+    mock2.attach_to(&state).await;
+    let admin_cookie_2 =
+        create_admin_cookie_for_guild(&state, "sess-onb-bot-guard-2", ADMIN_USER_ID, gid2).await;
+
+    mock2.clear_requests();
+    let (st2, body2) = send_json(
+        &router,
+        Method::POST,
+        "/api/onboarding/provision/channel",
+        Some(&admin_cookie_2),
+        Some(gid2),
+        Some(json!({
+            "purpose": "custom",
+            "name": "secret-log-2",
+            "kind": "text",
+            "privacy_preset": "inherit_category",
+            "staff_role_ids": [role_mod.to_string()],
+            "create_parent_category": {
+                "name": "New Private Staff 2",
+                "private_to_staff": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st2,
+        StatusCode::FORBIDDEN,
+        "expected 403 for cat_diff violation: {body2}"
+    );
+    assert!(
+        mock2
+            .recorded_requests()
+            .iter()
+            .all(|r| !(r.method == "POST" && r.path.ends_with("/channels"))),
+        "must not POST to Discord when bot lacks permission bits in cat_diff"
+    );
+}
+
+#[tokio::test]
+async fn grandfather_preview_and_execute_respect_unapproved_role_id_and_exclude_unapproved_role_alias()
+ {
+    let pool = test_pool().await;
+    let gid = SECONDARY_GUILD_ID;
+    db::guilds::upsert_guild(&pool, gid, "Grandfather Alias Guild", None, true)
+        .await
+        .unwrap();
+
+    let bot_uid: u64 = 1_610_000_000_000_000_001;
+    let owner_uid: u64 = 1_610_000_000_000_000_002;
+    let m_existing: u64 = 1_610_000_000_000_000_101;
+    let m_waiting: u64 = 1_610_000_000_000_000_102;
+    let m_approved: u64 = 1_610_000_000_000_000_103;
+
+    let role_unapproved: u64 = 1_620_000_000_000_000_005;
+    let role_member: u64 = 1_620_000_000_000_000_010;
+    let role_bot_top: u64 = 1_620_000_000_000_000_050;
+    let role_admin: u64 = 1_620_000_000_000_000_060;
+
+    // Deliberately do NOT save approval_unapproved_role_id in DB; pass it as an unsaved candidate!
+    let mock = MockDiscordServer::spawn(
+        bot_uid,
+        vec![MockDiscordGuildSpec {
+            guild_id: gid,
+            name: "Grandfather Alias Guild".to_string(),
+            owner_id: owner_uid,
+            features: vec![],
+            rules_channel_id: None,
+            roles: vec![
+                mock_discord_role(gid, gid, "@everyone", 0, Permissions::VIEW_CHANNEL, false),
+                mock_discord_role(
+                    gid,
+                    role_unapproved,
+                    "Waiting Gate",
+                    4,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_member,
+                    "Community Member",
+                    5,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_bot_top,
+                    "Community Bot",
+                    30,
+                    RECOMMENDED_BOT_PERMISSIONS_FLAGS,
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_admin,
+                    "Admin",
+                    40,
+                    Permissions::ADMINISTRATOR,
+                    false,
+                ),
+            ],
+            members: vec![
+                mock_discord_member(gid, bot_uid, "community-bot", &[role_bot_top]),
+                mock_discord_member(gid, owner_uid, "server-owner", &[]),
+                mock_discord_member(gid, ADMIN_USER_ID, "guild-admin", &[role_admin]),
+                mock_discord_member(gid, m_existing, "Existing Member", &[]),
+                mock_discord_member(gid, m_waiting, "Waiting Member", &[role_unapproved]),
+                mock_discord_member(gid, m_approved, "Already Member", &[role_member]),
+            ],
+            channels: vec![],
+        }],
+    )
+    .await;
+
+    let mut env = HashMap::new();
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    mock.attach_to(&state).await;
+
+    let admin_cookie =
+        create_admin_cookie_for_guild(&state, "sess-onb-gf-alias", ADMIN_USER_ID, gid).await;
+    let router = api::build_router(state.clone());
+
+    // 1. Preview with unsaved `unapproved_role_id` + `exclude_unapproved_role: true` skips m_waiting.
+    let (st_p1, p1) = send_json(
+        &router,
+        Method::POST,
+        "/api/onboarding/grandfather/preview",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "strategy": "grant_member_role",
+            "member_role_id": role_member.to_string(),
+            "unapproved_role_id": role_unapproved.to_string(),
+            "exclude_unapproved_role": true
+        })),
+    )
+    .await;
+    assert_eq!(st_p1, StatusCode::OK, "body={p1}");
+    assert_eq!(p1["hierarchy_ok"], true);
+    assert_eq!(p1["skipped_unapproved"], 1);
+    assert_eq!(p1["already_have_role"], 1);
+    assert_eq!(p1["affected_members"], 1);
+
+    // 2. Preview with `exclude_unapproved_role: false` alias includes m_waiting!
+    let (st_p2, p2) = send_json(
+        &router,
+        Method::POST,
+        "/api/onboarding/grandfather/preview",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "strategy": "grant_member_role",
+            "member_role_id": role_member.to_string(),
+            "unapproved_role_id": role_unapproved.to_string(),
+            "exclude_unapproved_role": false
+        })),
+    )
+    .await;
+    assert_eq!(st_p2, StatusCode::OK, "body={p2}");
+    assert_eq!(p2["skipped_unapproved"], 0);
+    assert_eq!(p2["affected_members"], 2);
+
+    // 3. Execute instant cutoff with unsaved `unapproved_role_id` + `exclude_unapproved_role: true`
+    // marks only m_existing + m_approved (2), excluding m_waiting!
+    let (st_ex, ex) = send_json(
+        &router,
+        Method::POST,
+        "/api/onboarding/grandfather",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "strategy": "set_cutoff_only",
+            "member_role_id": role_member.to_string(),
+            "unapproved_role_id": role_unapproved.to_string(),
+            "exclude_unapproved_role": true
+        })),
+    )
+    .await;
+    assert_eq!(st_ex, StatusCode::OK, "body={ex}");
+    assert_eq!(ex["marked_approved_count"], 2);
+}
+
+#[tokio::test]
+async fn guild_role_meta_staff_tag_and_member_donation_status_names_are_returned() {
+    let pool = test_pool().await;
+    let gid = PRIMARY_GUILD_ID;
+    db::guilds::upsert_guild(&pool, gid, "Maple Creek Discord", None, true)
+        .await
+        .unwrap();
+    db::guilds::set_primary_guild(&pool, gid).await.unwrap();
+
+    let bot_uid: u64 = 1_710_000_000_000_000_001;
+    let owner_uid: u64 = 1_710_000_000_000_000_002;
+    let member_uid: u64 = 1_710_000_000_000_000_101;
+
+    let role_unapproved: u64 = 1_720_000_000_000_000_001;
+    let role_new_in_town: u64 = 1_720_000_000_000_000_002;
+    let role_member: u64 = 1_720_000_000_000_000_003;
+    let role_welcome_wagon: u64 = 1_720_000_000_000_000_004;
+    let role_mod: u64 = 1_720_000_000_000_000_005;
+    let role_splatted: u64 = 1_720_000_000_000_000_006;
+    let role_plain: u64 = 1_720_000_000_000_000_007;
+    let role_bot_top: u64 = 1_720_000_000_000_000_050;
+    let role_admin: u64 = 1_720_000_000_000_000_060;
+
+    let mock = MockDiscordServer::spawn(
+        bot_uid,
+        vec![MockDiscordGuildSpec {
+            guild_id: gid,
+            name: "Maple Creek Discord".to_string(),
+            owner_id: owner_uid,
+            features: vec![],
+            rules_channel_id: None,
+            roles: vec![
+                mock_discord_role(gid, gid, "@everyone", 0, Permissions::VIEW_CHANNEL, false),
+                mock_discord_role(
+                    gid,
+                    role_unapproved,
+                    "Front Porch",
+                    2,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_new_in_town,
+                    "Fresh Faces",
+                    3,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_member,
+                    "Neighbors",
+                    4,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_welcome_wagon,
+                    "Greeters",
+                    5,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_mod,
+                    "Stewards",
+                    6,
+                    Permissions::MODERATE_MEMBERS,
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_splatted,
+                    "Tomato Target",
+                    7,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(gid, role_plain, "Book Club", 8, Permissions::empty(), false),
+                mock_discord_role(
+                    gid,
+                    role_bot_top,
+                    "Community Bot",
+                    30,
+                    RECOMMENDED_BOT_PERMISSIONS_FLAGS,
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_admin,
+                    "Admin",
+                    40,
+                    Permissions::ADMINISTRATOR,
+                    false,
+                ),
+            ],
+            members: vec![
+                mock_discord_member(gid, bot_uid, "community-bot", &[role_bot_top]),
+                mock_discord_member(gid, owner_uid, "server-owner", &[]),
+                mock_discord_member(gid, ADMIN_USER_ID, "guild-admin", &[role_admin]),
+                mock_discord_member(gid, member_uid, "regular-member", &[role_member]),
+            ],
+            channels: vec![],
+        }],
+    )
+    .await;
+
+    let mut env = HashMap::new();
+    env.insert("PRIMARY_GUILD_ID".into(), gid.to_string());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    mock.attach_to(&state).await;
+
+    let admin_cookie =
+        create_admin_cookie_for_guild(&state, "sess-onb-meta-admin", ADMIN_USER_ID, gid).await;
+    let member_cookie =
+        create_signed_member_session_cookie(&state, "sess-onb-meta-member", member_uid, true).await;
+    let member_hashed = db::sessions::hash_session_token("sess-onb-meta-member");
+    db::sessions::upsert_session_guild_access(
+        &pool,
+        &member_hashed,
+        gid,
+        false,
+        false,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let router = api::build_router(state.clone());
+
+    // Configure custom mapped roles (Item #12).
+    let (st_cfg, cfg_body) = send_json(
+        &router,
+        Method::PUT,
+        "/api/config",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "approval_unapproved_role_id": role_unapproved.to_string(),
+            "welcome_new_in_town_role_id": role_new_in_town.to_string(),
+            "approval_member_role_id": role_member.to_string(),
+            "welcome_wagon_role_id": role_welcome_wagon.to_string(),
+            "flag_moderator_role_ids": [role_mod.to_string()],
+            "tomato_splatted_role_id": role_splatted.to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK, "body={cfg_body}");
+
+    // 1. Item #12: GET /api/guild/metadata exposes staff_tag on every mapped role!
+    let (st_meta, meta) = send_json(
+        &router,
+        Method::GET,
+        "/api/guild/metadata?fresh=true",
+        Some(&admin_cookie),
+        Some(gid),
+        None,
+    )
+    .await;
+    assert_eq!(st_meta, StatusCode::OK, "body={meta}");
+    let roles = meta["roles"].as_array().expect("roles array");
+    let tag_for = |rid: u64| -> Option<String> {
+        let rid_str = rid.to_string();
+        roles
+            .iter()
+            .find(|r| r["id"].as_str() == Some(rid_str.as_str()))
+            .and_then(|r| r["staff_tag"].as_str().map(str::to_string))
+    };
+    assert_eq!(tag_for(role_unapproved).as_deref(), Some("unapproved"));
+    assert_eq!(tag_for(role_new_in_town).as_deref(), Some("new_in_town"));
+    assert_eq!(tag_for(role_member).as_deref(), Some("member"));
+    assert_eq!(
+        tag_for(role_welcome_wagon).as_deref(),
+        Some("welcome_wagon")
+    );
+    assert_eq!(tag_for(role_mod).as_deref(), Some("moderator"));
+    assert_eq!(tag_for(role_splatted).as_deref(), Some("splatted"));
+    assert_eq!(tag_for(role_plain), None);
+
+    // 2. Item #13: GET /api/member/donations/status returns guild_name and organization_name!
+    let (st_don1, don1) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/member/donations/status?guild_id={gid}"),
+        Some(&member_cookie),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_don1, StatusCode::OK, "body={don1}");
+    assert_eq!(don1["guild_name"], "Maple Creek Discord");
+    assert_eq!(don1["organization_name"], "Maple Creek Discord");
+
+    // Updating organization_name in config updates organization_name while preserving guild_name.
+    let (st_org, org_body) = send_json(
+        &router,
+        Method::PUT,
+        "/api/config",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({ "organization_name": "Maple Creek Mutual Aid" })),
+    )
+    .await;
+    assert_eq!(st_org, StatusCode::OK, "body={org_body}");
+
+    let (st_don2, don2) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/member/donations/status?guild_id={gid}"),
+        Some(&member_cookie),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_don2, StatusCode::OK, "body={don2}");
+    assert_eq!(don2["guild_name"], "Maple Creek Discord");
+    assert_eq!(don2["organization_name"], "Maple Creek Mutual Aid");
 }
