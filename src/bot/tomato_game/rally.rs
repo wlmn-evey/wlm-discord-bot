@@ -24,6 +24,7 @@ use super::throw::spawn_ephemeral_notice;
 use super::{
     CLUTCH_DODGE_REMAINING_MS, DODGE_COINS, MAX_RALLY_VOLLEYS, PERFECT_CATCH_WINDOW_MS,
     TARGET_HIT_COOLDOWN_SECS, TomatoKind, UserSetGuard, roll_unit,
+    tomato_runtime_scope_bucket_from_key,
 };
 
 pub(super) struct RoundResult {
@@ -388,6 +389,7 @@ async fn resolve_throw_outcome(
     let pool = &state.pool;
     let item_name = kind.as_str();
     let guild_id = serenity::GuildId::new(gid);
+    let scope_bucket = tomato_runtime_scope_bucket_from_key(scope_key, gid);
 
     if let Some(elapsed) = dodged_elapsed {
         let elapsed_ms = elapsed.as_millis();
@@ -504,7 +506,7 @@ async fn resolve_throw_outcome(
                     true,
                 )
                 .await?;
-                set_target_grace_cooldown(state, gid, defender.0.get());
+                set_target_grace_cooldown(state, scope_bucket, defender.0.get());
                 let splat_until =
                     apply_splatted_status(ctx.http(), ctx.cache(), state, guild_id, defender.0)
                         .await
@@ -539,7 +541,7 @@ async fn resolve_throw_outcome(
                     25,
                 )
                 .await?;
-                set_target_grace_cooldown(state, gid, defender.0.get());
+                set_target_grace_cooldown(state, scope_bucket, defender.0.get());
                 (
                     mystery_outcome_line(&attacker.1, &defender.1, outcome, 25),
                     Color::GOLD,
@@ -606,7 +608,7 @@ async fn resolve_throw_outcome(
         true,
     )
     .await?;
-    set_target_grace_cooldown(state, gid, defender.0.get());
+    set_target_grace_cooldown(state, scope_bucket, defender.0.get());
     let splat_until = apply_splatted_status(ctx.http(), ctx.cache(), state, guild_id, defender.0)
         .await
         .ok()
@@ -628,7 +630,7 @@ async fn resolve_throw_outcome(
     Ok((text, kind.embed_color(), None, splat_until.is_some()))
 }
 
-fn set_target_grace_cooldown(state: &AppState, guild_id: u64, target_id: u64) {
+fn set_target_grace_cooldown(state: &AppState, scope_bucket: u64, target_id: u64) {
     let now = Instant::now();
     if state.tomato_target_cooldowns.len() > 1000 {
         state
@@ -636,7 +638,7 @@ fn set_target_grace_cooldown(state: &AppState, guild_id: u64, target_id: u64) {
             .retain(|_, until| *until > now);
     }
     state.tomato_target_cooldowns.insert(
-        (guild_id, target_id),
+        (scope_bucket, target_id),
         now + Duration::from_secs(TARGET_HIT_COOLDOWN_SECS),
     );
 }

@@ -1,6 +1,7 @@
 pub mod engine;
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -8,8 +9,8 @@ use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    Color, CreateAllowedMentions, EditMember, GuildId, Member, Message, Permissions, RoleId,
-    Timestamp, UserId,
+    ChannelId, ChannelType, Color, CreateAllowedMentions, EditChannel, EditMember, GuildId, Member,
+    Message, PermissionOverwriteType, Permissions, RoleId, Timestamp, UserId,
 };
 use tracing::{error, info, warn};
 
@@ -23,10 +24,12 @@ use crate::bot::ui::{
 };
 use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
-use crate::db::admin_audit::{AuditCategory, AuditTargetType};
+use crate::db::admin_audit::{AuditCategory, AuditEntry, AuditTargetType};
 use crate::db::automod::{self, AutomodError, EscalationTrackPreview};
 use crate::db::guilds::ResolvedGuildConfig;
-use crate::serde_snowflake::truncate_chars;
+use crate::serde_snowflake::{
+    DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES, truncate_chars, truncate_discord_audit_reason,
+};
 use crate::state::AppState;
 
 use engine::{MessageEvalContext, RuleMatch, evaluate_rules};
@@ -35,6 +38,9 @@ pub const JOB_RAID_MODE_EXPIRY: &str = "raid_mode_expiry";
 
 const RAID_ALERT_WINDOW: Duration = Duration::from_secs(10);
 const MAX_RAID_ALERT_BATCH: usize = 50;
+const MAX_RAID_SLOWMODE_CHANNELS: usize = 50;
+const AUTOMOD_THREAD_PARENT_TTL: Duration = Duration::from_secs(300);
+const MAX_AUTOMOD_THREAD_PARENT_ENTRIES: usize = 4_096;
 
 /// TTL and capacity cap for the per-guild enabled Automod rules cache (`PERF-04`).
 pub const AUTOMOD_RULES_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -65,11 +71,22 @@ struct RecentAutomodEnforcement {
 
 type UserEnforceLockMap = DashMap<(u64, u64), Arc<tokio::sync::Mutex<()>>>;
 
+type ThreadParentCacheMap = DashMap<(u64, u64), (Option<u64>, Option<u64>, Instant)>;
+
 static RAID_ALERT_TRACKER: OnceLock<DashMap<u64, RaidAlertBatch>> = OnceLock::new();
+static RAID_SLOWMODE_SNAPSHOTS: OnceLock<DashMap<u64, Vec<(ChannelId, u16)>>> = OnceLock::new();
 static AUTOMOD_RULES_CACHE: OnceLock<DashMap<u64, CachedAutomodRules>> = OnceLock::new();
 static AUTOMOD_ENFORCE_LOCKS: OnceLock<UserEnforceLockMap> = OnceLock::new();
 static AUTOMOD_RECENT_ENFORCEMENTS: OnceLock<DashMap<(u64, u64), RecentAutomodEnforcement>> =
     OnceLock::new();
+static AUTOMOD_THREAD_PARENT_CACHE: OnceLock<ThreadParentCacheMap> = OnceLock::new();
+
+/// Drop any buffered raid-mode join alerts for `guild_id` when Raid Mode ends or expires.
+pub fn clear_raid_alert_tracker(guild_id: u64) {
+    if let Some(tracker) = RAID_ALERT_TRACKER.get() {
+        tracker.remove(&guild_id);
+    }
+}
 
 /// Invalidate the cached enabled Automod rules for `guild_id` after any rule mutation
 /// (create, update, delete, promote, or proposal approval).
@@ -293,8 +310,9 @@ pub fn build_automod_inspection_content(msg: &Message) -> String {
 
 /// Purge guild-keyed automod in-memory trackers when the bot leaves a guild or reconciles offline removals.
 pub fn cleanup_guild_state(guild_id: u64) {
-    if let Some(tracker) = RAID_ALERT_TRACKER.get() {
-        tracker.remove(&guild_id);
+    clear_raid_alert_tracker(guild_id);
+    if let Some(snaps) = RAID_SLOWMODE_SNAPSHOTS.get() {
+        snaps.remove(&guild_id);
     }
     invalidate_automod_rules_cache(guild_id);
     if let Some(locks) = AUTOMOD_ENFORCE_LOCKS.get() {
@@ -303,9 +321,10 @@ pub fn cleanup_guild_state(guild_id: u64) {
     if let Some(recent) = AUTOMOD_RECENT_ENFORCEMENTS.get() {
         recent.retain(|(g, _), _| *g != guild_id);
     }
+    if let Some(parents) = AUTOMOD_THREAD_PARENT_CACHE.get() {
+        parents.retain(|(g, _), _| *g != guild_id);
+    }
 }
-
-const DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES: usize = 512;
 
 fn automod_tier_rank(tier: &str) -> u8 {
     match tier {
@@ -345,54 +364,10 @@ pub fn select_highest_severity_hit(hits: Vec<RuleMatch>) -> Option<RuleMatch> {
     })
 }
 
-fn conservative_url_encoded_len(ch: char) -> usize {
-    if ch.is_ascii_alphanumeric() {
-        1
-    } else {
-        ch.len_utf8() * 3
-    }
-}
-
 /// Clamp a Discord `X-Audit-Log-Reason` header value so its URL percent-encoded byte length
 /// never exceeds `max_encoded_bytes` (Discord's hard limit is 512 encoded bytes).
 pub fn clamp_discord_audit_reason(raw: &str, max_encoded_bytes: usize) -> String {
-    if max_encoded_bytes == 0 {
-        return String::new();
-    }
-    let sanitized: String = raw
-        .chars()
-        .map(|c| {
-            if matches!(c, '\r' | '\n' | '\t') || c.is_control() {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = sanitized.trim();
-    let total_encoded: usize = trimmed.chars().map(conservative_url_encoded_len).sum();
-    if total_encoded <= max_encoded_bytes {
-        return trimmed.to_string();
-    }
-
-    // Conservative worst-case encoded cost for "..." is 9 bytes (`%2E%2E%2E`).
-    let ellipsis = "...";
-    let ellipsis_encoded = 9usize;
-    let budget = max_encoded_bytes.saturating_sub(ellipsis_encoded);
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in trimmed.chars() {
-        let cost = conservative_url_encoded_len(ch);
-        if used + cost > budget {
-            break;
-        }
-        out.push(ch);
-        used += cost;
-    }
-    if max_encoded_bytes >= ellipsis_encoded {
-        out.push_str(ellipsis);
-    }
-    out
+    truncate_discord_audit_reason(raw, max_encoded_bytes)
 }
 
 fn automod_error_user_message(err: &AutomodError) -> String {
@@ -509,6 +484,7 @@ struct MemberEvalSnapshot {
     parent_channel_id: Option<u64>,
     category_id: Option<u64>,
     member_cached: bool,
+    channel_cached: bool,
 }
 
 fn inspect_guild_member_snapshot(
@@ -523,7 +499,7 @@ fn inspect_guild_member_snapshot(
     cache
         .guild(guild_id)
         .map(|g| {
-            let (parent_channel_id, category_id) = if let Some(thread) = g
+            let (parent_channel_id, category_id, channel_cached) = if let Some(thread) = g
                 .threads
                 .iter()
                 .find(|t| t.id.get() == msg.channel_id.get())
@@ -534,14 +510,14 @@ fn inspect_guild_member_snapshot(
                     .get(&parent)
                     .and_then(|ch| ch.parent_id)
                     .map(|c| c.get());
-                (Some(parent.get()), cat)
+                (Some(parent.get()), cat, true)
             } else if let Some(ch) = g
                 .viewable_channels
                 .get(&serenity::ChannelId::new(msg.channel_id.get()))
             {
-                (None, ch.parent_id.map(|c| c.get()))
+                (None, ch.parent_id.map(|c| c.get()), true)
             } else {
-                (None, None)
+                (None, None, false)
             };
 
             let bot_top = g
@@ -567,6 +543,7 @@ fn inspect_guild_member_snapshot(
                     parent_channel_id,
                     category_id,
                     member_cached: true,
+                    channel_cached,
                 }
             } else if let Some(ref partial) = msg.member {
                 // Fall back to the gateway's PartialMember payload when member cache missed.
@@ -599,6 +576,7 @@ fn inspect_guild_member_snapshot(
                     parent_channel_id,
                     category_id,
                     member_cached: false,
+                    channel_cached,
                 }
             } else {
                 MemberEvalSnapshot {
@@ -609,6 +587,7 @@ fn inspect_guild_member_snapshot(
                     parent_channel_id,
                     category_id,
                     member_cached: false,
+                    channel_cached,
                 }
             }
         })
@@ -620,7 +599,84 @@ fn inspect_guild_member_snapshot(
             parent_channel_id: None,
             category_id: None,
             member_cached: false,
+            channel_cached: false,
         })
+}
+
+/// Resolve an uncached channel or thread's `(parent_channel_id, category_id)` via bounded TTL
+/// cache + REST fallback so exempt parent channels and categories are always honored (`MOD-17`).
+/// Returns `None` on transient REST failure so callers fail closed instead of mis-enforcing.
+async fn resolve_uncached_channel_parents(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    channel_id: serenity::GenericChannelId,
+) -> Option<(Option<u64>, Option<u64>)> {
+    let gid = guild_id.get();
+    let cid = channel_id.get();
+    let map = AUTOMOD_THREAD_PARENT_CACHE.get_or_init(DashMap::new);
+    let now = Instant::now();
+    if let Some(entry) = map.get(&(gid, cid)) {
+        if now.saturating_duration_since(entry.2) < AUTOMOD_THREAD_PARENT_TTL {
+            return Some((entry.0, entry.1));
+        }
+        drop(entry);
+        map.remove_if(&(gid, cid), |_, v| {
+            now.saturating_duration_since(v.2) >= AUTOMOD_THREAD_PARENT_TTL
+        });
+    }
+
+    let resolved = match channel_id.to_channel(http, Some(guild_id)).await {
+        Ok(serenity::Channel::GuildThread(th)) => {
+            let parent = th.parent_id;
+            let cached_cat = cache.guild(guild_id).and_then(|g| {
+                g.viewable_channels
+                    .get(&parent)
+                    .map(|ch| ch.parent_id.map(|c| c.get()))
+            });
+            let category_id = match cached_cat {
+                Some(cat) => cat,
+                None => match parent.widen().to_channel(http, Some(guild_id)).await {
+                    Ok(serenity::Channel::GuildViewable(parent_ch)) => {
+                        parent_ch.parent_id.map(|c| c.get())
+                    }
+                    Ok(_) => None,
+                    Err(err) => {
+                        warn!(
+                            guild_id = gid,
+                            channel_id = cid,
+                            parent_channel_id = parent.get(),
+                            error = %err,
+                            "Failed to fetch uncached parent channel for automod exemption check; failing closed"
+                        );
+                        return None;
+                    }
+                },
+            };
+            (Some(parent.get()), category_id)
+        }
+        Ok(serenity::Channel::GuildViewable(ch)) => (None, ch.parent_id.map(|c| c.get())),
+        Ok(_) => (None, None),
+        Err(err) => {
+            warn!(
+                guild_id = gid,
+                channel_id = cid,
+                error = %err,
+                "Failed to fetch uncached channel/thread for automod exemption check; failing closed"
+            );
+            return None;
+        }
+    };
+
+    let inserted_at = Instant::now();
+    if map.len() >= MAX_AUTOMOD_THREAD_PARENT_ENTRIES && !map.contains_key(&(gid, cid)) {
+        map.retain(|_, v| inserted_at.saturating_duration_since(v.2) < AUTOMOD_THREAD_PARENT_TTL);
+        if map.len() >= MAX_AUTOMOD_THREAD_PARENT_ENTRIES {
+            map.clear();
+        }
+    }
+    map.insert((gid, cid), (resolved.0, resolved.1, inserted_at));
+    Some(resolved)
 }
 
 /// Evaluate an incoming Discord guild message against enabled automod rules.
@@ -632,6 +688,9 @@ pub async fn on_message(ctx: &serenity::Context, msg: &Message, state: &AppState
 /// Evaluate an edited Discord guild message against content-based automod rules
 /// (`keyword`, `regex`, `link_filter`, `mention_limit`).
 pub async fn on_message_update(ctx: &serenity::Context, msg: &Message, state: &AppState) -> bool {
+    if msg.edited_timestamp.is_none() {
+        return false;
+    }
     evaluate_and_enforce_message_with_handles(&ctx.http, &ctx.cache, msg, state, true).await
 }
 
@@ -689,6 +748,11 @@ pub async fn evaluate_and_enforce_message_with_handles(
     if msg.author.bot() {
         return false;
     }
+    // Skip Discord auto-generated embed unfurls (`edited_timestamp == None`) so unedited messages
+    // are never re-evaluated or double-punished (`MOD-17`).
+    if is_edit && msg.edited_timestamp.is_none() {
+        return false;
+    }
     let Some(guild_id) = resolve_automod_guild_id(cache, msg, state, is_edit) else {
         return false;
     };
@@ -731,6 +795,19 @@ pub async fn evaluate_and_enforce_message_with_handles(
     } else {
         &cached_rules
     };
+
+    // Resolve uncached thread/channel parent and category via REST before evaluating exemptions
+    // so exempt parent channels and categories cannot be bypassed on cold cache (`MOD-17`).
+    if !snap.channel_cached && rules.iter().any(|r| !r.parsed_exempt_channels().is_empty()) {
+        let Some((resolved_parent, resolved_category)) =
+            resolve_uncached_channel_parents(http.as_ref(), cache, guild_id, msg.channel_id).await
+        else {
+            return false;
+        };
+        snap.parent_channel_id = resolved_parent;
+        snap.category_id = resolved_category;
+        snap.channel_cached = true;
+    }
 
     // Only record a spam_rate sample when at least one enabled, non-exempt `spam_rate` rule
     // applies to `(channel_id, parent_channel_id, category_id, role_ids)` AND the user is not
@@ -1156,6 +1233,21 @@ pub async fn evaluate_and_enforce_message_with_handles(
                             Ok(()) => {
                                 mark_recently_removed_by_automod(gid, uid, Instant::now());
                                 state.automod_spam_windows.remove(&(gid, uid));
+                                if let Err(err) = db::sessions::revoke_guild_user_sessions(
+                                    &state.pool,
+                                    gid,
+                                    gcfg.is_primary,
+                                    uid,
+                                )
+                                .await
+                                {
+                                    warn!(
+                                        guild_id = gid,
+                                        user_id = uid,
+                                        error = %err,
+                                        "Failed to revoke web sessions after automod kick"
+                                    );
+                                }
                                 true
                             }
                             Err(err) => {
@@ -1270,19 +1362,48 @@ pub async fn evaluate_and_enforce_message_with_handles(
                             Ok(()) => {
                                 mark_recently_removed_by_automod(gid, uid, Instant::now());
                                 state.automod_spam_windows.remove(&(gid, uid));
-                                let _ = db::sessions::revoke_user_guild_membership(
+                                if let Err(err) = db::sessions::revoke_guild_user_sessions(
                                     &state.pool,
-                                    uid,
                                     gid,
+                                    gcfg.is_primary,
+                                    uid,
                                 )
-                                .await;
-                                let _ = db::moderation_cases::mark_temp_ban_lifted(
+                                .await
+                                {
+                                    warn!(
+                                        guild_id = gid,
+                                        user_id = uid,
+                                        error = %err,
+                                        "Failed to revoke web sessions after automod ban"
+                                    );
+                                }
+                                if let Err(first_err) = db::moderation_cases::mark_temp_ban_lifted(
                                     &state.pool,
                                     gid,
                                     uid,
                                     "Superseded by permanent automod ban",
                                 )
-                                .await;
+                                .await
+                                {
+                                    tokio::time::sleep(Duration::from_millis(150)).await;
+                                    if let Err(retry_err) =
+                                        db::moderation_cases::mark_temp_ban_lifted(
+                                            &state.pool,
+                                            gid,
+                                            uid,
+                                            "Superseded by permanent automod ban",
+                                        )
+                                        .await
+                                    {
+                                        error!(
+                                            guild_id = gid,
+                                            user_id = uid,
+                                            first_error = %first_err,
+                                            retry_error = %retry_err,
+                                            "Failed to supersede active temp-ban after permanent automod ban"
+                                        );
+                                    }
+                                }
                                 true
                             }
                             Err(err) => {
@@ -1497,6 +1618,289 @@ async fn send_raid_join_batch_card(
     send_mod_log_v2(http, state, guild_id, card).await;
 }
 
+/// Return `true` only when Raid Mode is marked active AND its `expires_at` timestamp (if present)
+/// has not yet elapsed (`MOD-12 / HYG-07`).
+pub fn is_raid_mode_effectively_active(raid: &automod::RaidModeRow, now: DateTime<Utc>) -> bool {
+    if !raid.active {
+        return false;
+    }
+    match raid.expires_at.as_deref() {
+        Some(iso) => DateTime::parse_from_rfc3339(iso)
+            .map(|exp| exp.with_timezone(&Utc) > now)
+            .unwrap_or(true),
+        None => true,
+    }
+}
+
+/// Append a new joiner to a pending raid-alert batch, immediately draining and returning the full
+/// batch once `max_batch` is reached instead of silently dropping overflow joiners (`MOD-12`).
+pub fn push_raid_join_with_overflow(
+    pending: &mut Vec<(u64, i64)>,
+    join: (u64, i64),
+    max_batch: usize,
+) -> Option<Vec<(u64, i64)>> {
+    pending.push(join);
+    if pending.len() >= max_batch.max(1) {
+        Some(std::mem::take(pending))
+    } else {
+        None
+    }
+}
+
+fn is_public_raid_slowmode_channel(
+    guild: &serenity::Guild,
+    ch: &serenity::GuildChannel,
+    gcfg: &ResolvedGuildConfig,
+    bot_uid: UserId,
+) -> bool {
+    if !matches!(ch.base.kind, ChannelType::Text | ChannelType::Forum) {
+        return false;
+    }
+    let cid = ch.id.get();
+    if [
+        gcfg.mod_log_channel_id,
+        gcfg.flag_alert_channel_id,
+        gcfg.approval_waiting_room_channel_id,
+        gcfg.welcome_wagon_report_channel_id,
+        gcfg.sam_report_channel_id,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|sys_id| sys_id == cid)
+    {
+        return false;
+    }
+
+    if let Some(bot_member) = guild.members.get(&bot_uid)
+        && !guild
+            .user_permissions_in(ch, bot_member)
+            .contains(Permissions::MANAGE_CHANNELS)
+    {
+        return false;
+    }
+
+    let everyone_rid = RoleId::new(guild.id.get());
+    let everyone_base = guild
+        .roles
+        .get(&everyone_rid)
+        .map(|r| r.permissions)
+        .unwrap_or(Permissions::empty());
+    let everyone_ow = ch
+        .permission_overwrites
+        .iter()
+        .find(|ow| ow.kind == PermissionOverwriteType::Role(everyone_rid));
+
+    let apply_ow =
+        |perms: Permissions, ow: Option<&serenity::PermissionOverwrite>| -> Permissions {
+            match ow {
+                Some(o) => (perms & !o.deny) | o.allow,
+                None => perms,
+            }
+        };
+
+    let required = Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES;
+    let everyone_perms = apply_ow(everyone_base, everyone_ow);
+    if everyone_perms.contains(required) {
+        return true;
+    }
+
+    if let Some(member_rid) = gcfg.approval_member_role_id.map(RoleId::new) {
+        let member_base = everyone_base
+            | guild
+                .roles
+                .get(&member_rid)
+                .map(|r| r.permissions)
+                .unwrap_or(Permissions::empty());
+        let member_ow = ch
+            .permission_overwrites
+            .iter()
+            .find(|ow| ow.kind == PermissionOverwriteType::Role(member_rid));
+        let member_perms = apply_ow(apply_ow(member_base, everyone_ow), member_ow);
+        if member_perms.contains(required) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Apply Raid Mode slowmode across up to 50 public non-exempt text/forum channels, saving each
+/// channel's pre-raid `rate_limit_per_user` once so deactivation/expiry restores prior values
+/// cleanly (`MOD-12 / HYG-07`). Returns `(updated_count, failed_count)`.
+pub async fn apply_raid_mode_slowmode(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+    guild_id: GuildId,
+    slowmode_seconds: i64,
+) -> (usize, usize) {
+    let gid = guild_id.get();
+    let target_secs = slowmode_seconds.clamp(0, 21_600) as u16;
+    if target_secs == 0 {
+        return restore_raid_mode_slowmode(http, cache, state, guild_id, 0).await;
+    }
+
+    let gcfg = state.guild_config(gid).await;
+    let bot_uid = cache.current_user().id;
+    let mut candidates: Vec<(u16, ChannelId, u16)> = cache
+        .guild(guild_id)
+        .map(|g| {
+            g.viewable_channels
+                .iter()
+                .filter(|ch| is_public_raid_slowmode_channel(&g, ch, &gcfg, bot_uid))
+                .map(|ch| {
+                    let prev = ch.base.rate_limit_per_user.map(|v| v.get()).unwrap_or(0);
+                    (ch.position, ch.id, prev)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    candidates.sort_by_key(|(pos, cid, _)| (*pos, cid.get()));
+    candidates.truncate(MAX_RAID_SLOWMODE_CHANNELS);
+
+    let snapshots = RAID_SLOWMODE_SNAPSHOTS.get_or_init(DashMap::new);
+    let existing_ids: HashSet<ChannelId> = snapshots
+        .get(&gid)
+        .map(|entry| entry.iter().map(|(cid, _)| *cid).collect())
+        .unwrap_or_default();
+
+    let rate_limit = ::serenity::nonmax::NonMaxU16::new(target_secs)
+        .unwrap_or(::serenity::nonmax::NonMaxU16::ZERO);
+    let audit_reason = truncate_discord_audit_reason(
+        &format!("Raid Mode activated: channel slowmode set to {target_secs}s"),
+        DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES,
+    );
+
+    let mut updated = 0usize;
+    let mut failed = 0usize;
+    let mut newly_snapshotted: Vec<(ChannelId, u16)> = Vec::new();
+
+    for (_, cid, prev_secs) in candidates {
+        let already_snapshotted = existing_ids.contains(&cid);
+        // Never weaken a channel that already had a stricter manual slowmode prior to Raid Mode.
+        if !already_snapshotted && prev_secs >= target_secs {
+            continue;
+        }
+        if already_snapshotted && prev_secs == target_secs {
+            continue;
+        }
+        match cid
+            .edit(
+                http,
+                EditChannel::new()
+                    .rate_limit_per_user(rate_limit)
+                    .audit_log_reason(&audit_reason),
+            )
+            .await
+        {
+            Ok(_) => {
+                updated += 1;
+                if !already_snapshotted {
+                    newly_snapshotted.push((cid, prev_secs));
+                }
+            }
+            Err(err) => {
+                failed += 1;
+                warn!(
+                    guild_id = gid,
+                    channel_id = cid.get(),
+                    target_secs,
+                    error = %err,
+                    "Failed to apply Raid Mode slowmode to channel"
+                );
+            }
+        }
+    }
+
+    if !newly_snapshotted.is_empty() {
+        snapshots
+            .entry(gid)
+            .and_modify(|list| list.extend(newly_snapshotted.iter().copied()))
+            .or_insert(newly_snapshotted);
+    }
+
+    (updated, failed)
+}
+
+/// Restore pre-raid channel slowmodes saved during [`apply_raid_mode_slowmode`] (or, after a
+/// restart when no in-memory snapshot exists, reset public channels still set to
+/// `previous_slowmode_seconds` back to `0`). Returns `(restored_count, failed_count)`.
+pub async fn restore_raid_mode_slowmode(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+    guild_id: GuildId,
+    previous_slowmode_seconds: i64,
+) -> (usize, usize) {
+    let gid = guild_id.get();
+    let saved = RAID_SLOWMODE_SNAPSHOTS
+        .get()
+        .and_then(|map| map.remove(&gid))
+        .map(|(_, list)| list);
+
+    let targets: Vec<(ChannelId, u16)> = if let Some(list) = saved {
+        list
+    } else if previous_slowmode_seconds > 0 {
+        let prev_target = previous_slowmode_seconds.clamp(1, 21_600) as u16;
+        let gcfg = state.guild_config(gid).await;
+        let bot_uid = cache.current_user().id;
+        let mut fallback: Vec<(u16, ChannelId)> = cache
+            .guild(guild_id)
+            .map(|g| {
+                g.viewable_channels
+                    .iter()
+                    .filter(|ch| {
+                        is_public_raid_slowmode_channel(&g, ch, &gcfg, bot_uid)
+                            && ch.base.rate_limit_per_user.map(|v| v.get()).unwrap_or(0)
+                                == prev_target
+                    })
+                    .map(|ch| (ch.position, ch.id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        fallback.sort_by_key(|(pos, cid)| (*pos, cid.get()));
+        fallback.truncate(MAX_RAID_SLOWMODE_CHANNELS);
+        fallback.into_iter().map(|(_, cid)| (cid, 0u16)).collect()
+    } else {
+        return (0, 0);
+    };
+
+    let audit_reason = truncate_discord_audit_reason(
+        "Raid Mode ended: restoring previous channel slowmode",
+        DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES,
+    );
+    let mut restored = 0usize;
+    let mut failed = 0usize;
+
+    for (cid, orig_secs) in targets {
+        let rate_limit = ::serenity::nonmax::NonMaxU16::new(orig_secs)
+            .unwrap_or(::serenity::nonmax::NonMaxU16::ZERO);
+        match cid
+            .edit(
+                http,
+                EditChannel::new()
+                    .rate_limit_per_user(rate_limit)
+                    .audit_log_reason(&audit_reason),
+            )
+            .await
+        {
+            Ok(_) => restored += 1,
+            Err(err) => {
+                failed += 1;
+                warn!(
+                    guild_id = gid,
+                    channel_id = cid.get(),
+                    orig_secs,
+                    error = %err,
+                    "Failed to restore channel slowmode after Raid Mode ended"
+                );
+            }
+        }
+    }
+
+    (restored, failed)
+}
+
 /// Post a throttled/batched `#mod-log` join alert when a member joins while Raid Mode is active.
 pub async fn on_member_join_raid_check(ctx: &serenity::Context, member: &Member, state: &AppState) {
     let gid = member.guild_id.get();
@@ -1506,7 +1910,11 @@ pub async fn on_member_join_raid_check(ctx: &serenity::Context, member: &Member,
     let Ok(raid) = automod::get_raid_mode(&state.pool, gid).await else {
         return;
     };
-    if !raid.active || !raid.alert_on_join {
+    if !is_raid_mode_effectively_active(&raid, Utc::now()) {
+        clear_raid_alert_tracker(gid);
+        return;
+    }
+    if !raid.alert_on_join {
         return;
     }
     let uid = member.user.id.get();
@@ -1537,14 +1945,16 @@ pub async fn on_member_join_raid_check(ctx: &serenity::Context, member: &Member,
             batch.push((uid, created_unix));
             entry.last_sent_at = now;
             immediate_joins = Some(batch);
-        } else {
-            if entry.pending_joins.len() < MAX_RAID_ALERT_BATCH {
-                entry.pending_joins.push((uid, created_unix));
-            }
-            if !entry.flush_scheduled {
-                entry.flush_scheduled = true;
-                should_spawn_flush = true;
-            }
+        } else if let Some(overflow_batch) = push_raid_join_with_overflow(
+            &mut entry.pending_joins,
+            (uid, created_unix),
+            MAX_RAID_ALERT_BATCH,
+        ) {
+            entry.last_sent_at = now;
+            immediate_joins = Some(overflow_batch);
+        } else if !entry.flush_scheduled {
+            entry.flush_scheduled = true;
+            should_spawn_flush = true;
         }
     }
 
@@ -1572,7 +1982,13 @@ pub async fn on_member_join_raid_check(ctx: &serenity::Context, member: &Member,
                     (Vec::new(), String::new())
                 }
             };
-            if !joins.is_empty() {
+            if !joins.is_empty()
+                && automod::get_raid_mode(&state_clone.pool, gid)
+                    .await
+                    .is_ok_and(|r| {
+                        is_raid_mode_effectively_active(&r, Utc::now()) && r.alert_on_join
+                    })
+            {
                 send_raid_join_batch_card(&http, &state_clone, guild_id, &joins, &exp_lbl).await;
             }
         });
@@ -1590,7 +2006,7 @@ pub async fn raidmode(_ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Activate timed emergency Raid Mode with join alerts and auto-expiry.
+/// Activate timed emergency Raid Mode with join alerts, optional public slowmode, and auto-expiry.
 #[poise::command(slash_command)]
 pub async fn on(
     ctx: BotContext<'_>,
@@ -1601,6 +2017,10 @@ pub async fn on(
     #[description = "Why Raid Mode is being activated"]
     #[max_length = 300]
     reason: Option<String>,
+    #[description = "Optional slowmode in seconds to apply to public channels (0–21600, default: 0)"]
+    #[min = 0]
+    #[max = 21600]
+    slowmode_seconds: Option<u16>,
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     if !is_staff_moderator(ctx).await {
@@ -1613,6 +2033,7 @@ pub async fn on(
     };
     let state = ctx.data();
     let mins = duration_minutes.unwrap_or(30);
+    let slowmode = i64::from(slowmode_seconds.unwrap_or(0));
     let actor = ctx.author().id.get();
 
     let updated = match automod::activate_raid_mode(
@@ -1621,7 +2042,7 @@ pub async fn on(
         actor,
         mins,
         reason.as_deref(),
-        0,
+        slowmode,
         true,
     )
     .await
@@ -1634,6 +2055,9 @@ pub async fn on(
             return Ok(());
         }
     };
+
+    let (slowmode_applied, slowmode_failed) =
+        apply_raid_mode_slowmode(ctx.http(), ctx.cache(), &state, guild_id, slowmode).await;
 
     let _ = db::moderation::record_action(
         &state.pool,
@@ -1664,6 +2088,9 @@ pub async fn on(
         )
         .details(serde_json::json!({
             "duration_minutes": mins,
+            "slowmode_seconds": slowmode,
+            "slowmode_channels_updated": slowmode_applied,
+            "slowmode_channels_failed": slowmode_failed,
             "reason": updated.reason.as_deref().unwrap_or("Emergency protection"),
         })),
     )
@@ -1674,16 +2101,34 @@ pub async fn on(
         .as_deref()
         .map(format_discord_ts)
         .unwrap_or_else(|| "Unknown".to_string());
-    let log_card = ModLogCard::new("🚨 Raid Mode ACTIVATED", Color::DARK_RED)
+    let mut log_card = ModLogCard::new("🚨 Raid Mode ACTIVATED", Color::DARK_RED)
         .field("Activated By", format!("<@{actor}>"))
         .field("Auto-Expires", &expires_label)
-        .field("Join Alerts", "Enabled")
-        .block(
-            "Reason",
-            updated.reason.as_deref().unwrap_or("Emergency protection"),
+        .field("Join Alerts", "Enabled");
+    if slowmode > 0 {
+        log_card = log_card.field(
+            "Public Slowmode",
+            format!("{slowmode}s ({slowmode_applied} channel(s) updated)"),
         );
+    }
+    log_card = log_card.block(
+        "Reason",
+        updated.reason.as_deref().unwrap_or("Emergency protection"),
+    );
     send_mod_log_v2(ctx.http(), &state, guild_id, log_card).await;
 
+    let slowmode_summary = if slowmode > 0 {
+        format!(
+            " Applied **{slowmode}s slowmode** to **{slowmode_applied}** public channel(s){}.",
+            if slowmode_failed > 0 {
+                format!(" ({slowmode_failed} failed)")
+            } else {
+                String::new()
+            }
+        )
+    } else {
+        String::new()
+    };
     let card = container(
         Color::DARK_RED,
         vec![
@@ -1691,7 +2136,7 @@ pub async fn on(
             divider(),
             text(safe_v2_text(
                 &format!(
-                    "Raid Mode is now **active** for **{mins} minutes** (auto-expires {expires_label}). New member joins will post alerts in `#mod-log`. Run `/raidmode off` anytime to end it early."
+                    "Raid Mode is now **active** for **{mins} minutes** (auto-expires {expires_label}).{slowmode_summary} New member joins will post alerts in `#mod-log`. Run `/raidmode off` anytime to end it early."
                 ),
                 1_200,
             )),
@@ -1721,12 +2166,30 @@ pub async fn off(
     let state = ctx.data();
     let actor = ctx.author().id.get();
 
-    if let Err(err) = automod::deactivate_raid_mode(&state.pool, guild_id.get()).await {
-        warn!(error = %err, "Failed to deactivate Raid Mode via /raidmode off");
-        ctx.say(format!("⚠️ {}", automod_error_user_message(&err)))
-            .await?;
+    let deact = match automod::deactivate_raid_mode(&state.pool, guild_id.get()).await {
+        Ok(d) => d,
+        Err(err) => {
+            warn!(error = %err, "Failed to deactivate Raid Mode via /raidmode off");
+            ctx.say(format!("⚠️ {}", automod_error_user_message(&err)))
+                .await?;
+            return Ok(());
+        }
+    };
+    if !deact.was_active {
+        clear_raid_alert_tracker(guild_id.get());
+        ctx.say("ℹ️ Raid Mode is already inactive.").await?;
         return Ok(());
     }
+    clear_raid_alert_tracker(guild_id.get());
+    let (restored_channels, restore_failed) = restore_raid_mode_slowmode(
+        ctx.http(),
+        ctx.cache(),
+        &state,
+        guild_id,
+        deact.previous_slowmode_seconds,
+    )
+    .await;
+
     let note = reason.as_deref().unwrap_or("Deactivated manually by staff");
     let _ = db::moderation::record_action(
         &state.pool,
@@ -1752,16 +2215,34 @@ pub async fn off(
             guild_id.get().to_string(),
             "Raid Mode",
         )
-        .details(serde_json::json!({ "reason": note })),
+        .details(serde_json::json!({
+            "reason": note,
+            "slowmode_channels_restored": restored_channels,
+            "slowmode_channels_restore_failed": restore_failed,
+        })),
     )
     .await;
 
-    let log_card = ModLogCard::new("✅ Raid Mode Deactivated", Color::DARK_GREEN)
-        .field("Deactivated By", format!("<@{actor}>"))
-        .block("Note", note);
+    let mut log_card = ModLogCard::new("✅ Raid Mode Deactivated", Color::DARK_GREEN)
+        .field("Deactivated By", format!("<@{actor}>"));
+    if restored_channels > 0 {
+        log_card = log_card.field(
+            "Slowmode Restored",
+            format!("{restored_channels} channel(s)"),
+        );
+    }
+    log_card = log_card.block("Note", note);
     send_mod_log_v2(ctx.http(), &state, guild_id, log_card).await;
 
-    ctx.say("✅ Raid Mode has been **deactivated**.").await?;
+    let restore_suffix = if restored_channels > 0 {
+        format!(" Restored slowmode on **{restored_channels}** channel(s).")
+    } else {
+        String::new()
+    };
+    ctx.say(format!(
+        "✅ Raid Mode has been **deactivated**.{restore_suffix}"
+    ))
+    .await?;
     Ok(())
 }
 
@@ -1788,17 +2269,22 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
     };
 
-    let (color, headline, body) = if raid.active {
+    let (color, headline, body) = if is_raid_mode_effectively_active(&raid, Utc::now()) {
         let expires = raid
             .expires_at
             .as_deref()
             .map(format_discord_ts)
             .unwrap_or_else(|| "Manual".to_string());
+        let slowmode_line = if raid.slowmode_seconds > 0 {
+            format!("\n**Public Slowmode:** {}s", raid.slowmode_seconds)
+        } else {
+            String::new()
+        };
         (
             Color::DARK_RED,
             "### 🚨 Raid Mode is ACTIVE",
             format!(
-                "**Expires:** {expires}\n**Reason:** {}\n**Join Alerts:** {}",
+                "**Expires:** {expires}\n**Reason:** {}\n**Join Alerts:** {}{slowmode_line}",
                 raid.reason.as_deref().unwrap_or("Emergency protection"),
                 if raid.alert_on_join {
                     "Enabled"
@@ -1843,6 +2329,20 @@ pub fn spawn_raid_mode_expiry_task(state: AppState) {
                         let Some(prev) = expired else {
                             continue;
                         };
+                        clear_raid_alert_tracker(gid);
+                        let mut restored_channels = 0usize;
+                        let mut restore_failed = 0usize;
+                        let handle_opt = state.discord_handle().await;
+                        if let Some(ref handle) = handle_opt {
+                            (restored_channels, restore_failed) = restore_raid_mode_slowmode(
+                                &handle.http,
+                                &handle.cache,
+                                &state,
+                                GuildId::new(gid),
+                                prev.slowmode_seconds,
+                            )
+                            .await;
+                        }
                         let _ = db::moderation::record_action(
                             &state.pool,
                             gid,
@@ -1853,12 +2353,44 @@ pub fn spawn_raid_mode_expiry_task(state: AppState) {
                             "Raid Mode expired automatically",
                         )
                         .await;
-                        if let Some(handle) = state.discord_handle().await {
-                            let card = ModLogCard::new("⏳ Raid Mode Expired Automatically", Color::DARK_GREEN)
-                                .block("Previous Reason", prev.reason.as_deref().unwrap_or("Emergency protection"));
+                        db::admin_audit::record(
+                            &state.pool,
+                            AuditEntry::new(
+                                gid,
+                                AuditCategory::Automod,
+                                "automod.raid_mode_expired",
+                                "Raid Mode expired automatically",
+                            )
+                            .system_actor()
+                            .target(AuditTargetType::Guild, gid, "Raid Mode")
+                            .details(serde_json::json!({
+                                "previous_reason": prev.reason.as_deref().unwrap_or("Emergency protection"),
+                                "previous_slowmode_seconds": prev.slowmode_seconds,
+                                "slowmode_channels_restored": restored_channels,
+                                "slowmode_channels_restore_failed": restore_failed,
+                            })),
+                        )
+                        .await;
+                        if let Some(handle) = handle_opt {
+                            let mut card = ModLogCard::new("⏳ Raid Mode Expired Automatically", Color::DARK_GREEN);
+                            if restored_channels > 0 {
+                                card = card.field(
+                                    "Slowmode Restored",
+                                    format!("{restored_channels} channel(s)"),
+                                );
+                            }
+                            card = card.block(
+                                "Previous Reason",
+                                prev.reason.as_deref().unwrap_or("Emergency protection"),
+                            );
                             send_mod_log_v2(&handle.http, &state, GuildId::new(gid), card).await;
                         }
-                        info!(guild_id = gid, "Raid Mode expired automatically");
+                        info!(
+                            guild_id = gid,
+                            restored_channels,
+                            restore_failed,
+                            "Raid Mode expired automatically"
+                        );
                     }
                 }
             }

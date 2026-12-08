@@ -588,6 +588,7 @@ pub async fn receive_givebutter_webhook(
         ));
     };
 
+    let is_incremental_refund_delta = tx.is_incremental_refund_delta;
     let upsert_input = match tx.into_upsert_input(guild_id, "webhook", hash_secret) {
         Ok(inp) => inp,
         Err(err) => {
@@ -602,7 +603,13 @@ pub async fn receive_givebutter_webhook(
         }
     };
 
-    let outcome = match db::donations::upsert_donation_record(&state.pool, &upsert_input).await {
+    let outcome = match db::donations::upsert_donation_record_with_refund_mode(
+        &state.pool,
+        &upsert_input,
+        is_incremental_refund_delta,
+    )
+    .await
+    {
         Ok(o) => o,
         Err(err) => {
             let _ = db::donations::update_webhook_event_status(

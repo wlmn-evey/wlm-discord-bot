@@ -28,10 +28,14 @@ use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
 pub use commands::goose;
-pub use effects::{BTN_GOOSE_FEED_PREFIX, format_goose_reward_public_text};
+pub use effects::{
+    BTN_GOOSE_FEED_PREFIX, format_goose_reward_public_text, is_goose_user_publicly_hidden,
+    redact_gazette_for_public,
+};
 pub use workers::{
     JOB_GOOSE_ARSENAL_CLEANUP, JOB_GOOSE_RAMPAGE, award_crew_ammo_drops,
-    spawn_goose_arsenal_cleanup_task, spawn_goose_rampage_task, sweep_orphaned_goose_webhooks,
+    filter_cached_guild_members, spawn_goose_arsenal_cleanup_task, spawn_goose_rampage_task,
+    sweep_orphaned_goose_webhooks,
 };
 
 use effects::{
@@ -68,6 +72,133 @@ impl GooseSpawnBanner {
     }
 }
 
+/// Returns `true` if `channel_id` (or its optional `parent_channel_id` / `category_id`) is
+/// excluded from public community games (`GAME-05`, `GAME-11`): waiting room, mod log, flag
+/// alerts, staff report channels, or XP-excluded channels/categories.
+pub fn is_channel_excluded_from_community_games(
+    gcfg: &ResolvedGuildConfig,
+    channel_id: u64,
+    parent_channel_id: Option<u64>,
+    category_id: Option<u64>,
+) -> bool {
+    let is_blocked_ch = |id: u64| {
+        gcfg.approval_waiting_room_channel_id == Some(id)
+            || gcfg.mod_log_channel_id == Some(id)
+            || gcfg.flag_alert_channel_id == Some(id)
+            || gcfg.welcome_wagon_report_channel_id == Some(id)
+            || gcfg.sam_report_channel_id == Some(id)
+            || gcfg.xp_excluded_channel_ids.contains(&id)
+    };
+    is_blocked_ch(channel_id)
+        || parent_channel_id.is_some_and(is_blocked_ch)
+        || category_id.is_some_and(|cat| gcfg.xp_excluded_category_ids.contains(&cat))
+}
+
+/// Pure check for whether a channel's role permissions and overwrites allow `@everyone` or the
+/// configured `approval_member_role_id` to `VIEW_CHANNEL` (`GAME-05`).
+pub fn channel_is_publicly_viewable(
+    everyone_base: Permissions,
+    everyone_ow: Option<(Permissions, Permissions)>,
+    member_role_base: Option<Permissions>,
+    member_role_ow: Option<(Permissions, Permissions)>,
+) -> bool {
+    let mut everyone_effective = everyone_base;
+    if let Some((allow, deny)) = everyone_ow {
+        everyone_effective.remove(deny);
+        everyone_effective.insert(allow);
+    }
+    if everyone_effective.contains(Permissions::VIEW_CHANNEL) {
+        return true;
+    }
+
+    if let Some(member_base) = member_role_base {
+        let mut member_effective = everyone_base | member_base;
+        if let Some((allow, deny)) = everyone_ow {
+            member_effective.remove(deny);
+            member_effective.insert(allow);
+        }
+        if let Some((allow, deny)) = member_role_ow {
+            member_effective.remove(deny);
+            member_effective.insert(allow);
+        }
+        if member_effective.contains(Permissions::VIEW_CHANNEL) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Shared guard (`GAME-05`) verifying that `channel_id` (or its parent channel when it is a
+/// non-private thread) is a public community channel viewable by `@everyone` or
+/// `gcfg.approval_member_role_id` and is NOT excluded (waiting room, mod log, flag alerts,
+/// staff report channels, or XP-excluded channels/categories). Fails closed (`false`) if the
+/// guild or channel is not cached or is a private thread.
+pub fn is_public_community_channel(
+    cache: &serenity::Cache,
+    gcfg: &ResolvedGuildConfig,
+    guild_id: u64,
+    channel_id: u64,
+) -> bool {
+    if is_channel_excluded_from_community_games(gcfg, channel_id, None, None) {
+        return false;
+    }
+    let Some(guild) = cache.guild(GuildId::new(guild_id)) else {
+        return false;
+    };
+
+    let (target_channel, parent_channel_id) =
+        if let Some(ch) = guild.viewable_channels.get(&ChannelId::new(channel_id)) {
+            (ch, None)
+        } else {
+            let Some(th) = guild.threads.iter().find(|t| t.id.get() == channel_id) else {
+                return false;
+            };
+            if matches!(th.base.kind, ChannelType::PrivateThread) {
+                return false;
+            }
+            let Some(parent) = guild.viewable_channels.get(&th.parent_id) else {
+                return false;
+            };
+            (parent, Some(parent.id.get()))
+        };
+
+    let category_id = target_channel.parent_id.map(|c| c.get());
+    if is_channel_excluded_from_community_games(gcfg, channel_id, parent_channel_id, category_id) {
+        return false;
+    }
+
+    let everyone_role_id = RoleId::new(guild_id);
+    let find_ow = |rid: RoleId| {
+        target_channel
+            .permission_overwrites
+            .iter()
+            .find(|ow| ow.kind == PermissionOverwriteType::Role(rid))
+            .map(|ow| (ow.allow, ow.deny))
+    };
+    let everyone_base = guild
+        .roles
+        .get(&everyone_role_id)
+        .map(|r| r.permissions)
+        .unwrap_or_else(Permissions::empty);
+    let everyone_ow = find_ow(everyone_role_id);
+
+    let (member_base, member_ow) = match gcfg.approval_member_role_id {
+        Some(member_role_u64) => {
+            let member_role_id = RoleId::new(member_role_u64);
+            let base = guild
+                .roles
+                .get(&member_role_id)
+                .map(|r| r.permissions)
+                .unwrap_or_else(Permissions::empty);
+            (Some(base), find_ow(member_role_id))
+        }
+        None => (None, None),
+    };
+
+    channel_is_publicly_viewable(everyone_base, everyone_ow, member_base, member_ow)
+}
+
 /// Verify that a fallback spontaneous spawn channel (when no explicit `settings.channel_id` is
 /// configured) is a public text/news channel viewable by regular members (`@everyone`, or the
 /// configured `Member` role on waiting-room servers) so server-wide Goose events never spawn
@@ -78,7 +209,7 @@ async fn resolve_public_spawn_channel(
     trigger_channel_id: u64,
 ) -> Option<u64> {
     let gcfg = state.guild_config(guild_id).await;
-    if gcfg.approval_waiting_room_channel_id == Some(trigger_channel_id) {
+    if is_channel_excluded_from_community_games(&gcfg, trigger_channel_id, None, None) {
         return None;
     }
     if db::ask_mod::get_inquiry_by_thread(&state.pool, guild_id, trigger_channel_id)
@@ -90,6 +221,9 @@ async fn resolve_public_spawn_channel(
         return None;
     }
     let handle = state.discord_handle().await?;
+    if !is_public_community_channel(&handle.cache, &gcfg, guild_id, trigger_channel_id) {
+        return None;
+    }
     let guild = handle.cache.guild(GuildId::new(guild_id))?;
 
     let target_channel = if let Some(ch) = guild
@@ -125,52 +259,7 @@ async fn resolve_public_spawn_channel(
         return None;
     }
 
-    let everyone_role_id = RoleId::new(guild_id);
-    let find_ow = |rid: RoleId| {
-        target_channel
-            .permission_overwrites
-            .iter()
-            .find(|ow| ow.kind == PermissionOverwriteType::Role(rid))
-    };
-
-    let everyone_base = guild
-        .roles
-        .get(&everyone_role_id)
-        .map(|r| r.permissions)
-        .unwrap_or_else(Permissions::empty);
-    let mut everyone_effective = everyone_base;
-    if let Some(ow) = find_ow(everyone_role_id) {
-        everyone_effective.remove(ow.deny);
-        everyone_effective.insert(ow.allow);
-    }
-    if everyone_effective.contains(Permissions::VIEW_CHANNEL) {
-        return Some(target_channel.id.get());
-    }
-
-    // On waiting-room servers where regular channels are visible to the approved Member role
-    // rather than @everyone, allow spawning if approved members can view the channel.
-    if let Some(member_role_u64) = gcfg.approval_member_role_id {
-        let member_role_id = RoleId::new(member_role_u64);
-        let member_base = guild
-            .roles
-            .get(&member_role_id)
-            .map(|r| r.permissions)
-            .unwrap_or_else(Permissions::empty);
-        let mut member_effective = everyone_base | member_base;
-        if let Some(ow) = find_ow(everyone_role_id) {
-            member_effective.remove(ow.deny);
-            member_effective.insert(ow.allow);
-        }
-        if let Some(ow) = find_ow(member_role_id) {
-            member_effective.remove(ow.deny);
-            member_effective.insert(ow.allow);
-        }
-        if member_effective.contains(Permissions::VIEW_CHANNEL) {
-            return Some(target_channel.id.get());
-        }
-    }
-
-    None
+    Some(target_channel.id.get())
 }
 
 /// Attempt a spontaneous Goose spawn after a successful `/tomato`, `/basil`, or `/caprese` play.
@@ -307,22 +396,53 @@ pub async fn force_spawn_rampage(
                 .to_string(),
         ));
     }
-    let target_channel_id =
-        channel_override.or_else(|| settings.channel_id.and_then(from_db_id).map(|n| n.get()));
+    let Some(target_channel_id) =
+        channel_override.or_else(|| settings.channel_id.and_then(from_db_id).map(|n| n.get()))
+    else {
+        return Err(GooseError::Validation(
+            "Select a target channel or configure a default Goose channel before force-spawning."
+                .to_string(),
+        ));
+    };
+
+    let gcfg = state.guild_config(guild_id).await;
+    if gcfg.approval_waiting_room_channel_id == Some(target_channel_id)
+        || gcfg.mod_log_channel_id == Some(target_channel_id)
+        || gcfg.flag_alert_channel_id == Some(target_channel_id)
+        || gcfg.welcome_wagon_report_channel_id == Some(target_channel_id)
+        || gcfg.sam_report_channel_id == Some(target_channel_id)
+    {
+        return Err(GooseError::Validation(
+            "Goose Chaos Events cannot be spawned into the waiting room or a moderation/staff log channel."
+                .to_string(),
+        ));
+    }
 
     let handle = state.discord_handle().await;
-    if let (Some(cid), Some(h)) = (target_channel_id, handle.as_ref())
-        && !crate::bot::verify_channel_belongs_to_guild(&h.http, Some(&h.cache), guild_id, cid)
-            .await
-    {
-        warn!(
+    if let Some(h) = handle.as_ref() {
+        if !crate::bot::verify_channel_belongs_to_guild(
+            &h.http,
+            Some(&h.cache),
             guild_id,
-            channel_id = cid,
-            "Refusing to force-spawn Goose into channel outside guild"
-        );
-        return Err(GooseError::Validation(
-            "Configured Goose channel does not belong to this server.".to_string(),
-        ));
+            target_channel_id,
+        )
+        .await
+        {
+            warn!(
+                guild_id,
+                channel_id = target_channel_id,
+                "Refusing to force-spawn Goose into channel outside guild"
+            );
+            return Err(GooseError::Validation(
+                "Configured Goose channel does not belong to this server.".to_string(),
+            ));
+        }
+        if !is_public_community_channel(&h.cache, &gcfg, guild_id, target_channel_id) {
+            return Err(GooseError::Validation(
+                "Goose Chaos Events must target a public community channel (not a private, staff, or excluded channel)."
+                    .to_string(),
+            ));
+        }
     }
 
     let goose_name = generate_goose_name();
@@ -337,7 +457,7 @@ pub async fn force_spawn_rampage(
         &goose_name,
         admin_id,
         GooseSpawnSource::AdminForce,
-        target_channel_id,
+        Some(target_channel_id),
         &settings,
         Utc::now(),
         interval_roll,
@@ -345,12 +465,12 @@ pub async fn force_spawn_rampage(
     .await?;
     state.invalidate_goose_active_rampage(guild_id);
 
-    if let (Some(cid), Some(handle)) = (target_channel_id, handle) {
+    if let Some(handle) = handle {
         announce_spawn_and_setup_thread(
             &handle.http,
             state,
             &rampage,
-            ChannelId::new(cid),
+            ChannelId::new(target_channel_id),
             GooseSpawnSource::AdminForce,
             &settings,
         )
@@ -787,7 +907,7 @@ pub async fn on_message_with_config(
     if !state.is_guild_allowed(guild_id) {
         return;
     }
-    if gcfg.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
+    if !is_public_community_channel(&ctx.cache, gcfg, guild_id, message.channel_id.get()) {
         return;
     }
 

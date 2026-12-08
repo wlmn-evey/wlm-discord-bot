@@ -491,31 +491,26 @@ fn is_forbidden_detail_key(key: &str) -> bool {
         .any(|needle| lower.contains(needle))
 }
 
-fn scrub_inline_secrets(raw: &str, allow_masked_email: bool) -> String {
+fn scrub_inline_secrets(raw: &str) -> String {
     let cleaned = strip_control_and_invisible(raw);
     let no_webhooks = webhook_url_regex().replace_all(&cleaned, "[REDACTED]");
     let no_bearer = bearer_token_regex().replace_all(&no_webhooks, "[REDACTED]");
-    if allow_masked_email {
-        no_bearer.into_owned()
-    } else {
-        email_regex()
-            .replace_all(&no_bearer, "[REDACTED]")
-            .into_owned()
-    }
+    // Always run `email_regex()`: legitimately masked emails from `mask_email()` always
+    // contain `*` before `.tld` (e.g. `j***e@e***.com`, `*@a***.co`) and never match
+    // `email_regex()`, whereas plaintext emails in nicknames, labels, or `details.masked_email`
+    // are always redacted before immutable 365-day audit persistence (`PRIV-15`).
+    email_regex()
+        .replace_all(&no_bearer, "[REDACTED]")
+        .into_owned()
 }
 
-fn sanitize_value_recursive(
-    value: serde_json::Value,
-    key_hint: Option<&str>,
-    depth: usize,
-) -> serde_json::Value {
-    let allow_masked_email = key_hint.is_some_and(|k| k.eq_ignore_ascii_case("masked_email"));
+fn sanitize_value_recursive(value: serde_json::Value, depth: usize) -> serde_json::Value {
     match value {
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
             value
         }
         serde_json::Value::String(s) => {
-            let scrubbed = scrub_inline_secrets(&s, allow_masked_email);
+            let scrubbed = scrub_inline_secrets(&s);
             serde_json::Value::String(truncate_chars(&scrubbed, DETAILS_STRING_MAX_CHARS))
         }
         serde_json::Value::Array(items) => {
@@ -525,7 +520,7 @@ fn sanitize_value_recursive(
             let sanitized: Vec<serde_json::Value> = items
                 .into_iter()
                 .take(DETAILS_MAX_ITEMS)
-                .map(|item| sanitize_value_recursive(item, None, depth + 1))
+                .map(|item| sanitize_value_recursive(item, depth + 1))
                 .collect();
             serde_json::Value::Array(sanitized)
         }
@@ -545,7 +540,7 @@ fn sanitize_value_recursive(
                         serde_json::Value::String("[REDACTED]".to_string()),
                     );
                 } else {
-                    let next = sanitize_value_recursive(v, Some(&clean_key), depth + 1);
+                    let next = sanitize_value_recursive(v, depth + 1);
                     out.insert(clean_key, next);
                 }
             }
@@ -557,8 +552,8 @@ fn sanitize_value_recursive(
 /// Defensively sanitize structured JSONB metadata before storage:
 /// - Coerces non-object roots into `{}`.
 /// - Walks up to depth 4 and caps containers at 32 keys/elements.
-/// - Redacts forbidden secret/token/note/email keys (preserving exact `masked_email`).
-/// - Scrubs inline webhook URLs, `Bearer` tokens, and unmasked emails.
+/// - Redacts forbidden secret/token/note/email keys (preserving legitimately masked `masked_email`).
+/// - Scrubs inline webhook URLs, `Bearer` tokens, and unmasked emails across all fields.
 /// - Strips control/bidi chars and truncates strings to 256 chars.
 /// - Enforces an 8 KiB serialized JSONB ceiling (falling back to `{"_truncated": true}`).
 pub fn sanitize_details_json(value: serde_json::Value) -> serde_json::Value {
@@ -566,7 +561,7 @@ pub fn sanitize_details_json(value: serde_json::Value) -> serde_json::Value {
         serde_json::Value::Object(_) => value,
         _ => serde_json::Value::Object(serde_json::Map::new()),
     };
-    let sanitized = sanitize_value_recursive(root, None, 0);
+    let sanitized = sanitize_value_recursive(root, 0);
     match serde_json::to_string(&sanitized) {
         Ok(serialized) if serialized.len() <= DETAILS_MAX_BYTES => sanitized,
         _ => serde_json::json!({ "_truncated": true }),
@@ -617,13 +612,10 @@ fn prepare_entry(entry: AuditEntry) -> PreparedEntry {
         .filter(|&v| v > 0 && v <= i64::MAX as u64)
         .map(|v| v as i64);
     let target_label = truncate_chars(
-        &scrub_inline_secrets(&entry.target_label, true),
+        &scrub_inline_secrets(&entry.target_label),
         TARGET_LABEL_MAX_CHARS,
     );
-    let summary = truncate_chars(
-        &scrub_inline_secrets(&entry.summary, false),
-        SUMMARY_MAX_CHARS,
-    );
+    let summary = truncate_chars(&scrub_inline_secrets(&entry.summary), SUMMARY_MAX_CHARS);
     let sanitized_details = sanitize_details_json(entry.details);
     let details_json =
         serde_json::to_string(&sanitized_details).unwrap_or_else(|_| "{}".to_string());
@@ -1201,5 +1193,44 @@ mod tests {
         assert!(csv.contains("\"'\r\nleading_crlf\""));
         // Short numeric IDs are not snowflake-prefixed.
         assert!(csv.contains(",\"42\","));
+    }
+
+    #[test]
+    fn priv15_redacts_plaintext_emails_in_target_label_and_masked_email_while_preserving_real_masks()
+     {
+        // Plaintext emails in `target_label` (e.g. a Discord nickname) and `details.masked_email`
+        // must always be redacted, while genuine `mask_email()` outputs pass through untouched.
+        let genuine_masks = [
+            crate::db::donations::mask_email("a@example.com"),
+            crate::db::donations::mask_email("ab@sub.example.co.uk"),
+            crate::db::donations::mask_email("alice.donor@example.org"),
+        ];
+        for masked in &genuine_masks {
+            let entry = AuditEntry::new(1, AuditCategory::Donations, "donations.link", "Linked")
+                .target(AuditTargetType::DonorLink, 10, masked.clone())
+                .details(json!({ "masked_email": masked }));
+            let prepared = prepare_entry(entry);
+            assert_eq!(prepared.target_label, *masked);
+            assert!(prepared.details_json.contains(masked));
+        }
+
+        let leaked = AuditEntry::new(
+            1,
+            AuditCategory::Roles,
+            "roles.member_updated",
+            "Updated roles for alice.personal@example.com",
+        )
+        .target(
+            AuditTargetType::Member,
+            42,
+            "alice.personal@example.com (Nickname)",
+        )
+        .details(json!({ "masked_email": "bob.plaintext@company.org" }));
+        let prepared = prepare_entry(leaked);
+        assert!(!prepared.target_label.contains("alice.personal@example.com"));
+        assert!(prepared.target_label.contains("[REDACTED]"));
+        assert!(!prepared.summary.contains("alice.personal@example.com"));
+        assert!(!prepared.details_json.contains("bob.plaintext@company.org"));
+        assert!(prepared.details_json.contains("[REDACTED]"));
     }
 }

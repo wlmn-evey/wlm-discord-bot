@@ -9,12 +9,13 @@ use crate::bot::ui::{
     button_row, container, divider, safe_v2_text, text, unicode_emoji, v2_channel_message,
 };
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditEntry};
 use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
-use super::chunk_lines;
 use super::newmembers_actions::BTN_WW_SUGGEST_QUICK_GRAD;
+use super::{GraduationInFlightGuard, chunk_lines};
 
 const JOB_SUGGEST_GRADUATES: &str = "suggest_graduates";
 
@@ -463,6 +464,10 @@ async fn process_graduation_queue_once(
             continue;
         }
 
+        let Some(_in_flight_guard) = GraduationInFlightGuard::try_acquire(guild_id_raw, uid) else {
+            continue;
+        };
+
         match http
             .remove_member_role(
                 guild_id,
@@ -501,6 +506,22 @@ async fn process_graduation_queue_once(
                     None,
                     mod_id,
                     "Graduated via Web Dashboard queue",
+                )
+                .await;
+                let _ = db::admin_audit::record(
+                    &state.pool,
+                    AuditEntry::new(
+                        guild_id_raw,
+                        AuditCategory::Onboarding,
+                        "onboarding.member_graduated",
+                        "Graduated queued member from New In Town",
+                    )
+                    .system_actor()
+                    .target_member(uid, member.display_name())
+                    .details(serde_json::json!({
+                        "queued": true,
+                        "requested_by": req_uid.map(|id| id.to_string()),
+                    })),
                 )
                 .await;
                 info!(

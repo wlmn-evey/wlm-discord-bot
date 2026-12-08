@@ -2,15 +2,18 @@ use std::time::Duration;
 
 use chrono::DateTime;
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, EditMember, GuildId, Permissions, UserId};
+use serenity::{Color, CreateAllowedMentions, EditMember, GenericId, GuildId, Permissions, UserId};
 use tracing::{info, warn};
 
 use crate::bot::ui::{container, divider, safe_v2_text, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
-use crate::db::admin_audit::{AuditCategory, AuditTargetType};
+use crate::db::admin_audit::{AuditCategory, AuditEntry, AuditTargetType};
 use crate::db::moderation_cases::{self, APPEAL_WINDOW_HOURS, ModCaseError, ReversalEligibility};
-use crate::serde_snowflake::{from_db_id, truncate_chars};
+use crate::serde_snowflake::{
+    DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES, from_db_id, truncate_chars,
+    truncate_discord_audit_reason,
+};
 use crate::state::AppState;
 
 use super::auth::{check_hierarchy, format_moderator_mention, is_staff_moderator};
@@ -19,7 +22,7 @@ use super::mod_log::{
     ModLogCard, resolve_dm_privacy_url, send_appeal_resolution_dm_v2, send_mod_log_v2,
 };
 use super::removals_modals::member_has_guild_perm;
-use super::role_guard::top_role_rank;
+use super::role_guard::{RoleRank, top_role_rank};
 
 pub const JOB_TEMP_BAN_EXPIRY: &str = "temp_ban_expiry";
 pub const JOB_APPEAL_TIMEOUT: &str = "appeal_timeout_sweep";
@@ -53,41 +56,175 @@ fn parse_audit_reason_id(prefix: &str, audit_reason: &str) -> Option<i64> {
 /// Clamp a Discord `X-Audit-Log-Reason` header string so its URL percent-encoded byte length
 /// never exceeds Discord's hard 512-byte limit (preventing HTTP 400 rejections).
 pub(crate) fn clamp_audit_log_reason(raw: &str) -> String {
-    const MAX_ENCODED_BYTES: usize = 512;
-    let mut out = String::new();
-    let mut encoded_len = 0usize;
-    let mut prev_space = false;
+    truncate_discord_audit_reason(raw, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES)
+}
 
-    for ch in raw.trim().chars() {
-        let normalized = if ch.is_control() { ' ' } else { ch };
-        if normalized == ' ' {
-            if prev_space {
-                continue;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModundoIssuerPresence {
+    /// Issuing moderator is still in the guild.
+    Present {
+        is_admin: bool,
+        top_role_rank: Option<RoleRank>,
+    },
+    /// Issuing moderator is no longer in the guild (Discord HTTP 404).
+    Departed,
+}
+
+/// Pure authority check for `/modundo` when voiding a case issued by another staff member (`MOD-15`).
+/// Protects Bot Owner and Server Owner original issuers, and fails closed to Administrator/Owner
+/// whenever the original issuing moderator has left the guild (HTTP 404).
+fn evaluate_modundo_issuer_authority(
+    actor_is_bot_owner: bool,
+    actor_is_guild_owner: bool,
+    actor_is_admin: bool,
+    actor_top_role_rank: Option<RoleRank>,
+    issuer_is_bot_owner: bool,
+    issuer_is_guild_owner: bool,
+    issuer_presence: ModundoIssuerPresence,
+) -> Result<(), &'static str> {
+    if issuer_is_bot_owner && !actor_is_bot_owner {
+        return Err("Only a bot owner can void a moderation case issued by a bot owner.");
+    }
+    if actor_is_bot_owner || actor_is_guild_owner {
+        return Ok(());
+    }
+    if issuer_is_guild_owner {
+        return Err("Only the server owner can void a moderation case issued by the server owner.");
+    }
+    if actor_is_admin {
+        return Ok(());
+    }
+    match issuer_presence {
+        ModundoIssuerPresence::Departed => Err(
+            "The moderator who issued this case is no longer in the server. Ask an Administrator or server owner to review it.",
+        ),
+        ModundoIssuerPresence::Present { is_admin: true, .. } => Err(
+            "Server Administrator permissions are required to void a case issued by an Administrator.",
+        ),
+        ModundoIssuerPresence::Present {
+            is_admin: false,
+            top_role_rank: orig_rank,
+        } => {
+            if actor_top_role_rank <= orig_rank {
+                Err(
+                    "Only an Administrator or a moderator with a higher role than the issuing moderator can void this case.",
+                )
+            } else {
+                Ok(())
             }
-            prev_space = true;
-        } else {
-            prev_space = false;
         }
-        let mut buf = [0u8; 4];
-        let bytes = normalized.encode_utf8(&mut buf).as_bytes();
-        let char_encoded_len: usize = bytes
-            .iter()
-            .map(|&b| {
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                    1
-                } else {
-                    3
-                }
-            })
-            .sum();
-        if encoded_len + char_encoded_len > MAX_ENCODED_BYTES {
-            break;
-        }
-        out.push(normalized);
-        encoded_len += char_encoded_len;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BanAuditEvent {
+    is_ban_add: bool,
+    created_unix: i64,
+    actor_user_id: Option<u64>,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TempBanAuditDisposition {
+    /// No newer superseding ban was found; safe to proceed with auto-unban.
+    ProceedUnban,
+    /// A newer Discord ban occurred after this temporary ban (e.g. a native permanent re-ban);
+    /// skip automatic unbanning so the newer penalty is never lifted prematurely (`MOD-19`).
+    SupersededByNewerBan {
+        actor_user_id: Option<u64>,
+        reason: Option<String>,
+    },
+}
+
+/// Evaluate recent Discord `MemberBanAdd` (22) and `MemberBanRemove` (23) audit log entries for
+/// a target user to detect whether an expiring temporary ban was superseded by a newer ban (`MOD-19`).
+fn evaluate_temp_ban_audit_events(
+    tb_created_unix: i64,
+    bot_user_id: u64,
+    events: &[BanAuditEvent],
+) -> TempBanAuditDisposition {
+    let newest_ban = events
+        .iter()
+        .filter(|e| e.is_ban_add)
+        .max_by_key(|e| e.created_unix);
+    let Some(ban) = newest_ban else {
+        return TempBanAuditDisposition::ProceedUnban;
+    };
+
+    // Ignore the original temp-ban's own MemberBanAdd (issued by this bot right at creation time).
+    let is_original_bot_temp_ban =
+        ban.actor_user_id == Some(bot_user_id) && (ban.created_unix - tb_created_unix).abs() <= 15;
+    if is_original_bot_temp_ban {
+        return TempBanAuditDisposition::ProceedUnban;
     }
 
-    out.trim_end().to_string()
+    let has_intervening_unban = events.iter().any(|e| {
+        !e.is_ban_add
+            && e.created_unix >= tb_created_unix.saturating_sub(5)
+            && e.created_unix <= ban.created_unix
+    });
+    if ban.created_unix > tb_created_unix.saturating_add(5) || has_intervening_unban {
+        let cleared_after_newer_ban = events
+            .iter()
+            .any(|e| !e.is_ban_add && e.created_unix > ban.created_unix);
+        if !cleared_after_newer_ban {
+            return TempBanAuditDisposition::SupersededByNewerBan {
+                actor_user_id: ban.actor_user_id,
+                reason: ban.reason.clone(),
+            };
+        }
+    }
+
+    TempBanAuditDisposition::ProceedUnban
+}
+
+async fn check_temp_ban_audit_log_disposition(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    target_uid: UserId,
+    tb_created_at: &str,
+) -> TempBanAuditDisposition {
+    let Ok(created_dt) = DateTime::parse_from_rfc3339(tb_created_at) else {
+        return TempBanAuditDisposition::ProceedUnban;
+    };
+    let tb_created_unix = created_dt.timestamp();
+    let bot_user_id = cache.current_user().id.get();
+    let target_generic = GenericId::new(target_uid.get());
+    let limit = ::serenity::nonmax::NonMaxU8::new(25);
+
+    let mut events: Vec<BanAuditEvent> = Vec::new();
+    for (action_num, is_ban_add) in [(22u16, true), (23u16, false)] {
+        match http
+            .get_audit_logs(guild_id, Some(action_num), None, None, None, limit)
+            .await
+        {
+            Ok(logs) => {
+                for entry in logs.entries.iter() {
+                    if entry.target_id == Some(target_generic) {
+                        events.push(BanAuditEvent {
+                            is_ban_add,
+                            created_unix: entry.id.created_at().unix_timestamp(),
+                            actor_user_id: entry.user_id.map(|u| u.get()),
+                            reason: entry.reason.as_ref().map(|r| r.to_string()),
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(
+                    guild_id = guild_id.get(),
+                    user_id = target_uid.get(),
+                    action_type = action_num,
+                    error = %err,
+                    "Could not inspect Discord audit logs before temp-ban auto-unban"
+                );
+                return TempBanAuditDisposition::ProceedUnban;
+            }
+        }
+    }
+
+    evaluate_temp_ban_audit_events(tb_created_unix, bot_user_id, &events)
 }
 
 /// Best-effort reversal of an active Discord penalty (`ban`/`tempban` -> unban, `timeout` -> enable communication)
@@ -541,7 +678,7 @@ pub async fn modundo(
         return Ok(());
     }
 
-    let is_bot_owner = state.config.bot_owner_ids.contains(&actor_id);
+    let is_bot_owner = state.config.is_bot_owner(actor_id);
     let is_guild_owner = ctx
         .cache()
         .guild(guild_id)
@@ -554,6 +691,31 @@ pub async fn modundo(
         return Ok(());
     }
 
+    let existing_target_uid = existing
+        .target_user_id
+        .and_then(from_db_id)
+        .map(|n| n.get());
+    if let Some(target_uid) = existing_target_uid
+        && state.config.is_bot_owner(target_uid)
+        && !is_bot_owner
+    {
+        ctx.say("🚫 Only a bot owner can void a moderation case targeting a bot owner.")
+            .await?;
+        return Ok(());
+    }
+
+    let issuer_uid_opt = from_db_id(existing.moderator_id).map(|u| u.get());
+    let issuer_is_bot_owner = issuer_uid_opt.is_some_and(|uid| state.config.is_bot_owner(uid));
+    if existing.moderator_id > 0
+        && existing.moderator_id != actor_id as i64
+        && issuer_is_bot_owner
+        && !is_bot_owner
+    {
+        ctx.say("🚫 Only a bot owner can void a moderation case issued by a bot owner.")
+            .await?;
+        return Ok(());
+    }
+
     let actor_member = ctx.author_member().await;
     if !is_owner {
         let Some(ref actor_m) = actor_member else {
@@ -561,11 +723,16 @@ pub async fn modundo(
                 .await?;
             return Ok(());
         };
-        if let Some(target_uid) = existing
-            .target_user_id
-            .and_then(from_db_id)
-            .map(|n| n.get())
-        {
+        if let Some(target_uid) = existing_target_uid {
+            if ctx
+                .cache()
+                .guild(guild_id)
+                .is_some_and(|g| g.owner_id.get() == target_uid)
+            {
+                ctx.say("🚫 Only the server owner can void a moderation case targeting the server owner.")
+                    .await?;
+                return Ok(());
+            }
             match guild_id.member(ctx.http(), UserId::new(target_uid)).await {
                 Ok(target_member) => {
                     if let Err(msg) = check_hierarchy(ctx, guild_id, &target_member).await {
@@ -599,25 +766,35 @@ pub async fn modundo(
         if existing.moderator_id > 0 && existing.moderator_id != actor_id as i64 {
             let cached_info = ctx.cache().guild(guild_id).map(|g| {
                 let actor_is_admin = g.member_permissions(actor_m).administrator();
+                let actor_rank = top_role_rank(&g, &actor_m.roles);
                 let orig_is_owner = existing.moderator_id == g.owner_id.get() as i64;
-                let cached_orig = from_db_id(existing.moderator_id)
-                    .and_then(|uid| g.members.get(&UserId::new(uid.get())).cloned());
-                (actor_is_admin, orig_is_owner, cached_orig)
+                let cached_orig =
+                    issuer_uid_opt.and_then(|uid| g.members.get(&UserId::new(uid)).cloned());
+                (actor_is_admin, actor_rank, orig_is_owner, cached_orig)
             });
-            let Some((actor_is_admin, orig_is_owner, cached_orig)) = cached_info else {
+            let Some((actor_is_admin, actor_rank, orig_is_owner, cached_orig)) = cached_info else {
                 ctx.say("⚠️ Server role cache is temporarily unavailable. Try again in a moment.")
                     .await?;
                 return Ok(());
             };
-            if orig_is_owner {
-                ctx.say(
-                    "🚫 Only the server owner can void a moderation case issued by the server owner.",
-                )
-                .await?;
+            if let Err(msg) = evaluate_modundo_issuer_authority(
+                is_bot_owner,
+                is_guild_owner,
+                actor_is_admin,
+                actor_rank,
+                issuer_is_bot_owner,
+                orig_is_owner,
+                ModundoIssuerPresence::Present {
+                    is_admin: false,
+                    top_role_rank: None,
+                },
+            ) && (orig_is_owner || issuer_is_bot_owner)
+            {
+                ctx.say(format!("🚫 {msg}")).await?;
                 return Ok(());
             }
             if !actor_is_admin {
-                let Some(orig_uid) = from_db_id(existing.moderator_id) else {
+                let Some(orig_uid) = issuer_uid_opt else {
                     ctx.say(
                         "⚠️ Couldn't verify the issuing moderator's role hierarchy. Ask an Administrator to review this case.",
                     )
@@ -626,23 +803,20 @@ pub async fn modundo(
                 };
                 let orig_member_opt = match cached_orig {
                     Some(m) => Some(m),
-                    None => match guild_id
-                        .member(ctx.http(), UserId::new(orig_uid.get()))
-                        .await
-                    {
+                    None => match guild_id.member(ctx.http(), UserId::new(orig_uid)).await {
                         Ok(m) => Some(m),
                         Err(serenity::Error::Http(ref http_err))
                             if http_err.status_code()
                                 == Some(serenity::http::StatusCode::NOT_FOUND) =>
                         {
-                            // Issuing moderator genuinely left the server (HTTP 404).
+                            // Issuing moderator left the server (HTTP 404); fail closed to Admin/Owner (`MOD-15`).
                             None
                         }
                         Err(err) => {
                             warn!(
                                 guild_id = guild_id.get(),
                                 case_id,
-                                orig_mod_id = orig_uid.get(),
+                                orig_mod_id = orig_uid,
                                 error = %err,
                                 "Failed to fetch issuing moderator via REST during /modundo hierarchy check; failing closed"
                             );
@@ -655,35 +829,44 @@ pub async fn modundo(
                     },
                 };
 
-                if let Some(ref orig_member) = orig_member_opt {
-                    let mod_rank_check = ctx.cache().guild(guild_id).map(|g| {
-                        if g.member_permissions(orig_member).administrator() {
-                            return Err(
-                                "Server Administrator permissions are required to void a case issued by an Administrator.",
-                            );
-                        }
-                        let actor_rank = top_role_rank(&g, &actor_m.roles);
-                        let orig_rank = top_role_rank(&g, &orig_member.roles);
-                        if actor_rank <= orig_rank {
-                            return Err(
-                                "Only an Administrator or a moderator with a higher role than the issuing moderator can void this case.",
-                            );
-                        }
-                        Ok(())
-                    });
-                    match mod_rank_check {
-                        Some(Ok(())) => {}
-                        Some(Err(msg)) => {
-                            ctx.say(format!("🚫 {msg}")).await?;
-                            return Ok(());
-                        }
-                        None => {
-                            ctx.say(
-                                "⚠️ Server role cache is temporarily unavailable. Try again in a moment.",
-                            )
-                            .await?;
-                            return Ok(());
-                        }
+                let authority_check = match orig_member_opt {
+                    Some(ref orig_member) => ctx.cache().guild(guild_id).map(|g| {
+                        let presence = ModundoIssuerPresence::Present {
+                            is_admin: g.member_permissions(orig_member).administrator(),
+                            top_role_rank: top_role_rank(&g, &orig_member.roles),
+                        };
+                        evaluate_modundo_issuer_authority(
+                            is_bot_owner,
+                            is_guild_owner,
+                            actor_is_admin,
+                            top_role_rank(&g, &actor_m.roles),
+                            issuer_is_bot_owner,
+                            orig_is_owner,
+                            presence,
+                        )
+                    }),
+                    None => Some(evaluate_modundo_issuer_authority(
+                        is_bot_owner,
+                        is_guild_owner,
+                        actor_is_admin,
+                        actor_rank,
+                        issuer_is_bot_owner,
+                        orig_is_owner,
+                        ModundoIssuerPresence::Departed,
+                    )),
+                };
+                match authority_check {
+                    Some(Ok(())) => {}
+                    Some(Err(msg)) => {
+                        ctx.say(format!("🚫 {msg}")).await?;
+                        return Ok(());
+                    }
+                    None => {
+                        ctx.say(
+                            "⚠️ Server role cache is temporarily unavailable. Try again in a moment.",
+                        )
+                        .await?;
+                        return Ok(());
                     }
                 }
             }
@@ -728,16 +911,22 @@ pub async fn modundo(
         }
     }
 
-    let voided =
-        match moderation_cases::void_case(&state.pool, guild_id.get(), case_id, actor_id, &reason)
-            .await
-        {
-            Ok(row) => row,
-            Err(err) => {
-                ctx.say(format!("⚠️ {}", friendly_case_error(err))).await?;
-                return Ok(());
-            }
-        };
+    let outcome = match moderation_cases::void_case_with_outcome(
+        &state.pool,
+        guild_id.get(),
+        case_id,
+        actor_id,
+        &reason,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            ctx.say(format!("⚠️ {}", friendly_case_error(err))).await?;
+            return Ok(());
+        }
+    };
+    let voided = outcome.case;
 
     let reversal_status = if !should_reverse {
         "Skipped (`reverse: false`)".to_string()
@@ -756,6 +945,36 @@ pub async fn modundo(
         "No target user on this case".to_string()
     };
 
+    // Notify the appellant whenever voiding this case automatically overturned an open appeal (`MOD-14`).
+    let mut auto_overturned_appeal_dm: Option<(i64, bool)> = None;
+    if let Some(ref appeal) = outcome.auto_overturned_appeal
+        && let Some(appellant_uid) = from_db_id(appeal.appellant_id)
+    {
+        let guild_name = ctx
+            .cache()
+            .guild(guild_id)
+            .map(|g| g.name.to_string())
+            .unwrap_or_else(|| "the server".to_string());
+        let privacy_url = resolve_dm_privacy_url(&state, guild_id.get()).await;
+        let dm_note = appeal
+            .reviewer_reason
+            .as_deref()
+            .unwrap_or("Underlying moderation case was voided by staff.");
+        let dm_ok = send_appeal_resolution_dm_v2(
+            ctx.http(),
+            UserId::new(appellant_uid.get()),
+            &guild_name,
+            appeal.id,
+            appeal.case_id,
+            &appeal.action,
+            "overturned",
+            dm_note,
+            privacy_url.as_deref(),
+        )
+        .await;
+        auto_overturned_appeal_dm = Some((appeal.id, dm_ok));
+    }
+
     let mut audit = audit_entry(
         ctx,
         guild_id.get(),
@@ -773,6 +992,8 @@ pub async fn modundo(
         "original_action": voided.action,
         "reverse": should_reverse,
         "reversal_status": reversal_status,
+        "resolved_warning_id": outcome.resolved_warning_id,
+        "auto_overturned_appeal_id": outcome.auto_overturned_appeal.as_ref().map(|a| a.id),
         "reason": voided.void_reason.as_deref().unwrap_or(&reason),
     }));
     if let Some(tid) = voided.target_user_id.and_then(from_db_id) {
@@ -784,6 +1005,18 @@ pub async fn modundo(
         .field("Original Action", format!("`{}`", voided.action))
         .field("Voided By", format!("<@{actor_id}>"))
         .field("Discord Reversal", &reversal_status);
+    if let Some(wid) = outcome.resolved_warning_id {
+        log_card = log_card.field("Linked Warning", format!("#{wid} marked resolved"));
+    }
+    if let Some((appeal_id, dm_ok)) = auto_overturned_appeal_dm {
+        log_card = log_card.field(
+            "Linked Appeal",
+            format!(
+                "Appeal #{appeal_id} auto-overturned ({})",
+                if dm_ok { "DM sent" } else { "DMs closed" }
+            ),
+        );
+    }
     if let Some(tid) = voided.target_user_id.and_then(from_db_id) {
         log_card = log_card.field("Target", format!("<@{}> (`{}`)", tid.get(), tid.get()));
     }
@@ -793,8 +1026,13 @@ pub async fn modundo(
     );
     send_mod_log_v2(ctx.http(), &state, guild_id, log_card).await;
 
+    let appeal_suffix = match auto_overturned_appeal_dm {
+        Some((appeal_id, true)) => format!(" · Appeal #{appeal_id} auto-overturned (DM sent)"),
+        Some((appeal_id, false)) => format!(" · Appeal #{appeal_id} auto-overturned (DMs closed)"),
+        None => String::new(),
+    };
     ctx.say(format!(
-        "↩️ Voided Case **#{case_id}** (`{}`) · {reversal_status}.",
+        "↩️ Voided Case **#{case_id}** (`{}`) · {reversal_status}{appeal_suffix}.",
         voided.action
     ))
     .await?;
@@ -842,6 +1080,101 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
                                 continue;
                             };
                             let uid = UserId::new(uid_nz.get());
+                            // Inspect Discord Audit Log before unbanning so an expiring temp-ban
+                            // never accidentally lifts a newer native permanent ban (`MOD-19`).
+                            if let TempBanAuditDisposition::SupersededByNewerBan {
+                                actor_user_id,
+                                reason: newer_reason,
+                            } = check_temp_ban_audit_log_disposition(
+                                &handle.http,
+                                &handle.cache,
+                                guild_id,
+                                uid,
+                                &tb.created_at,
+                            )
+                            .await
+                            {
+                                let marked = match moderation_cases::mark_temp_ban_lifted_by_id(
+                                    &state.pool,
+                                    gid,
+                                    tb.id,
+                                    "Superseded by newer Discord ban (auto-unban skipped)",
+                                )
+                                .await
+                                {
+                                    Ok(flag) => flag,
+                                    Err(err) => {
+                                        warn!(
+                                            guild_id = gid,
+                                            user_id = uid.get(),
+                                            temp_ban_id = tb.id,
+                                            error = %err,
+                                            "Failed to mark superseded temp ban lifted in DB"
+                                        );
+                                        false
+                                    }
+                                };
+                                if marked {
+                                    let newer_actor_label = actor_user_id
+                                        .map(|a| format!("<@{a}> (`{a}`)"))
+                                        .unwrap_or_else(|| "Unknown staff".to_string());
+                                    let _ = db::moderation::record_action(
+                                        &state.pool,
+                                        gid,
+                                        "temp_ban_superseded",
+                                        Some(uid.get()),
+                                        None,
+                                        0,
+                                        &format!(
+                                            "Temporary ban #{} expired but auto-unban was skipped due to a newer Discord ban",
+                                            tb.id
+                                        ),
+                                    )
+                                    .await;
+                                    db::admin_audit::record(
+                                        &state.pool,
+                                        AuditEntry::new(
+                                            gid,
+                                            AuditCategory::Moderation,
+                                            "moderation.temp_ban_superseded",
+                                            format!(
+                                                "Skipped auto-unban for expired temporary ban #{} due to newer Discord ban",
+                                                tb.id
+                                            ),
+                                        )
+                                        .system_actor()
+                                        .target_member(uid.get(), format!("User {}", uid.get()))
+                                        .details(serde_json::json!({
+                                            "temp_ban_id": tb.id,
+                                            "case_id": tb.case_id,
+                                            "newer_ban_actor_id": actor_user_id.map(|a| a.to_string()),
+                                            "newer_ban_reason": newer_reason,
+                                        })),
+                                    )
+                                    .await;
+                                    let mut card = ModLogCard::new(
+                                        "⚠️ Temporary Ban Auto-Unban Skipped (Newer Ban Detected)",
+                                        Color::ORANGE,
+                                    )
+                                    .field("User", format!("<@{}> (`{}`)", uid.get(), uid.get()))
+                                    .field("Newer Ban By", newer_actor_label)
+                                    .block(
+                                        "Newer Ban Reason",
+                                        newer_reason
+                                            .as_deref()
+                                            .unwrap_or("No reason provided in Discord Audit Log"),
+                                    );
+                                    card = card.block("Expired Temp-Ban Reason", &tb.reason);
+                                    send_mod_log_v2(&handle.http, &state, guild_id, card).await;
+                                    info!(
+                                        guild_id = gid,
+                                        user_id = uid.get(),
+                                        temp_ban_id = tb.id,
+                                        "Skipped auto-unban for superseded temp ban"
+                                    );
+                                }
+                                continue;
+                            }
                             mark_bot_ban_event(&state, gid, uid.get(), false);
                             match handle
                                 .http
@@ -878,6 +1211,23 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
                                             None,
                                             0,
                                             &format!("Temporary ban #{} expired (Unbanned automatically)", tb.id),
+                                        )
+                                        .await;
+                                        db::admin_audit::record(
+                                            &state.pool,
+                                            AuditEntry::new(
+                                                gid,
+                                                AuditCategory::Moderation,
+                                                "moderation.temp_ban_expired",
+                                                format!("Temporary ban #{} expired (unbanned automatically)", tb.id),
+                                            )
+                                            .system_actor()
+                                            .target_member(uid.get(), format!("User {}", uid.get()))
+                                            .details(serde_json::json!({
+                                                "temp_ban_id": tb.id,
+                                                "case_id": tb.case_id,
+                                                "status": "unbanned",
+                                            })),
                                         )
                                         .await;
                                         let card = ModLogCard::new("⏳ Temporary Ban Expired", Color::DARK_GREEN)
@@ -921,6 +1271,23 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
                                             None,
                                             0,
                                             &format!("Temporary ban #{} expired (Already unbanned)", tb.id),
+                                        )
+                                        .await;
+                                        db::admin_audit::record(
+                                            &state.pool,
+                                            AuditEntry::new(
+                                                gid,
+                                                AuditCategory::Moderation,
+                                                "moderation.temp_ban_expired",
+                                                format!("Temporary ban #{} expired (already unbanned in Discord)", tb.id),
+                                            )
+                                            .system_actor()
+                                            .target_member(uid.get(), format!("User {}", uid.get()))
+                                            .details(serde_json::json!({
+                                                "temp_ban_id": tb.id,
+                                                "case_id": tb.case_id,
+                                                "status": "already_unbanned",
+                                            })),
                                         )
                                         .await;
                                         let card = ModLogCard::new("⏳ Temporary Ban Expired", Color::DARK_GREEN)
@@ -1047,7 +1414,12 @@ pub fn spawn_appeal_timeout_task(state: AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_audit_log_reason;
+    use std::cmp::Reverse;
+
+    use super::{
+        BanAuditEvent, ModundoIssuerPresence, TempBanAuditDisposition, clamp_audit_log_reason,
+        evaluate_modundo_issuer_authority, evaluate_temp_ban_audit_events,
+    };
 
     fn encoded_len(s: &str) -> usize {
         s.bytes()
@@ -1092,5 +1464,166 @@ mod tests {
         // Control characters / newlines stripped to single spaces
         let control = clamp_audit_log_reason("line1\r\nline2\t\x07line3");
         assert_eq!(control, "line1 line2 line3");
+    }
+
+    #[test]
+    fn modundo_protects_bot_owner_issuers_and_fails_closed_for_departed_issuers() {
+        // Non-bot-owner Admin or Guild Owner cannot void a Bot Owner's case (`MOD-15`).
+        assert!(
+            evaluate_modundo_issuer_authority(
+                false,
+                false,
+                true,
+                Some((50, Reverse(1))),
+                true,
+                false,
+                ModundoIssuerPresence::Departed,
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_modundo_issuer_authority(
+                false,
+                true,
+                true,
+                Some((100, Reverse(1))),
+                true,
+                false,
+                ModundoIssuerPresence::Departed,
+            )
+            .is_err()
+        );
+        // Bot Owner can void a Bot Owner's case.
+        assert!(
+            evaluate_modundo_issuer_authority(
+                true,
+                false,
+                false,
+                None,
+                true,
+                false,
+                ModundoIssuerPresence::Departed,
+            )
+            .is_ok()
+        );
+
+        // Regular (non-Admin) moderator CANNOT void a case whose issuing moderator left (HTTP 404).
+        assert!(
+            evaluate_modundo_issuer_authority(
+                false,
+                false,
+                false,
+                Some((40, Reverse(10))),
+                false,
+                false,
+                ModundoIssuerPresence::Departed,
+            )
+            .is_err()
+        );
+        // Administrator CAN void a departed moderator's case (when issuer wasn't Bot/Guild Owner).
+        assert!(
+            evaluate_modundo_issuer_authority(
+                false,
+                false,
+                true,
+                Some((40, Reverse(10))),
+                false,
+                false,
+                ModundoIssuerPresence::Departed,
+            )
+            .is_ok()
+        );
+        // Strictly higher-ranked non-Admin mod can void a present lower-ranked non-Admin mod's case.
+        assert!(
+            evaluate_modundo_issuer_authority(
+                false,
+                false,
+                false,
+                Some((20, Reverse(10))),
+                false,
+                false,
+                ModundoIssuerPresence::Present {
+                    is_admin: false,
+                    top_role_rank: Some((10, Reverse(20))),
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn temp_ban_audit_reconciliation_skips_unban_when_newer_ban_exists() {
+        let tb_created = 1_700_000_000i64;
+        let bot_id = 999u64;
+
+        // Only the original bot temp-ban entry exists -> proceed with auto-unban.
+        assert_eq!(
+            evaluate_temp_ban_audit_events(
+                tb_created,
+                bot_id,
+                &[BanAuditEvent {
+                    is_ban_add: true,
+                    created_unix: tb_created + 2,
+                    actor_user_id: Some(bot_id),
+                    reason: Some("Temp ban".to_string()),
+                }],
+            ),
+            TempBanAuditDisposition::ProceedUnban
+        );
+
+        // User was unbanned and later permanently banned via native Discord UI -> skip auto-unban.
+        assert_eq!(
+            evaluate_temp_ban_audit_events(
+                tb_created,
+                bot_id,
+                &[
+                    BanAuditEvent {
+                        is_ban_add: true,
+                        created_unix: tb_created,
+                        actor_user_id: Some(bot_id),
+                        reason: Some("Temp ban".to_string()),
+                    },
+                    BanAuditEvent {
+                        is_ban_add: false,
+                        created_unix: tb_created + 60,
+                        actor_user_id: Some(555),
+                        reason: None,
+                    },
+                    BanAuditEvent {
+                        is_ban_add: true,
+                        created_unix: tb_created + 120,
+                        actor_user_id: Some(555),
+                        reason: Some("Permanent ban for evasion".to_string()),
+                    },
+                ],
+            ),
+            TempBanAuditDisposition::SupersededByNewerBan {
+                actor_user_id: Some(555),
+                reason: Some("Permanent ban for evasion".to_string()),
+            }
+        );
+
+        // Newer ban was already cleared by an even newer unban -> proceed cleanly.
+        assert_eq!(
+            evaluate_temp_ban_audit_events(
+                tb_created,
+                bot_id,
+                &[
+                    BanAuditEvent {
+                        is_ban_add: true,
+                        created_unix: tb_created + 120,
+                        actor_user_id: Some(555),
+                        reason: Some("Native ban".to_string()),
+                    },
+                    BanAuditEvent {
+                        is_ban_add: false,
+                        created_unix: tb_created + 240,
+                        actor_user_id: Some(555),
+                        reason: None,
+                    },
+                ],
+            ),
+            TempBanAuditDisposition::ProceedUnban
+        );
     }
 }

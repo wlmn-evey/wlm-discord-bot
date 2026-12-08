@@ -19,7 +19,10 @@ use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::guilds::ResolvedGuildConfig;
-use crate::serde_snowflake::{from_db_id, normalize_reason};
+use crate::serde_snowflake::{
+    DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES, from_db_id, normalize_reason,
+    truncate_discord_audit_reason,
+};
 
 use super::auth::invoker_display_name;
 use super::mod_log::{ModLogCard, send_mod_log_v2};
@@ -47,6 +50,7 @@ struct LiveRoleSnapshot {
     bot_top_role_id: Option<RoleId>,
     bot_top_rank: Option<RoleRank>,
     actor_is_admin: bool,
+    actor_can_manage_roles: bool,
     splatted_role_id: Option<u64>,
     supporter_role_id: Option<u64>,
     order_infos: Vec<RoleOrderInfo>,
@@ -190,6 +194,7 @@ async fn fetch_live_role_snapshot(
     let is_bot_owner = state.config.bot_owner_ids.contains(&actor_id.get());
     let actor_unrestricted = is_bot_owner || actor_id == guild_owner_id;
     let actor_is_admin = actor_unrestricted || actor_perms.administrator();
+    let actor_can_manage_roles = actor_is_admin || actor_perms.contains(Permissions::MANAGE_ROLES);
     let actor_ceiling = if actor_unrestricted {
         ActorCeiling::Owner
     } else {
@@ -272,6 +277,7 @@ async fn fetch_live_role_snapshot(
         bot_top_role_id,
         bot_top_rank,
         actor_is_admin,
+        actor_can_manage_roles,
         splatted_role_id,
         supporter_role_id,
         order_infos,
@@ -354,13 +360,42 @@ pub async fn role_hierarchy(ctx: BotContext<'_>) -> Result<(), BotError> {
     };
     ctx.defer_ephemeral().await?;
 
-    let snap = match fetch_live_role_snapshot(ctx, guild_id, ctx.author().id).await {
+    // Enforce runtime Manage Roles / Administrator / Owner authorization inside the subcommand
+    // itself (not solely via Discord client menu visibility) before burning REST lookups (`HYG-06`).
+    let actor_id = ctx.author().id;
+    let is_bot_owner = ctx.data().config.is_bot_owner(actor_id.get());
+    if !is_bot_owner {
+        let cached_allowed = ctx
+            .author_member()
+            .await
+            .and_then(|m| {
+                ctx.cache().guild(guild_id).map(|g| {
+                    let perms = g.member_permissions(&m);
+                    g.owner_id == m.user.id
+                        || perms.administrator()
+                        || perms.contains(Permissions::MANAGE_ROLES)
+                })
+            })
+            .unwrap_or(false);
+        if !cached_allowed {
+            ctx.say("You'll need Discord's **Manage Roles** permission (or Administrator) to inspect the server role hierarchy.")
+                .await?;
+            return Ok(());
+        }
+    }
+
+    let snap = match fetch_live_role_snapshot(ctx, guild_id, actor_id).await {
         Ok(s) => s,
         Err(msg) => {
             ctx.say(msg).await?;
             return Ok(());
         }
     };
+    if !snap.actor_can_manage_roles {
+        ctx.say("You'll need Discord's **Manage Roles** permission (or Administrator) to inspect the server role hierarchy.")
+            .await?;
+        return Ok(());
+    }
 
     let bot_top_name = snap
         .bot_top_role_id
@@ -603,13 +638,15 @@ pub async fn role_move(
         .map(|s| normalize_reason(s, 300))
         .unwrap_or_else(|| format!("Role order updated via /role move by {}", ctx.author().name));
 
+    let audit_reason =
+        truncate_discord_audit_reason(&safe_reason, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES);
     let discord_pairs: Vec<(RoleId, i16)> = alloc
         .changes
         .iter()
         .map(|&(rid, pos)| (RoleId::new(rid), pos))
         .collect();
     if let Err(err) = guild_id
-        .edit_role_positions(ctx.http(), discord_pairs, Some(&safe_reason))
+        .edit_role_positions(ctx.http(), discord_pairs, Some(&audit_reason))
         .await
     {
         error!(guild_id = guild_id.get(), role_id = role.id.get(), error = %err, "Discord rejected /role move edit_role_positions");
@@ -1058,9 +1095,12 @@ async fn apply_organized_positions(
         return Ok(());
     }
 
-    let audit_reason = format!(
-        "Role hierarchy organized via /role organize by {}",
-        ctx.author().name
+    let audit_reason = truncate_discord_audit_reason(
+        &format!(
+            "Role hierarchy organized via /role organize by {}",
+            ctx.author().name
+        ),
+        DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES,
     );
     let discord_pairs: Vec<(RoleId, i16)> = changes
         .iter()

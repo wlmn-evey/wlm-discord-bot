@@ -592,9 +592,13 @@ pub fn render_goose_gazette_markdown_with_expiry(
 
     if let Some(ref nemesis) = data.nemesis {
         lines.push(String::new());
+        let nemesis_who = if nemesis.member_id > 0 {
+            format!("<@{}>", nemesis.member_id)
+        } else {
+            "*A private member*".to_string()
+        };
         lines.push(format!(
-            "### 🎯 Goose Nemesis\n<@{}> was splatted **{} time{}**. The goose chose its target well.",
-            nemesis.member_id,
+            "### 🎯 Goose Nemesis\n{nemesis_who} was splatted **{} time{}**. The goose chose its target well.",
             nemesis.count,
             if nemesis.count == 1 { "" } else { "s" }
         ));
@@ -602,24 +606,33 @@ pub fn render_goose_gazette_markdown_with_expiry(
 
     if let Some(ref champion) = data.champion {
         lines.push(String::new());
+        let champion_who = if champion.member_id > 0 {
+            format!("<@{}>", champion.member_id)
+        } else {
+            "*A private member*".to_string()
+        };
         lines.push(format!(
-            "### 🏆 Champion Feeder\n<@{}> fed the goose **{} time{}**. A true friend of chaos.",
-            champion.member_id,
+            "### 🏆 Champion Feeder\n{champion_who} fed the goose **{} time{}**. A true friend of chaos.",
             champion.count,
             if champion.count == 1 { "" } else { "s" }
         ));
     }
 
-    if !data.goose_crew_member_ids.is_empty() {
-        let crew = data
-            .goose_crew_member_ids
+    let visible_crew: Vec<u64> = data
+        .goose_crew_member_ids
+        .iter()
+        .copied()
+        .filter(|&id| id > 0)
+        .collect();
+    if !visible_crew.is_empty() {
+        let crew = visible_crew
             .iter()
             .take(25)
             .map(|id| format!("<@{id}>"))
             .collect::<Vec<_>>()
             .join(", ");
-        let overflow = if data.goose_crew_member_ids.len() > 25 {
-            format!(" *and {} more*", data.goose_crew_member_ids.len() - 25)
+        let overflow = if visible_crew.len() > 25 {
+            format!(" *and {} more*", visible_crew.len() - 25)
         } else {
             String::new()
         };
@@ -634,7 +647,7 @@ pub fn render_goose_gazette_markdown_with_expiry(
     if data.rampage.harvester_id > 0 {
         lines.push(format!("*Unleashed by <@{}>*", data.rampage.harvester_id));
     } else {
-        lines.push("*Unleashed by a mysterious former member*".to_string());
+        lines.push("*Unleashed by a private member*".to_string());
     }
     lines.push(format!("> {}", peak.closing_gazette_flavor()));
     lines.join("\n")

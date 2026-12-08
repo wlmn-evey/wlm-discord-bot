@@ -40,9 +40,10 @@ pub use reconcile::{
     spawn_onboarding_reconcile_task, trigger_missed_join_reconciliation,
 };
 pub use self_roles::{
-    SelfAssignableRoleCheckInput, build_roles_panel_v2, handle_self_roles_interaction,
-    post_roles_panel, resolve_reserved_extra_roles, roles, setup_roles_panel,
-    validate_self_assignable_role_attrs, validate_self_assignable_role_in_guild,
+    SelfAssignableRoleCheckInput, build_roles_panel_v2, check_member_self_service_eligible_attrs,
+    dangerous_self_role_permissions, handle_self_roles_interaction, post_roles_panel,
+    resolve_reserved_extra_roles, roles, setup_roles_panel, validate_self_assignable_role_attrs,
+    validate_self_assignable_role_in_guild, validate_self_assignable_role_name,
 };
 pub use waiting_room::waitingroom;
 
@@ -283,7 +284,7 @@ pub(super) async fn approve_member_locked(
 /// Check whether any of `roles` matches a restricted/moderation role name (`Muted`, `Quarantine`,
 /// `Jailed`, `Restricted`, etc.) in the cached guild. Fails closed (`true`) if guild cache is
 /// temporarily unavailable and the member holds roles.
-pub(super) fn member_has_restricted_role(
+pub(crate) fn member_has_restricted_role(
     cache: &serenity::Cache,
     guild_id: GuildId,
     roles: &[RoleId],
@@ -301,6 +302,74 @@ pub(super) fn member_has_restricted_role(
             })
         })
         .unwrap_or(true)
+}
+
+/// Pure, unit-testable check verifying whether a member has cleared Waiting Room approval
+/// before participating in community features (`/profile`, `/qa ask`, `/suggest submit`,
+/// `/tomato`, `/caprese`, `/goose`, etc.).
+pub fn is_member_approved_for_community_attrs(
+    is_bot: bool,
+    is_pending: bool,
+    is_guest: bool,
+    is_staff_or_owner: bool,
+    member_roles: &[RoleId],
+    gcfg: &crate::db::guilds::ResolvedGuildConfig,
+) -> Result<(), &'static str> {
+    if is_bot {
+        return Err("Bots cannot use community member commands.");
+    }
+    if is_staff_or_owner {
+        return Ok(());
+    }
+    if is_pending || is_guest {
+        return Err("Please complete server onboarding before using community features.");
+    }
+    if gcfg.approval_enabled {
+        if gcfg
+            .approval_unapproved_role_id
+            .is_some_and(|rid| member_roles.contains(&RoleId::new(rid)))
+        {
+            return Err("Please finish waiting-room approval before using community features.");
+        }
+        if gcfg
+            .approval_member_role_id
+            .is_some_and(|rid| !member_roles.contains(&RoleId::new(rid)))
+        {
+            return Err("Please finish waiting-room approval before using community features.");
+        }
+    }
+    Ok(())
+}
+
+/// Verify whether a live guild `Member` has completed Waiting Room approval and is allowed to use
+/// community commands (`/profile`, `/qa ask`, `/suggest submit`, `/tomato`, `/caprese`, `/goose`).
+/// Fails closed for unapproved or stranded roleless joiners when `approval_enabled` is active.
+pub fn is_member_approved_for_community(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    member: &serenity::Member,
+    config: &crate::config::AppConfig,
+    gcfg: &crate::db::guilds::ResolvedGuildConfig,
+) -> Result<(), &'static str> {
+    let is_staff_or_owner = config.bot_owner_ids.contains(&member.user.id.get())
+        || cache.guild(guild_id).is_some_and(|g| {
+            g.owner_id == member.user.id
+                || is_staff_member(
+                    config,
+                    gcfg,
+                    member.user.id.get(),
+                    &member.roles,
+                    g.member_permissions(member),
+                )
+        });
+    is_member_approved_for_community_attrs(
+        member.user.bot(),
+        member.pending(),
+        member.flags.contains(serenity::GuildMemberFlags::IS_GUEST),
+        is_staff_or_owner,
+        &member.roles,
+        gcfg,
+    )
 }
 
 enum ApprovalInnerError {

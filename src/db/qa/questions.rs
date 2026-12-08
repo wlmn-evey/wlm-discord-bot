@@ -1,6 +1,8 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use chrono::{Duration, Utc};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 use super::{
@@ -8,6 +10,23 @@ use super::{
     QaPendingCounts, QaQuestionRow, QaResult, SEARCH_QUERY_MAX_LEN, TITLE_MAX_LEN, TITLE_MIN_LEN,
     settings,
 };
+
+/// Deterministic 16-hex-char content revision fingerprint for optimistic concurrency checks (`QA-01`).
+/// Changes whenever `title`, `body`, or `updated_at` changes — even for same-second edits.
+pub fn question_revision_token(title: &str, body: &str, updated_at: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(updated_at.as_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(title.as_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(body.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct QuestionFilter<'a> {
@@ -17,6 +36,8 @@ pub struct QuestionFilter<'a> {
     pub author_id: Option<u64>,
     /// When `true`, restrict results to `status IN ('approved', 'closed')` even if `status` is `None`.
     pub approved_or_closed_only: bool,
+    /// When `true`, restrict results to categories with `qa_categories.enabled = TRUE` (`QA-15`).
+    pub enabled_categories_only: bool,
     pub limit: i64,
     pub offset: i64,
 }
@@ -90,6 +111,13 @@ pub async fn ask_question(
     }
 
     let mut tx = pool.begin().await?;
+
+    // Serialize daily quota checks per (feature, guild, author) (`QA-08`).
+    let lock_key = format!("qa_q:{guild_id}:{author_id}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0::bigint))")
+        .bind(&lock_key)
+        .execute(&mut *tx)
+        .await?;
 
     let cat_enabled: Option<(bool,)> =
         sqlx::query_as("SELECT enabled FROM qa_categories WHERE id = $1 AND guild_id = $2")
@@ -219,15 +247,36 @@ pub async fn list_forum_linked_questions(
     limit: i64,
     offset: i64,
 ) -> QaResult<Vec<QaQuestionRow>> {
+    list_forum_linked_questions_windowed(pool, guild_id, only_approved, None, limit, offset).await
+}
+
+/// List Forum-linked Q&A questions with an optional recency window for closed threads (`PERF-10`)
+/// so startup/resume reconciliation sweeps do not scan unbounded historical archived threads.
+pub async fn list_forum_linked_questions_windowed(
+    pool: &PgPool,
+    guild_id: u64,
+    only_approved: bool,
+    closed_since_iso: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> QaResult<Vec<QaQuestionRow>> {
     let rows: Vec<QaQuestionRow> = sqlx::query_as(question_select_sql!(
         "WHERE q.guild_id = $1 \
          AND q.forum_thread_id IS NOT NULL \
-         AND (CASE WHEN $2 THEN q.status = 'approved' ELSE q.status IN ('approved', 'closed') END) \
+         AND ( \
+             q.status = 'approved' \
+             OR ( \
+                 NOT $2 \
+                 AND q.status = 'closed' \
+                 AND ($3::text IS NULL OR COALESCE(q.closed_at, q.updated_at, q.created_at) >= $3) \
+             ) \
+         ) \
          ORDER BY q.created_at DESC, q.id DESC \
-         LIMIT $3 OFFSET $4"
+         LIMIT $4 OFFSET $5"
     ))
     .bind(guild_id as i64)
     .bind(only_approved)
+    .bind(closed_since_iso)
     .bind(limit.clamp(1, 200))
     .bind(offset.max(0))
     .fetch_all(pool)
@@ -268,6 +317,7 @@ pub async fn list_questions(
         r#"
         SELECT COUNT(*)
         FROM qa_questions q
+        INNER JOIN qa_categories c ON c.id = q.category_id
         WHERE q.guild_id = $1
           AND ($2::text IS NULL OR q.status = $2)
           AND (NOT $3 OR q.status IN ('approved', 'closed'))
@@ -277,6 +327,7 @@ pub async fn list_questions(
               SELECT 1 FROM qa_question_tags qt
               WHERE qt.question_id = q.id AND qt.tag_id = $6
           ))
+          AND (NOT $7 OR c.enabled = TRUE)
         "#,
     )
     .bind(guild_id as i64)
@@ -285,6 +336,7 @@ pub async fn list_questions(
     .bind(filter.category_id)
     .bind(filter.author_id.map(|id| id as i64))
     .bind(filter.tag_id)
+    .bind(filter.enabled_categories_only)
     .fetch_one(pool)
     .await?;
 
@@ -298,8 +350,9 @@ pub async fn list_questions(
              SELECT 1 FROM qa_question_tags qt \
              WHERE qt.question_id = q.id AND qt.tag_id = $6 \
          )) \
+         AND (NOT $7 OR c.enabled = TRUE) \
          ORDER BY q.created_at DESC, q.id DESC \
-         LIMIT $7 OFFSET $8"
+         LIMIT $8 OFFSET $9"
     ))
     .bind(guild_id as i64)
     .bind(status)
@@ -307,6 +360,7 @@ pub async fn list_questions(
     .bind(filter.category_id)
     .bind(filter.author_id.map(|id| id as i64))
     .bind(filter.tag_id)
+    .bind(filter.enabled_categories_only)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
@@ -655,6 +709,32 @@ pub async fn moderate_question(
     new_status: &str,
     reason: Option<&str>,
 ) -> QaResult<QaQuestionRow> {
+    moderate_question_checked(
+        pool,
+        guild_id,
+        question_id,
+        moderator_id,
+        new_status,
+        reason,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Moderator approves or rejects a question with optional optimistic revision/timestamp guards
+/// (`QA-01`) so pending bait-and-switch edits return `QaError::Conflict` (`409 Conflict`).
+#[allow(clippy::too_many_arguments)]
+pub async fn moderate_question_checked(
+    pool: &PgPool,
+    guild_id: u64,
+    question_id: i64,
+    moderator_id: u64,
+    new_status: &str,
+    reason: Option<&str>,
+    expected_updated_at: Option<&str>,
+    expected_revision: Option<&str>,
+) -> QaResult<QaQuestionRow> {
     if new_status != "approved" && new_status != "rejected" {
         return Err(QaError::Validation(
             "Moderation status must be `approved` or `rejected`.".to_string(),
@@ -675,8 +755,14 @@ pub async fn moderate_question(
 
     let mut tx = pool.begin().await?;
 
-    let (existing_author_id, existing_status): (i64, String) = sqlx::query_as(
-        "SELECT author_id, status FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+    let (existing_author_id, existing_status, existing_title, existing_body, existing_updated_at): (
+        i64,
+        String,
+        String,
+        String,
+        String,
+    ) = sqlx::query_as(
+        "SELECT author_id, status, title, body, updated_at FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE",
     )
     .bind(question_id)
     .bind(guild_id as i64)
@@ -693,6 +779,25 @@ pub async fn moderate_question(
     if existing_status == "closed" {
         return Err(QaError::Conflict(
             "This question is closed and cannot be approved or rejected.".to_string(),
+        ));
+    }
+
+    if let Some(exp_rev) = expected_revision.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual_rev =
+            question_revision_token(&existing_title, &existing_body, &existing_updated_at);
+        if exp_rev != actual_rev {
+            return Err(QaError::Conflict(
+                "This question was edited after the review card was rendered. Please review the updated content before approving."
+                    .to_string(),
+            ));
+        }
+    }
+    if let Some(exp_ts) = expected_updated_at.map(str::trim).filter(|s| !s.is_empty())
+        && exp_ts != existing_updated_at
+    {
+        return Err(QaError::Conflict(
+            "This question was edited after you loaded it. Please refresh and review the updated content before approving."
+                .to_string(),
         ));
     }
 
@@ -855,6 +960,28 @@ pub async fn set_question_forum_post(
     Ok(())
 }
 
+pub async fn clear_question_forum_post(
+    pool: &PgPool,
+    guild_id: u64,
+    question_id: i64,
+) -> QaResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE qa_questions
+        SET forum_channel_id = NULL,
+            forum_thread_id = NULL,
+            forum_starter_message_id = NULL,
+            updated_at = utc_now_iso()
+        WHERE id = $1 AND guild_id = $2
+        "#,
+    )
+    .bind(question_id)
+    .bind(guild_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn count_pending_items(pool: &PgPool, guild_id: u64) -> QaResult<QaPendingCounts> {
     let (pending_questions,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM qa_questions WHERE guild_id = $1 AND status = 'pending'",
@@ -879,7 +1006,14 @@ pub async fn count_pending_items(pool: &PgPool, guild_id: u64) -> QaResult<QaPen
 
 pub async fn count_approved_questions(pool: &PgPool, guild_id: u64) -> QaResult<i64> {
     let (count,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM qa_questions WHERE guild_id = $1 AND status = 'approved'",
+        r#"
+        SELECT COUNT(*)
+        FROM qa_questions q
+        INNER JOIN qa_categories c ON c.id = q.category_id AND c.guild_id = q.guild_id
+        WHERE q.guild_id = $1
+          AND q.status = 'approved'
+          AND c.enabled = TRUE
+        "#,
     )
     .bind(guild_id as i64)
     .fetch_one(pool)

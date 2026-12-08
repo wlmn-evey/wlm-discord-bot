@@ -161,6 +161,12 @@ pub async fn list_escalation_logs(
     Ok(rows)
 }
 
+/// Self-accepted answers (`answer.author_id == question.author_id`) are never eligible for
+/// accepted-answer XP awards (`QA-02`).
+pub fn is_accepted_answer_xp_eligible(question_author_id: i64, answer_author_id: i64) -> bool {
+    answer_author_id > 0 && question_author_id != answer_author_id
+}
+
 /// Discover all eligible Q&A XP awards that have not yet been granted for `guild_id`.
 pub async fn list_xp_candidates(
     pool: &PgPool,
@@ -172,19 +178,26 @@ pub async fn list_xp_candidates(
         return Ok(out);
     }
 
+    // Deduplicate accepted-answer XP strictly per `(guild_id, question_id)` (`target_id = q.id`)
+    // and exclude self-accepted answers (`a.author_id <> q.author_id`) (`QA-02`).
     let accepted: Vec<(i64, i64)> = sqlx::query_as(
         r#"
-        SELECT a.id, a.author_id
+        SELECT q.id, a.author_id
         FROM qa_answers a
+        INNER JOIN qa_questions q
+                ON q.id = a.question_id
+               AND q.guild_id = a.guild_id
         WHERE a.guild_id = $1
           AND a.status = 'approved'
           AND a.is_accepted = TRUE
           AND a.author_id > 0
+          AND a.author_id <> q.author_id
+          AND q.status IN ('approved', 'closed')
           AND NOT EXISTS (
               SELECT 1 FROM qa_xp_awards x
               WHERE x.guild_id = a.guild_id
                 AND x.award_kind = 'accepted_answer'
-                AND x.target_id = a.id
+                AND x.target_id = q.id
           )
         LIMIT 100
         "#,
@@ -193,11 +206,11 @@ pub async fn list_xp_candidates(
     .fetch_all(pool)
     .await?;
 
-    for (target_id, author_id) in accepted {
+    for (question_id, author_id) in accepted {
         if author_id > 0 {
             out.push(XpCandidate {
                 kind: XpAwardKind::AcceptedAnswer,
-                target_id,
+                target_id: question_id,
                 user_id: author_id as u64,
                 xp_amount: cfg.xp_accepted_answer,
             });
@@ -241,8 +254,12 @@ pub async fn list_xp_candidates(
         r#"
         SELECT a.id, a.author_id
         FROM qa_answers a
+        INNER JOIN qa_questions q
+                ON q.id = a.question_id
+               AND q.guild_id = a.guild_id
         WHERE a.guild_id = $1
           AND a.status = 'approved'
+          AND q.status IN ('approved', 'closed')
           AND a.vote_score >= $2
           AND a.author_id > 0
           AND NOT EXISTS (
@@ -280,6 +297,38 @@ pub async fn record_xp_award_and_grant(
     candidate: &XpCandidate,
 ) -> QaResult<Option<XpAdjustment>> {
     let mut tx = pool.begin().await?;
+
+    // Defense-in-depth (`QA-02`): re-verify non-self accepted-answer eligibility inside the award
+    // transaction so direct callers cannot grant accepted-answer XP for self-accepted replies or
+    // non-public questions.
+    if candidate.kind == XpAwardKind::AcceptedAnswer {
+        let eligible: Option<(i64,)> = sqlx::query_as(
+            r#"
+            SELECT q.id
+            FROM qa_questions q
+            INNER JOIN qa_answers a
+                    ON a.question_id = q.id
+                   AND a.guild_id = q.guild_id
+            WHERE q.guild_id = $1
+              AND q.id = $2
+              AND q.status IN ('approved', 'closed')
+              AND a.status = 'approved'
+              AND a.is_accepted = TRUE
+              AND a.author_id = $3
+              AND a.author_id <> q.author_id
+            LIMIT 1
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(candidate.target_id)
+        .bind(candidate.user_id as i64)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if eligible.is_none() {
+            tx.commit().await?;
+            return Ok(None);
+        }
+    }
 
     let inserted = sqlx::query(
         r#"

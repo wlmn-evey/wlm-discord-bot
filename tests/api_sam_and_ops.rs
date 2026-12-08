@@ -30,6 +30,7 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
     let mut env = HashMap::new();
     env.insert("GUILD_ID".into(), guild_id.to_string());
     env.insert("BOT_OWNER_IDS".into(), "5001".into());
+    env.insert("WELCOME_WAGON_ROLE_ID".into(), "444444444443".into());
     env.insert("WELCOME_NEW_IN_TOWN_ROLE_ID".into(), "444444444444".into());
     env.insert(
         "LOG_DIR".into(),

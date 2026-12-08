@@ -1158,28 +1158,86 @@ pub async fn activate_raid_mode(
     Ok(row)
 }
 
-pub async fn deactivate_raid_mode(pool: &PgPool, guild_id: u64) -> AutomodResult<RaidModeRow> {
+#[derive(Debug, Clone)]
+pub struct RaidModeDeactivation {
+    pub row: RaidModeRow,
+    pub was_active: bool,
+    pub previous_slowmode_seconds: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct DeactivatedRaidModeSqlRow {
+    guild_id: i64,
+    active: bool,
+    activated_by: Option<i64>,
+    activated_at: Option<String>,
+    expires_at: Option<String>,
+    reason: Option<String>,
+    slowmode_seconds: i64,
+    alert_on_join: bool,
+    updated_at: String,
+    previous_slowmode_seconds: i64,
+}
+
+pub async fn deactivate_raid_mode(
+    pool: &PgPool,
+    guild_id: u64,
+) -> AutomodResult<RaidModeDeactivation> {
     let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let row: RaidModeRow = sqlx::query_as(
+    let updated: Option<DeactivatedRaidModeSqlRow> = sqlx::query_as(
         r#"
-        INSERT INTO raid_mode_state (guild_id, active, updated_at)
-        VALUES ($1, FALSE, $2)
-        ON CONFLICT (guild_id) DO UPDATE SET
-            active = FALSE,
+        WITH prev AS (
+            SELECT guild_id, slowmode_seconds
+            FROM raid_mode_state
+            WHERE guild_id = $1 AND active = TRUE
+        )
+        UPDATE raid_mode_state r
+        SET active = FALSE,
             expires_at = NULL,
-            updated_at = EXCLUDED.updated_at
-        RETURNING guild_id, active, activated_by, activated_at, expires_at, reason,
-                  slowmode_seconds, alert_on_join, updated_at
+            slowmode_seconds = 0,
+            updated_at = $2
+        FROM prev
+        WHERE r.guild_id = prev.guild_id
+          AND r.active = TRUE
+        RETURNING r.guild_id, r.active, r.activated_by, r.activated_at, r.expires_at, r.reason,
+                  r.slowmode_seconds, r.alert_on_join, r.updated_at,
+                  prev.slowmode_seconds AS previous_slowmode_seconds
         "#,
     )
     .bind(guild_id as i64)
     .bind(&now_iso)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
-    Ok(row)
+
+    if let Some(d) = updated {
+        return Ok(RaidModeDeactivation {
+            row: RaidModeRow {
+                guild_id: d.guild_id,
+                active: d.active,
+                activated_by: d.activated_by,
+                activated_at: d.activated_at,
+                expires_at: d.expires_at,
+                reason: d.reason,
+                slowmode_seconds: d.slowmode_seconds,
+                alert_on_join: d.alert_on_join,
+                updated_at: d.updated_at,
+            },
+            was_active: true,
+            previous_slowmode_seconds: d.previous_slowmode_seconds,
+        });
+    }
+
+    let row = get_raid_mode(pool, guild_id).await?;
+    Ok(RaidModeDeactivation {
+        row,
+        was_active: false,
+        previous_slowmode_seconds: 0,
+    })
 }
 
 /// Atomically expire an active raid mode if its `expires_at` timestamp has passed.
+/// Resets `slowmode_seconds = 0` in the database while returning the prior `slowmode_seconds`
+/// on the returned [`RaidModeRow`] so callers can restore channel slowmode even after a restart.
 pub async fn expire_raid_mode_if_due(
     pool: &PgPool,
     guild_id: u64,
@@ -1187,15 +1245,26 @@ pub async fn expire_raid_mode_if_due(
     let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let expired: Option<RaidModeRow> = sqlx::query_as(
         r#"
-        UPDATE raid_mode_state
+        WITH prev AS (
+            SELECT guild_id, slowmode_seconds
+            FROM raid_mode_state
+            WHERE guild_id = $1
+              AND active = TRUE
+              AND expires_at IS NOT NULL
+              AND expires_at <= $2
+        )
+        UPDATE raid_mode_state r
         SET active = FALSE,
+            expires_at = NULL,
+            slowmode_seconds = 0,
             updated_at = $2
-        WHERE guild_id = $1
-          AND active = TRUE
-          AND expires_at IS NOT NULL
-          AND expires_at <= $2
-        RETURNING guild_id, active, activated_by, activated_at, expires_at, reason,
-                  slowmode_seconds, alert_on_join, updated_at
+        FROM prev
+        WHERE r.guild_id = prev.guild_id
+          AND r.active = TRUE
+          AND r.expires_at IS NOT NULL
+          AND r.expires_at <= $2
+        RETURNING r.guild_id, r.active, r.activated_by, r.activated_at, r.expires_at, r.reason,
+                  prev.slowmode_seconds AS slowmode_seconds, r.alert_on_join, r.updated_at
         "#,
     )
     .bind(guild_id as i64)

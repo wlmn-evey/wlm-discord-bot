@@ -13,7 +13,7 @@ use tracing::{info, warn};
 use crate::api::auth::{AdminAuth, ApiError, ModeratorAuth, StaffAuth, StaffSession};
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
 use crate::bot::qa::{
-    ForumReconcileSummary, QaForumSyncError, delete_forum_answer_message,
+    ForumReconcileSummary, QaForumSyncError, delete_forum_answer_message_in_guild,
     notify_author_answer_moderated, notify_author_question_moderated, post_qa_hub_panel,
     reconcile_all_forum_replies_once, sync_answer_forum_message, sync_answer_mod_alert,
     sync_question_and_answers_forum, sync_question_forum_post, sync_question_mod_alert,
@@ -130,6 +130,7 @@ async fn resolve_author_mod_context(
 pub struct StaffQuestionDto {
     #[serde(flatten)]
     pub question: QaQuestionRow,
+    pub revision: String,
     pub author_name: String,
     pub author_in_guild: bool,
     pub author_timed_out_until: Option<String>,
@@ -176,7 +177,17 @@ pub struct QaQuestionDetailResponse {
     pub question: StaffQuestionDto,
     pub answers: Vec<StaffAnswerDto>,
     pub answers_total: i64,
+    pub total_count: i64,
+    pub limit: i64,
+    pub offset: i64,
+    pub has_more: bool,
     pub escalation_logs: Vec<QaEscalationLogRow>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct QaDetailQuery {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -211,6 +222,10 @@ pub struct ModerateQaRequest {
     pub reason: Option<String>,
     #[serde(default)]
     pub delete_discord_message: bool,
+    #[serde(default)]
+    pub expected_updated_at: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -392,8 +407,10 @@ async fn enrich_questions(
                 &warning_counts,
                 now_unix,
             );
+            let revision = qa::question_revision_token(&q.title, &q.body, &q.updated_at);
             out.push(StaffQuestionDto {
                 question: q,
+                revision,
                 author_name: author_ctx.display_name,
                 author_in_guild: author_ctx.in_guild,
                 author_timed_out_until: author_ctx.timed_out_until,
@@ -405,8 +422,10 @@ async fn enrich_questions(
                 resolve_public_non_mod_author(state, guild_id, q.author_id, q.show_author_name)
                     .await;
             redact_question_for_non_mod(&mut q);
+            let revision = qa::question_revision_token(&q.title, &q.body, &q.updated_at);
             out.push(StaffQuestionDto {
                 question: q,
+                revision,
                 author_name,
                 author_in_guild,
                 author_timed_out_until: None,
@@ -763,6 +782,7 @@ pub async fn list_qa_questions(
                 tag_id: query.tag_id,
                 author_id: None,
                 approved_or_closed_only: !can_mod,
+                enabled_categories_only: false,
                 limit,
                 offset,
             },
@@ -784,6 +804,7 @@ pub async fn get_qa_question_detail(
     StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Path(question_id): Path<i64>,
+    Query(query): Query<QaDetailQuery>,
 ) -> Result<Json<QaQuestionDetailResponse>, ApiError> {
     let guild_id = staff.require_guild_id()?;
     let can_mod = staff.capabilities.can_moderate();
@@ -804,8 +825,10 @@ pub async fn get_qa_question_detail(
         .pop()
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Question not found."))?;
 
+    let limit = query.limit.unwrap_or(100).clamp(1, 100);
+    let offset = query.offset.unwrap_or(0).max(0);
     let (raw_answers, answers_total) =
-        qa::list_answers(&state.pool, guild_id, question_id, !can_mod, 100, 0)
+        qa::list_answers(&state.pool, guild_id, question_id, !can_mod, limit, offset)
             .await
             .map_err(map_qa_error)?;
     let handle = state.discord_handle().await;
@@ -859,10 +882,15 @@ pub async fn get_qa_question_detail(
         vec![]
     };
 
+    let has_more = offset.saturating_add(answers.len() as i64) < answers_total;
     Ok(Json(QaQuestionDetailResponse {
         question,
         answers,
         answers_total,
+        total_count: answers_total,
+        limit,
+        offset,
+        has_more,
         escalation_logs,
     }))
 }
@@ -875,13 +903,15 @@ pub async fn moderate_qa_question(
 ) -> Result<Json<StaffQuestionDto>, ApiError> {
     let guild_id = staff.require_guild_id()?;
     let actor_id = staff_actor_id(&staff);
-    let updated = qa::moderate_question(
+    let updated = qa::moderate_question_checked(
         &state.pool,
         guild_id,
         question_id,
         actor_id,
         payload.status.trim(),
         payload.reason.as_deref(),
+        payload.expected_updated_at.as_deref(),
+        payload.expected_revision.as_deref(),
     )
     .await
     .map_err(map_qa_error)?;
@@ -953,7 +983,7 @@ pub async fn moderate_qa_question(
             &mod_label,
         )
         .await;
-        if final_question.status == "approved" {
+        if final_question.status == "approved" || final_question.forum_thread_id.is_some() {
             let _ = sync_question_forum_post(
                 &handle.http,
                 Some(&handle.cache),
@@ -978,8 +1008,14 @@ pub async fn moderate_qa_question(
     }
 
     let author_ctx = resolve_author_mod_context(&state, guild_id, final_question.author_id).await;
+    let revision = qa::question_revision_token(
+        &final_question.title,
+        &final_question.body,
+        &final_question.updated_at,
+    );
     Ok(Json(StaffQuestionDto {
         question: final_question,
+        revision,
         author_name: author_ctx.display_name,
         author_in_guild: author_ctx.in_guild,
         author_timed_out_until: author_ctx.timed_out_until,
@@ -1075,8 +1111,10 @@ pub async fn close_qa_question(
     }
 
     let author_ctx = resolve_author_mod_context(&state, guild_id, updated.author_id).await;
+    let revision = qa::question_revision_token(&updated.title, &updated.body, &updated.updated_at);
     Ok(Json(StaffQuestionDto {
         question: updated,
+        revision,
         author_name: author_ctx.display_name,
         author_in_guild: author_ctx.in_guild,
         author_timed_out_until: author_ctx.timed_out_until,
@@ -1242,8 +1280,11 @@ pub async fn sync_qa_question_forum(
         .await
         .unwrap_or_default();
     let author_ctx = resolve_author_mod_context(&state, guild_id, refreshed.author_id).await;
+    let revision =
+        qa::question_revision_token(&refreshed.title, &refreshed.body, &refreshed.updated_at);
     Ok(Json(StaffQuestionDto {
         question: refreshed,
+        revision,
         author_name: author_ctx.display_name,
         author_in_guild: author_ctx.in_guild,
         author_timed_out_until: author_ctx.timed_out_until,
@@ -1450,8 +1491,17 @@ pub async fn moderate_qa_answer(
                 .filter(|s| !s.is_empty())
                 .map(|r| normalize_reason(r, 300))
                 .unwrap_or_else(|| "Hidden/rejected by staff via Q&A Dashboard".to_string());
-            if delete_forum_answer_message(&handle.http, tid_nz.get(), mid_nz.get(), &delete_reason)
-                .await
+            let keep_locked_archived = parent_q.status == "closed" || parent_q.status == "rejected";
+            if delete_forum_answer_message_in_guild(
+                &handle.http,
+                Some(&handle.cache),
+                guild_id,
+                tid_nz.get(),
+                mid_nz.get(),
+                &delete_reason,
+                keep_locked_archived,
+            )
+            .await
             {
                 let _ =
                     qa::clear_answer_forum_message(&state.pool, guild_id, final_answer.id).await;
@@ -1519,39 +1569,67 @@ pub async fn delete_qa_answer(
 
     let guild_id = staff.require_guild_id()?;
     let actor_id = staff_actor_id(&staff);
-    let deleted = qa::delete_answer(&state.pool, guild_id, answer_id)
-        .await
-        .map_err(map_qa_error)?;
 
-    let parent_q = qa::get_question(&state.pool, guild_id, deleted.question_id)
+    // Look up the answer and parent question BEFORE deleting the DB row (`QA-04`) so an archived-thread
+    // or Discord permission failure never orphans an abusive message in Discord with no UI retry path.
+    let existing = qa::get_answer(&state.pool, guild_id, answer_id)
+        .await
+        .map_err(map_qa_error)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Answer not found."))?;
+
+    let parent_q = qa::get_question(&state.pool, guild_id, existing.question_id)
         .await
         .ok()
         .flatten();
 
+    let handle = state.discord_handle().await;
     let mut discord_message_deleted = false;
-    if let Some(handle) = state.discord_handle().await {
-        if payload.delete_discord_message
-            && let (Some(tid_nz), Some(mid_nz)) = (
-                parent_q
-                    .as_ref()
-                    .and_then(|q| q.forum_thread_id)
-                    .and_then(from_db_id),
-                deleted.forum_message_id.and_then(from_db_id),
-            )
-        {
+    if payload.delete_discord_message
+        && let (Some(tid_nz), Some(mid_nz)) = (
+            parent_q
+                .as_ref()
+                .and_then(|q| q.forum_thread_id)
+                .and_then(from_db_id),
+            existing.forum_message_id.and_then(from_db_id),
+        )
+    {
+        if let Some(ref handle) = handle {
             let audit_reason = clean_reason
                 .as_deref()
                 .map(|r| normalize_reason(r, 300))
                 .unwrap_or_else(|| "Deleted by staff via Q&A Dashboard".to_string());
-            discord_message_deleted = delete_forum_answer_message(
+            let keep_locked_archived = parent_q
+                .as_ref()
+                .is_some_and(|q| q.status == "closed" || q.status == "rejected");
+            discord_message_deleted = delete_forum_answer_message_in_guild(
                 &handle.http,
+                Some(&handle.cache),
+                guild_id,
                 tid_nz.get(),
                 mid_nz.get(),
                 &audit_reason,
+                keep_locked_archived,
             )
             .await;
+            if !discord_message_deleted {
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "Failed to delete the response message from Discord (it may still be visible in the Forum thread). The database record was kept so you can retry deletion or uncheck 'Also delete from Discord'.",
+                ));
+            }
+        } else if state.config.discord_bot_token.is_some() {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Discord bot is currently offline; reconnect the bot before deleting the Discord Forum message, or uncheck 'Also delete from Discord' to remove the database record only.",
+            ));
         }
+    }
 
+    let deleted = qa::delete_answer(&state.pool, guild_id, answer_id)
+        .await
+        .map_err(map_qa_error)?;
+
+    if let Some(handle) = handle {
         let _ = sync_question_forum_post(
             &handle.http,
             Some(&handle.cache),

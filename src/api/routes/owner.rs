@@ -628,16 +628,20 @@ pub async fn execute_owner_network_privacy_erasure(
             .map_err(map_owner_privacy_error)?;
     let summary = outcome.summary;
     let verified_donor_guilds = outcome.verified_donor_guilds;
+    let splatted_guilds = outcome.splatted_guilds;
     let closed_ask_mod_threads = outcome.closed_ask_mod_threads;
 
     for &gid in &network_guild_ids {
-        state.voice_xp_sessions.remove(&(gid, uid));
+        crate::bot::levels::voice::evict_user_voice_state(&state, Some(gid), uid).await;
         state.invalidate_guild_config(gid);
     }
 
     // Best-effort lock & archive open Ask-a-Mod Discord threads closed during network erasure (`CHAOS-06`).
     crate::bot::privacy::lock_and_archive_erased_ask_mod_threads(&state, &closed_ask_mod_threads)
         .await;
+
+    // Best-effort remove active Discord `🍅 Splatted` roles without recreating DB state (`CHAOS-05`).
+    crate::bot::tomato_game::clear_splatted_for_erased_guilds(&state, &splatted_guilds, uid).await;
 
     super::privacy::revoke_erased_supporter_roles(
         &state,

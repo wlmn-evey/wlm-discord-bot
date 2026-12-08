@@ -768,7 +768,10 @@ pub async fn record_message(
     let Some((parent_author_id, parent_status)) = parent else {
         return Ok(None);
     };
-    if parent_author_id <= 0 || parent_status == "closed" {
+    if parent_author_id <= 0
+        || parent_status == "closed"
+        || (msg.via_dashboard && !is_active_status(&parent_status))
+    {
         return Ok(None);
     }
 
@@ -887,8 +890,23 @@ pub async fn list_messages(
     limit: i64,
     offset: i64,
 ) -> AskModResult<(Vec<AskModMessageRow>, i64)> {
+    let (rows, total, _) =
+        list_messages_paged(pool, guild_id, inquiry_id, limit, Some(offset), false).await?;
+    Ok((rows, total))
+}
+
+/// Paginated Ask a Mod message transcript query returning `(messages, total_count, effective_offset)`.
+/// When `offset` is `None` and `tail` is `true`, returns the latest `limit` messages in chronological
+/// order so long inquiries always show recent replies instead of truncating at message #200.
+pub async fn list_messages_paged(
+    pool: &PgPool,
+    guild_id: u64,
+    inquiry_id: i64,
+    limit: i64,
+    offset: Option<i64>,
+    tail: bool,
+) -> AskModResult<(Vec<AskModMessageRow>, i64, i64)> {
     let limit = limit.clamp(1, 200);
-    let offset = offset.max(0);
 
     let (total,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM ask_mod_messages WHERE guild_id = $1 AND inquiry_id = $2",
@@ -897,6 +915,12 @@ pub async fn list_messages(
     .bind(inquiry_id)
     .fetch_one(pool)
     .await?;
+
+    let effective_offset = match offset {
+        Some(o) => o.max(0),
+        None if tail => total.saturating_sub(limit).max(0),
+        None => 0,
+    };
 
     let rows: Vec<AskModMessageRow> = sqlx::query_as(
         r#"
@@ -912,9 +936,9 @@ pub async fn list_messages(
     .bind(guild_id as i64)
     .bind(inquiry_id)
     .bind(limit)
-    .bind(offset)
+    .bind(effective_offset)
     .fetch_all(pool)
     .await?;
 
-    Ok((rows, total))
+    Ok((rows, total, effective_offset))
 }

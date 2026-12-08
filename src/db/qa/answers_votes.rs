@@ -67,8 +67,21 @@ pub async fn submit_answer(
 
     let mut tx = pool.begin().await?;
 
-    let (q_status,): (String,) = sqlx::query_as(
-        "SELECT status FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+    // Serialize daily quota checks per (feature, guild, author) (`QA-08`).
+    let lock_key = format!("qa_a:{guild_id}:{author_id}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0::bigint))")
+        .bind(&lock_key)
+        .execute(&mut *tx)
+        .await?;
+
+    let (q_status, cat_enabled): (String, bool) = sqlx::query_as(
+        r#"
+        SELECT q.status, c.enabled
+        FROM qa_questions q
+        INNER JOIN qa_categories c ON c.id = q.category_id AND c.guild_id = q.guild_id
+        WHERE q.id = $1 AND q.guild_id = $2
+        FOR UPDATE OF q
+        "#,
     )
     .bind(question_id)
     .bind(guild_id as i64)
@@ -76,6 +89,12 @@ pub async fn submit_answer(
     .await?
     .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
 
+    if !cat_enabled {
+        return Err(QaError::Conflict(
+            "This question's category is currently disabled and not accepting new answers."
+                .to_string(),
+        ));
+    }
     if q_status == "closed" {
         return Err(QaError::Conflict(
             "This question is closed and no longer accepting new answers.".to_string(),
@@ -425,8 +444,14 @@ pub async fn accept_answer(
 ) -> QaResult<QaAnswerRow> {
     let mut tx = pool.begin().await?;
 
-    let (q_author_id, q_status): (i64, String) = sqlx::query_as(
-        "SELECT author_id, status FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+    let (q_author_id, q_status, cat_enabled): (i64, String, bool) = sqlx::query_as(
+        r#"
+        SELECT q.author_id, q.status, c.enabled
+        FROM qa_questions q
+        INNER JOIN qa_categories c ON c.id = q.category_id AND c.guild_id = q.guild_id
+        WHERE q.id = $1 AND q.guild_id = $2
+        FOR UPDATE OF q
+        "#,
     )
     .bind(question_id)
     .bind(guild_id as i64)
@@ -437,6 +462,11 @@ pub async fn accept_answer(
     if q_author_id != actor_id as i64 {
         return Err(QaError::Forbidden(
             "Only the question author can accept an answer.".to_string(),
+        ));
+    }
+    if !cat_enabled {
+        return Err(QaError::Conflict(
+            "This question's category is currently disabled.".to_string(),
         ));
     }
     if q_status != "approved" {
@@ -519,6 +549,12 @@ pub async fn set_answer_attribution(
     if existing.author_id != actor_id as i64 {
         return Err(QaError::Forbidden(
             "Only the answer author can change name visibility.".to_string(),
+        ));
+    }
+    if existing.source == "forum" && !show_author_name {
+        return Err(QaError::Validation(
+            "Direct Discord Forum replies cannot be made anonymous because Discord displays your account on the message."
+                .to_string(),
         ));
     }
 
@@ -624,6 +660,28 @@ pub async fn clear_answer_forum_message(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// Clear a stale `forum_message_id` for a bot-managed modal answer card when Discord returns 404,
+/// without inserting into `qa_deleted_forum_messages`, so it can be re-posted cleanly (`QA-09`).
+pub async fn clear_answer_forum_message_link_only(
+    pool: &PgPool,
+    guild_id: u64,
+    answer_id: i64,
+) -> QaResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE qa_answers
+        SET forum_message_id = NULL,
+            updated_at = utc_now_iso()
+        WHERE id = $1 AND guild_id = $2 AND source <> 'forum'
+        "#,
+    )
+    .bind(answer_id)
+    .bind(guild_id as i64)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -1103,8 +1161,14 @@ where
     // and status/ownership checks are atomic with the vote write.
     match target_type {
         VoteTarget::Question => {
-            let (author_id, status): (i64, String) = sqlx::query_as(
-                "SELECT author_id, status FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+            let (author_id, status, cat_enabled): (i64, String, bool) = sqlx::query_as(
+                r#"
+                SELECT q.author_id, q.status, c.enabled
+                FROM qa_questions q
+                INNER JOIN qa_categories c ON c.id = q.category_id AND c.guild_id = q.guild_id
+                WHERE q.id = $1 AND q.guild_id = $2
+                FOR UPDATE OF q
+                "#,
             )
             .bind(target_id)
             .bind(guild_id as i64)
@@ -1112,6 +1176,12 @@ where
             .await?
             .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
 
+            if !cat_enabled {
+                return Err(QaError::Conflict(
+                    "Voting is unavailable because this question's category is disabled."
+                        .to_string(),
+                ));
+            }
             if status != "approved" && status != "closed" {
                 return Err(QaError::Conflict(
                     "You can only vote on approved questions.".to_string(),
@@ -1124,15 +1194,34 @@ where
             }
         }
         VoteTarget::Answer => {
-            let (author_id, status): (i64, String) = sqlx::query_as(
-                "SELECT author_id, status FROM qa_answers WHERE id = $1 AND guild_id = $2 FOR UPDATE",
-            )
-            .bind(target_id)
-            .bind(guild_id as i64)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| QaError::NotFound("Answer not found.".to_string()))?;
+            let (author_id, status, q_status, cat_enabled): (i64, String, String, bool) =
+                sqlx::query_as(
+                    r#"
+                    SELECT a.author_id, a.status, q.status, c.enabled
+                    FROM qa_answers a
+                    INNER JOIN qa_questions q ON q.id = a.question_id AND q.guild_id = a.guild_id
+                    INNER JOIN qa_categories c ON c.id = q.category_id AND c.guild_id = q.guild_id
+                    WHERE a.id = $1 AND a.guild_id = $2
+                    FOR UPDATE OF a
+                    "#,
+                )
+                .bind(target_id)
+                .bind(guild_id as i64)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| QaError::NotFound("Answer not found.".to_string()))?;
 
+            if !cat_enabled {
+                return Err(QaError::Conflict(
+                    "Voting is unavailable because this question's category is disabled."
+                        .to_string(),
+                ));
+            }
+            if q_status != "approved" {
+                return Err(QaError::Conflict(
+                    "You can only vote on answers to approved questions.".to_string(),
+                ));
+            }
             if status != "approved" {
                 return Err(QaError::Conflict(
                     "You can only vote on approved answers.".to_string(),

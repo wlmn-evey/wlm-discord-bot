@@ -15,6 +15,7 @@ use crate::state::AppState;
 
 pub const JOB_PRIVACY_RETENTION: &str = "privacy_retention_cleanup";
 pub const JOB_GLOBAL_ADMIN_AUDIT_RETENTION: &str = "global_admin_audit_retention";
+pub const JOB_GLOBAL_SESSION_PRUNE: &str = "global_session_prune";
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum RestrictionChoice {
@@ -682,7 +683,7 @@ pub fn spawn_privacy_retention_task(state: AppState) {
                 if state.shutdown.is_cancelled() {
                     break;
                 }
-                if !db::jobs::is_due(
+                if !db::jobs::try_claim_due_job(
                     &state.pool,
                     gid,
                     JOB_PRIVACY_RETENTION,
@@ -698,7 +699,7 @@ pub fn spawn_privacy_retention_task(state: AppState) {
                 if secret.is_none() {
                     warn!(
                         guild_id = gid,
-                        "PRIVACY_ARCHIVE_HASH_SECRET (min 32 chars) is not configured; skipping Step 1 (DSR compliance archiving) while running daily GDPR retention Steps 2–12"
+                        "PRIVACY_ARCHIVE_HASH_SECRET (min 32 chars) is not configured; skipping Step 1 (DSR compliance archiving) while running daily GDPR retention Steps 2–13"
                     );
                 }
 
@@ -714,6 +715,9 @@ pub fn spawn_privacy_retention_task(state: AppState) {
                             lifted_restrictions_anonymized = report.lifted_restrictions_anonymized,
                             revoked_consents_scrubbed = report.revoked_consents_scrubbed,
                             stale_sessions_pruned = report.stale_sessions_pruned,
+                            revoked_donor_links_pruned = report.revoked_donor_links_pruned,
+                            self_erasure_logs_pseudonymized =
+                                report.self_erasure_logs_pseudonymized,
                             admin_audit_logs_pruned = report.admin_audit_logs_pruned,
                             "Completed daily GDPR privacy retention sweep"
                         );
@@ -723,14 +727,21 @@ pub fn spawn_privacy_retention_task(state: AppState) {
                         warn!(
                             guild_id = gid,
                             error = %err,
-                            "Daily GDPR privacy retention sweep failed; will retry"
+                            "Daily GDPR privacy retention sweep failed; releasing claim for retry"
                         );
+                        let _ = db::jobs::release_claim_for_retry(
+                            &state.pool,
+                            gid,
+                            JOB_PRIVACY_RETENTION,
+                            chrono::Duration::hours(24),
+                        )
+                        .await;
                     }
                 }
             }
 
             if !state.shutdown.is_cancelled()
-                && db::jobs::is_due(
+                && db::jobs::try_claim_due_job(
                     &state.pool,
                     db::jobs::GLOBAL_JOB_GUILD_ID,
                     JOB_GLOBAL_ADMIN_AUDIT_RETENTION,
@@ -757,8 +768,58 @@ pub fn spawn_privacy_retention_task(state: AppState) {
                     Err(err) => {
                         warn!(
                             error = %err,
-                            "Daily global admin audit log retention sweep failed; will retry"
+                            "Daily global admin audit log retention sweep failed; releasing claim for retry"
                         );
+                        let _ = db::jobs::release_claim_for_retry(
+                            &state.pool,
+                            db::jobs::GLOBAL_JOB_GUILD_ID,
+                            JOB_GLOBAL_ADMIN_AUDIT_RETENTION,
+                            chrono::Duration::hours(24),
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            // Global daily stale session prune (`PRIV-14`): reclaims orphaned expired/revoked
+            // sessions that have zero rows in `session_guild_access` / `session_guild_revocations`.
+            if !state.shutdown.is_cancelled()
+                && db::jobs::try_claim_due_job(
+                    &state.pool,
+                    db::jobs::GLOBAL_JOB_GUILD_ID,
+                    JOB_GLOBAL_SESSION_PRUNE,
+                    chrono::Duration::hours(24),
+                )
+                .await
+                .unwrap_or(false)
+            {
+                match db::sessions::prune_stale_sessions(&state.pool).await {
+                    Ok(pruned) => {
+                        if pruned > 0 {
+                            info!(
+                                stale_sessions_pruned = pruned,
+                                "Pruned expired and revoked global sessions (including orphans)"
+                            );
+                        }
+                        let _ = db::jobs::record_run(
+                            &state.pool,
+                            db::jobs::GLOBAL_JOB_GUILD_ID,
+                            JOB_GLOBAL_SESSION_PRUNE,
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "Daily global stale session prune failed; releasing claim for retry"
+                        );
+                        let _ = db::jobs::release_claim_for_retry(
+                            &state.pool,
+                            db::jobs::GLOBAL_JOB_GUILD_ID,
+                            JOB_GLOBAL_SESSION_PRUNE,
+                            chrono::Duration::hours(24),
+                        )
+                        .await;
                     }
                 }
             }

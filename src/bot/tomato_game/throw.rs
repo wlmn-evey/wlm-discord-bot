@@ -24,7 +24,8 @@ use super::flavor::backfire_line;
 use super::rally::execute_single_throw;
 use super::{
     MAX_RALLY_VOLLEYS, THROW_BACK_WINDOW_SECS, TomatoKind, UserSetGuard, ensure_configured_guild,
-    reject_with_cooldown_refund, roll_chance,
+    ensure_game_channel_allowed, reject_with_cooldown_refund, roll_chance,
+    tomato_runtime_scope_bucket, tomato_runtime_scope_bucket_from_key,
 };
 
 async fn autocomplete_tomato_items<'a>(
@@ -205,7 +206,11 @@ pub(crate) async fn execute_tomato_throw(
         .await;
     }
     let gcfg = state.guild_config(gid).await;
+    if !ensure_game_channel_allowed(ctx, gid, &gcfg).await? {
+        return Ok(());
+    }
     let scope_key = gcfg.tomato_scope_key.as_str();
+    let scope_bucket = tomato_runtime_scope_bucket(&gcfg);
     let thrower_stats = db::tomato::get_stats(pool, scope_key, thrower.id.get()).await?;
     if thrower_stats.as_ref().is_some_and(|s| s.opted_out) {
         return reject_with_cooldown_refund(
@@ -247,7 +252,7 @@ pub(crate) async fn execute_tomato_throw(
     let now_inst = Instant::now();
     let remaining_cooldown_secs = state
         .tomato_target_cooldowns
-        .get(&(gid, target.user.id.get()))
+        .get(&(scope_bucket, target.user.id.get()))
         .and_then(|until| {
             (*until > now_inst).then(|| until.duration_since(now_inst).as_secs().max(1))
         });
@@ -304,9 +309,10 @@ pub(crate) async fn execute_tomato_throw(
         .await;
     }
 
-    let Some(first_lock) =
-        UserSetGuard::try_acquire_one(&state.tomato_targets_in_flight, (gid, target.user.id.get()))
-    else {
+    let Some(first_lock) = UserSetGuard::try_acquire_one(
+        &state.tomato_targets_in_flight,
+        (scope_bucket, target.user.id.get()),
+    ) else {
         return reject_with_cooldown_refund(
             ctx,
             format!(
@@ -403,6 +409,7 @@ async fn run_throw_rally(
 ) -> Result<(), BotError> {
     let state = ctx.data();
     let pool = &state.pool;
+    let scope_bucket = tomato_runtime_scope_bucket_from_key(scope_key, gid);
 
     for round in 1..=MAX_RALLY_VOLLEYS {
         // Rotten Tomato 10% backfire
@@ -448,8 +455,8 @@ async fn run_throw_rally(
         let wipe_id = tb_id
             .is_some()
             .then(|| format!("tomato_wipe_{}_{round}", ctx.id()));
-        let caprese_ok =
-            tb_id.is_some() && !is_target_on_caprese_cooldown(&state, gid, defender.0.get());
+        let caprese_ok = tb_id.is_some()
+            && !is_target_on_caprese_cooldown(&state, scope_bucket, defender.0.get());
         let mozz_id = caprese_ok.then(|| format!("cap_mozz_{}_{round}", ctx.id()));
         let basil_id = caprese_ok.then(|| format!("cap_basil_{}_{round}", ctx.id()));
         let mut tb_stream = tb_id.as_ref().map(|id| {
@@ -615,7 +622,7 @@ async fn run_throw_rally(
 
             let Some(next_lock) = UserSetGuard::try_acquire_one(
                 &state.tomato_targets_in_flight,
-                (gid, attacker.0.get()),
+                (scope_bucket, attacker.0.get()),
             ) else {
                 spawn_ephemeral_notice(
                     ctx.serenity_context().http.clone(),

@@ -88,16 +88,18 @@ pub fn evaluate_channel_velocity(input: &VelocityEvalInput) -> Option<VelocityTr
         return None;
     }
 
-    let total_count =
-        (input.persisted_reporter_ids.len() + input.corroborating_reporter_ids.len()) as i64;
-    let mut distinct = HashSet::new();
-    for &uid in &input.persisted_reporter_ids {
-        distinct.insert(uid);
-    }
+    // Deduplicate corroborating dedup-blocked attempts against persisted reporters (and each other)
+    // so a member whose blocked attempt later succeeds after channel dedup expires is never
+    // double-counted toward velocity escalation (`MOD-10`).
+    let persisted_set: HashSet<u64> = input.persisted_reporter_ids.iter().copied().collect();
+    let mut extra_corroborators: HashSet<u64> = HashSet::new();
     for &uid in &input.corroborating_reporter_ids {
-        distinct.insert(uid);
+        if !persisted_set.contains(&uid) {
+            extra_corroborators.insert(uid);
+        }
     }
-    let distinct_reporters = distinct.len() as i64;
+    let total_count = (input.persisted_reporter_ids.len() + extra_corroborators.len()) as i64;
+    let distinct_reporters = (persisted_set.len() + extra_corroborators.len()) as i64;
 
     if total_count >= input.threshold && distinct_reporters >= input.distinct_reporters_min {
         Some(VelocityTrigger {
@@ -567,20 +569,40 @@ pub async fn post_flag_abuse_staff_card(
             .await;
     let fallback =
         resolve_verified_staff_channel(http, cache, guild_id.get(), gcfg.mod_log_channel_id).await;
-    let target = preferred.or(fallback)?;
-    let msg = v2_channel_message(card.into_components(), CreateAllowedMentions::new());
-    match target.widen().send_message(http, msg).await {
-        Ok(sent) => Some((target, sent.id)),
-        Err(err) => {
-            warn!(
-                guild_id = guild_id.get(),
-                channel_id = target.get(),
-                error = %err,
-                "Failed to deliver safety flag abuse card to staff channel"
-            );
-            None
+
+    if let Some(ch) = preferred {
+        let msg = v2_channel_message(card.clone().into_components(), CreateAllowedMentions::new());
+        match ch.widen().send_message(http, msg).await {
+            Ok(sent) => return Some((ch, sent.id)),
+            Err(err) => {
+                warn!(
+                    guild_id = guild_id.get(),
+                    channel_id = ch.get(),
+                    error = %err,
+                    "Failed to deliver safety flag abuse card to flag alert channel; checking mod-log fallback"
+                );
+            }
         }
     }
+
+    if let Some(ml) = fallback
+        && Some(ml) != preferred
+    {
+        let msg = v2_channel_message(card.into_components(), CreateAllowedMentions::new());
+        match ml.widen().send_message(http, msg).await {
+            Ok(sent) => return Some((ml, sent.id)),
+            Err(err) => {
+                warn!(
+                    guild_id = guild_id.get(),
+                    channel_id = ml.get(),
+                    error = %err,
+                    "Failed to deliver safety flag abuse card to mod-log fallback channel"
+                );
+            }
+        }
+    }
+
+    None
 }
 
 async fn is_user_staff_or_unverified_in_guild(
@@ -658,9 +680,29 @@ async fn evaluate_and_trigger_channel_velocity(
     let now_inst = Instant::now();
     let window_since = now_utc - ChronoDuration::minutes(settings.velocity_window_minutes);
     let cooldown_since = now_utc - ChronoDuration::minutes(settings.velocity_cooldown_minutes);
+    let last_escalation_at = match flag_abuse::get_latest_channel_abuse_event_created_at(
+        &state.pool,
+        gid,
+        EVENT_CHANNEL_VELOCITY,
+        cid,
+    )
+    .await
+    {
+        Ok(ts) => ts,
+        Err(err) => {
+            warn!(guild_id = gid, channel_id = cid, error = %err, "Failed to query latest channel velocity escalation watermark");
+            return;
+        }
+    };
+    let effective_window_since = compute_effective_window_since(window_since, last_escalation_at);
 
-    let persisted = match flag_abuse::list_recent_channel_flags(&state.pool, gid, cid, window_since)
-        .await
+    let persisted = match flag_abuse::list_recent_channel_flags(
+        &state.pool,
+        gid,
+        cid,
+        effective_window_since,
+    )
+    .await
     {
         Ok(rows) => rows,
         Err(err) => {
@@ -704,6 +746,10 @@ async fn evaluate_and_trigger_channel_velocity(
     }) else {
         return;
     };
+
+    // Clear buffered corroborating attempts immediately upon escalation so stale attempts
+    // can never carry over into a later window and trigger repeat escalations (`MOD-10`).
+    state.flag_channel_velocity_attempts.remove(&(gid, cid));
 
     let latest_flag_id = trigger_flag_id.or_else(|| persisted.first().map(|r| r.id));
     let summary = format!(
@@ -848,8 +894,7 @@ async fn evaluate_and_trigger_channel_velocity(
 
     let mut channel_posted = false;
     let mut alert_target_saved: Option<(ChannelId, serenity::MessageId)> = None;
-    let staff_channel = alert_channel.or(mod_log_channel);
-    if let Some(ch) = staff_channel {
+    if let Some(ch) = alert_channel {
         match ch
             .widen()
             .send_message(http, build_alert_message(true))
@@ -860,7 +905,35 @@ async fn evaluate_and_trigger_channel_velocity(
                 alert_target_saved = Some((ch, sent.id));
             }
             Err(err) => {
-                warn!(guild_id = gid, channel_id = ch.get(), error = %err, "Failed to post velocity escalation staff alert");
+                warn!(
+                    guild_id = gid,
+                    channel_id = ch.get(),
+                    error = %err,
+                    "Failed to post velocity escalation staff alert to dedicated alert channel; checking mod-log fallback"
+                );
+            }
+        }
+    }
+    if !channel_posted
+        && let Some(ml_ch) = mod_log_channel
+        && Some(ml_ch) != alert_channel
+    {
+        match ml_ch
+            .widen()
+            .send_message(http, build_alert_message(true))
+            .await
+        {
+            Ok(sent) => {
+                channel_posted = true;
+                alert_target_saved = Some((ml_ch, sent.id));
+            }
+            Err(err) => {
+                warn!(
+                    guild_id = gid,
+                    channel_id = ml_ch.get(),
+                    error = %err,
+                    "Failed to post velocity escalation staff alert to mod-log fallback channel"
+                );
             }
         }
     }

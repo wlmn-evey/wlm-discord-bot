@@ -274,8 +274,32 @@ async fn handle_expired_rampage(
     }
 }
 
+/// Filter candidate user IDs to non-bot members currently present in the guild's live Serenity
+/// cache (`GAME-08 / CHAOS-13`). Fails closed (returns empty) if the guild is not cached so
+/// departed or banned feeders are never targeted by random Goose actions.
+pub fn filter_cached_guild_members(
+    cache: &serenity::Cache,
+    guild_id: u64,
+    candidates: &[u64],
+) -> Vec<u64> {
+    let Some(guild) = cache.guild(GuildId::new(guild_id)) else {
+        return Vec::new();
+    };
+    candidates
+        .iter()
+        .copied()
+        .filter(|&uid| {
+            guild
+                .members
+                .get(&UserId::new(uid))
+                .is_some_and(|m| !m.user.bot())
+        })
+        .collect()
+}
+
 /// Grant 72h random special ammo drops to all non-opted-out members of the Goose Crew
-/// (restricting Basil-Only cozy players to non-offensive ammo).
+/// (restricting Basil-Only cozy players to non-offensive ammo and skipping departed/banned
+/// members when the guild member cache is available).
 pub async fn award_crew_ammo_drops(
     state: &AppState,
     guild_id: u64,
@@ -284,8 +308,14 @@ pub async fn award_crew_ammo_drops(
     expiry_hours: i64,
     now: chrono::DateTime<Utc>,
 ) {
+    let eligible_ids: Vec<u64> = match state.discord_handle().await {
+        Some(discord) if discord.cache.guild(GuildId::new(guild_id)).is_some() => {
+            filter_cached_guild_members(&discord.cache, guild_id, crew_member_ids)
+        }
+        _ => crew_member_ids.to_vec(),
+    };
     let scope_key = state.tomato_scope_key(guild_id).await;
-    for &uid in crew_member_ids {
+    for uid in eligible_ids {
         if state
             .is_privacy_restricted(guild_id, uid, "game_participation")
             .await
@@ -322,10 +352,12 @@ pub async fn award_crew_ammo_drops(
 }
 
 /// Resolve an eligible target `(user_id, is_basil_only)` for a random Goose action, enforcing
-/// fail-closed GDPR privacy, Tomato Game opt-outs, and Basil-Only splat shielding. Returns `None`
-/// if no eligible candidate exists (caller downgrades the action cleanly to a cosmetic `honk`).
+/// live guild membership (`GAME-08 / CHAOS-13`), fail-closed GDPR privacy, Tomato Game opt-outs,
+/// and Basil-Only splat shielding. Returns `None` if no eligible candidate exists (caller
+/// downgrades the action cleanly to a cosmetic `honk`).
 async fn resolve_random_action_target(
     state: &AppState,
+    cache: &serenity::Cache,
     guild_id: u64,
     rampage_id: i64,
     action_type: GooseRandomActionType,
@@ -335,10 +367,11 @@ async fn resolve_random_action_target(
         return None;
     }
 
-    let candidates =
+    let raw_candidates =
         db::goose::list_recent_activity_candidates(&state.pool, guild_id, rampage_id, now)
             .await
             .unwrap_or_default();
+    let candidates = filter_cached_guild_members(cache, guild_id, &raw_candidates);
     if candidates.is_empty() {
         return None;
     }
@@ -391,7 +424,7 @@ async fn execute_scheduled_random_action(
     let chaos = active.parsed_chaos_level();
     let picked = pick_goose_action(chaos, action_roll);
     let resolved_target =
-        resolve_random_action_target(state, guild_id, active.id, picked, now).await;
+        resolve_random_action_target(state, &discord.cache, guild_id, active.id, picked, now).await;
     let target_id = resolved_target.map(|(uid, _)| uid);
     let target_is_basil_only = resolved_target.is_some_and(|(_, basil)| basil);
     let resolved_type = if picked != GooseRandomActionType::Honk && target_id.is_none() {

@@ -19,7 +19,9 @@ use crate::bot::ui::{
     revoked_access_card, safe_v2_text, select_row, send_v2_deferred, spawn_ephemeral_click_notice,
     text, update_v2_component,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry_for_user};
+use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::truncate_chars;
 
 use super::pronouns::{build_pronoun_nickname, matches_pronoun_policy, resolve_pronoun_config};
@@ -595,6 +597,23 @@ async fn process_waiting_room_approve(
         Ok(ApprovalOutcome::Approved {
             granted_new_in_town,
         }) => {
+            let _ = db::admin_audit::record(
+                &ctx.data().pool,
+                audit_entry_for_user(
+                    &actor.user,
+                    guild_id.get(),
+                    AuditCategory::Onboarding,
+                    "onboarding.member_approved",
+                    "Approved member via /waitingroom",
+                )
+                .target_member(target_uid.get(), member.display_name())
+                .details(serde_json::json!({
+                    "granted_new_in_town": granted_new_in_town,
+                    "nickname_updated": updated_nick.is_some(),
+                    "source": "waitingroom",
+                })),
+            )
+            .await;
             let nit = if granted_new_in_town {
                 " and added to **New In Town**"
             } else {

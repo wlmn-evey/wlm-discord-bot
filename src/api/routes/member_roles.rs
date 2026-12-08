@@ -250,6 +250,7 @@ pub async fn update_member_roles(
         .filter(|s| !s.is_empty())
         .map(|s| normalize_reason(s, 300))
         .unwrap_or_else(|| format!("Roles updated via Web Dashboard by {}", staff.display_name));
+    let discord_reason = crate::bot::automod::clamp_discord_audit_reason(&safe_reason, 512);
 
     let mut added_ids = Vec::new();
     let mut removed_ids = Vec::new();
@@ -266,12 +267,12 @@ pub async fn update_member_roles(
         let res = if is_add {
             handle
                 .http
-                .add_member_role(guild_id, target_id, role_id, Some(&safe_reason))
+                .add_member_role(guild_id, target_id, role_id, Some(&discord_reason))
                 .await
         } else {
             handle
                 .http
-                .remove_member_role(guild_id, target_id, role_id, Some(&safe_reason))
+                .remove_member_role(guild_id, target_id, role_id, Some(&discord_reason))
                 .await
         };
         if let Err(err) = res {
@@ -303,6 +304,30 @@ pub async fn update_member_roles(
                         "{partial_summary} (Partial — failed {} @{rname}, Dashboard): {safe_reason}",
                         if is_add { "adding" } else { "removing" }
                     ),
+                )
+                .await;
+                db::admin_audit::record(
+                    &state.pool,
+                    super::audit_log::staff_audit_entry(
+                        &staff,
+                        gid,
+                        db::admin_audit::AuditCategory::Roles,
+                        "roles.member_roles_partially_updated",
+                        format!(
+                            "{partial_summary} (partial — failed {} @{rname})",
+                            if is_add { "adding" } else { "removing" }
+                        ),
+                    )
+                    .target_member(target_id.get(), target_member.display_name())
+                    .details(serde_json::json!({
+                        "partial": true,
+                        "added_role_ids": added_ids,
+                        "removed_role_ids": removed_ids,
+                        "failed_role_id": rid.to_string(),
+                        "failed_role_name": rname,
+                        "failed_op": if is_add { "add" } else { "remove" },
+                        "reason": safe_reason,
+                    })),
                 )
                 .await;
                 let mut partial_card = ModLogCard::new(
@@ -642,16 +667,17 @@ pub async fn promote_member(
                 format!("Removed from @{role_name} via Web Dashboard")
             }
         });
+    let discord_reason = crate::bot::automod::clamp_discord_audit_reason(&safe_reason, 512);
 
     let mutate_res = if is_promote {
         handle
             .http
-            .add_member_role(guild_id, target_id, target_role_id, Some(&safe_reason))
+            .add_member_role(guild_id, target_id, target_role_id, Some(&discord_reason))
             .await
     } else {
         handle
             .http
-            .remove_member_role(guild_id, target_id, target_role_id, Some(&safe_reason))
+            .remove_member_role(guild_id, target_id, target_role_id, Some(&discord_reason))
             .await
     };
     if let Err(err) = mutate_res {
@@ -677,7 +703,7 @@ pub async fn promote_member(
             if target_member.roles.contains(&rm_role) {
                 match handle
                     .http
-                    .remove_member_role(guild_id, target_id, rm_role, Some(&safe_reason))
+                    .remove_member_role(guild_id, target_id, rm_role, Some(&discord_reason))
                     .await
                 {
                     Ok(()) => {

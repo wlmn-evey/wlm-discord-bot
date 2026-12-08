@@ -33,22 +33,48 @@ pub const JOB_QA_FORUM_RECONCILE: &str = "qa_forum_reconcile";
 const PERIODIC_FORUM_RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// Maximum Discord REST pages fetched per Forum thread during catch-up (10 * 100 = 1,000 messages).
 const MAX_FORUM_HISTORY_PAGES: usize = 10;
+/// Maximum age (in days) of closed Q&A questions scanned during automated Forum reconciliation
+/// sweeps (`PERF-10`). Manual dashboard reconciliation still scans all closed threads.
+pub const CLOSED_FORUM_RECONCILE_WINDOW_DAYS: i64 = 30;
+/// Cooldown preventing back-to-back `Ready` + `GuildCreate` reconciliation storms (`PERF-10`).
+const GUILD_CREATE_RECONCILE_COOLDOWN_SECS: u64 = 60;
 /// Debounce window for vote-triggered Forum starter edits per `(guild_id, question_id)`.
 const FORUM_VOTE_SYNC_DEBOUNCE_SECS: u64 = 10;
+/// Debounce window for vote-triggered Forum answer card edits per `(guild_id, answer_id)` (`QA-14`).
+const FORUM_ANSWER_VOTE_SYNC_DEBOUNCE_SECS: u64 = 10;
+
+type EntitySyncLockMap = DashMap<(u64, i64), Arc<Mutex<()>>>;
 
 static FORUM_VOTE_SYNC_DEBOUNCE: OnceLock<DashMap<(u64, i64), Instant>> = OnceLock::new();
 static FORUM_VOTE_SYNC_DEBOUNCE_LAST_PRUNE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FORUM_ANSWER_VOTE_SYNC_DEBOUNCE: OnceLock<DashMap<(u64, i64), Instant>> = OnceLock::new();
+static FORUM_ANSWER_VOTE_SYNC_DEBOUNCE_LAST_PRUNE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// Module-private per-channel async mutex serializing `PATCH /channels/{id}` (`available_tags`)
 /// inside `ensure_forum_tags_for_question` so concurrent question approvals never clobber tags.
 static FORUM_TAG_PATCH_LOCKS: LazyLock<DashMap<u64, Arc<Mutex<()>>>> = LazyLock::new(DashMap::new);
+/// Per-`(guild_id, question_id)` async mutex preventing duplicate Discord Forum thread creation
+/// when concurrent approvals, edits, or manual syncs race (`QA-10`).
+static QUESTION_FORUM_SYNC_LOCKS: LazyLock<EntitySyncLockMap> = LazyLock::new(DashMap::new);
+/// Per-`(guild_id, answer_id)` async mutex preventing duplicate Discord Forum answer cards (`QA-10`).
+static ANSWER_FORUM_SYNC_LOCKS: LazyLock<EntitySyncLockMap> = LazyLock::new(DashMap::new);
+/// Last successful reconciliation completion per guild for `GuildCreate` storm deduplication (`PERF-10`).
+static LAST_FORUM_RECONCILE_COMPLETED: LazyLock<DashMap<u64, Instant>> =
+    LazyLock::new(DashMap::new);
 
-/// Purge Q&A forum static debounce entries and idle tag-patch locks belonging to a departed guild.
+/// Purge Q&A forum static debounce entries and idle sync/tag locks belonging to a departed guild.
 pub fn cleanup_guild_state(guild_id: u64, channel_ids: &[u64]) {
     if let Some(map) = FORUM_VOTE_SYNC_DEBOUNCE.get() {
         map.retain(|(g, _), _| *g != guild_id);
     }
+    if let Some(map) = FORUM_ANSWER_VOTE_SYNC_DEBOUNCE.get() {
+        map.retain(|(g, _), _| *g != guild_id);
+    }
+    QUESTION_FORUM_SYNC_LOCKS.retain(|(g, _), lock| *g != guild_id || Arc::strong_count(lock) > 1);
+    ANSWER_FORUM_SYNC_LOCKS.retain(|(g, _), lock| *g != guild_id || Arc::strong_count(lock) > 1);
+    LAST_FORUM_RECONCILE_COMPLETED.remove(&guild_id);
     if !channel_ids.is_empty() {
         let departing: HashSet<u64> = channel_ids.iter().copied().collect();
         FORUM_TAG_PATCH_LOCKS
@@ -64,6 +90,105 @@ pub fn forum_tag_patch_lock(forum_channel_id: u64) -> Arc<Mutex<()>> {
         .entry(forum_channel_id)
         .or_insert_with(|| Arc::new(Mutex::new(())))
         .clone()
+}
+
+fn question_forum_sync_lock(guild_id: u64, question_id: i64) -> Arc<Mutex<()>> {
+    if QUESTION_FORUM_SYNC_LOCKS.len() > 2_000 {
+        QUESTION_FORUM_SYNC_LOCKS.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    QUESTION_FORUM_SYNC_LOCKS
+        .entry((guild_id, question_id))
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn answer_forum_sync_lock(guild_id: u64, answer_id: i64) -> Arc<Mutex<()>> {
+    if ANSWER_FORUM_SYNC_LOCKS.len() > 2_000 {
+        ANSWER_FORUM_SYNC_LOCKS.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    ANSWER_FORUM_SYNC_LOCKS
+        .entry((guild_id, answer_id))
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelGuildStatus {
+    MatchesGuild,
+    DifferentGuild,
+    NotFound,
+    TransientError,
+}
+
+fn is_discord_not_found(err: &serenity::Error) -> bool {
+    match err {
+        serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp)) => {
+            resp.status_code == serenity::http::StatusCode::NOT_FOUND
+                || matches!(resp.error.code.0 as i64, 10003 | 10008)
+        }
+        serenity::Error::Http(http_err) => {
+            http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND)
+        }
+        _ => false,
+    }
+}
+
+fn is_thread_archived_error(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp))
+            if resp.error.code.0 as i64 == 50083
+    )
+}
+
+async fn inspect_channel_guild_status(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    guild_id: u64,
+    channel_id: u64,
+) -> ChannelGuildStatus {
+    if let Some(c) = cache {
+        let cid = ChannelId::new(channel_id);
+        if c.guild(GuildId::new(guild_id)).is_some_and(|g| {
+            g.viewable_channels.contains_key(&cid)
+                || g.threads.iter().any(|t| t.id.get() == channel_id)
+        }) {
+            return ChannelGuildStatus::MatchesGuild;
+        }
+        for other_gid in c.guilds() {
+            if other_gid.get() != guild_id
+                && c.guild(other_gid).is_some_and(|g| {
+                    g.viewable_channels.contains_key(&cid)
+                        || g.threads.iter().any(|t| t.id.get() == channel_id)
+                })
+            {
+                return ChannelGuildStatus::DifferentGuild;
+            }
+        }
+    }
+    match ChannelId::new(channel_id)
+        .widen()
+        .to_channel(http, None)
+        .await
+    {
+        Ok(serenity::Channel::GuildViewable(ch)) => {
+            if ch.base.guild_id.get() == guild_id {
+                ChannelGuildStatus::MatchesGuild
+            } else {
+                ChannelGuildStatus::DifferentGuild
+            }
+        }
+        Ok(serenity::Channel::GuildThread(th)) => {
+            if th.base.guild_id.get() == guild_id {
+                ChannelGuildStatus::MatchesGuild
+            } else {
+                ChannelGuildStatus::DifferentGuild
+            }
+        }
+        Ok(_) => ChannelGuildStatus::DifferentGuild,
+        Err(ref err) if is_discord_not_found(err) => ChannelGuildStatus::NotFound,
+        Err(_) => ChannelGuildStatus::TransientError,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +237,45 @@ pub async fn sync_question_forum_post_debounced(
         return None;
     }
     sync_question_forum_post(http, cache, pool, guild_id, question_id).await
+}
+
+fn should_run_debounced_forum_answer_vote_sync(guild_id: u64, answer_id: i64) -> bool {
+    let map = FORUM_ANSWER_VOTE_SYNC_DEBOUNCE.get_or_init(DashMap::new);
+    let now = Instant::now();
+    let window = Duration::from_secs(FORUM_ANSWER_VOTE_SYNC_DEBOUNCE_SECS);
+    let key = (guild_id, answer_id);
+    crate::state::ensure_bounded_throttled_capacity(
+        map,
+        &key,
+        &FORUM_ANSWER_VOTE_SYNC_DEBOUNCE_LAST_PRUNE,
+        crate::state::DEFAULT_MAP_PRUNE_INTERVAL_SECS,
+        2_000,
+        4_096,
+        |ts| now.saturating_duration_since(*ts) < window,
+        |ts| *ts,
+    );
+    if let Some(prev) = map.get(&key)
+        && now.saturating_duration_since(*prev) < window
+    {
+        return false;
+    }
+    map.insert(key, now);
+    true
+}
+
+/// Debounced wrapper around `sync_answer_forum_message` for Public Q&A / Discord answer vote
+/// bursts (`QA-14`).
+pub async fn sync_answer_forum_message_debounced(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    pool: &PgPool,
+    guild_id: u64,
+    answer_id: i64,
+) -> Option<u64> {
+    if !should_run_debounced_forum_answer_vote_sync(guild_id, answer_id) {
+        return None;
+    }
+    sync_answer_forum_message(http, cache, pool, guild_id, answer_id).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,14 +439,58 @@ pub async fn resolve_target_forum_channel(
     from_db_id(raw).map(|nz| ChannelId::new(nz.get()))
 }
 
+const QA_MANAGED_STATUS_TAG_NAMES: &[&str] = &["open", "answered", "closed"];
+
+struct QaForumTagResolution {
+    desired_tag_ids: Vec<ForumTagId>,
+    managed_tag_ids: HashSet<ForumTagId>,
+}
+
+/// Merge Q&A bot-managed Forum tags (status + Q&A taxonomy tags) with any manually applied
+/// unmanaged Discord Forum tags already present on the thread (`QA-19`), respecting Discord's
+/// 5-tag thread cap. Keeps the primary Q&A status tag first, then preserves unmanaged manual
+/// Discord tags so bot syncs never wipe them, and fills remaining slots with desired Q&A tags.
+pub fn merge_qa_forum_applied_tags(
+    existing_applied: &[ForumTagId],
+    managed_tag_ids: &HashSet<ForumTagId>,
+    desired_managed_ids: &[ForumTagId],
+) -> Vec<ForumTagId> {
+    let mut out = Vec::with_capacity(DISCORD_FORUM_MAX_APPLIED_TAGS);
+    let mut seen = HashSet::new();
+    if let Some(&status_id) = desired_managed_ids.first()
+        && seen.insert(status_id)
+    {
+        out.push(status_id);
+    }
+    for &tag_id in existing_applied {
+        if out.len() >= DISCORD_FORUM_MAX_APPLIED_TAGS {
+            break;
+        }
+        if !managed_tag_ids.contains(&tag_id) && seen.insert(tag_id) {
+            out.push(tag_id);
+        }
+    }
+    for &tag_id in desired_managed_ids.iter().skip(1) {
+        if out.len() >= DISCORD_FORUM_MAX_APPLIED_TAGS {
+            break;
+        }
+        if seen.insert(tag_id) {
+            out.push(tag_id);
+        }
+    }
+    out
+}
+
 /// Ensure all desired Forum tags exist on `forum_channel_id` (preserving existing tag IDs and
-/// respecting Discord's 20-tag channel cap) and return the up-to-5 `ForumTagId`s to apply.
+/// respecting Discord's 20-tag channel cap) and return both the desired `ForumTagId`s and the full
+/// set of Q&A-managed tag IDs so unmanaged manual tags on existing threads are preserved (`QA-19`).
 async fn ensure_forum_tags_for_question(
     http: &serenity::Http,
     forum_channel_id: ChannelId,
     question: &QaQuestionRow,
     tags: &[QaTagRow],
-) -> Option<Vec<ForumTagId>> {
+    guild_tags: &[QaTagRow],
+) -> Option<QaForumTagResolution> {
     let lock = forum_tag_patch_lock(forum_channel_id.get());
     let _guard = lock.lock().await;
     let channel = match forum_channel_id.widen().to_channel(http, None).await {
@@ -350,7 +558,30 @@ async fn ensure_forum_tags_for_question(
         guild_ch.available_tags.into_vec()
     };
 
-    Some(resolve_applied_tag_ids(&effective_tags, &desired))
+    let desired_tag_ids = resolve_applied_tag_ids(&effective_tags, &desired);
+    let mut managed_names: HashSet<String> = QA_MANAGED_STATUS_TAG_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for want in &desired {
+        managed_names.insert(want.name.trim().to_ascii_lowercase());
+    }
+    for gt in guild_tags {
+        let clean = truncate_chars(gt.name.trim(), DISCORD_FORUM_TAG_NAME_MAX_LEN);
+        if !clean.is_empty() {
+            managed_names.insert(clean.to_ascii_lowercase());
+        }
+    }
+    let managed_tag_ids: HashSet<ForumTagId> = effective_tags
+        .iter()
+        .filter(|t| managed_names.contains(&t.name.trim().to_ascii_lowercase()))
+        .map(|t| t.id)
+        .collect();
+
+    Some(QaForumTagResolution {
+        desired_tag_ids,
+        managed_tag_ids,
+    })
 }
 
 /// Publish an approved question to its configured Discord Forum channel (if not yet published),
@@ -363,6 +594,9 @@ pub async fn sync_question_forum_post_checked(
     guild_id: u64,
     question_id: i64,
 ) -> Result<u64, QaForumSyncError> {
+    let sync_lock = question_forum_sync_lock(guild_id, question_id);
+    let _sync_guard = sync_lock.lock().await;
+
     let question = qa::get_question(pool, guild_id, question_id)
         .await
         .map_err(|err| QaForumSyncError::Database(err.to_string()))?
@@ -392,14 +626,16 @@ pub async fn sync_question_forum_post_checked(
         question.author_id,
         question.show_author_name,
     );
-    let components = build_forum_question_card(
-        &question,
-        &tags,
-        &author_label,
-        accepted_preview
-            .as_ref()
-            .map(|(author, body)| (author.as_str(), body.as_str())),
-    );
+    let build_components = || {
+        build_forum_question_card(
+            &question,
+            &tags,
+            &author_label,
+            accepted_preview
+                .as_ref()
+                .map(|(author, body)| (author.as_str(), body.as_str())),
+        )
+    };
 
     let post_title = truncate_chars(question.title.trim(), 100);
     let post_name = if post_title.chars().count() < 2 {
@@ -408,121 +644,208 @@ pub async fn sync_question_forum_post_checked(
         post_title
     };
 
-    // Existing Forum post: always unarchive first so edits on closed/archived threads never fail
-    // with Discord `50083 Thread is archived`, then re-lock/re-archive according to status.
+    // Existing Forum post: verify guild ownership and clear stale links on confirmed 404/10003
+    // (`QA-09`), always unarchive first so edits on closed/archived threads never fail with
+    // Discord `50083`, preserve unmanaged manual tags (`QA-19`), and restore lock/archive state.
     if let Some(tid_nz) = question.forum_thread_id.and_then(from_db_id) {
         let tid = tid_nz.get();
-        if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, tid).await {
-            warn!(
-                guild_id,
-                question_id = question.id,
-                thread_id = tid,
-                "Refusing to sync Q&A Forum thread outside guild"
-            );
-            return Err(QaForumSyncError::Discord(
-                "Configured Q&A Forum thread does not belong to this server.".to_string(),
-            ));
-        }
-        let starter_mid = question
-            .forum_starter_message_id
-            .and_then(from_db_id)
-            .map(|nz| nz.get())
-            .unwrap_or(tid);
-
-        let mut pre_edit = EditThread::new().archived(false);
-        if question.status == "approved" {
-            pre_edit = pre_edit.locked(false);
-        }
-        let _ = pre_edit.execute(http, ThreadId::new(tid)).await;
-
-        if let Err(err) = ChannelId::new(tid)
-            .widen()
-            .edit_message(
-                http,
-                MessageId::new(starter_mid),
-                EditMessage::new()
-                    .flags(MessageFlags::IS_COMPONENTS_V2)
-                    .components(components)
-                    .allowed_mentions(CreateAllowedMentions::new()),
-            )
-            .await
-        {
-            warn!(
-                question_id = question.id,
-                thread_id = tid,
-                error = %err,
-                "Failed to update Q&A Forum starter message"
-            );
-            // Restore locked/archived state if we just unarchived a closed, rejected, or pending thread.
-            if (question.status == "closed" && settings.forum_auto_archive_on_close)
-                || question.status == "rejected"
-            {
-                let _ = EditThread::new()
-                    .locked(true)
-                    .archived(true)
-                    .execute(http, ThreadId::new(tid))
-                    .await;
-            } else if question.status == "closed" || question.status == "pending" {
-                let _ = EditThread::new()
-                    .locked(true)
-                    .execute(http, ThreadId::new(tid))
-                    .await;
+        let mut stale_thread_cleared = false;
+        match inspect_channel_guild_status(http, cache, guild_id, tid).await {
+            ChannelGuildStatus::MatchesGuild => {}
+            ChannelGuildStatus::NotFound => {
+                warn!(
+                    guild_id,
+                    question_id = question.id,
+                    thread_id = tid,
+                    "Linked Q&A Forum thread no longer exists in Discord (404/10003); clearing stale link"
+                );
+                let _ = qa::clear_question_forum_post(pool, guild_id, question.id).await;
+                stale_thread_cleared = true;
             }
-            return Err(QaForumSyncError::Discord(err.to_string()));
-        }
-
-        let forum_cid = question
-            .forum_channel_id
-            .and_then(from_db_id)
-            .map(|nz| ChannelId::new(nz.get()))
-            .or(resolve_target_forum_channel(pool, guild_id, question.category_id).await);
-
-        let mut edit_thread = EditThread::new();
-        let mut has_thread_changes = false;
-
-        if question.status == "approved" {
-            edit_thread = edit_thread.name(post_name);
-            has_thread_changes = true;
-        }
-
-        if (question.status == "approved" || question.status == "closed")
-            && let Some(fcid) = forum_cid
-            && let Some(applied) =
-                ensure_forum_tags_for_question(http, fcid, &question, &tags).await
-        {
-            edit_thread = edit_thread.applied_tags(applied);
-            has_thread_changes = true;
-        }
-
-        if question.status == "closed" {
-            edit_thread = edit_thread.locked(true);
-            if settings.forum_auto_archive_on_close {
-                edit_thread = edit_thread.archived(true);
+            ChannelGuildStatus::DifferentGuild => {
+                warn!(
+                    guild_id,
+                    question_id = question.id,
+                    thread_id = tid,
+                    "Refusing to sync Q&A Forum thread outside guild"
+                );
+                return Err(QaForumSyncError::Discord(
+                    "Configured Q&A Forum thread does not belong to this server.".to_string(),
+                ));
             }
-            has_thread_changes = true;
-        } else if question.status == "pending" || question.status == "rejected" {
-            // Lock thread while an edited question awaits moderator re-review, and archive if rejected.
-            edit_thread = edit_thread.locked(true);
-            if question.status == "rejected" {
-                edit_thread = edit_thread.archived(true);
+            ChannelGuildStatus::TransientError => {
+                return Err(QaForumSyncError::Discord(
+                    "Temporarily unable to verify Q&A Forum thread in Discord.".to_string(),
+                ));
             }
-            has_thread_changes = true;
-        } else if question.status == "approved" {
-            edit_thread = edit_thread.locked(false).archived(false);
-            has_thread_changes = true;
         }
 
-        if has_thread_changes && let Err(err) = edit_thread.execute(http, ThreadId::new(tid)).await
-        {
-            warn!(
-                question_id = question.id,
-                thread_id = tid,
-                error = %err,
-                "Failed to update Q&A Forum thread metadata/tags"
-            );
-        }
+        if !stale_thread_cleared {
+            let starter_mid = question
+                .forum_starter_message_id
+                .and_then(from_db_id)
+                .map(|nz| nz.get())
+                .unwrap_or(tid);
 
-        return Ok(tid);
+            let mut pre_edit = EditThread::new().archived(false);
+            if question.status == "approved" {
+                pre_edit = pre_edit.locked(false);
+            }
+            let mut existing_applied_tags: Option<Vec<ForumTagId>> = None;
+            match pre_edit.execute(http, ThreadId::new(tid)).await {
+                Ok(th) => {
+                    existing_applied_tags = Some(th.applied_tags.to_vec());
+                }
+                Err(ref err) if is_discord_not_found(err) => {
+                    warn!(
+                        guild_id,
+                        question_id = question.id,
+                        thread_id = tid,
+                        error = %err,
+                        "Linked Q&A Forum thread vanished before edit (404/10003); clearing stale link"
+                    );
+                    let _ = qa::clear_question_forum_post(pool, guild_id, question.id).await;
+                    stale_thread_cleared = true;
+                }
+                Err(_) => {}
+            }
+
+            if !stale_thread_cleared {
+                if existing_applied_tags.is_none() {
+                    existing_applied_tags =
+                        match ChannelId::new(tid).widen().to_channel(http, None).await {
+                            Ok(serenity::Channel::GuildThread(th)) => {
+                                Some(th.applied_tags.to_vec())
+                            }
+                            _ => cache.and_then(|c| {
+                                c.guild(GuildId::new(guild_id)).and_then(|g| {
+                                    g.threads
+                                        .iter()
+                                        .find(|t| t.id.get() == tid)
+                                        .map(|t| t.applied_tags.to_vec())
+                                })
+                            }),
+                        };
+                }
+
+                match ChannelId::new(tid)
+                    .widen()
+                    .edit_message(
+                        http,
+                        MessageId::new(starter_mid),
+                        EditMessage::new()
+                            .flags(MessageFlags::IS_COMPONENTS_V2)
+                            .components(build_components())
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(ref err) if is_discord_not_found(err) => {
+                        warn!(
+                            guild_id,
+                            question_id = question.id,
+                            thread_id = tid,
+                            message_id = starter_mid,
+                            error = %err,
+                            "Q&A Forum starter post not found (404/10003/10008); clearing stale link"
+                        );
+                        let _ = qa::clear_question_forum_post(pool, guild_id, question.id).await;
+                        stale_thread_cleared = true;
+                    }
+                    Err(err) => {
+                        warn!(
+                            question_id = question.id,
+                            thread_id = tid,
+                            error = %err,
+                            "Failed to update Q&A Forum starter message"
+                        );
+                        // Restore locked/archived state if we just unarchived a closed, rejected, or pending thread.
+                        if (question.status == "closed" && settings.forum_auto_archive_on_close)
+                            || question.status == "rejected"
+                        {
+                            let _ = EditThread::new()
+                                .locked(true)
+                                .archived(true)
+                                .execute(http, ThreadId::new(tid))
+                                .await;
+                        } else if question.status == "closed" || question.status == "pending" {
+                            let _ = EditThread::new()
+                                .locked(true)
+                                .execute(http, ThreadId::new(tid))
+                                .await;
+                        }
+                        return Err(QaForumSyncError::Discord(err.to_string()));
+                    }
+                }
+            }
+
+            if !stale_thread_cleared {
+                let forum_cid = question
+                    .forum_channel_id
+                    .and_then(from_db_id)
+                    .map(|nz| ChannelId::new(nz.get()))
+                    .or(resolve_target_forum_channel(pool, guild_id, question.category_id).await);
+
+                let mut edit_thread = EditThread::new();
+                let mut has_thread_changes = false;
+
+                if question.status == "approved" {
+                    edit_thread = edit_thread.name(post_name.clone());
+                    has_thread_changes = true;
+                }
+
+                if (question.status == "approved" || question.status == "closed")
+                    && let Some(fcid) = forum_cid
+                    && let Some(existing_tags) = existing_applied_tags.as_deref()
+                {
+                    let guild_tags = qa::list_tags(pool, guild_id).await.unwrap_or_default();
+                    if let Some(tag_res) =
+                        ensure_forum_tags_for_question(http, fcid, &question, &tags, &guild_tags)
+                            .await
+                    {
+                        let merged = merge_qa_forum_applied_tags(
+                            existing_tags,
+                            &tag_res.managed_tag_ids,
+                            &tag_res.desired_tag_ids,
+                        );
+                        edit_thread = edit_thread.applied_tags(merged);
+                        has_thread_changes = true;
+                    }
+                }
+
+                if question.status == "closed" {
+                    edit_thread = edit_thread.locked(true);
+                    if settings.forum_auto_archive_on_close {
+                        edit_thread = edit_thread.archived(true);
+                    }
+                    has_thread_changes = true;
+                } else if question.status == "pending" || question.status == "rejected" {
+                    // Lock thread while an edited question awaits moderator re-review, and archive if rejected.
+                    edit_thread = edit_thread.locked(true);
+                    if question.status == "rejected" {
+                        edit_thread = edit_thread.archived(true);
+                    }
+                    has_thread_changes = true;
+                } else if question.status == "approved" {
+                    edit_thread = edit_thread.locked(false).archived(false);
+                    has_thread_changes = true;
+                }
+
+                if has_thread_changes
+                    && let Err(err) = edit_thread.execute(http, ThreadId::new(tid)).await
+                {
+                    warn!(
+                        question_id = question.id,
+                        thread_id = tid,
+                        error = %err,
+                        "Failed to update Q&A Forum thread metadata/tags"
+                    );
+                }
+
+                return Ok(tid);
+            }
+        }
     }
 
     // Not yet published: only auto-publish approved questions when a Forum channel is configured.
@@ -541,11 +864,14 @@ pub async fn sync_question_forum_post_checked(
         );
         return Err(QaForumSyncError::NotConfigured);
     }
-    let applied_tags = ensure_forum_tags_for_question(http, forum_cid, &question, &tags)
-        .await
-        .unwrap_or_default();
+    let guild_tags = qa::list_tags(pool, guild_id).await.unwrap_or_default();
+    let applied_tags =
+        ensure_forum_tags_for_question(http, forum_cid, &question, &tags, &guild_tags)
+            .await
+            .map(|r| r.desired_tag_ids)
+            .unwrap_or_default();
 
-    let starter_msg = v2_channel_message(components, CreateAllowedMentions::new());
+    let starter_msg = v2_channel_message(build_components(), CreateAllowedMentions::new());
     let mut create_post = CreateForumPost::new(post_name, starter_msg);
     if !applied_tags.is_empty() {
         create_post = create_post.set_applied_tags(applied_tags);
@@ -569,17 +895,24 @@ pub async fn sync_question_forum_post_checked(
                     question_id = question.id,
                     thread_id = tid,
                     error = %err,
-                    "Published Q&A Forum post but failed to persist thread IDs"
+                    "Published Q&A Forum post but failed to persist thread IDs; deleting orphaned thread"
                 );
-            } else {
-                info!(
-                    guild_id,
-                    question_id = question.id,
-                    forum_channel_id = forum_cid.get(),
-                    thread_id = tid,
-                    "Published Q&A question to Discord Forum"
-                );
+                let _ = ChannelId::new(tid)
+                    .widen()
+                    .delete(
+                        http,
+                        Some("Rollback orphaned Q&A Forum thread after DB error"),
+                    )
+                    .await;
+                return Err(QaForumSyncError::Database(err.to_string()));
             }
+            info!(
+                guild_id,
+                question_id = question.id,
+                forum_channel_id = forum_cid.get(),
+                thread_id = tid,
+                "Published Q&A question to Discord Forum"
+            );
             Ok(tid)
         }
         Err(err) => {
@@ -618,6 +951,9 @@ pub async fn sync_answer_forum_message(
     guild_id: u64,
     answer_id: i64,
 ) -> Option<u64> {
+    let sync_lock = answer_forum_sync_lock(guild_id, answer_id);
+    let _sync_guard = sync_lock.lock().await;
+
     let answer = qa::get_answer(pool, guild_id, answer_id).await.ok()??;
     if answer.status != "approved" {
         return None;
@@ -634,10 +970,28 @@ pub async fn sync_answer_forum_message(
         .await
         .ok()??;
 
-    // Ensure the parent question has a Forum thread first (if Forum sync is enabled).
+    // Ensure the parent question has a live Forum thread first (healing stale 404 thread links
+    // when approved; `QA-09`).
     let thread_id = match question.forum_thread_id.and_then(from_db_id) {
-        Some(nz) => {
-            if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, nz.get()).await {
+        Some(nz) => match inspect_channel_guild_status(http, cache, guild_id, nz.get()).await {
+            ChannelGuildStatus::MatchesGuild => nz.get(),
+            ChannelGuildStatus::NotFound => {
+                warn!(
+                    guild_id,
+                    question_id = question.id,
+                    answer_id = answer.id,
+                    thread_id = nz.get(),
+                    "Parent Q&A Forum thread no longer exists (404/10003); clearing stale link"
+                );
+                let _ = qa::clear_question_forum_post(pool, guild_id, question.id).await;
+                let _ = qa::clear_answer_forum_message_link_only(pool, guild_id, answer.id).await;
+                if question.status == "approved" {
+                    sync_question_forum_post(http, cache, pool, guild_id, question.id).await?
+                } else {
+                    return None;
+                }
+            }
+            ChannelGuildStatus::DifferentGuild => {
                 warn!(
                     guild_id,
                     answer_id = answer.id,
@@ -646,65 +1000,179 @@ pub async fn sync_answer_forum_message(
                 );
                 return None;
             }
-            nz.get()
-        }
+            ChannelGuildStatus::TransientError => return None,
+        },
         None => sync_question_forum_post(http, cache, pool, guild_id, question.id).await?,
     };
 
     let author_label =
         resolve_public_author_label(cache, guild_id, answer.author_id, answer.show_author_name);
-    let components = build_forum_answer_card(&question, &answer, &author_label);
+    let build_components = || build_forum_answer_card(&question, &answer, &author_label);
+    let should_rearchive_closed_or_rejected = question.status == "rejected"
+        || (question.status == "closed"
+            && qa::get_settings(pool, guild_id)
+                .await
+                .is_ok_and(|s| s.forum_auto_archive_on_close));
 
-    if let Some(mid_nz) = answer.forum_message_id.and_then(from_db_id) {
-        let mid = mid_nz.get();
-        // Unarchive the Forum thread before editing so closed/auto-archived threads still accept
-        // anonymity toggle and score updates, then re-archive if closed.
-        let _ = EditThread::new()
-            .archived(false)
-            .execute(http, ThreadId::new(thread_id))
-            .await;
-        if let Err(err) = ChannelId::new(thread_id)
-            .widen()
+    let mut existing_mid = answer
+        .forum_message_id
+        .and_then(from_db_id)
+        .map(|nz| nz.get());
+    if question
+        .forum_thread_id
+        .and_then(from_db_id)
+        .map(|nz| nz.get())
+        != Some(thread_id)
+    {
+        // Parent thread was just recreated after 404; prior message ID cannot exist in new thread.
+        existing_mid = None;
+    }
+
+    if let Some(mid) = existing_mid {
+        let ch = ChannelId::new(thread_id).widen();
+        match ch
             .edit_message(
                 http,
                 MessageId::new(mid),
                 EditMessage::new()
                     .flags(MessageFlags::IS_COMPONENTS_V2)
-                    .components(components)
+                    .components(build_components())
                     .allowed_mentions(CreateAllowedMentions::new()),
             )
             .await
         {
-            warn!(
-                answer_id = answer.id,
-                thread_id,
-                message_id = mid,
-                error = %err,
-                "Failed to update Q&A Forum answer card"
-            );
+            Ok(_) => return Some(mid),
+            Err(ref err) if is_discord_not_found(err) => {
+                warn!(
+                    guild_id,
+                    answer_id = answer.id,
+                    thread_id,
+                    message_id = mid,
+                    error = %err,
+                    "Q&A Forum answer card not found (404/10008); clearing stale message link"
+                );
+                let _ = qa::clear_answer_forum_message_link_only(pool, guild_id, answer.id).await;
+            }
+            Err(ref err) if is_thread_archived_error(err) => {
+                let was_locked = match EditThread::new()
+                    .archived(false)
+                    .execute(http, ThreadId::new(thread_id))
+                    .await
+                {
+                    Ok(th) => th.thread_metadata.locked(),
+                    Err(ref e) if is_discord_not_found(e) => {
+                        let _ = qa::clear_question_forum_post(pool, guild_id, question.id).await;
+                        let _ = qa::clear_answer_forum_message_link_only(pool, guild_id, answer.id)
+                            .await;
+                        return None;
+                    }
+                    Err(e) => {
+                        warn!(
+                            answer_id = answer.id,
+                            thread_id,
+                            message_id = mid,
+                            error = %e,
+                            "Failed to unarchive Q&A Forum thread before updating answer card"
+                        );
+                        return Some(mid);
+                    }
+                };
+                let mut cleared_missing = false;
+                match ch
+                    .edit_message(
+                        http,
+                        MessageId::new(mid),
+                        EditMessage::new()
+                            .flags(MessageFlags::IS_COMPONENTS_V2)
+                            .components(build_components())
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(ref e) if is_discord_not_found(e) => {
+                        let _ = qa::clear_answer_forum_message_link_only(pool, guild_id, answer.id)
+                            .await;
+                        cleared_missing = true;
+                    }
+                    Err(e) => {
+                        warn!(
+                            answer_id = answer.id,
+                            thread_id,
+                            message_id = mid,
+                            error = %e,
+                            "Failed to update Q&A Forum answer card after unarchiving thread"
+                        );
+                    }
+                }
+                let mut restore = EditThread::new().archived(true);
+                if was_locked || should_rearchive_closed_or_rejected || question.status == "closed"
+                {
+                    restore = restore.locked(true);
+                }
+                let _ = restore.execute(http, ThreadId::new(thread_id)).await;
+                if !cleared_missing {
+                    return Some(mid);
+                }
+            }
+            Err(err) => {
+                warn!(
+                    answer_id = answer.id,
+                    thread_id,
+                    message_id = mid,
+                    error = %err,
+                    "Failed to update Q&A Forum answer card"
+                );
+                return Some(mid);
+            }
         }
-        if question.status == "closed"
-            && qa::get_settings(pool, guild_id)
-                .await
-                .is_ok_and(|s| s.forum_auto_archive_on_close)
-        {
-            let _ = EditThread::new()
-                .locked(true)
-                .archived(true)
-                .execute(http, ThreadId::new(thread_id))
-                .await;
-        }
-        return Some(mid);
     }
 
-    match ChannelId::new(thread_id)
-        .widen()
+    if question.status != "approved" && question.status != "closed" {
+        return None;
+    }
+
+    let ch = ChannelId::new(thread_id).widen();
+    let mut unarchived_for_send: Option<bool> = None;
+    let send_res = match ch
         .send_message(
             http,
-            v2_channel_message(components, CreateAllowedMentions::new()),
+            v2_channel_message(build_components(), CreateAllowedMentions::new()),
         )
         .await
     {
+        Ok(sent) => Ok(sent),
+        Err(ref err) if is_thread_archived_error(err) => {
+            match EditThread::new()
+                .archived(false)
+                .execute(http, ThreadId::new(thread_id))
+                .await
+            {
+                Ok(th) => {
+                    unarchived_for_send = Some(th.thread_metadata.locked());
+                    ch.send_message(
+                        http,
+                        v2_channel_message(build_components(), CreateAllowedMentions::new()),
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Err(err) => Err(err),
+    };
+
+    if let Some(was_locked) = unarchived_for_send
+        && (was_locked || should_rearchive_closed_or_rejected)
+    {
+        let mut restore = EditThread::new().archived(true);
+        if was_locked || question.status == "closed" || question.status == "rejected" {
+            restore = restore.locked(true);
+        }
+        let _ = restore.execute(http, ThreadId::new(thread_id)).await;
+    }
+
+    match send_res {
         Ok(sent) => {
             let mid = sent.id.get();
             if let Err(err) = qa::set_answer_forum_message(pool, guild_id, answer.id, mid).await {
@@ -712,8 +1180,16 @@ pub async fn sync_answer_forum_message(
                     answer_id = answer.id,
                     message_id = mid,
                     error = %err,
-                    "Posted Q&A Forum answer card but failed to persist forum_message_id"
+                    "Posted Q&A Forum answer card but failed to persist forum_message_id; deleting orphaned card"
                 );
+                let _ = delete_forum_answer_message(
+                    http,
+                    thread_id,
+                    mid,
+                    "Rollback orphaned Q&A answer card after DB error",
+                )
+                .await;
+                return None;
             }
             Some(mid)
         }
@@ -730,23 +1206,70 @@ pub async fn sync_answer_forum_message(
 }
 
 /// Delete a Discord message (either a member's direct Forum reply or a bot-posted answer card)
-/// inside a Q&A Forum thread. Treats `404 Not Found` as already deleted and returns `true` if gone.
-pub async fn delete_forum_answer_message(
+/// inside a Q&A Forum thread, automatically handling archived threads (`50083 Thread is archived`)
+/// by transiently unarchiving and restoring the prior archived/locked state afterward (`QA-04`).
+/// Treats `404 Not Found` / `10003` / `10008` as already deleted and returns `true` if gone.
+async fn delete_forum_answer_message_inner(
     http: &serenity::Http,
     thread_id: u64,
     message_id: u64,
     reason: &str,
+    keep_locked_archived: bool,
 ) -> bool {
-    match ChannelId::new(thread_id)
-        .widen()
+    let ch = ChannelId::new(thread_id).widen();
+    match ch
         .delete_message(http, MessageId::new(message_id), Some(reason))
         .await
     {
         Ok(()) => true,
-        Err(serenity::Error::Http(ref err))
-            if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
-        {
-            true
+        Err(ref err) if is_discord_not_found(err) => true,
+        Err(ref err) if is_thread_archived_error(err) => {
+            let was_locked = match EditThread::new()
+                .archived(false)
+                .execute(http, ThreadId::new(thread_id))
+                .await
+            {
+                Ok(th) => th.thread_metadata.locked(),
+                Err(ref e) if is_discord_not_found(e) => return true,
+                Err(e) => {
+                    warn!(
+                        thread_id,
+                        message_id,
+                        error = %e,
+                        "Failed to unarchive Q&A Forum thread before deleting response message"
+                    );
+                    return false;
+                }
+            };
+            let deleted = match ch
+                .delete_message(http, MessageId::new(message_id), Some(reason))
+                .await
+            {
+                Ok(()) => true,
+                Err(ref e) if is_discord_not_found(e) => true,
+                Err(e) => {
+                    warn!(
+                        thread_id,
+                        message_id,
+                        error = %e,
+                        "Failed to delete Q&A response message after unarchiving Forum thread"
+                    );
+                    false
+                }
+            };
+            let mut restore = EditThread::new().archived(true);
+            if keep_locked_archived || was_locked {
+                restore = restore.locked(true);
+            }
+            if let Err(e) = restore.execute(http, ThreadId::new(thread_id)).await {
+                warn!(
+                    thread_id,
+                    message_id,
+                    error = %e,
+                    "Failed to re-archive Q&A Forum thread after deleting response message"
+                );
+            }
+            deleted
         }
         Err(err) => {
             warn!(
@@ -754,6 +1277,62 @@ pub async fn delete_forum_answer_message(
                 message_id,
                 error = %err,
                 "Failed to delete Q&A response message from Discord Forum thread"
+            );
+            false
+        }
+    }
+}
+
+/// Delete a Discord message (either a member's direct Forum reply or a bot-posted answer card)
+/// inside a Q&A Forum thread. Treats `404 Not Found` as already deleted and returns `true` if gone.
+pub async fn delete_forum_answer_message(
+    http: &serenity::Http,
+    thread_id: u64,
+    message_id: u64,
+    reason: &str,
+) -> bool {
+    delete_forum_answer_message_inner(http, thread_id, message_id, reason, false).await
+}
+
+/// Guild-verified wrapper around `delete_forum_answer_message_inner` (`QA-04`): refuses cross-guild
+/// deletion, treats deleted threads (`404`/`10003`) as already removed, and transparently handles
+/// archived/locked threads (`50083`) while restoring their locked/archived state afterward.
+pub async fn delete_forum_answer_message_in_guild(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    guild_id: u64,
+    thread_id: u64,
+    message_id: u64,
+    reason: &str,
+    keep_locked_archived: bool,
+) -> bool {
+    match inspect_channel_guild_status(http, cache, guild_id, thread_id).await {
+        ChannelGuildStatus::MatchesGuild => {
+            delete_forum_answer_message_inner(
+                http,
+                thread_id,
+                message_id,
+                reason,
+                keep_locked_archived,
+            )
+            .await
+        }
+        ChannelGuildStatus::NotFound => true,
+        ChannelGuildStatus::DifferentGuild => {
+            warn!(
+                guild_id,
+                thread_id,
+                message_id,
+                "Refusing to delete Q&A response message in Forum thread outside guild"
+            );
+            false
+        }
+        ChannelGuildStatus::TransientError => {
+            warn!(
+                guild_id,
+                thread_id,
+                message_id,
+                "Transient Discord error verifying Q&A Forum thread before deleting response message"
             );
             false
         }
@@ -1102,6 +1681,7 @@ pub struct ForumThreadReconcileStats {
     pub deleted: usize,
     pub accepted_updated: bool,
     pub had_error: bool,
+    pub thread_cleared: bool,
 }
 
 impl ForumThreadReconcileStats {
@@ -1294,6 +1874,20 @@ pub async fn reconcile_forum_thread_replies(
         }
         let batch = match thread_ch.messages(http, req).await {
             Ok(msgs) => msgs,
+            Err(ref err) if is_discord_not_found(err) => {
+                warn!(
+                    guild_id,
+                    question_id = question.id,
+                    thread_id = tid,
+                    error = %err,
+                    "Linked Q&A Forum thread no longer exists in Discord (404/10003); clearing stale link so reconcile watermark can advance"
+                );
+                let _ = qa::clear_question_forum_post(pool, guild_id, question.id).await;
+                return ForumThreadReconcileStats {
+                    thread_cleared: true,
+                    ..Default::default()
+                };
+            }
             Err(err) => {
                 warn!(
                     guild_id,
@@ -1376,9 +1970,31 @@ pub async fn reconcile_all_forum_replies_once(
     include_closed: bool,
 ) -> ForumReconcileSummary {
     let lock = state.qa_forum_reconcile_lock_for(guild_id);
-    let _guard = lock.lock().await;
+    // Avoid overlapping background sweep storms on `GuildCreate` / `periodic` (`PERF-10`).
+    let _guard = if matches!(trigger, "guild_create" | "periodic") {
+        match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                info!(
+                    trigger,
+                    guild_id,
+                    "Skipping overlapping Q&A Forum reply reconciliation sweep (already running)"
+                );
+                return ForumReconcileSummary::default();
+            }
+        }
+    } else {
+        lock.lock().await
+    };
     let mut summary = ForumReconcileSummary::default();
     if state.shutdown.is_cancelled() {
+        return summary;
+    }
+
+    if trigger == "guild_create"
+        && let Some(prev) = LAST_FORUM_RECONCILE_COMPLETED.get(&guild_id)
+        && prev.elapsed() < Duration::from_secs(GUILD_CREATE_RECONCILE_COOLDOWN_SECS)
+    {
         return summary;
     }
 
@@ -1390,6 +2006,15 @@ pub async fn reconcile_all_forum_replies_once(
     }
 
     let only_approved = !include_closed;
+    let closed_since_iso: Option<String> = if include_closed && trigger != "dashboard_manual" {
+        Some(
+            (chrono::Utc::now() - chrono::Duration::days(CLOSED_FORUM_RECONCILE_WINDOW_DAYS))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string(),
+        )
+    } else {
+        None
+    };
     let page_size: i64 = 100;
     let mut offset: i64 = 0;
 
@@ -1397,10 +2022,11 @@ pub async fn reconcile_all_forum_replies_once(
         if state.shutdown.is_cancelled() {
             break;
         }
-        let batch = match qa::list_forum_linked_questions(
+        let batch = match qa::list_forum_linked_questions_windowed(
             &state.pool,
             guild_id,
             only_approved,
+            closed_since_iso.as_deref(),
             page_size,
             offset,
         )
@@ -1422,7 +2048,7 @@ pub async fn reconcile_all_forum_replies_once(
             break;
         }
         let batch_len = batch.len() as i64;
-        offset += batch_len;
+        let mut cleared_in_batch: i64 = 0;
 
         for q in batch {
             if state.shutdown.is_cancelled() {
@@ -1433,6 +2059,9 @@ pub async fn reconcile_all_forum_replies_once(
             summary.replies_added += stats.added;
             summary.replies_updated += stats.updated;
             summary.replies_deleted += stats.deleted;
+            if stats.thread_cleared {
+                cleared_in_batch += 1;
+            }
             if stats.had_error {
                 summary.had_failures = true;
             }
@@ -1450,6 +2079,7 @@ pub async fn reconcile_all_forum_replies_once(
             }
         }
 
+        offset = (offset + batch_len - cleared_in_batch).max(0);
         if batch_len < page_size {
             break;
         }
@@ -1470,6 +2100,7 @@ pub async fn reconcile_all_forum_replies_once(
     }
 
     if !summary.had_failures && !state.shutdown.is_cancelled() {
+        LAST_FORUM_RECONCILE_COMPLETED.insert(guild_id, Instant::now());
         let _ = db::jobs::record_run(&state.pool, guild_id, JOB_QA_FORUM_RECONCILE).await;
     }
 

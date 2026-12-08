@@ -367,6 +367,7 @@ async fn levels_and_welcome_wagon_hardening_guards() {
     // 4. Welcome Wagon offline graduate/ungraduate reject unverified queueing (503)
     //    and graduation history respects ModLogsQuery filters
     let mut state = build_local_admin_state(pool.clone());
+    state.config.welcome_wagon_role_id = Some(999_888_777_666_555_443);
     state.config.welcome_new_in_town_role_id = Some(999_888_777_666_555_444);
     let app = api::build_router(state);
 

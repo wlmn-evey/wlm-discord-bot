@@ -13,7 +13,7 @@ use crate::db::tomato::{
 
 use super::shop::SHOP_UMBRELLA_MAX;
 use super::{
-    TomatoKind, ensure_configured_guild, reject_with_cooldown_refund,
+    TomatoKind, ensure_configured_guild, ensure_game_channel_allowed, reject_with_cooldown_refund,
     target_can_view_current_channel,
 };
 
@@ -200,6 +200,9 @@ pub async fn give(
         .await;
     }
     let gcfg = state.guild_config(gid).await;
+    if !ensure_game_channel_allowed(ctx, gid, &gcfg).await? {
+        return Ok(());
+    }
     let scope_key = gcfg.tomato_scope_key.as_str();
     let sender_stats = db::tomato::get_stats(pool, scope_key, ctx.author().id.get()).await?;
     if sender_stats.as_ref().is_some_and(|s| s.opted_out) {

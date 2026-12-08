@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use poise::serenity_prelude as serenity;
 use rand::Rng;
 use serenity::{
@@ -125,8 +127,10 @@ pub fn render_spawn_alert_card<'a>(
         .unwrap_or_else(|| format!("in {}", format_duration_minutes(base_duration_minutes)));
     let summoner = if rampage.harvester_id > 0 {
         format!("<@{}>", rampage.harvester_id)
-    } else {
+    } else if rampage.spawn_source == "admin_force" {
         "Staff".to_string()
+    } else {
+        "*Private Member*".to_string()
     };
     let footer = if has_watch_thread {
         "-# Chaos actions unfold inside the Goose Watch thread below · Run `/goose status` or `/goose info` anytime."
@@ -177,8 +181,10 @@ pub fn render_status_card<'a>(
         .unwrap_or_default();
     let summoner = if rampage.harvester_id > 0 {
         format!("<@{}>", rampage.harvester_id)
-    } else {
+    } else if rampage.spawn_source == "admin_force" {
         "Staff".to_string()
+    } else {
+        "*Private Member*".to_string()
     };
 
     vec![container(
@@ -554,6 +560,110 @@ pub async fn post_watch_thread_update(
     }
 }
 
+/// Returns `true` if `user_id` must be redacted from public Goose outputs (The Goose Gazette,
+/// `/goose history`, `/goose status`) due to GDPR `game_participation` restriction (fail-closed)
+/// or Tomato Game `opted_out` mode (`GAME-02`).
+pub async fn is_goose_user_publicly_hidden(
+    state: &AppState,
+    guild_id: u64,
+    scope_key: &str,
+    user_id: u64,
+) -> bool {
+    if user_id == 0 {
+        return true;
+    }
+    if state
+        .is_privacy_restricted(guild_id, user_id, "game_participation")
+        .await
+    {
+        return true;
+    }
+    match db::tomato::get_stats(&state.pool, scope_key, user_id).await {
+        Ok(Some(stats)) => stats.opted_out,
+        Ok(None) => false,
+        Err(err) => {
+            warn!(
+                guild_id,
+                user_id,
+                error = %err,
+                "Failed to read tomato_stats opted_out while redacting Goose output; failing closed"
+            );
+            true
+        }
+    }
+}
+
+/// Redact GDPR-restricted (`game_participation`, fail-closed) and Tomato `opted_out` members from
+/// `GooseGazetteData` before rendering public Gazette markdown (`GAME-02`).
+///
+/// - Restricted/opted-out Nemesis, Champion, and Summoner (`harvester_id`) are anonymized (`0`).
+/// - Restricted/opted-out members are removed from `goose_crew_member_ids` so the Gazette never
+///   discloses them or falsely promises them special ammo.
+pub async fn redact_gazette_for_public(
+    state: &AppState,
+    data: &GooseGazetteData,
+) -> GooseGazetteData {
+    let guild_id = data.rampage.guild_id as u64;
+    let scope_key = state.tomato_scope_key(guild_id).await;
+    let mut cache: HashMap<u64, bool> = HashMap::new();
+
+    async fn check_cached(
+        state: &AppState,
+        guild_id: u64,
+        scope_key: &str,
+        cache: &mut HashMap<u64, bool>,
+        uid: u64,
+    ) -> bool {
+        if let Some(&hidden) = cache.get(&uid) {
+            return hidden;
+        }
+        let hidden = is_goose_user_publicly_hidden(state, guild_id, scope_key, uid).await;
+        cache.insert(uid, hidden);
+        hidden
+    }
+
+    let mut redacted = data.clone();
+
+    if redacted.rampage.harvester_id > 0
+        && check_cached(
+            state,
+            guild_id,
+            &scope_key,
+            &mut cache,
+            redacted.rampage.harvester_id as u64,
+        )
+        .await
+    {
+        redacted.rampage.harvester_id = 0;
+    }
+
+    if let Some(ref mut nemesis) = redacted.nemesis
+        && nemesis.member_id > 0
+        && check_cached(state, guild_id, &scope_key, &mut cache, nemesis.member_id).await
+    {
+        nemesis.member_id = 0;
+        redacted.rampage.nemesis_id = None;
+    }
+
+    if let Some(ref mut champion) = redacted.champion
+        && champion.member_id > 0
+        && check_cached(state, guild_id, &scope_key, &mut cache, champion.member_id).await
+    {
+        champion.member_id = 0;
+        redacted.rampage.champion_id = None;
+    }
+
+    let mut filtered_crew = Vec::with_capacity(redacted.goose_crew_member_ids.len());
+    for uid in redacted.goose_crew_member_ids {
+        if uid > 0 && !check_cached(state, guild_id, &scope_key, &mut cache, uid).await {
+            filtered_crew.push(uid);
+        }
+    }
+    redacted.goose_crew_member_ids = filtered_crew;
+
+    redacted
+}
+
 /// Post **The Goose Gazette** recap V2 card to the configured Goose/Gazette channel and post a
 /// closing line in the Watch Thread.
 pub async fn post_gazette(
@@ -596,7 +706,8 @@ pub async fn post_gazette(
     }
 
     let expiry = ammo_expiry_hours.max(1);
-    let body = render_goose_gazette_markdown_with_expiry(data, expiry);
+    let public_data = redact_gazette_for_public(state, data).await;
+    let body = render_goose_gazette_markdown_with_expiry(&public_data, expiry);
     let card = vec![container(
         chaos_color(data.peak_chaos_level),
         vec![

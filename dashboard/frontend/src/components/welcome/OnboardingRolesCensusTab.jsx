@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ChartBarIcon,
+  CheckIcon,
   ClipboardDocumentCheckIcon,
   PaperAirplaneIcon,
+  PencilSquareIcon,
   PlusIcon,
   TagIcon,
   TrashIcon,
+  XMarkIcon,
 } from '@heroicons/react/24/outline';
 import { apiFetch } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
@@ -43,6 +46,10 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
 
   const [busyKey, setBusyKey] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(null);
+  const [editingGroup, setEditingGroup] = useState(null);
+  const [editingRoleOpt, setEditingRoleOpt] = useState(null);
+  const [editingCategory, setEditingCategory] = useState(null);
+  const [editingCensusOpt, setEditingCensusOpt] = useState(null);
 
   const safeRoles = useMemo(
     () => (roles || []).filter((r) => !r.managed && r.cosmetic_eligible !== false),
@@ -125,6 +132,69 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
         }),
       });
       toast.success(`${group.is_enabled ? 'Disabled' : 'Enabled'} "${group.name}".`);
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSaveGroupEdit = async (e) => {
+    e.preventDefault();
+    if (!editingGroup || !editingGroup.name.trim()) return;
+    try {
+      setBusyKey(`edit-group-${editingGroup.id}`);
+      await apiFetch(`/api/onboarding/self-roles/groups/${editingGroup.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: editingGroup.name.trim(),
+          description: (editingGroup.description || '').trim(),
+          selection_mode: editingGroup.selection_mode,
+          max_selections:
+            editingGroup.selection_mode === 'single'
+              ? 1
+              : Math.max(1, Math.min(25, Number(editingGroup.max_selections) || 10)),
+          sort_order: Number(editingGroup.sort_order) || 0,
+          is_enabled: Boolean(editingGroup.is_enabled),
+        }),
+      });
+      setEditingGroup(null);
+      toast.success('Updated self-role group.');
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSaveRoleOptEdit = async (e) => {
+    e.preventDefault();
+    if (!editingRoleOpt) return;
+    if (!editingRoleOpt.role_id) {
+      toast.error('Select a Discord role first.');
+      return;
+    }
+    const label = (editingRoleOpt.label || roleNameMap.get(editingRoleOpt.role_id) || '').trim();
+    if (!label) {
+      toast.error('Enter a display label for this option.');
+      return;
+    }
+    try {
+      setBusyKey(`edit-opt-${editingRoleOpt.id}`);
+      await apiFetch(`/api/onboarding/self-roles/options/${editingRoleOpt.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          role_id: editingRoleOpt.role_id,
+          label,
+          description: (editingRoleOpt.description || '').trim(),
+          emoji: (editingRoleOpt.emoji || '').trim() || null,
+          sort_order: Number(editingRoleOpt.sort_order) || 0,
+        }),
+      });
+      setEditingRoleOpt(null);
+      toast.success(`Updated role option "${label}".`);
       await loadAll();
     } catch (err) {
       toast.error(err.message);
@@ -257,6 +327,86 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
       setNewCatName('');
       setNewCatPrompt('');
       toast.success('Created Census category.');
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleToggleCategory = async (cat) => {
+    try {
+      setBusyKey(`toggle-cat-${cat.id}`);
+      await apiFetch(`/api/onboarding/census/categories/${cat.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: cat.name,
+          prompt: cat.prompt || '',
+          selection_mode: cat.selection_mode,
+          max_selections: cat.max_selections,
+          sort_order: cat.sort_order,
+          is_enabled: !cat.is_enabled,
+        }),
+      });
+      toast.success(`${cat.is_enabled ? 'Disabled' : 'Enabled'} "${cat.name}".`);
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSaveCategoryEdit = async (e) => {
+    e.preventDefault();
+    if (!editingCategory || !editingCategory.name.trim()) return;
+    try {
+      setBusyKey(`edit-cat-${editingCategory.id}`);
+      await apiFetch(`/api/onboarding/census/categories/${editingCategory.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: editingCategory.name.trim(),
+          prompt: (editingCategory.prompt || '').trim(),
+          selection_mode: editingCategory.selection_mode,
+          max_selections:
+            editingCategory.selection_mode === 'single'
+              ? 1
+              : Math.max(1, Math.min(25, Number(editingCategory.max_selections) || 5)),
+          sort_order: Number(editingCategory.sort_order) || 0,
+          is_enabled: Boolean(editingCategory.is_enabled),
+        }),
+      });
+      setEditingCategory(null);
+      toast.success('Updated Census category.');
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSaveCensusOptEdit = async (e) => {
+    e.preventDefault();
+    if (!editingCensusOpt || !editingCensusOpt.label.trim()) {
+      toast.error('Enter an option label.');
+      return;
+    }
+    try {
+      setBusyKey(`edit-copt-${editingCensusOpt.id}`);
+      await apiFetch(`/api/onboarding/census/options/${editingCensusOpt.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          label: editingCensusOpt.label.trim(),
+          description: (editingCensusOpt.description || '').trim(),
+          emoji: (editingCensusOpt.emoji || '').trim() || null,
+          role_id: editingCensusOpt.role_id || null,
+          sort_order: Number(editingCensusOpt.sort_order) || 0,
+        }),
+      });
+      setEditingCensusOpt(null);
+      toast.success('Updated Census option (existing responses preserved).');
       await loadAll();
     } catch (err) {
       toast.error(err.message);
@@ -521,101 +671,341 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                 };
                 return (
                   <div key={group.id} className="wlm-surface p-5 space-y-4">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <h4 className="font-display text-sm font-bold text-ink">{group.name}</h4>
-                          <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-inset border border-line text-ink-secondary">
-                            {group.selection_mode === 'single'
-                              ? 'Single-select'
-                              : `Multi (max ${group.max_selections})`}
-                          </span>
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
-                              group.is_enabled
-                                ? 'bg-sage-bg border-sage-border text-sage-ink'
-                                : 'bg-inset border-line text-ink-muted'
-                            }`}
+                    {editingGroup?.id === group.id ? (
+                      <form onSubmit={handleSaveGroupEdit} className="space-y-2.5 rounded-xl bg-inset border border-line p-3.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <input
+                            type="text"
+                            aria-label="Edit self-role group name"
+                            required
+                            maxLength={80}
+                            value={editingGroup.name}
+                            onChange={(e) =>
+                              setEditingGroup((prev) => ({ ...prev, name: e.target.value }))
+                            }
+                            placeholder="Group name"
+                            className="rounded-xl bg-card border border-line px-3 py-1.5 text-xs text-ink"
+                          />
+                          <select
+                            aria-label="Edit self-role group selection mode"
+                            value={editingGroup.selection_mode}
+                            onChange={(e) =>
+                              setEditingGroup((prev) => ({
+                                ...prev,
+                                selection_mode: e.target.value,
+                                max_selections:
+                                  e.target.value === 'single' ? 1 : prev.max_selections || 10,
+                              }))
+                            }
+                            className="rounded-xl bg-card border border-line px-3 py-1.5 text-xs text-ink"
                           >
-                            {group.is_enabled ? 'Enabled' : 'Disabled'}
-                          </span>
+                            <option value="multi">Multi-select (pick any)</option>
+                            <option value="single">Single-select (pick 1)</option>
+                          </select>
+                          <div className="flex items-center gap-2">
+                            {editingGroup.selection_mode === 'multi' && (
+                              <label className="inline-flex items-center gap-1.5 text-xs text-ink-secondary">
+                                Max:
+                                <input
+                                  type="number"
+                                  aria-label="Edit self-role group max selections"
+                                  min={1}
+                                  max={25}
+                                  value={editingGroup.max_selections}
+                                  onChange={(e) =>
+                                    setEditingGroup((prev) => ({
+                                      ...prev,
+                                      max_selections: e.target.value,
+                                    }))
+                                  }
+                                  className="w-16 rounded-lg bg-card border border-line px-2 py-1 text-xs text-ink"
+                                />
+                              </label>
+                            )}
+                            <label className="inline-flex items-center gap-1.5 text-xs text-ink-secondary">
+                              Order:
+                              <input
+                                type="number"
+                                aria-label="Edit self-role group sort order"
+                                value={editingGroup.sort_order}
+                                onChange={(e) =>
+                                  setEditingGroup((prev) => ({
+                                    ...prev,
+                                    sort_order: e.target.value,
+                                  }))
+                                }
+                                className="w-16 rounded-lg bg-card border border-line px-2 py-1 text-xs text-ink"
+                              />
+                            </label>
+                          </div>
                         </div>
-                        {group.description && (
-                          <p className="text-xs text-ink-muted mt-1">{group.description}</p>
+                        <input
+                          type="text"
+                          aria-label="Edit self-role group description"
+                          maxLength={300}
+                          value={editingGroup.description}
+                          onChange={(e) =>
+                            setEditingGroup((prev) => ({ ...prev, description: e.target.value }))
+                          }
+                          placeholder="Optional short description..."
+                          className="w-full rounded-xl bg-card border border-line px-3 py-1.5 text-xs text-ink"
+                        />
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditingGroup(null)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-card border border-line text-ink-secondary hover:bg-hover"
+                          >
+                            <XMarkIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={busyKey === `edit-group-${group.id}`}
+                            className="wlm-pressable inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+                          >
+                            <CheckIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                            Save Group
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <h4 className="font-display text-sm font-bold text-ink">{group.name}</h4>
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-inset border border-line text-ink-secondary">
+                              {group.selection_mode === 'single'
+                                ? 'Single-select'
+                                : `Multi (max ${group.max_selections})`}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                                group.is_enabled
+                                  ? 'bg-sage-bg border-sage-border text-sage-ink'
+                                  : 'bg-inset border-line text-ink-muted'
+                              }`}
+                            >
+                              {group.is_enabled ? 'Enabled' : 'Disabled'}
+                            </span>
+                          </div>
+                          {group.description && (
+                            <p className="text-xs text-ink-muted mt-1">{group.description}</p>
+                          )}
+                        </div>
+                        {isAdmin && (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={busyKey === `toggle-group-${group.id}`}
+                              onClick={() => handleToggleGroup(group)}
+                              className="px-2.5 py-1 rounded-lg text-xs font-medium bg-card border border-line hover:bg-hover text-ink-secondary"
+                            >
+                              {group.is_enabled ? 'Disable' : 'Enable'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditingGroup({
+                                  id: group.id,
+                                  name: group.name || '',
+                                  description: group.description || '',
+                                  selection_mode: group.selection_mode || 'multi',
+                                  max_selections: group.max_selections || 10,
+                                  sort_order: group.sort_order ?? 0,
+                                  is_enabled: Boolean(group.is_enabled),
+                                })
+                              }
+                              className="p-1.5 rounded-lg text-ink-secondary hover:bg-hover hover:text-ink transition-colors"
+                              aria-label={`Edit group ${group.name}`}
+                            >
+                              <PencilSquareIcon className="h-4 w-4" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyKey === `del-group-${group.id}`}
+                              onClick={() =>
+                                setConfirmDelete({
+                                  kind: 'group',
+                                  target: group,
+                                  title: `Delete self-role group "${group.name}"?`,
+                                  description:
+                                    'This removes the group and all of its role options from /roles and persistent panels. Existing Discord roles on members are not removed.',
+                                  confirmLabel: 'Delete Group',
+                                })
+                              }
+                              className="p-1.5 rounded-lg text-clay-ink hover:bg-clay-bg transition-colors"
+                              aria-label={`Delete group ${group.name}`}
+                            >
+                              <TrashIcon className="h-4 w-4" />
+                            </button>
+                          </div>
                         )}
                       </div>
-                      {isAdmin && (
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={busyKey === `toggle-group-${group.id}`}
-                            onClick={() => handleToggleGroup(group)}
-                            className="px-2.5 py-1 rounded-lg text-xs font-medium bg-card border border-line hover:bg-hover text-ink-secondary"
-                          >
-                            {group.is_enabled ? 'Disable' : 'Enable'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busyKey === `del-group-${group.id}`}
-                            onClick={() =>
-                              setConfirmDelete({
-                                kind: 'group',
-                                target: group,
-                                title: `Delete self-role group "${group.name}"?`,
-                                description:
-                                  'This removes the group and all of its role options from /roles and persistent panels. Existing Discord roles on members are not removed.',
-                                confirmLabel: 'Delete Group',
-                              })
-                            }
-                            className="p-1.5 rounded-lg text-clay-ink hover:bg-clay-bg transition-colors"
-                            aria-label={`Delete group ${group.name}`}
-                          >
-                            <TrashIcon className="h-4 w-4" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
+                    )}
 
                     {/* Options list */}
                     {options.length > 0 ? (
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                        {options.map((opt) => (
-                          <div
-                            key={opt.id}
-                            className="flex items-center justify-between gap-2 rounded-xl bg-inset border border-line px-3 py-2 text-xs"
-                          >
-                            <div className="min-w-0">
-                              <p className="font-semibold text-ink truncate">
-                                {opt.emoji ? `${opt.emoji} ` : ''}
-                                {opt.label}
-                              </p>
-                              <p className="text-[11px] text-ink-muted truncate">
-                                @{roleNameMap.get(opt.role_id) || opt.role_id}
-                                {opt.description ? ` · ${opt.description}` : ''}
-                              </p>
+                        {options.map((opt) =>
+                          editingRoleOpt?.id === opt.id ? (
+                            <form
+                              key={opt.id}
+                              onSubmit={handleSaveRoleOptEdit}
+                              className="sm:col-span-2 lg:col-span-3 rounded-xl bg-inset border border-accent-border p-3 space-y-2 text-xs"
+                            >
+                              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                                <select
+                                  aria-label={`Edit role for ${opt.label}`}
+                                  value={editingRoleOpt.role_id}
+                                  onChange={(e) =>
+                                    setEditingRoleOpt((prev) => ({
+                                      ...prev,
+                                      role_id: e.target.value,
+                                    }))
+                                  }
+                                  className="sm:col-span-3 rounded-xl bg-card border border-line px-2.5 py-1.5 text-xs text-ink"
+                                >
+                                  <option value="">Safe role...</option>
+                                  {safeRoles.map((r) => (
+                                    <option key={r.id} value={r.id}>
+                                      @{r.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  type="text"
+                                  aria-label={`Edit label for ${opt.label}`}
+                                  required
+                                  maxLength={80}
+                                  value={editingRoleOpt.label}
+                                  onChange={(e) =>
+                                    setEditingRoleOpt((prev) => ({
+                                      ...prev,
+                                      label: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Label"
+                                  className="sm:col-span-3 rounded-xl bg-card border border-line px-2.5 py-1.5 text-xs text-ink"
+                                />
+                                <input
+                                  type="text"
+                                  aria-label={`Edit description for ${opt.label}`}
+                                  maxLength={100}
+                                  value={editingRoleOpt.description}
+                                  onChange={(e) =>
+                                    setEditingRoleOpt((prev) => ({
+                                      ...prev,
+                                      description: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Short description (optional)"
+                                  className="sm:col-span-3 rounded-xl bg-card border border-line px-2.5 py-1.5 text-xs text-ink"
+                                />
+                                <input
+                                  type="text"
+                                  aria-label={`Edit emoji for ${opt.label}`}
+                                  maxLength={64}
+                                  value={editingRoleOpt.emoji}
+                                  onChange={(e) =>
+                                    setEditingRoleOpt((prev) => ({
+                                      ...prev,
+                                      emoji: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Emoji or <:name:id>"
+                                  className="sm:col-span-2 rounded-xl bg-card border border-line px-2.5 py-1.5 text-xs text-ink"
+                                />
+                                <input
+                                  type="number"
+                                  aria-label={`Edit sort order for ${opt.label}`}
+                                  value={editingRoleOpt.sort_order}
+                                  onChange={(e) =>
+                                    setEditingRoleOpt((prev) => ({
+                                      ...prev,
+                                      sort_order: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Order"
+                                  className="sm:col-span-1 rounded-xl bg-card border border-line px-2 py-1.5 text-xs text-ink"
+                                />
+                              </div>
+                              <div className="flex items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingRoleOpt(null)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-card border border-line text-ink-secondary hover:bg-hover"
+                                >
+                                  <XMarkIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Cancel
+                                </button>
+                                <button
+                                  type="submit"
+                                  disabled={busyKey === `edit-opt-${opt.id}`}
+                                  className="wlm-pressable inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+                                >
+                                  <CheckIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Save
+                                </button>
+                              </div>
+                            </form>
+                          ) : (
+                            <div
+                              key={opt.id}
+                              className="flex items-center justify-between gap-2 rounded-xl bg-inset border border-line px-3 py-2 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-semibold text-ink truncate">
+                                  {opt.emoji ? `${opt.emoji} ` : ''}
+                                  {opt.label}
+                                </p>
+                                <p className="text-[11px] text-ink-muted truncate">
+                                  @{roleNameMap.get(opt.role_id) || opt.role_id}
+                                  {opt.description ? ` · ${opt.description}` : ''}
+                                </p>
+                              </div>
+                              {isAdmin && (
+                                <div className="flex items-center gap-0.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditingRoleOpt({
+                                        id: opt.id,
+                                        role_id: opt.role_id || '',
+                                        label: opt.label || '',
+                                        description: opt.description || '',
+                                        emoji: opt.emoji || '',
+                                        sort_order: opt.sort_order ?? 0,
+                                      })
+                                    }
+                                    className="text-ink-muted hover:text-ink p-1"
+                                    aria-label={`Edit ${opt.label}`}
+                                  >
+                                    <PencilSquareIcon className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busyKey === `del-opt-${opt.id}`}
+                                    onClick={() =>
+                                      setConfirmDelete({
+                                        kind: 'roleOption',
+                                        target: opt,
+                                        title: `Remove role option "${opt.label}"?`,
+                                        description:
+                                          'Members will no longer see this role in the /roles picker. Existing Discord roles on members are not removed.',
+                                        confirmLabel: 'Remove Option',
+                                      })
+                                    }
+                                    className="text-ink-muted hover:text-clay-ink p-1"
+                                    aria-label={`Remove ${opt.label}`}
+                                  >
+                                    <TrashIcon className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              )}
                             </div>
-                            {isAdmin && (
-                              <button
-                                type="button"
-                                disabled={busyKey === `del-opt-${opt.id}`}
-                                onClick={() =>
-                                  setConfirmDelete({
-                                    kind: 'roleOption',
-                                    target: opt,
-                                    title: `Remove role option "${opt.label}"?`,
-                                    description:
-                                      'Members will no longer see this role in the /roles picker. Existing Discord roles on members are not removed.',
-                                    confirmLabel: 'Remove Option',
-                                  })
-                                }
-                                className="text-ink-muted hover:text-clay-ink p-1"
-                                aria-label={`Remove ${opt.label}`}
-                              >
-                                <TrashIcon className="h-3.5 w-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        ))}
+                          )
+                        )}
                       </div>
                     ) : (
                       <p className="text-xs text-ink-muted">No role options in this group yet.</p>
@@ -676,12 +1066,12 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                             }))
                           }
                           placeholder="Short description (optional)"
-                          className="sm:col-span-3 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
+                          className="sm:col-span-2 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
                         />
                         <input
                           type="text"
                           aria-label={`Role option emoji for ${group.name}`}
-                          maxLength={16}
+                          maxLength={64}
                           value={draft.emoji}
                           onChange={(e) =>
                             setOptionDrafts((prev) => ({
@@ -689,8 +1079,8 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                               [group.id]: { ...draft, emoji: e.target.value },
                             }))
                           }
-                          placeholder="Emoji"
-                          className="sm:col-span-1 rounded-xl bg-inset border border-line px-2 py-1.5 text-xs text-ink"
+                          placeholder="Emoji or <:name:id>"
+                          className="sm:col-span-2 rounded-xl bg-inset border border-line px-2 py-1.5 text-xs text-ink"
                         />
                         <button
                           type="submit"
@@ -910,75 +1300,348 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
             };
             return (
               <div key={category.id} className="wlm-surface p-5 space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <h4 className="font-display text-sm font-bold text-ink">{category.name}</h4>
-                    {category.prompt && (
-                      <p className="text-xs text-ink-muted mt-0.5">{category.prompt}</p>
+                {editingCategory?.id === category.id ? (
+                  <form
+                    onSubmit={handleSaveCategoryEdit}
+                    className="space-y-2.5 rounded-xl bg-inset border border-line p-3.5"
+                  >
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="text"
+                        aria-label="Edit census category name"
+                        required
+                        maxLength={80}
+                        value={editingCategory.name}
+                        onChange={(e) =>
+                          setEditingCategory((prev) => ({ ...prev, name: e.target.value }))
+                        }
+                        placeholder="Category name"
+                        className="rounded-xl bg-card border border-line px-3 py-1.5 text-xs text-ink"
+                      />
+                      <select
+                        aria-label="Edit census category selection mode"
+                        value={editingCategory.selection_mode}
+                        onChange={(e) =>
+                          setEditingCategory((prev) => ({
+                            ...prev,
+                            selection_mode: e.target.value,
+                            max_selections:
+                              e.target.value === 'single' ? 1 : prev.max_selections || 5,
+                          }))
+                        }
+                        className="rounded-xl bg-card border border-line px-3 py-1.5 text-xs text-ink"
+                      >
+                        <option value="single">Single choice (pick 1)</option>
+                        <option value="multi">Multiple choice</option>
+                      </select>
+                      <div className="flex items-center gap-2">
+                        {editingCategory.selection_mode === 'multi' && (
+                          <label className="inline-flex items-center gap-1.5 text-xs text-ink-secondary">
+                            Max:
+                            <input
+                              type="number"
+                              aria-label="Edit census category max selections"
+                              min={1}
+                              max={25}
+                              value={editingCategory.max_selections}
+                              onChange={(e) =>
+                                setEditingCategory((prev) => ({
+                                  ...prev,
+                                  max_selections: e.target.value,
+                                }))
+                              }
+                              className="w-16 rounded-lg bg-card border border-line px-2 py-1 text-xs text-ink"
+                            />
+                          </label>
+                        )}
+                        <label className="inline-flex items-center gap-1.5 text-xs text-ink-secondary">
+                          Order:
+                          <input
+                            type="number"
+                            aria-label="Edit census category sort order"
+                            value={editingCategory.sort_order}
+                            onChange={(e) =>
+                              setEditingCategory((prev) => ({
+                                ...prev,
+                                sort_order: e.target.value,
+                              }))
+                            }
+                            className="w-16 rounded-lg bg-card border border-line px-2 py-1 text-xs text-ink"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      aria-label="Edit census category question prompt"
+                      maxLength={200}
+                      value={editingCategory.prompt}
+                      onChange={(e) =>
+                        setEditingCategory((prev) => ({ ...prev, prompt: e.target.value }))
+                      }
+                      placeholder="Optional question prompt..."
+                      className="w-full rounded-xl bg-card border border-line px-3 py-1.5 text-xs text-ink"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-ink-muted">
+                        Editing preserves existing member census responses.
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setEditingCategory(null)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-card border border-line text-ink-secondary hover:bg-hover"
+                        >
+                          <XMarkIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={busyKey === `edit-cat-${category.id}`}
+                          className="wlm-pressable inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+                        >
+                          <CheckIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                          Save Category
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h4 className="font-display text-sm font-bold text-ink">{category.name}</h4>
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-inset border border-line text-ink-secondary">
+                          {category.selection_mode === 'single'
+                            ? 'Single choice'
+                            : `Multi (max ${category.max_selections})`}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                            category.is_enabled
+                              ? 'bg-sage-bg border-sage-border text-sage-ink'
+                              : 'bg-inset border-line text-ink-muted'
+                          }`}
+                        >
+                          {category.is_enabled ? 'Enabled' : 'Disabled'}
+                        </span>
+                      </div>
+                      {category.prompt && (
+                        <p className="text-xs text-ink-muted mt-0.5">{category.prompt}</p>
+                      )}
+                    </div>
+                    {isAdmin && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busyKey === `toggle-cat-${category.id}`}
+                          onClick={() => handleToggleCategory(category)}
+                          className="px-2.5 py-1 rounded-lg text-xs font-medium bg-card border border-line hover:bg-hover text-ink-secondary"
+                        >
+                          {category.is_enabled ? 'Disable' : 'Enable'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingCategory({
+                              id: category.id,
+                              name: category.name || '',
+                              prompt: category.prompt || '',
+                              selection_mode: category.selection_mode || 'single',
+                              max_selections: category.max_selections || 1,
+                              sort_order: category.sort_order ?? 0,
+                              is_enabled: Boolean(category.is_enabled),
+                            })
+                          }
+                          className="p-1.5 rounded-lg text-ink-secondary hover:bg-hover hover:text-ink transition-colors"
+                          aria-label={`Edit category ${category.name}`}
+                        >
+                          <PencilSquareIcon className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyKey === `del-cat-${category.id}`}
+                          onClick={() =>
+                            setConfirmDelete({
+                              kind: 'category',
+                              target: category,
+                              title: `Delete Census category "${category.name}"?`,
+                              description:
+                                'This permanently deletes the category, its choices, and its saved responses from the Onboarding Census.',
+                              confirmLabel: 'Delete Category',
+                            })
+                          }
+                          className="p-1.5 rounded-lg text-clay-ink hover:bg-clay-bg"
+                          aria-label={`Delete category ${category.name}`}
+                        >
+                          <TrashIcon className="h-4 w-4" />
+                        </button>
+                      </div>
                     )}
                   </div>
-                  {isAdmin && (
-                    <button
-                      type="button"
-                      disabled={busyKey === `del-cat-${category.id}`}
-                      onClick={() =>
-                        setConfirmDelete({
-                          kind: 'category',
-                          target: category,
-                          title: `Delete Census category "${category.name}"?`,
-                          description:
-                            'This permanently deletes the category, its choices, and its saved responses from the Onboarding Census.',
-                          confirmLabel: 'Delete Category',
-                        })
-                      }
-                      className="p-1.5 rounded-lg text-clay-ink hover:bg-clay-bg"
-                      aria-label={`Delete category ${category.name}`}
-                    >
-                      <TrashIcon className="h-4 w-4" />
-                    </button>
-                  )}
-                </div>
+                )}
 
                 {options.length > 0 ? (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                    {options.map((opt) => (
-                      <div
-                        key={opt.id}
-                        className="flex items-center justify-between gap-2 rounded-xl bg-inset border border-line px-3 py-2 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <p className="font-semibold text-ink truncate">
-                            {opt.emoji ? `${opt.emoji} ` : ''}
-                            {opt.label}
-                          </p>
-                          <p className="text-[11px] text-ink-muted truncate">
-                            {opt.role_id
-                              ? `Grants @${roleNameMap.get(opt.role_id) || opt.role_id}`
-                              : 'Answer only (no role)'}
-                          </p>
+                    {options.map((opt) =>
+                      editingCensusOpt?.id === opt.id ? (
+                        <form
+                          key={opt.id}
+                          onSubmit={handleSaveCensusOptEdit}
+                          className="sm:col-span-2 lg:col-span-3 rounded-xl bg-inset border border-accent-border p-3 space-y-2 text-xs"
+                        >
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                            <input
+                              type="text"
+                              aria-label={`Edit label for ${opt.label}`}
+                              required
+                              maxLength={80}
+                              value={editingCensusOpt.label}
+                              onChange={(e) =>
+                                setEditingCensusOpt((prev) => ({ ...prev, label: e.target.value }))
+                              }
+                              placeholder="Choice label"
+                              className="sm:col-span-3 rounded-xl bg-card border border-line px-2.5 py-1.5 text-xs text-ink"
+                            />
+                            <input
+                              type="text"
+                              aria-label={`Edit description for ${opt.label}`}
+                              maxLength={100}
+                              value={editingCensusOpt.description}
+                              onChange={(e) =>
+                                setEditingCensusOpt((prev) => ({
+                                  ...prev,
+                                  description: e.target.value,
+                                }))
+                              }
+                              placeholder="Description (optional)"
+                              className="sm:col-span-3 rounded-xl bg-card border border-line px-2.5 py-1.5 text-xs text-ink"
+                            />
+                            <select
+                              aria-label={`Edit mapped role for ${opt.label}`}
+                              value={editingCensusOpt.role_id}
+                              onChange={(e) =>
+                                setEditingCensusOpt((prev) => ({
+                                  ...prev,
+                                  role_id: e.target.value,
+                                }))
+                              }
+                              className="sm:col-span-3 rounded-xl bg-card border border-line px-2.5 py-1.5 text-xs text-ink"
+                            >
+                              <option value="">Optional mapped role (none)</option>
+                              {safeRoles.map((r) => (
+                                <option key={r.id} value={r.id}>
+                                  @{r.name}
+                                </option>
+                              ))}
+                            </select>
+                            <input
+                              type="text"
+                              aria-label={`Edit emoji for ${opt.label}`}
+                              maxLength={64}
+                              value={editingCensusOpt.emoji}
+                              onChange={(e) =>
+                                setEditingCensusOpt((prev) => ({ ...prev, emoji: e.target.value }))
+                              }
+                              placeholder="Emoji or <:name:id>"
+                              className="sm:col-span-2 rounded-xl bg-card border border-line px-2.5 py-1.5 text-xs text-ink"
+                            />
+                            <input
+                              type="number"
+                              aria-label={`Edit sort order for ${opt.label}`}
+                              value={editingCensusOpt.sort_order}
+                              onChange={(e) =>
+                                setEditingCensusOpt((prev) => ({
+                                  ...prev,
+                                  sort_order: e.target.value,
+                                }))
+                              }
+                              placeholder="Order"
+                              className="sm:col-span-1 rounded-xl bg-card border border-line px-2 py-1.5 text-xs text-ink"
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] text-ink-muted">
+                              Editing preserves existing member responses.
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setEditingCensusOpt(null)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-card border border-line text-ink-secondary hover:bg-hover"
+                              >
+                                <XMarkIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                                Cancel
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={busyKey === `edit-copt-${opt.id}`}
+                                className="wlm-pressable inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+                              >
+                                <CheckIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                                Save
+                              </button>
+                            </div>
+                          </div>
+                        </form>
+                      ) : (
+                        <div
+                          key={opt.id}
+                          className="flex items-center justify-between gap-2 rounded-xl bg-inset border border-line px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-semibold text-ink truncate">
+                              {opt.emoji ? `${opt.emoji} ` : ''}
+                              {opt.label}
+                            </p>
+                            <p className="text-[11px] text-ink-muted truncate">
+                              {opt.role_id
+                                ? `Grants @${roleNameMap.get(opt.role_id) || opt.role_id}`
+                                : 'Answer only (no role)'}
+                            </p>
+                          </div>
+                          {isAdmin && (
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingCensusOpt({
+                                    id: opt.id,
+                                    label: opt.label || '',
+                                    description: opt.description || '',
+                                    emoji: opt.emoji || '',
+                                    role_id: opt.role_id || '',
+                                    sort_order: opt.sort_order ?? 0,
+                                  })
+                                }
+                                className="text-ink-muted hover:text-ink p-1"
+                                aria-label={`Edit ${opt.label}`}
+                              >
+                                <PencilSquareIcon className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyKey === `del-copt-${opt.id}`}
+                                onClick={() =>
+                                  setConfirmDelete({
+                                    kind: 'censusOption',
+                                    target: opt,
+                                    title: `Remove Census choice "${opt.label}"?`,
+                                    description:
+                                      'This removes this choice and its response counts from the Onboarding Census.',
+                                    confirmLabel: 'Remove Choice',
+                                  })
+                                }
+                                className="text-ink-muted hover:text-clay-ink p-1"
+                                aria-label={`Remove ${opt.label}`}
+                              >
+                                <TrashIcon className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          )}
                         </div>
-                        {isAdmin && (
-                          <button
-                            type="button"
-                            disabled={busyKey === `del-copt-${opt.id}`}
-                            onClick={() =>
-                              setConfirmDelete({
-                                kind: 'censusOption',
-                                target: opt,
-                                title: `Remove Census choice "${opt.label}"?`,
-                                description:
-                                  'This removes this choice and its response counts from the Onboarding Census.',
-                                confirmLabel: 'Remove Choice',
-                              })
-                            }
-                            className="text-ink-muted hover:text-clay-ink p-1"
-                            aria-label={`Remove ${opt.label}`}
-                          >
-                            <TrashIcon className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                      )
+                    )}
                   </div>
                 ) : (
                   <p className="text-xs text-ink-muted">No options in this category yet.</p>
@@ -1016,7 +1679,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                         }))
                       }
                       placeholder="Description (optional)"
-                      className="sm:col-span-3 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
+                      className="sm:col-span-2 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
                     />
                     <select
                       aria-label={`Mapped role for choice in ${category.name}`}
@@ -1039,7 +1702,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                     <input
                       type="text"
                       aria-label={`Choice emoji for ${category.name}`}
-                      maxLength={16}
+                      maxLength={64}
                       value={draft.emoji}
                       onChange={(e) =>
                         setCensusOptionDrafts((prev) => ({
@@ -1047,8 +1710,8 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                           [category.id]: { ...draft, emoji: e.target.value },
                         }))
                       }
-                      placeholder="Emoji"
-                      className="sm:col-span-1 rounded-xl bg-inset border border-line px-2 py-1.5 text-xs text-ink"
+                      placeholder="Emoji or <:name:id>"
+                      className="sm:col-span-2 rounded-xl bg-inset border border-line px-2 py-1.5 text-xs text-ink"
                     />
                     <button
                       type="submit"

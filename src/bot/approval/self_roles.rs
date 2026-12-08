@@ -27,6 +27,9 @@ use crate::state::AppState;
 pub const ROLES_CUSTOM_ID_PREFIX: &str = "roles:";
 const GROUPS_PER_PAGE: usize = 3;
 
+/// Shared strict permission denylist for cosmetic self-assignable roles and automatic XP level
+/// milestone reward roles. Blocks all administrative, moderation, audit, expression, and event
+/// management permissions.
 pub fn dangerous_self_role_permissions() -> Permissions {
     Permissions::ADMINISTRATOR
         | Permissions::MANAGE_GUILD
@@ -45,7 +48,19 @@ pub fn dangerous_self_role_permissions() -> Permissions {
         | Permissions::DEAFEN_MEMBERS
         | Permissions::MOVE_MEMBERS
         | Permissions::MANAGE_EVENTS
+        | Permissions::CREATE_EVENTS
         | Permissions::MANAGE_GUILD_EXPRESSIONS
+}
+
+/// Reject moderation/restriction role names (`Muted`, `Quarantine`, `Jailed`, `Restricted`, etc.)
+/// from ever being exposed as self-assignable or automatic XP reward roles.
+pub fn validate_self_assignable_role_name(role_name: &str) -> Result<(), &'static str> {
+    if super::is_restricted_role_name(role_name) {
+        return Err(
+            "Moderation restriction roles (such as Muted, Quarantine, or Jailed) cannot be self-assigned or granted as automatic rewards.",
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -134,6 +149,7 @@ pub fn validate_self_assignable_role_in_guild(
     supporter_role_id: Option<u64>,
     splatted_role_id: Option<u64>,
 ) -> Result<(), &'static str> {
+    validate_self_assignable_role_name(&role.name)?;
     let bot_top_rank = guild.members.get(&bot_id).and_then(|bm| {
         bm.roles
             .iter()
@@ -176,24 +192,80 @@ pub(crate) async fn is_guild_admin(ctx: BotContext<'_>) -> bool {
     })
 }
 
-pub(crate) fn check_member_self_service_eligible(
-    member: &Member,
+/// Pure, unit-testable eligibility guard for `/roles` and `/census` self-service role pickers.
+/// Blocks bots, pending/guest members, members holding any moderation restriction role
+/// (`Muted`, `Quarantine`, `Jailed`, `Restricted`), unapproved waiting-room holders, and
+/// stranded roleless joiners whenever `approval_enabled && approval_member_role_id.is_some()`.
+pub fn check_member_self_service_eligible_attrs(
+    is_bot: bool,
+    is_pending: bool,
+    is_guest: bool,
+    has_restricted_role: bool,
+    is_staff_or_owner: bool,
+    member_roles: &[RoleId],
     gcfg: &ResolvedGuildConfig,
 ) -> Result<(), &'static str> {
-    if member.user.bot() {
+    if is_bot {
         return Err("Bots cannot use self-service role pickers.");
     }
-    if member.pending() || member.flags.contains(GuildMemberFlags::IS_GUEST) {
+    if is_pending || is_guest {
         return Err("Please complete server onboarding before picking roles.");
     }
-    if gcfg.approval_enabled
-        && gcfg
+    if has_restricted_role {
+        return Err(
+            "Your account currently has a moderation restriction role and cannot use self-service role pickers.",
+        );
+    }
+    if gcfg.approval_enabled {
+        if gcfg
             .approval_unapproved_role_id
-            .is_some_and(|rid| member.roles.contains(&RoleId::new(rid)))
-    {
-        return Err("Please finish waiting-room approval before picking self-assignable roles.");
+            .is_some_and(|rid| member_roles.contains(&RoleId::new(rid)))
+        {
+            return Err(
+                "Please finish waiting-room approval before picking self-assignable roles.",
+            );
+        }
+        if !is_staff_or_owner
+            && gcfg
+                .approval_member_role_id
+                .is_some_and(|rid| !member_roles.contains(&RoleId::new(rid)))
+        {
+            return Err(
+                "Please finish waiting-room approval before picking self-assignable roles.",
+            );
+        }
     }
     Ok(())
+}
+
+pub(crate) fn check_member_self_service_eligible(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    member: &Member,
+    config: &crate::config::AppConfig,
+    gcfg: &ResolvedGuildConfig,
+) -> Result<(), &'static str> {
+    let has_restricted = super::member_has_restricted_role(cache, guild_id, &member.roles);
+    let is_staff_or_owner = config.bot_owner_ids.contains(&member.user.id.get())
+        || cache.guild(guild_id).is_some_and(|g| {
+            g.owner_id == member.user.id
+                || super::is_staff_member(
+                    config,
+                    gcfg,
+                    member.user.id.get(),
+                    &member.roles,
+                    g.member_permissions(member),
+                )
+        });
+    check_member_self_service_eligible_attrs(
+        member.user.bot(),
+        member.pending(),
+        member.flags.contains(GuildMemberFlags::IS_GUEST),
+        has_restricted,
+        is_staff_or_owner,
+        &member.roles,
+        gcfg,
+    )
 }
 
 /// Build the persistent Components V2 panel posted into a channel by `/setup-roles-panel` or the dashboard.
@@ -444,7 +516,9 @@ pub async fn roles(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     };
 
-    if let Err(msg) = check_member_self_service_eligible(&member, &gcfg) {
+    if let Err(msg) =
+        check_member_self_service_eligible(ctx.cache(), guild_id, &member, &state.config, &gcfg)
+    {
         send_v2_deferred(
             ctx,
             vec![container(
@@ -673,7 +747,13 @@ pub async fn handle_self_roles_interaction(
                 .await;
                 return true;
             };
-            if let Err(msg) = check_member_self_service_eligible(&member, &gcfg) {
+            if let Err(msg) = check_member_self_service_eligible(
+                &ctx.cache,
+                guild_id,
+                &member,
+                &state.config,
+                &gcfg,
+            ) {
                 edit_comp_v2(
                     &ctx.http,
                     comp,
@@ -704,8 +784,37 @@ pub async fn handle_self_roles_interaction(
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1);
             let Ok(member) = guild_id.member(&ctx.http, user_id).await else {
+                edit_comp_v2(
+                    &ctx.http,
+                    comp,
+                    vec![container(
+                        Color::RED,
+                        vec![text(
+                            "### ⚠️ Could Not Verify Membership\nYou need to be a current member of this server to browse self-assignable roles.",
+                        )],
+                    )],
+                )
+                .await;
                 return true;
             };
+            if let Err(msg) = check_member_self_service_eligible(
+                &ctx.cache,
+                guild_id,
+                &member,
+                &state.config,
+                &gcfg,
+            ) {
+                edit_comp_v2(
+                    &ctx.http,
+                    comp,
+                    vec![container(
+                        Color::GOLD,
+                        vec![text(format!("### ⏳ Not Yet Available\n{msg}"))],
+                    )],
+                )
+                .await;
+                return true;
+            }
             let groups = self_roles::list_groups_with_options(&state.pool, gid, true)
                 .await
                 .unwrap_or_default();
@@ -748,7 +857,13 @@ pub async fn handle_self_roles_interaction(
                 .await;
                 return true;
             };
-            if let Err(msg) = check_member_self_service_eligible(&member, &gcfg) {
+            if let Err(msg) = check_member_self_service_eligible(
+                &ctx.cache,
+                guild_id,
+                &member,
+                &state.config,
+                &gcfg,
+            ) {
                 edit_comp_v2(
                     &ctx.http,
                     comp,
@@ -790,6 +905,13 @@ pub async fn handle_self_roles_interaction(
 
             let (supporter_role_id, splatted_role_id) =
                 resolve_reserved_extra_roles(state, gid).await;
+            let reward_role_ids: HashSet<u64> =
+                db::levels::list_level_role_rewards(&state.pool, gid)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|r| from_db_id(r.role_id).map(|nz| nz.get()))
+                    .collect();
             let bot_id = ctx.cache.current_user().id;
 
             let option_role_ids: HashSet<u64> = group_data
@@ -836,6 +958,13 @@ pub async fn handle_self_roles_interaction(
             };
 
             for rid in to_add {
+                if reward_role_ids.contains(&rid) {
+                    skipped_errors.push(format!(
+                        "**{}** is an earned XP milestone role and cannot be self-assigned",
+                        label_for(rid)
+                    ));
+                    continue;
+                }
                 let valid = ctx.cache.guild(guild_id).map(|g| {
                     g.roles.get(&RoleId::new(rid)).map(|role| {
                         validate_self_assignable_role_in_guild(
@@ -878,6 +1007,13 @@ pub async fn handle_self_roles_interaction(
             }
 
             for rid in to_remove {
+                if reward_role_ids.contains(&rid) {
+                    skipped_errors.push(format!(
+                        "**{}** is an earned XP milestone role and cannot be changed here",
+                        label_for(rid)
+                    ));
+                    continue;
+                }
                 let valid = ctx.cache.guild(guild_id).map(|g| {
                     g.roles.get(&RoleId::new(rid)).map(|role| {
                         validate_self_assignable_role_in_guild(

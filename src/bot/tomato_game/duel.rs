@@ -16,7 +16,10 @@ use crate::db;
 use super::cards::{action_card, edit_v2_message, update_or_edit_v2};
 use super::duel_round::{RoundOutcome, run_duel_round};
 use super::throw::spawn_ephemeral_notice;
-use super::{UserSetGuard, ensure_configured_guild, reject_with_cooldown_refund};
+use super::{
+    UserSetGuard, ensure_configured_guild, ensure_game_channel_allowed,
+    reject_with_cooldown_refund, tomato_runtime_scope_bucket,
+};
 
 const CHALLENGE_TIMEOUT_SECS: u64 = 30;
 const REMATCH_WINDOW_SECS: u64 = 20;
@@ -115,7 +118,11 @@ pub async fn tomato_duel(
         .await;
     }
     let gcfg = state.guild_config(gid).await;
+    if !ensure_game_channel_allowed(ctx, gid, &gcfg).await? {
+        return Ok(());
+    }
     let scope_key = gcfg.tomato_scope_key.as_str();
+    let scope_bucket = tomato_runtime_scope_bucket(&gcfg);
     let c_stats = db::tomato::get_stats(pool, scope_key, c_id).await?;
     let o_stats = db::tomato::get_stats(pool, scope_key, o_id).await?;
 
@@ -175,9 +182,11 @@ pub async fn tomato_duel(
         .await;
     }
 
-    let Some(_duel_guard) =
-        UserSetGuard::try_acquire_pair(&state.tomato_active_duels, (gid, c_id), (gid, o_id))
-    else {
+    let Some(_duel_guard) = UserSetGuard::try_acquire_pair(
+        &state.tomato_active_duels,
+        (scope_bucket, c_id),
+        (scope_bucket, o_id),
+    ) else {
         return reject_with_cooldown_refund(
             ctx,
             "One of you is already in a duel. Wait for it to wrap up!",

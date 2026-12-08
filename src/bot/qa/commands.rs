@@ -46,10 +46,35 @@ pub async fn ask(ctx: BotContext<'_>) -> Result<(), BotError> {
         send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
         return Ok(());
     }
-    if state
-        .is_privacy_restricted(guild_id.get(), ctx.author().id.get(), "qa_participation")
-        .await
-    {
+    let (gcfg, author_member, restricted, cfg_res, categories_res, tags_res) = tokio::join!(
+        state.guild_config(guild_id.get()),
+        ctx.author_member(),
+        state.is_privacy_restricted(guild_id.get(), ctx.author().id.get(), "qa_participation"),
+        qa::get_settings(&state.pool, guild_id.get()),
+        qa::list_categories(&state.pool, guild_id.get(), true),
+        qa::list_tags(&state.pool, guild_id.get()),
+    );
+    let approval_err = match author_member {
+        Some(member) => crate::bot::approval::is_member_approved_for_community(
+            ctx.cache(),
+            guild_id,
+            &member,
+            &state.config,
+            &gcfg,
+        )
+        .err(),
+        None if gcfg.approval_enabled => {
+            Some("Could not verify your server membership right now. Please try again in a moment.")
+        }
+        None => None,
+    };
+    if let Some(msg) = approval_err {
+        ctx.defer_ephemeral().await?;
+        let card = build_info_card(Color::GOLD, "Not Yet Available", msg);
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
+    if restricted {
         ctx.defer_ephemeral().await?;
         let card = build_info_card(
             Color::GOLD,
@@ -59,7 +84,7 @@ pub async fn ask(ctx: BotContext<'_>) -> Result<(), BotError> {
         send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
         return Ok(());
     }
-    let cfg = qa::get_settings(&state.pool, guild_id.get()).await?;
+    let cfg = cfg_res?;
     if !cfg.enabled {
         ctx.defer_ephemeral().await?;
         let card = build_info_card(
@@ -71,7 +96,7 @@ pub async fn ask(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
 
-    let categories = qa::list_categories(&state.pool, guild_id.get(), true).await?;
+    let categories = categories_res?;
     if categories.is_empty() {
         ctx.defer_ephemeral().await?;
         let card = build_info_card(
@@ -86,7 +111,7 @@ pub async fn ask(ctx: BotContext<'_>) -> Result<(), BotError> {
     if categories.len() <= MAX_DISCORD_SELECT_OPTIONS
         && let poise::Context::Application(app_ctx) = ctx
     {
-        let tags = qa::list_tags(&state.pool, guild_id.get()).await?;
+        let tags = tags_res?;
         let modal = build_ask_modal(&categories, &tags);
         app_ctx
             .interaction
@@ -135,6 +160,7 @@ pub async fn browse(ctx: BotContext<'_>) -> Result<(), BotError> {
         guild_id.get(),
         &QuestionFilter {
             status: Some("approved"),
+            enabled_categories_only: true,
             limit: LIST_PAGE_SIZE,
             offset: 0,
             ..Default::default()
@@ -182,11 +208,11 @@ pub async fn search(
         return Ok(());
     }
 
-    match qa::search_questions(
+    match qa::search_public_questions(
         &state.pool,
         guild_id.get(),
         &query,
-        Some("approved"),
+        None,
         None,
         LIST_PAGE_SIZE,
         0,
@@ -379,17 +405,7 @@ pub async fn post_qa_hub_panel(
     channel_id: ChannelId,
 ) -> Result<Message, BotError> {
     let categories = qa::list_categories(&state.pool, guild_id, true).await?;
-    let (_, approved_count) = qa::list_questions(
-        &state.pool,
-        guild_id,
-        &QuestionFilter {
-            status: Some("approved"),
-            limit: 1,
-            offset: 0,
-            ..Default::default()
-        },
-    )
-    .await?;
+    let approved_count = qa::count_approved_questions(&state.pool, guild_id).await?;
 
     let components = build_hub_panel_components(approved_count, categories.len());
     let msg = channel_id

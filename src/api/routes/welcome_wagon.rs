@@ -4,8 +4,8 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
+use poise::serenity_prelude::{GuildId, GuildMemberFlags, RoleId};
 use serde::Serialize;
-use serenity::model::id::{GuildId, RoleId};
 use tracing::{error, warn};
 
 use super::entities::{enrich_mod_log_rows, resolve_guild_entities};
@@ -86,10 +86,13 @@ pub async fn get_new_members(
 ) -> Result<Json<WelcomeWagonResponse>, ApiError> {
     let guild_id_raw = staff.require_guild_id()?;
     let gcfg = state.guild_config(guild_id_raw).await;
-    let Some(role_id_raw) = gcfg.welcome_new_in_town_role_id else {
+    let Some(role_id_raw) = gcfg
+        .welcome_new_in_town_role_id
+        .filter(|_| gcfg.welcome_wagon_ready())
+    else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "New In Town role is not configured for this server yet.",
+            "Welcome Wagon is not enabled or its required roles are not configured for this server yet.",
         ));
     };
 
@@ -344,26 +347,62 @@ pub async fn get_waiting_room_members(
             members: vec![],
         });
     };
-    let gcfg = state.guild_config(gid).await;
-    let (Some(unapproved_id), Some(handle)) = (
-        gcfg.approval_unapproved_role_id,
-        state.discord_handle().await,
-    ) else {
+    let Some(handle) = state.discord_handle().await else {
         return Json(WaitingRoomResponse {
             bot_connected: false,
             count: 0,
             members: vec![],
         });
     };
+    let gcfg = state.guild_config(gid).await;
+    if !gcfg.approval_ready() {
+        return Json(WaitingRoomResponse {
+            bot_connected: true,
+            count: 0,
+            members: vec![],
+        });
+    }
 
-    let unapproved_role = RoleId::new(unapproved_id);
+    let unapproved_role = gcfg.approval_unapproved_role_id.map(RoleId::new);
+    let member_role = gcfg.approval_member_role_id.map(RoleId::new);
     let mut members: Vec<WaitingRoomMemberDto> = handle
         .cache
         .guild(GuildId::new(gid))
         .map(|g| {
             g.members
                 .iter()
-                .filter(|m| !m.user.bot() && m.roles.contains(&unapproved_role))
+                .filter(|m| {
+                    !m.user.bot()
+                        && m.user.id != g.owner_id
+                        && !m.pending()
+                        && !m.flags.contains(GuildMemberFlags::IS_GUEST)
+                })
+                .filter(|m| {
+                    let has_unapp = unapproved_role.is_some_and(|r| m.roles.contains(&r));
+                    let has_member = member_role.is_some_and(|r| m.roles.contains(&r));
+                    if !has_unapp && has_member {
+                        return false;
+                    }
+                    if !has_unapp && member_role.is_none() {
+                        return false;
+                    }
+                    let has_restricted = m.roles.iter().any(|rid| {
+                        g.roles
+                            .get(rid)
+                            .is_some_and(|r| crate::bot::approval::is_restricted_role_name(&r.name))
+                    });
+                    if has_restricted {
+                        return false;
+                    }
+                    has_unapp
+                        || !crate::bot::approval::is_staff_member(
+                            &state.config,
+                            &gcfg,
+                            m.user.id.get(),
+                            &m.roles,
+                            g.member_permissions(m),
+                        )
+                })
                 .map(|m| WaitingRoomMemberDto {
                     id: m.user.id.get().to_string(),
                     username: m.user.name.to_string(),

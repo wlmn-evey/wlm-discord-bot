@@ -1065,6 +1065,43 @@ pub async fn clear_splatted_across_tomato_network(
     }
 }
 
+/// Remove the Discord `🍅 Splatted` role across all `guild_ids` where an erased member held
+/// a splatted state before GDPR Art. 17 erasure deleted `tomato_splatted_states` (`CHAOS-05`).
+///
+/// Unlike `clear_splatted_across_tomato_network`, this helper NEVER writes a retry sentinel back
+/// into `tomato_splatted_states` so erased user PII is never resurrected in PostgreSQL.
+pub async fn clear_splatted_for_erased_guilds(state: &AppState, guild_ids: &[u64], user_id: u64) {
+    if guild_ids.is_empty() {
+        return;
+    }
+    let Some(handle) = state.discord_handle().await else {
+        warn!(
+            user_id,
+            guilds = ?guild_ids,
+            "Discord offline during GDPR erasure; skipping live 🍅 Splatted role removal without recreating DB state"
+        );
+        return;
+    };
+    let target = UserId::new(user_id);
+    let mut seen = std::collections::HashSet::with_capacity(guild_ids.len());
+    for &gid in guild_ids {
+        if !seen.insert(gid) {
+            continue;
+        }
+        let lock = splatted_user_lock(gid, user_id);
+        let _guard = lock.lock().await;
+        let _ = clear_splatted_role(
+            &handle.http,
+            &handle.cache,
+            state,
+            GuildId::new(gid),
+            target,
+            false,
+        )
+        .await;
+    }
+}
+
 /// Best-effort background cleanup when an admin disables or changes the configured `🍅 Splatted`
 /// role in the dashboard, removing the previous cosmetic role from any currently tracked wearers.
 pub fn spawn_old_splatted_role_cleanup(state: AppState, guild_id: GuildId, old_role_id: RoleId) {
@@ -1112,13 +1149,33 @@ pub fn spawn_old_splatted_role_cleanup(state: AppState, guild_id: GuildId, old_r
     });
 }
 
-/// Background sweeper that removes expired `🍅 Splatted` roles every 60 seconds (survives restarts).
+/// Background sweeper that removes expired `🍅 Splatted` roles every 60 seconds (survives restarts)
+/// and reconciles stale `'active'` Tomato Duel escrows on startup and periodic sweeps (`PERF-12`,
+/// `CHAOS-08 / GAME-09`).
 pub fn spawn_splatted_cleanup_task(state: AppState) {
     let worker_state = state.clone();
     state.spawn_tracked(async move {
         let state = worker_state;
+        // Startup crash-recovery: refund any active duel escrows left by an unclean restart.
+        match db::tomato::refund_stale_duel_escrows(&state.pool, Utc::now(), 0).await {
+            Ok(refunded) if refunded > 0 => {
+                info!(
+                    refunded,
+                    "Refunded stale active Tomato duel escrows on startup"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Failed to reconcile stale active Tomato duel escrows on startup"
+                );
+            }
+        }
+
         let start = tokio::time::Instant::now() + Duration::from_secs(15);
         let mut interval = tokio::time::interval_at(start, Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = state.shutdown.cancelled() => {
@@ -1128,6 +1185,22 @@ pub fn spawn_splatted_cleanup_task(state: AppState) {
                 _ = interval.tick() => {
                     ensure_configured_splatted_role_priority_once(&state).await;
                     sweep_expired_splatted_once(&state).await;
+                    match db::tomato::refund_stale_duel_escrows(&state.pool, Utc::now(), 120).await
+                    {
+                        Ok(refunded) if refunded > 0 => {
+                            info!(
+                                refunded,
+                                "Refunded stale active Tomato duel escrows during sweeper tick"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "Failed to reconcile stale active Tomato duel escrows"
+                            );
+                        }
+                    }
                 }
             }
         }

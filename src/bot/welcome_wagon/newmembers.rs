@@ -13,7 +13,9 @@ use crate::bot::ui::{
     reply_modal_ephemeral, revoked_access_card, send_v2_deferred, spawn_ephemeral_click_notice,
     update_v2_component,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry_for_user};
+use crate::db;
+use crate::db::admin_audit::AuditCategory;
 
 use super::newmembers_actions::{execute_quick_graduate_batch, load_new_member_entries};
 use super::newmembers_render::{
@@ -387,7 +389,58 @@ pub async fn newmembers(
                                 _ => Err(OnboardingError::Validation("Unknown queue action.".into())),
                             };
                             match res {
-                                Ok(msg) => msg,
+                                Ok(msg) => {
+                                    let target_label = ctx
+                                        .cache()
+                                        .guild(guild_id)
+                                        .and_then(|g| {
+                                            g.members
+                                                .get(&serenity::UserId::new(target_id))
+                                                .map(|m| m.display_name().to_string())
+                                        })
+                                        .unwrap_or_else(|| format!("User {target_id}"));
+                                    let (audit_action, audit_summary) = match queue_action {
+                                        "claim" => (
+                                            "onboarding.welcome_queue_claimed",
+                                            "Claimed newcomer in Welcome Queue via /newmembers",
+                                        ),
+                                        "unclaim" => (
+                                            "onboarding.welcome_queue_unclaimed",
+                                            "Released newcomer claim in Welcome Queue via /newmembers",
+                                        ),
+                                        "engage" => (
+                                            "onboarding.welcome_queue_engaged",
+                                            "Marked newcomer as engaged in Welcome Queue via /newmembers",
+                                        ),
+                                        "revert" => (
+                                            "onboarding.welcome_queue_reverted",
+                                            "Reverted newcomer from engaged in Welcome Queue via /newmembers",
+                                        ),
+                                        _ => (
+                                            "onboarding.welcome_queue_note_updated",
+                                            "Updated Welcome Queue handoff note via /newmembers",
+                                        ),
+                                    };
+                                    let _ = db::admin_audit::record(
+                                        &state.pool,
+                                        audit_entry_for_user(
+                                            &actor.user,
+                                            guild_id.get(),
+                                            AuditCategory::Onboarding,
+                                            audit_action,
+                                            audit_summary,
+                                        )
+                                        .target_member(target_id, &target_label)
+                                        .details(
+                                            serde_json::json!({
+                                                "queue_action": queue_action,
+                                                "has_note": !note_text.is_empty(),
+                                            }),
+                                        ),
+                                    )
+                                    .await;
+                                    msg
+                                }
                                 Err(OnboardingError::AlreadyClaimedBy(other)) => {
                                     format!("⚠️ <@{target_id}> is already claimed by <@{other}>.")
                                 }

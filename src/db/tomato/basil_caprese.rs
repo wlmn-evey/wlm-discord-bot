@@ -164,6 +164,19 @@ pub async fn get_user_splatted_until(
     Ok(row.map(|(ts,)| ts))
 }
 
+/// List every `guild_id` where `user_id` currently has a `tomato_splatted_states` row.
+pub async fn list_user_splatted_guilds(pool: &PgPool, user_id: u64) -> sqlx::Result<Vec<u64>> {
+    let rows: Vec<(i64,)> =
+        sqlx::query_as("SELECT guild_id FROM tomato_splatted_states WHERE user_id = $1")
+            .bind(user_id as i64)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(gid,)| u64::try_from(gid).ok())
+        .collect())
+}
+
 /// Persist a visible per-guild `🍅 SPLATTED` expiration timestamp ONLY if the member is in Full Game mode.
 pub async fn mark_user_splatted(
     pool: &PgPool,

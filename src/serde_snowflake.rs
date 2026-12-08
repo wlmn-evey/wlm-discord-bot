@@ -104,6 +104,74 @@ pub fn normalize_reason(input: &str, max_chars: usize) -> String {
     }
 }
 
+/// Maximum URL percent-encoded byte length accepted by Discord's `X-Audit-Log-Reason` header.
+pub const DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES: usize = 512;
+
+fn audit_reason_char_encoded_bytes(ch: char) -> usize {
+    if ch.is_ascii_alphanumeric() {
+        1
+    } else {
+        ch.len_utf8() * 3
+    }
+}
+
+/// Sanitize and clamp a Discord `X-Audit-Log-Reason` header string on UTF-8 character boundaries
+/// so its URL percent-encoded byte length (matching Serenity's `NON_ALPHANUMERIC` header encoder,
+/// which is strictly conservative relative to RFC 3986) never exceeds `max_encoded_bytes`
+/// (Discord enforces a hard 512-byte limit).
+pub fn truncate_discord_audit_reason(raw: &str, max_encoded_bytes: usize) -> String {
+    if max_encoded_bytes == 0 {
+        return String::new();
+    }
+    let no_nul = strip_nul_bytes(raw);
+    let mut cleaned = String::with_capacity(no_nul.len());
+    let mut prev_space = false;
+    for ch in no_nul.trim().chars() {
+        let normalized = if ch.is_control() { ' ' } else { ch };
+        if normalized == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        cleaned.push(normalized);
+    }
+    let trimmed = cleaned.trim();
+    let total_encoded: usize = trimmed.chars().map(audit_reason_char_encoded_bytes).sum();
+    if total_encoded <= max_encoded_bytes {
+        return trimmed.to_string();
+    }
+
+    // "..." encodes to `%2E%2E%2E` (9 bytes) under `NON_ALPHANUMERIC`.
+    const ELLIPSIS: &str = "...";
+    const ELLIPSIS_ENCODED_BYTES: usize = 9;
+    let use_ellipsis = max_encoded_bytes >= ELLIPSIS_ENCODED_BYTES;
+    let budget = if use_ellipsis {
+        max_encoded_bytes - ELLIPSIS_ENCODED_BYTES
+    } else {
+        max_encoded_bytes
+    };
+
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in trimmed.chars() {
+        let cost = audit_reason_char_encoded_bytes(ch);
+        if used + cost > budget {
+            break;
+        }
+        out.push(ch);
+        used += cost;
+    }
+    let out = out.trim_end().to_string();
+    if use_ellipsis {
+        format!("{out}{ELLIPSIS}")
+    } else {
+        out
+    }
+}
+
 /// Convert an ISO-8601 / RFC 3339 timestamp string into a Discord dynamic relative timestamp (`<t:UNIX:R>`),
 /// falling back gracefully to inline code if parsing fails.
 pub fn format_discord_timestamp(iso: &str) -> String {

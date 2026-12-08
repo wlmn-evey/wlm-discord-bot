@@ -18,7 +18,10 @@ use crate::db;
 
 use super::cards::{edit_v2_message, update_or_edit_v2};
 use super::throw::spawn_ephemeral_notice;
-use super::{UserSetGuard, ensure_configured_guild, reject_with_cooldown_refund, roll_range};
+use super::{
+    UserSetGuard, ensure_configured_guild, ensure_game_channel_allowed,
+    reject_with_cooldown_refund, roll_range, tomato_runtime_scope_bucket,
+};
 
 const RUSH_DURATION_SECS: u64 = 45;
 const RUSH_CHANNEL_COOLDOWN_SECS: u64 = 120;
@@ -210,6 +213,9 @@ pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
     }
 
     let gcfg = state.guild_config(gid).await;
+    if !ensure_game_channel_allowed(ctx, gid, &gcfg).await? {
+        return Ok(());
+    }
     let scope_key = gcfg.tomato_scope_key.as_str();
 
     if db::tomato::get_stats(pool, scope_key, ctx.author().id.get())
@@ -239,8 +245,9 @@ pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
         .await;
     }
 
-    // Scope active lock and cooldown server-wide so hopping channels or threads cannot bypass it.
-    let scope_id = gid;
+    // Scope active lock and cooldown across the guild or shared Community Network economy (`GAME-07`)
+    // so hopping channels, threads, or linked servers cannot bypass the active lock or 120s cooldown.
+    let scope_id = tomato_runtime_scope_bucket(&gcfg);
     let now_inst = Instant::now();
     let remaining_cd = state
         .caprese_channel_cooldowns

@@ -358,15 +358,17 @@ impl PrivacySettingsRow {
 pub use consents::{grant_consent, list_active_consents, revoke_consent};
 pub use dsr::{
     PrivacySettingsUpdate, execute_dsr_erasure_with_audit, execute_dsr_erasure_with_audit_outcome,
-    get_dsr, get_privacy_settings, list_dsr_archive, list_dsr_archive_for_guild, list_dsrs,
-    resolve_effective_dsr_url, submit_dsr, update_dsr, update_dsr_with_audit,
-    upsert_privacy_settings, verify_dsr_identity, verify_dsr_identity_with_audit,
+    execute_dsr_erasure_with_audit_outcome_named, get_dsr, get_privacy_settings, list_dsr_archive,
+    list_dsr_archive_for_guild, list_dsrs, resolve_effective_dsr_url, submit_dsr, update_dsr,
+    update_dsr_with_audit, update_dsr_with_audit_named, upsert_privacy_settings,
+    verify_dsr_identity, verify_dsr_identity_with_audit, verify_dsr_identity_with_audit_named,
 };
 pub use erasure::{
     ErasureExecutionOptions, ErasureExecutionOutcome, ErasureStepResult, ErasureSummary,
     PrivacyScope, execute_member_erasure, execute_member_erasure_returning_donor_guilds,
     execute_member_erasure_scoped, execute_member_erasure_scoped_with_options,
-    execute_network_member_erasure, execute_network_member_erasure_outcome, preview_member_erasure,
+    execute_network_member_erasure, execute_network_member_erasure_outcome,
+    execute_network_member_erasure_outcome_named, preview_member_erasure,
     preview_member_erasure_scoped, preview_network_member_erasure,
 };
 pub use export::{

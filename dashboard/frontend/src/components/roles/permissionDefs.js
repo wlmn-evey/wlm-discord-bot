@@ -674,8 +674,18 @@ export function channelKindIcon(kind) {
 }
 
 export function parseBitfield(raw) {
+  if (typeof raw === 'bigint') {
+    return raw >= 0n ? raw : 0n;
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 0) return 0n;
+    return BigInt(raw);
+  }
+  if (raw === null || raw === undefined) return 0n;
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) return 0n;
   try {
-    return BigInt(raw || '0');
+    return BigInt(trimmed);
   } catch {
     return 0n;
   }

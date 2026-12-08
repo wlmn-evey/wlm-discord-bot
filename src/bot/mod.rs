@@ -409,6 +409,13 @@ pub(crate) async fn verify_channel_belongs_to_guild(
     }
 }
 
+/// Persisted job key tracking whether legacy guild-scoped slash commands have already been
+/// cleared for a guild (`PERF-10`) so restarts do not re-issue redundant `set_commands(&[])`
+/// REST calls against every guild.
+pub const JOB_LEGACY_GUILD_COMMANDS_CLEARED: &str = "legacy_guild_commands_cleared";
+const GUILD_STARTUP_PACING_DELAY: Duration = Duration::from_millis(250);
+const GUILD_RESUME_PACING_DELAY: Duration = Duration::from_millis(150);
+
 async fn register_commands_with_retry(
     http: Arc<serenity::Http>,
     state: AppState,
@@ -423,22 +430,66 @@ async fn register_commands_with_retry(
         match poise::builtins::register_globally(&http, &commands).await {
             Ok(()) => {
                 info!(commands = count, "Registered global slash commands");
-                // Clear guild-scoped commands across all active/connected guilds (plus legacy
-                // primary guild) so no server retains duplicate slash commands alongside globals.
-                let mut clear_gids: HashSet<u64> = connected_gids.iter().copied().collect();
+                // Clear legacy guild-scoped commands once per guild (tracked in
+                // `scheduled_job_runs`) so servers do not retain duplicate slash commands
+                // alongside globals without hammering Discord REST on every restart (`PERF-10`).
+                let mut clear_gids_set: HashSet<u64> = connected_gids.iter().copied().collect();
                 for gid in state.active_guild_ids().await {
-                    clear_gids.insert(gid);
+                    clear_gids_set.insert(gid);
                 }
                 if let Some(gid) = state.config.guild_id {
-                    clear_gids.insert(gid);
+                    clear_gids_set.insert(gid);
                 }
+                let mut clear_gids: Vec<u64> = clear_gids_set.into_iter().collect();
+                clear_gids.sort_unstable();
+
+                let mut cleared_requests = 0usize;
                 for gid in clear_gids {
-                    if let Err(err) = GuildId::new(gid).set_commands(&http, &[]).await {
-                        warn!(
-                            guild_id = gid,
-                            error = %err,
-                            "Failed to clear guild-scoped slash commands (duplicate commands may appear until /sync runs)"
-                        );
+                    if state.shutdown.is_cancelled() {
+                        return;
+                    }
+                    if matches!(
+                        crate::db::jobs::get_last_run(
+                            &state.pool,
+                            gid,
+                            JOB_LEGACY_GUILD_COMMANDS_CLEARED,
+                        )
+                        .await,
+                        Ok(Some(_))
+                    ) {
+                        continue;
+                    }
+                    if cleared_requests > 0 {
+                        tokio::select! {
+                            biased;
+                            _ = state.shutdown.cancelled() => return,
+                            _ = tokio::time::sleep(GUILD_STARTUP_PACING_DELAY) => {}
+                        }
+                    }
+                    cleared_requests += 1;
+                    match GuildId::new(gid).set_commands(&http, &[]).await {
+                        Ok(_) => {
+                            if let Err(err) = crate::db::jobs::record_run(
+                                &state.pool,
+                                gid,
+                                JOB_LEGACY_GUILD_COMMANDS_CLEARED,
+                            )
+                            .await
+                            {
+                                warn!(
+                                    guild_id = gid,
+                                    error = %err,
+                                    "Cleared legacy guild slash commands but failed to persist completion marker"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                guild_id = gid,
+                                error = %err,
+                                "Failed to clear guild-scoped slash commands (duplicate commands may appear until /sync runs)"
+                            );
+                        }
                     }
                 }
                 return;
@@ -751,7 +802,14 @@ async fn handle_event(
         }
         FullEvent::Resume { .. } => {
             info!("Discord gateway session resumed");
-            for gid in state.active_guild_ids().await {
+            for (idx, gid) in state.active_guild_ids().await.into_iter().enumerate() {
+                if idx > 0 {
+                    tokio::select! {
+                        biased;
+                        _ = state.shutdown.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(GUILD_RESUME_PACING_DELAY) => {}
+                    }
+                }
                 info!(
                     guild_id = gid,
                     "Requesting full guild member chunk after gateway resume"
@@ -787,8 +845,22 @@ async fn handle_event(
             if state.is_guild_allowed(gid) {
                 let uid = user.id.get();
                 levels::clear_voice_session(state, gid, uid).await;
-                let _ =
-                    crate::db::sessions::revoke_user_guild_membership(&state.pool, uid, gid).await;
+                let gcfg = state.guild_config(gid).await;
+                if let Err(err) = crate::db::sessions::revoke_guild_user_sessions(
+                    &state.pool,
+                    gid,
+                    gcfg.is_primary,
+                    uid,
+                )
+                .await
+                {
+                    warn!(
+                        guild_id = gid,
+                        user_id = uid,
+                        error = %err,
+                        "Failed to revoke guild sessions on member removal"
+                    );
+                }
                 let _ =
                     crate::db::graduations::remove_from_queue(&state.pool, gid, uid as i64).await;
                 let _ = crate::db::onboarding::welcome_queue::mark_welcome_departed(
@@ -818,8 +890,22 @@ async fn handle_event(
             if state.is_guild_allowed(gid) {
                 let uid = banned_user.id.get();
                 levels::clear_voice_session(state, gid, uid).await;
-                let _ =
-                    crate::db::sessions::revoke_user_guild_membership(&state.pool, uid, gid).await;
+                let gcfg = state.guild_config(gid).await;
+                if let Err(err) = crate::db::sessions::revoke_guild_user_sessions(
+                    &state.pool,
+                    gid,
+                    gcfg.is_primary,
+                    uid,
+                )
+                .await
+                {
+                    warn!(
+                        guild_id = gid,
+                        user_id = uid,
+                        error = %err,
+                        "Failed to revoke guild sessions on guild ban"
+                    );
+                }
                 let _ =
                     crate::db::graduations::remove_from_queue(&state.pool, gid, uid as i64).await;
                 let _ = crate::db::onboarding::welcome_queue::mark_welcome_departed(

@@ -15,13 +15,17 @@ use crate::api::routes::roles_audit::{
     AuditContext, PermissionConflictDto, RoleComboDto, audit_roles_and_permissions,
     summarize_member_role_combos,
 };
+use crate::api::routes::roles_member::{
+    CONNECT_DEPENDENT_PERMISSIONS, SEND_MESSAGES_DEPENDENT_PERMISSIONS,
+};
 use crate::api::routes::roles_studio::{
     MAX_DISCORD_GUILD_ROLES, RoleBotUsageDto, RolePermGroupSummaryDto, classify_managed_source,
     collect_guild_role_usage_snapshot, evaluate_actor_role_access, extract_dangerous_perms,
     summarize_permission_groups,
 };
 use crate::bot::moderation::role_order::{
-    RoleOrderInfo, analyze_role_order_capacity, compute_recommended_manageable_order,
+    ActorCeiling, RoleOrderInfo, analyze_role_order_capacity_with_ceiling,
+    compute_recommended_manageable_order,
 };
 use crate::bot::tomato_game::{GuildRoleRankInfo, compute_target_splatted_role_position};
 use crate::db;
@@ -37,6 +41,7 @@ fn guild_only_permissions() -> Permissions {
         | Permissions::MODERATE_MEMBERS
         | Permissions::VIEW_AUDIT_LOG
         | Permissions::VIEW_GUILD_INSIGHTS
+        | Permissions::VIEW_CREATOR_MONETIZATION_ANALYTICS
         | Permissions::CHANGE_NICKNAME
         | Permissions::MANAGE_NICKNAMES
         | Permissions::MANAGE_GUILD_EXPRESSIONS
@@ -111,6 +116,30 @@ pub fn compute_role_channel_access(
     role_ow: Option<(Permissions, Permissions)>,
     is_voice_like: bool,
 ) -> ChannelRoleAccessDto {
+    compute_role_channel_access_for_kind(
+        is_everyone,
+        role_perms,
+        everyone_perms,
+        everyone_ow,
+        role_ow,
+        if is_voice_like {
+            ChannelType::Voice
+        } else {
+            ChannelType::Text
+        },
+    )
+}
+
+fn compute_role_channel_access_for_kind(
+    is_everyone: bool,
+    role_perms: Permissions,
+    everyone_perms: Permissions,
+    everyone_ow: Option<(Permissions, Permissions)>,
+    role_ow: Option<(Permissions, Permissions)>,
+    channel_kind: ChannelType,
+) -> ChannelRoleAccessDto {
+    let is_stage = channel_kind == ChannelType::Stage;
+    let is_voice_like = matches!(channel_kind, ChannelType::Voice | ChannelType::Stage);
     let explicit_ow = if is_everyone { everyone_ow } else { role_ow };
     let (has_explicit_overwrite, overwrite_allow, overwrite_deny) = match explicit_ow {
         Some((allow, deny)) => (
@@ -167,20 +196,34 @@ pub fn compute_role_channel_access(
             has_explicit_overwrite,
             overwrite_allow,
             overwrite_deny,
-            effective_permissions: effective.bits().to_string(),
+            effective_permissions: "0".to_string(),
         };
+    }
+
+    if !effective.contains(Permissions::SEND_MESSAGES) {
+        effective.remove(SEND_MESSAGES_DEPENDENT_PERMISSIONS);
+    }
+    let can_connect = effective.contains(Permissions::CONNECT);
+    if is_voice_like && !can_connect {
+        effective.remove(CONNECT_DEPENDENT_PERMISSIONS);
     }
 
     let can_send = effective.contains(Permissions::SEND_MESSAGES);
     let can_read_history = effective.contains(Permissions::READ_MESSAGE_HISTORY);
     let can_react = effective.contains(Permissions::ADD_REACTIONS);
-    let can_connect = effective.contains(Permissions::CONNECT);
     let can_speak = can_connect && effective.contains(Permissions::SPEAK);
+    let can_request_to_speak = can_connect && effective.contains(Permissions::REQUEST_TO_SPEAK);
     let can_manage = effective.contains(Permissions::MANAGE_CHANNELS)
         || effective.contains(Permissions::MANAGE_MESSAGES)
         || effective.contains(Permissions::MANAGE_ROLES);
 
-    let level = if is_voice_like {
+    let level = if is_stage {
+        if can_connect && (can_speak || can_request_to_speak) {
+            "read_write"
+        } else {
+            "read_only"
+        }
+    } else if is_voice_like {
         if can_connect && can_speak {
             "read_write"
         } else {
@@ -274,6 +317,7 @@ pub struct RoleMatrixResponse {
     pub actor_can_manage_roles: bool,
     pub actor_is_discord_admin: bool,
     pub actor_is_guild_owner: bool,
+    pub actor_is_unrestricted: bool,
     pub actor_effective_permissions: String,
     pub bot_effective_permissions: String,
     pub grantable_permissions: String,
@@ -336,12 +380,19 @@ pub fn validate_role_position_updates(
     if updates.is_empty() {
         return Err("Provide at least one role position update.");
     }
-    if updates.len() > 100 {
-        return Err("At most 100 role positions can be updated in a single request.");
+    if updates.len() > MAX_DISCORD_GUILD_ROLES {
+        return Err("At most 250 role positions can be updated in a single request.");
     }
     if bot_top_rank.0 <= 1 {
         return Err(
             "The bot's highest role is currently tied at position #1. Drag the bot's role above managed roles once in Discord Server Settings → Roles to unlock reordering.",
+        );
+    }
+    if let Some(actor_rank) = actor_top_rank
+        && actor_rank.0 <= 1
+    {
+        return Err(
+            "Your highest role is currently tied at position #1. Ask a higher-ranked admin to drag your highest role above managed roles in Discord Server Settings → Roles to unlock reordering.",
         );
     }
     let mut seen = HashSet::with_capacity(updates.len());
@@ -391,8 +442,10 @@ pub fn validate_channel_overwrite_bits(
     if (allow_bits & deny_bits) != 0 {
         return Err("A permission cannot be both allowed and denied on the same overwrite.");
     }
-    let allow = Permissions::from_bits_truncate(allow_bits);
-    let deny = Permissions::from_bits_truncate(deny_bits);
+    let allow = Permissions::from_bits(allow_bits)
+        .ok_or("Allow permissions contain unknown or unsupported Discord permission bits.")?;
+    let deny = Permissions::from_bits(deny_bits)
+        .ok_or("Deny permissions contain unknown or unsupported Discord permission bits.")?;
     let blocked = guild_only_permissions();
     if allow.intersects(blocked) || deny.intersects(blocked) {
         return Err("Guild-wide permissions cannot be set in a channel overwrite.");
@@ -509,31 +562,6 @@ pub async fn get_roles_matrix(
     let actor_uid = parse_actor_uid(&staff);
     let actor_is_bot_owner = actor_uid.is_some_and(|uid| state.config.bot_owner_ids.contains(&uid));
 
-    // Fetch live roles, bot member, actor member (when non-owner/non-bypass), and all 15
-    // bot-config role-usage sources concurrently so capability flags and badges are never stale.
-    let guild_id = GuildId::new(gid);
-    let (usage_snapshot, live_roles_res, live_bot_member_res, live_actor_member_res) = tokio::join!(
-        collect_guild_role_usage_snapshot(&state.pool, &gcfg, &state.config, gid),
-        guild_id.roles(&handle.http),
-        guild_id.member(&handle.http, bot_uid),
-        async {
-            if is_local_bypass || actor_is_bot_owner {
-                return None;
-            }
-            match actor_uid {
-                Some(uid) => Some(guild_id.member(&handle.http, UserId::new(uid)).await),
-                None => None,
-            }
-        },
-    );
-    let supporter_role_id_u64 = usage_snapshot.supporter_role_id;
-    let reward_levels_by_role = usage_snapshot.reward_levels_by_role;
-    let bot_usages_by_role = usage_snapshot.usages;
-    let live_roles_map: Option<HashMap<RoleId, serenity::model::guild::Role>> = live_roles_res
-        .ok()
-        .map(|roles| roles.into_iter().map(|r| (r.id, r)).collect());
-    let live_bot_member = live_bot_member_res.ok();
-
     // Copy lightweight snapshots out of Serenity's guild DashMap read guard BEFORE running
     // O(M * R^2) pairwise overlap counts, sorting, or `audit_roles_and_permissions`.
     struct MatrixChannelSnapshot {
@@ -549,7 +577,8 @@ pub async fn get_roles_matrix(
     struct MatrixGuildSnapshot {
         guild_name: String,
         guild_owner_id: UserId,
-        hidden_channel_count: usize,
+        cached_hidden_channel_count: usize,
+        used_live_channels: bool,
         roles_map: HashMap<RoleId, serenity::model::guild::Role>,
         has_cached_bot_member: bool,
         cached_bot_role_ids: Vec<RoleId>,
@@ -558,6 +587,59 @@ pub async fn get_roles_matrix(
         member_roles: Vec<(bool, Vec<RoleId>)>,
         channels: Vec<MatrixChannelSnapshot>,
     }
+
+    // Fetch live channels, roles, bot member, actor member (when non-owner/non-bypass), and all 15
+    // bot-config role-usage sources concurrently so capability flags, overwrites, and badges are never stale.
+    let guild_id = GuildId::new(gid);
+    let (
+        usage_snapshot,
+        live_channels_res,
+        live_roles_res,
+        live_bot_member_res,
+        live_actor_member_res,
+    ) = tokio::join!(
+        collect_guild_role_usage_snapshot(&state.pool, &gcfg, &state.config, gid),
+        guild_id.channels(&handle.http),
+        guild_id.roles(&handle.http),
+        guild_id.member(&handle.http, bot_uid),
+        async {
+            if is_local_bypass || actor_is_bot_owner {
+                return None;
+            }
+            match actor_uid {
+                Some(uid) => Some(guild_id.member(&handle.http, UserId::new(uid)).await),
+                None => None,
+            }
+        },
+    );
+    let supporter_role_id_u64 = usage_snapshot.supporter_role_id;
+    let reward_levels_by_role = usage_snapshot.reward_levels_by_role;
+    let bot_usages_by_role = usage_snapshot.usages;
+    let live_channels_opt: Option<Vec<MatrixChannelSnapshot>> = live_channels_res.ok().map(|chs| {
+        chs.into_iter()
+            .filter(|ch| {
+                !matches!(
+                    ch.base.kind,
+                    ChannelType::PublicThread
+                        | ChannelType::PrivateThread
+                        | ChannelType::NewsThread
+                )
+            })
+            .map(|ch| MatrixChannelSnapshot {
+                id: ch.id,
+                name: ch.base.name.to_string(),
+                kind: ch.base.kind,
+                position: ch.position,
+                parent_id: ch.parent_id,
+                nsfw: ch.nsfw,
+                overwrites: ch.permission_overwrites.to_vec(),
+            })
+            .collect()
+    });
+    let live_roles_map: Option<HashMap<RoleId, serenity::model::guild::Role>> = live_roles_res
+        .ok()
+        .map(|roles| roles.into_iter().map(|r| (r.id, r)).collect());
+    let live_bot_member = live_bot_member_res.ok();
 
     let snapshot = handle.cache.guild(guild_id).map(|guild| {
         let roles_map: HashMap<RoleId, serenity::model::guild::Role> = match live_roles_map {
@@ -578,24 +660,31 @@ pub async fn get_roles_matrix(
             .iter()
             .map(|m| (m.user.bot(), m.roles.iter().copied().collect()))
             .collect();
-        let channels: Vec<MatrixChannelSnapshot> = guild
-            .viewable_channels
-            .iter()
-            .map(|ch| MatrixChannelSnapshot {
-                id: ch.id,
-                name: ch.base.name.to_string(),
-                kind: ch.base.kind,
-                position: ch.position,
-                parent_id: ch.parent_id,
-                nsfw: ch.nsfw,
-                overwrites: ch.permission_overwrites.to_vec(),
-            })
-            .collect();
+        let (channels, used_live_channels) = match live_channels_opt {
+            Some(live_chs) => (live_chs, true),
+            None => (
+                guild
+                    .viewable_channels
+                    .iter()
+                    .map(|ch| MatrixChannelSnapshot {
+                        id: ch.id,
+                        name: ch.base.name.to_string(),
+                        kind: ch.base.kind,
+                        position: ch.position,
+                        parent_id: ch.parent_id,
+                        nsfw: ch.nsfw,
+                        overwrites: ch.permission_overwrites.to_vec(),
+                    })
+                    .collect(),
+                false,
+            ),
+        };
 
         MatrixGuildSnapshot {
             guild_name: guild.name.to_string(),
             guild_owner_id: guild.owner_id,
-            hidden_channel_count: guild.obfuscated_channels.len(),
+            cached_hidden_channel_count: guild.obfuscated_channels.len(),
+            used_live_channels,
             roles_map,
             has_cached_bot_member,
             cached_bot_role_ids,
@@ -613,7 +702,8 @@ pub async fn get_roles_matrix(
     let MatrixGuildSnapshot {
         guild_name,
         guild_owner_id,
-        hidden_channel_count,
+        cached_hidden_channel_count,
+        used_live_channels,
         roles_map,
         has_cached_bot_member,
         cached_bot_role_ids,
@@ -664,9 +754,12 @@ pub async fn get_roles_matrix(
     let actor_role_ids_effective: Option<Vec<RoleId>> = match &live_actor_member_res {
         Some(Ok(am)) => Some(am.roles.iter().copied().collect()),
         Some(Err(serenity::Error::Http(err)))
-            if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+            if matches!(
+                err.status_code(),
+                Some(serenity::http::StatusCode::NOT_FOUND | serenity::http::StatusCode::FORBIDDEN)
+            ) =>
         {
-            // Actor is confirmed absent from this Discord server — fail closed (do not fall back to stale cache).
+            // Actor is confirmed absent or forbidden in this Discord server — fail closed (never fall back to stale cache).
             None
         }
         Some(Err(_)) | None => actor_role_ids,
@@ -744,6 +837,39 @@ pub async fn get_roles_matrix(
     let mut sorted_roles: Vec<_> = roles_map.values().collect();
     sorted_roles.sort_by_key(|r| Reverse((r.position, Reverse(r.id.get()))));
 
+    // Partition live channels by bot visibility so `hidden_channel_count` stays accurate even when
+    // channels came from live REST rather than `guild.viewable_channels`.
+    let has_bot_member = live_bot_member.is_some() || has_cached_bot_member;
+    let (channels, bot_hidden_channel_count) = if used_live_channels {
+        if bot_is_admin {
+            (channels, 0usize)
+        } else if has_bot_member {
+            let mut bot_visible = Vec::with_capacity(channels.len());
+            let mut bot_hidden = 0usize;
+            for ch in channels {
+                let perms = compute_live_member_channel_permissions(
+                    guild_owner_id,
+                    everyone_role_id,
+                    everyone_perms,
+                    &roles_map,
+                    bot_uid,
+                    &bot_role_ids,
+                    &ch.overwrites,
+                );
+                if perms.administrator() || perms.contains(Permissions::VIEW_CHANNEL) {
+                    bot_visible.push(ch);
+                } else {
+                    bot_hidden += 1;
+                }
+            }
+            (bot_visible, bot_hidden)
+        } else {
+            (channels, cached_hidden_channel_count)
+        }
+    } else {
+        (channels, cached_hidden_channel_count)
+    };
+
     // [STUDIO-03] Filter channels strictly to those the requesting staff actor can view in Discord
     // unless the actor is Owner, Bot Owner, local bypass, or live Discord Administrator.
     let actor_sees_all_channels = actor_unrestricted || actor_access.actor_is_discord_admin;
@@ -776,7 +902,7 @@ pub async fn get_roles_matrix(
         }
         (visible, hidden)
     };
-    let hidden_channel_count = hidden_channel_count.saturating_add(actor_hidden_channel_count);
+    let hidden_channel_count = bot_hidden_channel_count.saturating_add(actor_hidden_channel_count);
 
     // Order channels by category & Discord position.
     let channels_by_id: HashMap<ChannelId, &MatrixChannelSnapshot> =
@@ -817,14 +943,12 @@ pub async fn get_roles_matrix(
 
     let mut channels_out = Vec::with_capacity(sorted_channels.len());
     for ch in &sorted_channels {
-        let is_voice_like = matches!(ch.kind, ChannelType::Voice | ChannelType::Stage);
         let parent_ch = ch
             .parent_id
             .and_then(|pid| channels_by_id.get(&pid).copied());
         let parent_name = parent_ch.map(|p| p.name.clone());
         let synced_with_parent = parent_ch.map(|p| overwrites_match(&ch.overwrites, &p.overwrites));
 
-        let has_bot_member = live_bot_member.is_some() || has_cached_bot_member;
         let bot_can_manage = bot_is_admin
             || (has_bot_member && {
                 let perms = compute_live_member_channel_permissions(
@@ -863,13 +987,13 @@ pub async fn get_roles_matrix(
         for role in &sorted_roles {
             let is_everyone = role.id == everyone_role_id;
             let role_ow = role_overwrites.get(&role.id).copied();
-            let cell = compute_role_channel_access(
+            let cell = compute_role_channel_access_for_kind(
                 is_everyone,
                 role.permissions,
                 everyone_perms,
                 everyone_ow,
                 role_ow,
-                is_voice_like,
+                ch.kind,
             );
             if ch.kind != ChannelType::Category {
                 if cell.can_view {
@@ -966,9 +1090,19 @@ pub async fn get_roles_matrix(
         })
         .collect();
 
-    let bot_capacity = analyze_role_order_capacity(gid, &order_infos, bot_top_rank, None);
+    let bot_capacity = analyze_role_order_capacity_with_ceiling(
+        gid,
+        &order_infos,
+        bot_top_rank,
+        ActorCeiling::Owner,
+    );
+    let actor_ceiling = if actor_unrestricted {
+        ActorCeiling::Owner
+    } else {
+        actor_top_rank.map_or(ActorCeiling::None, ActorCeiling::Rank)
+    };
     let actor_capacity =
-        analyze_role_order_capacity(gid, &order_infos, bot_top_rank, actor_top_rank);
+        analyze_role_order_capacity_with_ceiling(gid, &order_infos, bot_top_rank, actor_ceiling);
     let effective_ceiling_pos = actor_capacity.ceiling_pos;
     let manageable_infos: Vec<RoleOrderInfo> = order_infos
         .iter()
@@ -988,6 +1122,12 @@ pub async fn get_roles_matrix(
         .and_then(|rid| roles_map.get(&rid))
         .map(|r| format!("@{}", r.name))
         .unwrap_or_else(|| "the bot's top role".to_string());
+    let actor_top_name_for_msg = actor_role_ids_effective
+        .as_deref()
+        .and_then(top_rank_of)
+        .and_then(|(_, _, rid)| roles_map.get(&rid))
+        .map(|r| format!("@{}", r.name))
+        .unwrap_or_else(|| "your highest Discord role".to_string());
 
     let roles_out: Vec<MatrixRoleDto> = sorted_roles
         .iter()
@@ -1097,9 +1237,13 @@ pub async fn get_roles_matrix(
                 Some("At or above the bot's highest role".to_string())
             } else if !actor_unrestricted && actor_top_rank.is_none_or(|a| a <= role_rank) {
                 Some("At or above your highest Discord role".to_string())
-            } else if effective_ceiling_pos.is_none_or(|p| p <= 1) {
+            } else if bot_capacity.ceiling_pos.is_none_or(|p| p <= 1) {
                 Some(format!(
                     "{bot_top_name_for_msg} is tied at position #1 — drag it above managed roles once in Discord Server Settings → Roles to unlock reordering"
+                ))
+            } else if effective_ceiling_pos.is_none_or(|p| p <= 1) {
+                Some(format!(
+                    "{actor_top_name_for_msg} is tied at position #1 — ask a higher-ranked admin to drag your highest role above managed roles in Discord Server Settings → Roles to unlock reordering"
                 ))
             } else {
                 None
@@ -1211,6 +1355,7 @@ pub async fn get_roles_matrix(
         actor_can_manage_roles,
         actor_is_discord_admin: actor_access.actor_is_discord_admin,
         actor_is_guild_owner: actor_access.actor_is_guild_owner,
+        actor_is_unrestricted: actor_unrestricted,
         actor_effective_permissions: actor_access.actor_effective_permissions.bits().to_string(),
         bot_effective_permissions: bot_perms.bits().to_string(),
         grantable_permissions: grantable_perms.bits().to_string(),
@@ -1245,6 +1390,7 @@ fn offline_matrix_response(guild_id: Option<u64>, actor_can_edit: bool) -> RoleM
         actor_can_manage_roles: false,
         actor_is_discord_admin: false,
         actor_is_guild_owner: false,
+        actor_is_unrestricted: false,
         actor_effective_permissions: "0".to_string(),
         bot_effective_permissions: "0".to_string(),
         grantable_permissions: "0".to_string(),
@@ -1351,7 +1497,13 @@ pub async fn update_role_positions(
         match live_actor_member_res {
             Some(Ok(member)) => Some(member.roles.iter().copied().collect()),
             Some(Err(serenity::Error::Http(ref err)))
-                if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+                if matches!(
+                    err.status_code(),
+                    Some(
+                        serenity::http::StatusCode::NOT_FOUND
+                            | serenity::http::StatusCode::FORBIDDEN
+                    )
+                ) =>
             {
                 return Err(ApiError::new(
                     StatusCode::FORBIDDEN,
@@ -1473,9 +1625,12 @@ pub async fn update_role_positions(
     )
     .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
 
-    let audit_reason = format!(
-        "Role priorities updated from Staff Dashboard by {}.",
-        actor.username
+    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
+        &format!(
+            "Role priorities updated from Staff Dashboard by {}.",
+            actor.username
+        ),
+        512,
     );
     let discord_pairs: Vec<(RoleId, i16)> = parsed_updates
         .iter()
@@ -1577,9 +1732,12 @@ pub async fn update_channel_role_overwrite(
         verify_channel_overwrite_access(&state, gid, &actor, channel_id, role_id, allow, deny)
             .await?;
 
-    let audit_reason = format!(
-        "Channel permissions updated from Staff Dashboard by {}.",
-        actor.username
+    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
+        &format!(
+            "Channel permissions updated from Staff Dashboard by {}.",
+            actor.username
+        ),
+        512,
     );
     let deleted = if allow.is_empty() && deny.is_empty() {
         channel_id
@@ -1730,9 +1888,12 @@ pub async fn delete_channel_role_overwrite(
     )
     .await?;
 
-    let audit_reason = format!(
-        "Channel overwrite reset to inherit from Staff Dashboard by {}.",
-        actor.username
+    let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
+        &format!(
+            "Channel overwrite reset to inherit from Staff Dashboard by {}.",
+            actor.username
+        ),
+        512,
     );
     channel_id
         .delete_permission(
@@ -2063,7 +2224,13 @@ async fn verify_channel_overwrite_access(
         let actor_member = match live_actor_member_res {
             Some(Ok(m)) => m,
             Some(Err(serenity::Error::Http(ref err)))
-                if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+                if matches!(
+                    err.status_code(),
+                    Some(
+                        serenity::http::StatusCode::NOT_FOUND
+                            | serenity::http::StatusCode::FORBIDDEN
+                    )
+                ) =>
             {
                 return Err(ApiError::new(
                     StatusCode::FORBIDDEN,

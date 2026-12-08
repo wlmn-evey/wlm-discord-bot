@@ -251,6 +251,7 @@ pub async fn resolve_flag(
     .details(serde_json::json!({
         "flag_id": id,
         "kind": kind_lower,
+        "outcome": outcome_key,
         "has_note": cleaned_note.is_some(),
     }));
     if let Some(uid) = target_uid {

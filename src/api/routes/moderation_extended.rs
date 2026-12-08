@@ -747,9 +747,16 @@ pub async fn void_moderation_case(
     )
     .await?;
 
-    let voided = moderation_cases::void_case(&state.pool, gid, case_id, staff_uid, &payload.reason)
-        .await
-        .map_err(map_case_error)?;
+    let outcome = moderation_cases::void_case_with_outcome(
+        &state.pool,
+        gid,
+        case_id,
+        staff_uid,
+        &payload.reason,
+    )
+    .await
+    .map_err(map_case_error)?;
+    let voided = outcome.case;
 
     let reversal_status = if !payload.reverse {
         "Skipped (reverse disabled)".to_string()
@@ -774,6 +781,42 @@ pub async fn void_moderation_case(
         "No target user on this case".to_string()
     };
 
+    // Notify the appellant whenever voiding this case automatically overturned an open appeal (`MOD-14`).
+    let mut auto_overturned_appeal_dm: Option<(i64, bool)> = None;
+    if let Some(ref appeal) = outcome.auto_overturned_appeal
+        && let Some(appellant_uid) = from_db_id(appeal.appellant_id)
+    {
+        let dm_handle = match handle.as_ref() {
+            Some(h) => Some(h.clone()),
+            None => state.discord_handle().await,
+        };
+        if let Some(ref dm_handle) = dm_handle {
+            let guild_name = dm_handle
+                .cache
+                .guild(guild_id)
+                .map(|g| g.name.to_string())
+                .unwrap_or_else(|| "the server".to_string());
+            let privacy_url = resolve_dm_privacy_url(&state, gid).await;
+            let dm_note = appeal
+                .reviewer_reason
+                .as_deref()
+                .unwrap_or("Underlying moderation case was voided by staff.");
+            let dm_ok = send_appeal_resolution_dm_v2(
+                &dm_handle.http,
+                UserId::new(appellant_uid.get()),
+                &guild_name,
+                appeal.id,
+                appeal.case_id,
+                &appeal.action,
+                "overturned",
+                dm_note,
+                privacy_url.as_deref(),
+            )
+            .await;
+            auto_overturned_appeal_dm = Some((appeal.id, dm_ok));
+        }
+    }
+
     if let Some(ref handle) = handle {
         let mut card = ModLogCard::new(
             format!("↩️ Case #{case_id} Voided (Dashboard)"),
@@ -785,6 +828,22 @@ pub async fn void_moderation_case(
             format_staff_actor(&staff.display_name, staff_uid),
         )
         .field("Discord Reversal", &reversal_status);
+        if let Some(wid) = outcome.resolved_warning_id {
+            card = card.field("Linked Warning", format!("#{wid} marked resolved"));
+        }
+        if let Some((aid, dm_ok)) = auto_overturned_appeal_dm {
+            card = card.field(
+                "Pending Appeal",
+                format!(
+                    "#{aid} auto-overturned ({})",
+                    if dm_ok {
+                        "appellant DM sent"
+                    } else {
+                        "DM closed"
+                    }
+                ),
+            );
+        }
         if let Some(tid) = voided.target_user_id.and_then(from_db_id) {
             card = card.field("Target", format!("<@{}> (`{}`)", tid.get(), tid.get()));
         }
@@ -812,6 +871,8 @@ pub async fn void_moderation_case(
         "original_action": voided.action,
         "reverse": payload.reverse,
         "reversal_status": reversal_status,
+        "resolved_warning_id": outcome.resolved_warning_id,
+        "auto_overturned_appeal_id": outcome.auto_overturned_appeal.as_ref().map(|a| a.id),
     }));
     if let Some(uid) = target_uid {
         void_entry = void_entry.target_user_ref(uid);

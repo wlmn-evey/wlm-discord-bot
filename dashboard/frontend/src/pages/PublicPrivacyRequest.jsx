@@ -53,8 +53,18 @@ export default function PublicPrivacyRequest() {
     e.preventDefault();
     setSubmitError(null);
     const cleanedId = discordUserId.trim();
-    if (!/^\d{15,22}$/.test(cleanedId)) {
-      setSubmitError('Please enter your numeric Discord User ID (15 to 22 digits).');
+    const isValidSnowflake =
+      /^\d{17,19}$/.test(cleanedId) &&
+      (() => {
+        try {
+          const parsed = BigInt(cleanedId);
+          return parsed >= BigInt(1) && parsed <= BigInt('9223372036854775807');
+        } catch {
+          return false;
+        }
+      })();
+    if (!isValidSnowflake) {
+      setSubmitError('Please enter your numeric Discord User ID (17 to 19 digits).');
       return;
     }
     if (!requestType) {

@@ -266,6 +266,7 @@ pub use settings::{AskModSettingsUpdate, get_settings, upsert_settings};
 pub use threads::{
     check_can_open_inquiry, claim_inquiry, close_inquiry, count_inquiries, create_inquiry,
     get_inquiry, get_inquiry_by_thread, is_latest_message_non_staff, list_inquiries, list_messages,
-    mark_recorded_messages_deleted, record_message, reopen_inquiry, set_staff_alert_message,
-    set_starter_message, update_internal_note, update_recorded_message, validate_inquiry_fields,
+    list_messages_paged, mark_recorded_messages_deleted, record_message, reopen_inquiry,
+    set_staff_alert_message, set_starter_message, update_internal_note, update_recorded_message,
+    validate_inquiry_fields,
 };

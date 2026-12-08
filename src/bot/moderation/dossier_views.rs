@@ -6,7 +6,11 @@ use serenity::{
 use tracing::error;
 
 use crate::bot::approval::{ApprovalOutcome, approve_member_with_handle};
+use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
 use crate::bot::ui::{ModalValues, divider, modal_note, modal_text_input, safe_v2_text, text};
+use crate::bot::welcome_wagon::{
+    GraduationInFlightGuard, verify_discord_welcome_wagon_target_authority,
+};
 use crate::bot::{BotContext, BotError, audit_entry_for_user};
 use crate::db;
 use crate::db::admin_audit::AuditCategory;
@@ -430,19 +434,39 @@ pub(super) async fn handle_dossier_graduate(
     actor: &Member,
 ) -> String {
     let gcfg = ctx.data().guild_config(guild_id.get()).await;
-    let Some(nit_id) = gcfg.welcome_new_in_town_role_id else {
-        return "The New In Town role isn't configured yet.".into();
+    let Some(nit_id) = gcfg
+        .welcome_new_in_town_role_id
+        .filter(|_| gcfg.welcome_wagon_ready())
+    else {
+        return "Welcome Wagon isn't enabled or fully configured yet.".into();
     };
     let Ok(member) = guild_id.member(ctx.http(), user.id).await else {
         return "That person isn't in the server anymore.".into();
     };
     let role_id = RoleId::new(nit_id);
+    if let Err(msg) = verify_discord_welcome_wagon_target_authority(
+        ctx.cache(),
+        &ctx.data(),
+        &gcfg,
+        guild_id,
+        role_id,
+        actor,
+        &member,
+        true,
+    ) {
+        return format!("❌ {msg}");
+    }
     if !member.roles.contains(&role_id) {
         return format!(
             "ℹ️ **{}** doesn't have the New In Town role anymore.",
             member.display_name()
         );
     }
+    let Some(_in_flight_guard) =
+        GraduationInFlightGuard::try_acquire(guild_id.get(), member.user.id.get())
+    else {
+        return "⏳ That member is already being graduated right now.".into();
+    };
     if let Err(err) = ctx
         .http()
         .remove_member_role(
@@ -462,6 +486,19 @@ pub(super) async fn handle_dossier_graduate(
         member.user.id.get() as i64,
     )
     .await;
+    let _ = db::onboarding::welcome_queue::mark_welcome_graduated(
+        &ctx.data().pool,
+        guild_id.get(),
+        member.user.id.get(),
+    )
+    .await;
+    let _ = db::onboarding::checkins::cancel_pending_checkins_for_user(
+        &ctx.data().pool,
+        guild_id.get(),
+        member.user.id.get(),
+        "cancelled",
+    )
+    .await;
     let _ = db::moderation::record_action(
         &ctx.data().pool,
         guild_id.get(),
@@ -479,11 +516,21 @@ pub(super) async fn handle_dossier_graduate(
             guild_id.get(),
             AuditCategory::Onboarding,
             "onboarding.member_graduated",
-            format!("Graduated {} from /dossier", member.display_name()),
+            "Graduated member from /dossier",
         )
         .target_member(member.user.id.get(), member.display_name()),
     )
     .await;
+    let log_card = ModLogCard::new("🎓 Member Graduated (/dossier)", Color::GOLD)
+        .field(
+            "Member",
+            format!("{} (<@{}>)", member.display_name(), member.user.id.get()),
+        )
+        .field(
+            "Staff",
+            format!("{} (<@{}>)", actor.display_name(), actor.user.id.get()),
+        );
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
     format!(
         "🎓 Graduated **{}** from **New In Town**! Dossier refreshed.",
         member.display_name()

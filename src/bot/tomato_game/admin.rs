@@ -152,6 +152,17 @@ pub async fn give_item(
 
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
+    if state
+        .is_privacy_restricted(gid, member.user.id.get(), "game_participation")
+        .await
+    {
+        ctx.say(format!(
+            "🛡️ Cannot update Tomato Game assets for **{}** because they have opted out of game participation via privacy settings.",
+            member.display_name()
+        ))
+        .await?;
+        return Ok(());
+    }
     let pool = &state.pool;
     let gcfg = state.guild_config(gid).await;
     let scope_key = gcfg.tomato_scope_key.as_str();
@@ -202,6 +213,11 @@ pub async fn give_item(
                 .await?;
             return Ok(());
         }
+        let cap = if canonical == ITEM_TOMATO_UMBRELLA {
+            Some(super::SHOP_UMBRELLA_MAX)
+        } else {
+            None
+        };
         let adj = db::tomato::admin_adjust_inventory_item(
             pool,
             scope_key,
@@ -209,14 +225,16 @@ pub async fn give_item(
             canonical,
             InventoryAdjustMode::Add,
             amount,
-            None,
+            cap,
         )
         .await?;
         let actual_delta = adj.new_quantity - adj.old_quantity;
-        let cap_note = if actual_delta < amount {
-            " *(capped at max quantity)*"
+        let cap_note = if actual_delta < amount && canonical == ITEM_TOMATO_UMBRELLA {
+            format!(" *(capped at max {} umbrellas)*", super::SHOP_UMBRELLA_MAX)
+        } else if actual_delta < amount {
+            " *(capped at max quantity)*".to_string()
         } else {
-            ""
+            String::new()
         };
         let emoji = item_emoji(canonical);
         (
@@ -399,6 +417,17 @@ pub async fn coins(
 
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
+    if state
+        .is_privacy_restricted(gid, member.user.id.get(), "game_participation")
+        .await
+    {
+        ctx.say(format!(
+            "🛡️ Cannot adjust Tomato Coins for **{}** because they have opted out of game participation via privacy settings.",
+            member.display_name()
+        ))
+        .await?;
+        return Ok(());
+    }
     let pool = &state.pool;
     let gcfg = state.guild_config(gid).await;
     let adj = db::tomato::admin_adjust_coins(
@@ -520,6 +549,18 @@ pub async fn lootbox(
     }
 
     ctx.defer_ephemeral().await?;
+    if ctx
+        .data()
+        .is_privacy_restricted(gid, member.user.id.get(), "game_participation")
+        .await
+    {
+        ctx.say(format!(
+            "🛡️ Cannot grant Tomato Lootboxes to **{}** because they have opted out of game participation via privacy settings.",
+            member.display_name()
+        ))
+        .await?;
+        return Ok(());
+    }
     let gcfg = ctx.data().guild_config(gid).await;
     let rolls: Vec<f64> = (0..count).map(|_| roll_unit()).collect();
     let result = db::tomato::admin_grant_lootboxes_with_pity(

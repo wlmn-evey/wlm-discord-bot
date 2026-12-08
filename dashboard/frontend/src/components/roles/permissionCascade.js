@@ -6,21 +6,55 @@ import {
   parseBitfield,
 } from './permissionDefs.js';
 
+const ALL_DEFINED_DISCORD_PERMS_MASK = Object.values(DISCORD_PERMS).reduce(
+  (acc, bit) => acc | bit,
+  0n
+);
+
+/**
+ * Exact permissions retained by Discord during an active Timeout (Communication Disabled)
+ * for non-Owner / non-Administrator members (matches Rust `TIMEOUT_RETAINED_PERMISSIONS`).
+ */
+export const TIMEOUT_RETAINED_MASK =
+  DISCORD_PERMS.VIEW_CHANNEL | DISCORD_PERMS.READ_MESSAGE_HISTORY;
+
 /**
  * Permissions stripped by an active Discord Timeout (Communication Disabled)
  * for non-Owner / non-Administrator members (matches Rust `timeout_stripped_permissions()`).
  */
-export const TIMEOUT_STRIPPED_MASK =
-  DISCORD_PERMS.SEND_MESSAGES |
-  DISCORD_PERMS.ADD_REACTIONS |
-  DISCORD_PERMS.ATTACH_FILES |
-  DISCORD_PERMS.EMBED_LINKS |
-  DISCORD_PERMS.CREATE_PUBLIC_THREADS |
-  DISCORD_PERMS.SEND_MESSAGES_IN_THREADS |
-  DISCORD_PERMS.CONNECT |
-  DISCORD_PERMS.SPEAK |
-  DISCORD_PERMS.STREAM |
-  DISCORD_PERMS.MENTION_EVERYONE;
+export const TIMEOUT_STRIPPED_MASK = ALL_DEFINED_DISCORD_PERMS_MASK & ~TIMEOUT_RETAINED_MASK;
+
+/**
+ * Permissions that implicitly require `SEND_MESSAGES` in Discord
+ * (matches Rust `SEND_MESSAGES_DEPENDENT_PERMISSIONS`).
+ */
+export const SEND_MESSAGES_PREREQ_KEYS = Object.freeze([
+  'ATTACH_FILES',
+  'EMBED_LINKS',
+  'MENTION_EVERYONE',
+  'SEND_TTS_MESSAGES',
+  'SEND_VOICE_MESSAGES',
+  'SEND_POLLS',
+]);
+
+/**
+ * Voice/stage permissions that implicitly require `CONNECT` in Discord
+ * (matches Rust `CONNECT_DEPENDENT_PERMISSIONS`).
+ */
+export const CONNECT_PREREQ_KEYS = Object.freeze([
+  'SPEAK',
+  'STREAM',
+  'USE_VAD',
+  'PRIORITY_SPEAKER',
+  'USE_SOUNDBOARD',
+  'USE_EXTERNAL_SOUNDS',
+  'USE_EMBEDDED_ACTIVITIES',
+  'MUTE_MEMBERS',
+  'DEAFEN_MEMBERS',
+  'MOVE_MEMBERS',
+  'REQUEST_TO_SPEAK',
+  'SET_VOICE_CHANNEL_STATUS',
+]);
 
 /**
  * Pure Discord multi-role + per-member permission cascade engine (mirrors backend Rust logic).
@@ -61,7 +95,8 @@ export function evaluateChannelCascade({
     .filter(Boolean)
     .sort(compareRolesDesc);
 
-  const isVoiceLike = channel?.kind === 'voice' || channel?.kind === 'stage';
+  const isStage = channel?.kind === 'stage';
+  const isVoiceLike = channel?.kind === 'voice' || isStage;
   const permList = isVoiceLike ? VOICE_OVERWRITE_PERMS : TEXT_OVERWRITE_PERMS;
 
   const getOverwrite = (roleId) => {
@@ -166,18 +201,22 @@ export function evaluateChannelCascade({
     ? afterRoleAllowsBits
     : (afterRoleAllowsBits & ~memDeny) | memAllow;
 
-  // Stage 6a: Active Discord Timeout (for non-Owner / non-Admin)
+  // Stage 6a: Active Discord Timeout enforces Discord's exact allowlist
+  // (`VIEW_CHANNEL | READ_MESSAGE_HISTORY`) for non-Owner / non-Admin members.
   let afterTimeoutBits = afterMemberBits;
   const timeoutBlockedByKey = {};
   let timeoutApplied = false;
   if (!adminBypass && isTimedOut) {
+    const retainedBits = afterMemberBits & TIMEOUT_RETAINED_MASK;
+    if (afterMemberBits !== retainedBits) {
+      timeoutApplied = true;
+    }
     for (const perm of permList) {
-      if ((TIMEOUT_STRIPPED_MASK & perm.bit) !== 0n && (afterMemberBits & perm.bit) !== 0n) {
-        timeoutApplied = true;
+      if ((TIMEOUT_RETAINED_MASK & perm.bit) === 0n && (afterMemberBits & perm.bit) !== 0n) {
         timeoutBlockedByKey[perm.key] = true;
       }
     }
-    afterTimeoutBits = afterMemberBits & ~TIMEOUT_STRIPPED_MASK;
+    afterTimeoutBits = retainedBits;
   }
 
   // Stage 6b: Implicit Discord prerequisites
@@ -201,8 +240,8 @@ export function evaluateChannelCascade({
       }
       effectiveBits = 0n;
     } else {
-      if (!isVoiceLike && !rawCanSend) {
-        for (const depKey of ['ATTACH_FILES', 'EMBED_LINKS']) {
+      if (!rawCanSend) {
+        for (const depKey of SEND_MESSAGES_PREREQ_KEYS) {
           const bit = DISCORD_PERMS[depKey];
           if (bit && (afterTimeoutBits & bit) !== 0n) {
             blockedByPrereq[depKey] = {
@@ -215,7 +254,7 @@ export function evaluateChannelCascade({
         }
       }
       if (isVoiceLike && !rawCanConnect) {
-        for (const depKey of ['SPEAK', 'STREAM']) {
+        for (const depKey of CONNECT_PREREQ_KEYS) {
           const bit = DISCORD_PERMS[depKey];
           if (bit && (afterTimeoutBits & bit) !== 0n) {
             blockedByPrereq[depKey] = {
@@ -318,6 +357,8 @@ export function evaluateChannelCascade({
   const canReact = adminBypass || (canView && (effectiveBits & DISCORD_PERMS.ADD_REACTIONS) !== 0n);
   const canConnect = adminBypass || (canView && (effectiveBits & DISCORD_PERMS.CONNECT) !== 0n);
   const canSpeak = adminBypass || (canConnect && (effectiveBits & DISCORD_PERMS.SPEAK) !== 0n);
+  const canRequestToSpeak =
+    adminBypass || (canConnect && (effectiveBits & DISCORD_PERMS.REQUEST_TO_SPEAK) !== 0n);
 
   let level = 'none';
   if (isGuildOwner) {
@@ -327,6 +368,8 @@ export function evaluateChannelCascade({
   } else if (canView) {
     if (timeoutApplied) {
       level = 'timed_out';
+    } else if (isStage) {
+      level = canConnect && (canSpeak || canRequestToSpeak) ? 'read_write' : 'read_only';
     } else if (isVoiceLike) {
       level = canConnect && canSpeak ? 'read_write' : 'read_only';
     } else {
@@ -366,7 +409,7 @@ export function evaluateChannelCascade({
       severity: 'error',
       title: 'Active Discord Timeout blocks chat & voice in this channel',
       summary:
-        'Even though roles/overwrites allow interaction here, Discord strips Send Messages, Reactions, Threads, and Voice Connect/Speak while a timeout is active.',
+        'Even though roles/overwrites allow interaction here, Discord strips all permissions except View Channel and Read Message History while a timeout is active.',
       fixes: [
         {
           label: 'Remove timeout in Staff Dossier',
@@ -533,7 +576,7 @@ export function evaluateChannelCascade({
             return true;
           }
         })
-      : [];
+      : [...selectedRoles];
 
   return {
     channel,
@@ -594,6 +637,7 @@ export function evaluateChannelCascade({
       canReact,
       canConnect,
       canSpeak,
+      canRequestToSpeak,
     },
     mixIssues,
     hierarchyCascade: {
@@ -857,7 +901,14 @@ export function evaluateDesiredOutcome(cascade, desiredGoal) {
   if (!summary.canView) {
     missingBits.push({ bit: DISCORD_PERMS.VIEW_CHANNEL, label: 'View Channel', trace: viewTrace });
   }
-  if (isVoiceLike) {
+  if (channel?.kind === 'stage') {
+    if (!summary.canConnect) {
+      missingBits.push({ bit: DISCORD_PERMS.CONNECT, label: 'Connect', trace: connectTrace });
+    }
+    if (!summary.canSpeak && !summary.canRequestToSpeak) {
+      missingBits.push({ bit: DISCORD_PERMS.SPEAK, label: 'Speak', trace: sendTrace });
+    }
+  } else if (isVoiceLike) {
     if (!summary.canConnect) {
       missingBits.push({ bit: DISCORD_PERMS.CONNECT, label: 'Connect', trace: connectTrace });
     }

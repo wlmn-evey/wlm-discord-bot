@@ -220,9 +220,13 @@ function CommunityQa({ user }) {
   const handleModerateQuestion = async (question, status, reason = null) => {
     setBusy(true);
     try {
+      const payload = { status, reason };
+      if (status === 'approved' && question?.revision) {
+        payload.expected_revision = question.revision;
+      }
       await apiFetch(`/api/qa/questions/${question.id}/moderate`, {
         method: 'POST',
-        body: JSON.stringify({ status, reason }),
+        body: JSON.stringify(payload),
       });
       toast.success(
         status === 'approved'
@@ -235,7 +239,18 @@ function CommunityQa({ user }) {
         await openQuestionDetail(question.id);
       }
     } catch (err) {
-      toast.error(err.message || 'Failed to moderate question.');
+      if (err?.status === 409) {
+        toast.warning(
+          err.message ||
+            'This question changed before your approval. Refreshing the queue so you can review the latest version.'
+        );
+        await Promise.all([loadPending(), loadQuestions()]).catch(() => {});
+        if (detailData?.question?.id === question.id) {
+          await openQuestionDetail(question.id).catch(() => {});
+        }
+      } else {
+        toast.error(err.message || 'Failed to moderate question.');
+      }
     } finally {
       setBusy(false);
     }

@@ -3,15 +3,16 @@ pub mod commands;
 pub mod interactions;
 pub mod modals;
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use poise::serenity_prelude as serenity;
 use serenity::{
     AutoArchiveDuration, ChannelId, ChannelType, Color, CreateAllowedMentions, CreateThread,
     EditMessage, EditThread, GenericChannelId, GuildId, Message, MessageFlags, MessageId,
     MessageType, RoleId, ThreadId, UserId,
 };
+use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::bot::moderation::member_is_staff_moderator;
@@ -93,6 +94,31 @@ pub fn resolve_member_plain_name(
 
 static ASK_MOD_OPEN_IN_FLIGHT: OnceLock<DashSet<(u64, u64)>> = OnceLock::new();
 
+type InquiryLifecycleLockMap = DashMap<(u64, i64), Arc<Mutex<()>>>;
+
+static ASK_MOD_INQUIRY_LOCKS: OnceLock<InquiryLifecycleLockMap> = OnceLock::new();
+
+/// Per-`(guild_id, inquiry_id)` async mutex serializing Discord thread lifecycle operations
+/// (`reply`, `claim`, `close`, `reopen`) so a concurrent dashboard reply or claim can never
+/// unlock or post into a concurrently closed thread (`QA-16`).
+pub fn ask_mod_inquiry_lock_for(guild_id: u64, inquiry_id: i64) -> Arc<Mutex<()>> {
+    let map = ASK_MOD_INQUIRY_LOCKS.get_or_init(DashMap::new);
+    if map.len() > 1_024 {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    map.entry((guild_id, inquiry_id))
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn is_thread_archived_error(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp))
+            if resp.error.code.0 as i64 == 50083
+    )
+}
+
 struct OpenInFlightGuard {
     key: (u64, u64),
 }
@@ -170,6 +196,33 @@ pub async fn open_ask_mod_inquiry(
         );
         return Err(AskModError::Conflict(
             "The configured Ask a Mod host channel does not belong to this server. Please let an admin know."
+                .to_string(),
+        ));
+    }
+
+    // Discord strictly forbids `ChannelType::PrivateThread` inside Announcement (`News`) channels (`QA-05`).
+    let host_kind = cache
+        .and_then(|c| {
+            c.guild(GuildId::new(guild_id))
+                .and_then(|g| g.viewable_channels.get(&parent_cid).map(|ch| ch.base.kind))
+        })
+        .or(match parent_cid.widen().to_channel(http, None).await {
+            Ok(serenity::Channel::GuildViewable(ch)) if ch.base.guild_id.get() == guild_id => {
+                Some(ch.base.kind)
+            }
+            _ => None,
+        });
+    if let Some(kind) = host_kind
+        && kind != ChannelType::Text
+    {
+        warn!(
+            guild_id,
+            parent_channel_id = parent_cid.get(),
+            channel_kind = ?kind,
+            "Refusing to create Ask a Mod private thread in non-Text host channel"
+        );
+        return Err(AskModError::Conflict(
+            "The configured Ask a Mod host channel does not support private threads (Announcement channels are unsupported). Please ask an admin to select a standard Text channel."
                 .to_string(),
         ));
     }
@@ -409,8 +462,74 @@ pub async fn sync_inquiry_cards(
     }
 }
 
+/// Post a staff claim/unclaim notice inside an active Ask a Mod private thread after verifying
+/// guild ownership and live open status. Unarchives transiently on Discord `50083` without ever
+/// clearing `locked` (`QA-16`).
+pub async fn post_claim_notice_to_discord(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    state: &AppState,
+    guild_id: u64,
+    inquiry_id: i64,
+    thread_id: u64,
+    note: &str,
+) {
+    let lock = ask_mod_inquiry_lock_for(guild_id, inquiry_id);
+    let _guard = lock.lock().await;
+
+    let Ok(Some(live)) = ask_mod::get_inquiry(&state.pool, guild_id, inquiry_id).await else {
+        return;
+    };
+    if live.author_id <= 0 || !ask_mod::is_active_status(&live.status) {
+        return;
+    }
+    if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, thread_id).await {
+        warn!(
+            guild_id,
+            inquiry_id,
+            thread_id,
+            "Refusing to post Ask a Mod claim notice into thread outside guild"
+        );
+        return;
+    }
+
+    let send_once = || {
+        ChannelId::new(thread_id).widen().send_message(
+            http,
+            v2_channel_message(
+                vec![container(
+                    Color::from_rgb(99, 102, 241),
+                    vec![text(note.to_string())],
+                )],
+                CreateAllowedMentions::new(),
+            ),
+        )
+    };
+
+    if let Err(err) = send_once().await {
+        if is_thread_archived_error(&err) {
+            // Active thread auto-archived due to inactivity: unarchive WITHOUT unlocking.
+            let _ = EditThread::new()
+                .archived(false)
+                .execute(http, ThreadId::new(thread_id))
+                .await;
+            let _ = send_once().await;
+        } else {
+            warn!(
+                guild_id,
+                inquiry_id,
+                thread_id,
+                error = %err,
+                "Failed to post Ask a Mod claim notice"
+            );
+        }
+    }
+}
+
 /// Relay a staff reply written in the Staff Dashboard directly into the private Discord thread
 /// and persist it in `ask_mod_messages`.
+/// Serialized per `(guild_id, inquiry_id)`, verifies guild ownership and live active status, and
+/// NEVER unlocks a closed/locked thread (`QA-16`).
 pub async fn post_dashboard_staff_reply(
     http: &serenity::Http,
     state: &AppState,
@@ -427,54 +546,108 @@ pub async fn post_dashboard_staff_reply(
             ask_mod::REPLY_MAX_LEN
         )));
     }
-    if !ask_mod::is_active_status(&inquiry.status) {
+
+    let lock = ask_mod_inquiry_lock_for(guild_id, inquiry.id);
+    let _guard = lock.lock().await;
+
+    // Re-read live DB status inside the per-inquiry lock so a concurrent close/resolve blocks the reply.
+    let live = ask_mod::get_inquiry(&state.pool, guild_id, inquiry.id)
+        .await?
+        .ok_or_else(|| AskModError::NotFound("Ask a Mod inquiry not found.".to_string()))?;
+    if live.author_id <= 0 || !ask_mod::is_active_status(&live.status) {
         return Err(AskModError::Conflict(
             "Reopen this inquiry before sending a new reply.".to_string(),
         ));
     }
 
-    let tid_nz = from_db_id(inquiry.thread_id)
+    let tid_nz = from_db_id(live.thread_id)
         .ok_or_else(|| AskModError::Conflict("Invalid Discord thread ID.".to_string()))?;
-
-    // Unarchive first in case Discord auto-archived the thread while open.
-    let _ = EditThread::new()
-        .archived(false)
-        .locked(false)
-        .execute(http, ThreadId::new(tid_nz.get()))
-        .await;
-
-    let card = vec![container(
-        Color::from_rgb(99, 102, 241),
-        vec![
-            text(format!(
-                "-# 🛡️ **{}** *(Moderator reply)*",
-                truncate_chars(staff_display_name, 80)
-            )),
-            text(safe_v2_text(clean, 2_500)),
-        ],
-    )];
-
-    let sent = ChannelId::new(tid_nz.get())
-        .widen()
-        .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
+    let cache = state.discord_handle().await.map(|h| h.cache);
+    if !crate::bot::verify_channel_belongs_to_guild(http, cache.as_deref(), guild_id, tid_nz.get())
         .await
-        .map_err(|err| {
+    {
+        warn!(
+            guild_id,
+            inquiry_id = live.id,
+            thread_id = tid_nz.get(),
+            "Refusing to relay Ask a Mod dashboard reply to thread outside guild"
+        );
+        return Err(AskModError::Conflict(
+            "The Discord thread for this inquiry does not belong to this server or is no longer available."
+                .to_string(),
+        ));
+    }
+
+    let build_payload = || {
+        let card = vec![container(
+            Color::from_rgb(99, 102, 241),
+            vec![
+                text(format!(
+                    "-# 🛡️ **{}** *(Moderator reply)*",
+                    truncate_chars(staff_display_name, 80)
+                )),
+                text(safe_v2_text(clean, 2_500)),
+            ],
+        )];
+        v2_channel_message(card, CreateAllowedMentions::new())
+    };
+
+    // Never call `.locked(false)` here: send directly first, and ONLY transiently unarchive on
+    // Discord `50083` (inactivity auto-archive) after re-verifying the inquiry is still active.
+    let sent = match ChannelId::new(tid_nz.get())
+        .widen()
+        .send_message(http, build_payload())
+        .await
+    {
+        Ok(msg) => msg,
+        Err(err) if is_thread_archived_error(&err) => {
+            let still_active = ask_mod::get_inquiry(&state.pool, guild_id, live.id)
+                .await?
+                .is_some_and(|r| r.author_id > 0 && ask_mod::is_active_status(&r.status));
+            if !still_active {
+                return Err(AskModError::Conflict(
+                    "Reopen this inquiry before sending a new reply.".to_string(),
+                ));
+            }
+            let _ = EditThread::new()
+                .archived(false)
+                .execute(http, ThreadId::new(tid_nz.get()))
+                .await;
+            ChannelId::new(tid_nz.get())
+                .widen()
+                .send_message(http, build_payload())
+                .await
+                .map_err(|retry_err| {
+                    warn!(
+                        inquiry_id = live.id,
+                        thread_id = tid_nz.get(),
+                        error = %retry_err,
+                        "Failed to relay dashboard staff reply to Ask a Mod thread after unarchive"
+                    );
+                    AskModError::Conflict(
+                        "Couldn't post your reply to Discord. The thread may have been locked, deleted, or permissions changed."
+                            .to_string(),
+                    )
+                })?
+        }
+        Err(err) => {
             warn!(
-                inquiry_id = inquiry.id,
+                inquiry_id = live.id,
                 thread_id = tid_nz.get(),
                 error = %err,
                 "Failed to relay dashboard staff reply to Ask a Mod thread"
             );
-            AskModError::Conflict(
+            return Err(AskModError::Conflict(
                 "Couldn't post your reply to Discord. The thread may have been deleted or permissions changed."
                     .to_string(),
-            )
-        })?;
+            ));
+        }
+    };
 
     let saved = ask_mod::record_message(
         &state.pool,
         &NewAskModMessage {
-            inquiry_id: inquiry.id,
+            inquiry_id: live.id,
             guild_id,
             discord_message_id: Some(sent.id.get()),
             author_id: staff_id,
@@ -486,7 +659,9 @@ pub async fn post_dashboard_staff_reply(
         },
     )
     .await?
-    .ok_or_else(|| AskModError::Database("Failed to persist relayed staff reply.".to_string()))?;
+    .ok_or_else(|| {
+        AskModError::Conflict("Reopen this inquiry before sending a new reply.".to_string())
+    })?;
 
     Ok(saved)
 }
@@ -501,18 +676,39 @@ pub async fn apply_close_to_discord(
     inquiry: &AskModThreadRow,
     actor_label: &str,
 ) {
-    let Some(tid_nz) = from_db_id(inquiry.thread_id) else {
+    let lock = ask_mod_inquiry_lock_for(guild_id, inquiry.id);
+    let _guard = lock.lock().await;
+
+    // Re-check live DB status so a stale close never re-locks a subsequently reopened thread.
+    let live = match ask_mod::get_inquiry(&state.pool, guild_id, inquiry.id).await {
+        Ok(Some(row)) => row,
+        _ => inquiry.clone(),
+    };
+    if ask_mod::is_active_status(&live.status) {
+        return;
+    }
+
+    let Some(tid_nz) = from_db_id(live.thread_id) else {
         return;
     };
+    if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, tid_nz.get()).await {
+        warn!(
+            guild_id,
+            inquiry_id = live.id,
+            thread_id = tid_nz.get(),
+            "Refusing to close Ask a Mod thread outside guild"
+        );
+        return;
+    }
     let tid = ThreadId::new(tid_nz.get());
 
     // Unarchive briefly so we can post the closing notice and edit the starter card cleanly.
     let _ = EditThread::new().archived(false).execute(http, tid).await;
 
-    sync_inquiry_cards(http, cache, state, guild_id, inquiry).await;
+    sync_inquiry_cards(http, cache, state, guild_id, &live).await;
 
-    let label = ask_mod::status_label(&inquiry.status);
-    let summary_part = inquiry
+    let label = ask_mod::status_label(&live.status);
+    let summary_part = live
         .close_summary
         .as_deref()
         .map(str::trim)
@@ -520,12 +716,12 @@ pub async fn apply_close_to_discord(
         .map(|s| format!("\n\n**Summary:**\n> {}", s.replace('\n', "\n> ")))
         .unwrap_or_default();
     let notice = vec![container(
-        cards::status_color(&inquiry.status),
+        cards::status_color(&live.status),
         vec![text(safe_v2_text(
             &format!(
                 "{} This Ask a Mod thread was marked **{label}** by **{actor_label}** and is now archived.{summary_part}\n\n\
                  -# Need help with something else? You can always open a new thread with `/ask-a-mod open`.",
-                cards::status_emoji(&inquiry.status)
+                cards::status_emoji(&live.status)
             ),
             2_500,
         ))],
@@ -545,7 +741,7 @@ pub async fn apply_close_to_discord(
         .await
     {
         warn!(
-            inquiry_id = inquiry.id,
+            inquiry_id = live.id,
             thread_id = tid_nz.get(),
             error = %err,
             "Failed to lock and archive closed Ask a Mod thread"
@@ -555,19 +751,19 @@ pub async fn apply_close_to_discord(
     let cfg = ask_mod::get_settings(&state.pool, guild_id)
         .await
         .unwrap_or_else(|_| AskModSettingsRow::defaults_for(guild_id));
-    let closed_by_self = inquiry.closed_by == Some(inquiry.author_id);
+    let closed_by_self = live.closed_by == Some(live.author_id);
     if cfg.dm_on_close
         && !closed_by_self
-        && let Some(uid_nz) = from_db_id(inquiry.author_id)
+        && let Some(uid_nz) = from_db_id(live.author_id)
         && let Ok(dm) = UserId::new(uid_nz.get()).create_dm_channel(http).await
     {
         let url = thread_url(guild_id, tid_nz.get());
         let dm_card = vec![container(
-            cards::status_color(&inquiry.status),
+            cards::status_color(&live.status),
             vec![
                 text(format!(
                     "### {} Your Ask a Mod Thread Was {label}",
-                    cards::status_emoji(&inquiry.status)
+                    cards::status_emoji(&live.status)
                 )),
                 divider(),
                 text(safe_v2_text(
@@ -575,8 +771,8 @@ pub async fn apply_close_to_discord(
                         "Your question **{}** (`#{}`) has been marked **{label}**.{summary_part}\n\n\
                          📌 **Thread archive:** {url}\n\
                          -# If you have another question anytime, just use `/ask-a-mod open`.",
-                        truncate_chars(&inquiry.subject, 100),
-                        inquiry.id
+                        truncate_chars(&live.subject, 100),
+                        live.id
                     ),
                     3_000,
                 )),
@@ -602,9 +798,30 @@ pub async fn apply_reopen_to_discord(
     inquiry: &AskModThreadRow,
     actor_label: &str,
 ) {
-    let Some(tid_nz) = from_db_id(inquiry.thread_id) else {
+    let lock = ask_mod_inquiry_lock_for(guild_id, inquiry.id);
+    let _guard = lock.lock().await;
+
+    // Re-check live DB status so a stale reopen never unlocks a subsequently closed thread.
+    let live = match ask_mod::get_inquiry(&state.pool, guild_id, inquiry.id).await {
+        Ok(Some(row)) => row,
+        _ => inquiry.clone(),
+    };
+    if !ask_mod::is_active_status(&live.status) {
+        return;
+    }
+
+    let Some(tid_nz) = from_db_id(live.thread_id) else {
         return;
     };
+    if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, tid_nz.get()).await {
+        warn!(
+            guild_id,
+            inquiry_id = live.id,
+            thread_id = tid_nz.get(),
+            "Refusing to reopen Ask a Mod thread outside guild"
+        );
+        return;
+    }
     let tid = ThreadId::new(tid_nz.get());
     let _ = EditThread::new()
         .archived(false)
@@ -612,7 +829,7 @@ pub async fn apply_reopen_to_discord(
         .execute(http, tid)
         .await;
 
-    sync_inquiry_cards(http, cache, state, guild_id, inquiry).await;
+    sync_inquiry_cards(http, cache, state, guild_id, &live).await;
 
     let notice = vec![container(
         Color::from_rgb(59, 130, 246),

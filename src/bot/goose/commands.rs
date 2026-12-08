@@ -19,8 +19,8 @@ use crate::db::goose::{
 use crate::serde_snowflake::from_db_id;
 
 use super::effects::{
-    award_goose_xp_or_coins, chaos_color, post_watch_thread_update, render_chaos_progress_line,
-    render_honkinator_line, render_status_card,
+    award_goose_xp_or_coins, chaos_color, is_goose_user_publicly_hidden, post_watch_thread_update,
+    render_chaos_progress_line, render_honkinator_line, render_status_card,
 };
 
 async fn ensure_goose_guild(ctx: BotContext<'_>) -> Result<Option<u64>, BotError> {
@@ -46,9 +46,29 @@ async fn ensure_goose_guild(ctx: BotContext<'_>) -> Result<Option<u64>, BotError
 }
 
 async fn check_actor_game_privacy(ctx: BotContext<'_>, guild_id: u64) -> Result<bool, BotError> {
+    let state = ctx.data();
+    let gcfg = state.guild_config(guild_id).await;
+    let approval_err = match ctx.author_member().await {
+        Some(member) => crate::bot::approval::is_member_approved_for_community(
+            ctx.cache(),
+            serenity::GuildId::new(guild_id),
+            &member,
+            &state.config,
+            &gcfg,
+        )
+        .err(),
+        None if gcfg.approval_enabled => {
+            Some("Could not verify your server membership right now. Please try again in a moment.")
+        }
+        None => None,
+    };
+    if let Some(msg) = approval_err {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(false);
+    }
     let uid = ctx.author().id.get();
-    if ctx
-        .data()
+    if state
         .is_privacy_restricted(guild_id, uid, "game_participation")
         .await
     {
@@ -223,8 +243,21 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
             )];
             send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
         }
-        Some(rampage) => {
+        Some(mut rampage) => {
             ctx.defer().await?;
+            if rampage.harvester_id > 0 {
+                let scope_key = ctx.data().tomato_scope_key(guild_id).await;
+                if is_goose_user_publicly_hidden(
+                    &ctx.data(),
+                    guild_id,
+                    &scope_key,
+                    rampage.harvester_id as u64,
+                )
+                .await
+                {
+                    rampage.harvester_id = 0;
+                }
+            }
             let card = render_status_card(
                 &rampage,
                 settings.feed_cooldown_seconds,
@@ -722,9 +755,21 @@ pub async fn use_ammo(
         }
     }
 
-    // Block Goose ammo inside the waiting room for all ammo types.
+    // Block Goose ammo inside the waiting room or private Ask-a-Mod threads for all ammo types.
     if gcfg.approval_waiting_room_channel_id == Some(ctx.channel_id().get()) {
         return reject_use_ammo(ctx, "Goose ammo can't be fired in the waiting room.").await;
+    }
+    if db::ask_mod::get_inquiry_by_thread(pool, guild_id, ctx.channel_id().get())
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return reject_use_ammo(
+            ctx,
+            "Goose ammo can't be fired inside a private Ask a Mod thread.",
+        )
+        .await;
     }
 
     // For StealthTomato, enforce caller & bot posting permissions BEFORE deferring or consuming
@@ -1177,6 +1222,7 @@ pub async fn history(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let (rampages, total) =
         db::goose::list_rampage_history(&ctx.data().pool, guild_id, 10, 0).await?;
+    let scope_key = ctx.data().tomato_scope_key(guild_id).await;
 
     let body = if rampages.is_empty() {
         "No geese have visited this server yet. Play `/tomato`, `/basil`, or `/caprese` for a chance to summon the first one!".to_string()
@@ -1192,10 +1238,7 @@ pub async fn history(ctx: BotContext<'_>) -> Result<(), BotError> {
             };
             let mut crowns = Vec::new();
             if let Some(nid) = r.nemesis_id.and_then(from_db_id) {
-                if ctx
-                    .data()
-                    .is_privacy_restricted(guild_id, nid.get(), "game_participation")
-                    .await
+                if is_goose_user_publicly_hidden(&ctx.data(), guild_id, &scope_key, nid.get()).await
                 {
                     crowns.push("🎯 *Private Member*".to_string());
                 } else {
@@ -1203,10 +1246,7 @@ pub async fn history(ctx: BotContext<'_>) -> Result<(), BotError> {
                 }
             }
             if let Some(cid) = r.champion_id.and_then(from_db_id) {
-                if ctx
-                    .data()
-                    .is_privacy_restricted(guild_id, cid.get(), "game_participation")
-                    .await
+                if is_goose_user_publicly_hidden(&ctx.data(), guild_id, &scope_key, cid.get()).await
                 {
                     crowns.push("🏆 *Private Member*".to_string());
                 } else {

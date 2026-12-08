@@ -178,6 +178,12 @@ pub fn validate_settings_input(input: &SafetyFlagSettingsInput) -> FlagAbuseResu
         120,
         "Velocity alert cooldown (minutes)",
     )?;
+    if input.velocity_cooldown_minutes < input.velocity_window_minutes {
+        return Err(FlagAbuseError::Validation(
+            "Velocity alert cooldown (minutes) must be greater than or equal to the velocity window (minutes)."
+                .to_string(),
+        ));
+    }
     check_range(input.burst_window_minutes, 5, 240, "Burst window (minutes)")?;
     check_range(input.burst_threshold, 2, 20, "Burst flag threshold")?;
     check_range(
@@ -1077,6 +1083,36 @@ pub async fn has_recent_channel_abuse_event(
     .fetch_one(pool)
     .await?;
     Ok(exists)
+}
+
+pub async fn get_latest_channel_abuse_event_created_at(
+    pool: &PgPool,
+    guild_id: u64,
+    event_type: &str,
+    channel_id: u64,
+) -> FlagAbuseResult<Option<DateTime<Utc>>> {
+    let row: Option<(String,)> = sqlx::query_as(
+        r#"
+        SELECT created_at
+        FROM safety_flag_abuse_events
+        WHERE guild_id = $1
+          AND event_type = $2
+          AND channel_id = $3
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(event_type)
+    .bind(channel_id as i64)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.and_then(|(raw,)| {
+        DateTime::parse_from_rfc3339(&raw)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+    }))
 }
 
 pub async fn has_recent_user_abuse_event(

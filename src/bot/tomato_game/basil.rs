@@ -24,7 +24,8 @@ use crate::serde_snowflake::truncate_chars;
 
 use super::splatted::{clear_splatted_across_tomato_network, clear_splatted_role_or_queue_retry};
 use super::{
-    ensure_configured_guild, reject_with_cooldown_refund, target_can_view_current_channel,
+    ensure_configured_guild, ensure_game_channel_allowed, reject_with_cooldown_refund,
+    target_can_view_current_channel,
 };
 
 const MODE_PICKER_IDLE_SECS: u64 = 120;
@@ -117,6 +118,9 @@ pub async fn basil(
         .await;
     }
     let gcfg = state.guild_config(gid).await;
+    if !ensure_game_channel_allowed(ctx, gid, &gcfg).await? {
+        return Ok(());
+    }
     let scope_key = gcfg.tomato_scope_key.as_str();
     if db::tomato::get_stats(pool, scope_key, sender.id.get())
         .await?
@@ -190,10 +194,9 @@ pub async fn basil(
             wiped_splat,
             had_splat_record,
         } => {
-            let cleared_cd = state
-                .tomato_target_cooldowns
-                .remove(&(gid, target.user.id.get()))
-                .is_some();
+            // Keep the 30s anti-dogpile `tomato_target_cooldowns` shield intact (`GAME-06`):
+            // wiping with Fresh Basil removes the 30m cosmetic `🍅 Splatted` status & role,
+            // not the short throw-spam cooldown.
             let sender_name = invoker_display_name(ctx).await;
             let target_name = target.display_name().to_string();
 
@@ -243,11 +246,6 @@ pub async fn basil(
                 } else {
                     lines.push(format!(
                         "✨ **{target_name}** gained **🌿 Fresh Basil Buff ({target_buff_charges}/{BASIL_BUFF_MAX_CHARGES})** *(+{BASIL_BUFF_BONUS_COINS} bonus coins on their next hit, dodge, or `/caprese` rush!)*"
-                    ));
-                }
-                if !wiped_splat && cleared_cd {
-                    lines.push(format!(
-                        "🧼 **{target_name}**'s tomato splat was wiped clean!"
                     ));
                 }
                 vec![container(

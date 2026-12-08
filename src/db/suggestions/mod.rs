@@ -245,8 +245,9 @@ pub struct SuggestionVoteOutcome {
 }
 
 pub use items::{
-    cast_vote, count_by_status, delete_suggestion, get_suggestion, get_user_vote, list_suggestions,
-    moderate_suggestion, set_author_visibility, set_board_post, set_mod_alert_message,
-    submit_suggestion, update_internal_note, update_suggestion_status,
+    cast_vote, clear_board_post, clear_board_thread, count_by_status, delete_suggestion,
+    get_suggestion, get_user_vote, list_suggestions, moderate_suggestion, set_author_visibility,
+    set_board_post, set_mod_alert_message, submit_suggestion, submit_suggestion_checked,
+    update_internal_note, update_suggestion_status,
 };
 pub use settings::{SuggestionSettingsUpdate, get_settings, upsert_settings};

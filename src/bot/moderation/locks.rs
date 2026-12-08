@@ -18,8 +18,9 @@ use crate::bot::ui::{
     revoked_access_card, safe_v2_text, select_row, send_v2_deferred, spawn_ephemeral_click_notice,
     text,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry_for_user};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditEntry, AuditTargetType};
 use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::{format_discord_timestamp, from_db_id, truncate_chars};
 use crate::state::AppState;
@@ -274,11 +275,7 @@ async fn render_locks_card<'a>(
 }
 
 /// View all channels and threads currently locked with /lock, and unlock them in one click.
-#[poise::command(
-    slash_command,
-    guild_only,
-    default_member_permissions = "MANAGE_CHANNELS"
-)]
+#[poise::command(slash_command, guild_only)]
 pub async fn locks(ctx: BotContext<'_>) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
@@ -396,7 +393,29 @@ pub async fn locks(ctx: BotContext<'_>) -> Result<(), BotError> {
         )
         .await
         {
-            Ok(()) => format!("🔓 Unlocked <#{}> and restored its permissions.", cid.get()),
+            Ok(()) => {
+                db::admin_audit::record(
+                    &state.pool,
+                    audit_entry_for_user(
+                        &actor.user,
+                        guild_id.get(),
+                        AuditCategory::Moderation,
+                        "moderation.channel_unlocked",
+                        format!("Unlocked channel <#{}> via /locks", cid.get()),
+                    )
+                    .target(
+                        AuditTargetType::Channel,
+                        cid.get().to_string(),
+                        format!("#{}", cid.get()),
+                    )
+                    .details(serde_json::json!({
+                        "channel_id": cid.get().to_string(),
+                        "via": "locks_select",
+                    })),
+                )
+                .await;
+                format!("🔓 Unlocked <#{}> and restored its permissions.", cid.get())
+            }
             Err(UnlockChannelError::NotLocked) => {
                 format!("ℹ️ <#{}> is already unlocked.", cid.get())
             }
@@ -661,10 +680,32 @@ pub async fn handle_unlock_channel_button(
             )
             .await
             {
-                Ok(()) => (
-                    format!("🔓 Unlocked <#{cid_raw}> and restored its permissions."),
-                    Some(format!("Unlocked by {}", actor.display_name())),
-                ),
+                Ok(()) => {
+                    db::admin_audit::record(
+                        &state.pool,
+                        audit_entry_for_user(
+                            &actor.user,
+                            guild_id.get(),
+                            AuditCategory::Moderation,
+                            "moderation.channel_unlocked",
+                            format!("Unlocked channel <#{cid_raw}> via #mod-log button"),
+                        )
+                        .target(
+                            AuditTargetType::Channel,
+                            cid_raw.to_string(),
+                            format!("#{cid_raw}"),
+                        )
+                        .details(serde_json::json!({
+                            "channel_id": cid_raw.to_string(),
+                            "via": "mod_log_button",
+                        })),
+                    )
+                    .await;
+                    (
+                        format!("🔓 Unlocked <#{cid_raw}> and restored its permissions."),
+                        Some(format!("Unlocked by {}", actor.display_name())),
+                    )
+                }
                 Err(UnlockChannelError::NotLocked) => (
                     format!("ℹ️ <#{cid_raw}> is already unlocked."),
                     Some("Already Unlocked".to_string()),
@@ -793,6 +834,29 @@ pub fn spawn_auto_unlock_task(state: AppState) {
                                     {
                                         Ok(()) => {
                                             failure_backoff.remove(&key);
+                                            db::admin_audit::record(
+                                                &state.pool,
+                                                AuditEntry::new(
+                                                    gid,
+                                                    AuditCategory::Moderation,
+                                                    "moderation.channel_unlocked",
+                                                    format!(
+                                                        "Auto-unlocked channel <#{}> after scheduled lock timer expired",
+                                                        cid.get()
+                                                    ),
+                                                )
+                                                .system_actor()
+                                                .target(
+                                                    AuditTargetType::Channel,
+                                                    cid.get().to_string(),
+                                                    format!("#{}", cid.get()),
+                                                )
+                                                .details(serde_json::json!({
+                                                    "channel_id": cid.get().to_string(),
+                                                    "via": "auto_unlock_timer",
+                                                })),
+                                            )
+                                            .await;
                                             info!(
                                                 guild_id = gid,
                                                 channel_id = cid.get(),

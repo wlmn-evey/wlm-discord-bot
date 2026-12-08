@@ -34,7 +34,32 @@ pub async fn submit(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     };
     let state = ctx.data();
-    let cfg = suggestions::get_settings(&state.pool, guild_id.get()).await?;
+    let (gcfg, author_member, cfg_res) = tokio::join!(
+        state.guild_config(guild_id.get()),
+        ctx.author_member(),
+        suggestions::get_settings(&state.pool, guild_id.get()),
+    );
+    let approval_err = match author_member {
+        Some(member) => crate::bot::approval::is_member_approved_for_community(
+            ctx.cache(),
+            guild_id,
+            &member,
+            &state.config,
+            &gcfg,
+        )
+        .err(),
+        None if gcfg.approval_enabled => {
+            Some("Could not verify your server membership right now. Please try again in a moment.")
+        }
+        None => None,
+    };
+    if let Some(msg) = approval_err {
+        ctx.defer_ephemeral().await?;
+        let card = build_info_card(Color::GOLD, "Not Yet Available", msg);
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
+    let cfg = cfg_res?;
     if !cfg.enabled {
         ctx.defer_ephemeral().await?;
         let card = build_info_card(

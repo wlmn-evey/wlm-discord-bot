@@ -15,6 +15,7 @@ use crate::db::sam::{DEFAULT_HISTORY_RETENTION_DAYS, SamChannelReport, UpsertSam
 use crate::state::AppState;
 
 const JOB_DAILY_SAM: &str = "daily_sam_appraisal";
+const SAM_CHANNEL_PACING_DELAY: Duration = Duration::from_millis(125);
 
 #[derive(Debug, Error)]
 pub enum SamError {
@@ -189,11 +190,24 @@ pub async fn run_sam_appraisal_with_mode(
     let mut active_ids = Vec::with_capacity(snapshots.len());
     let mut pending_upserts = Vec::with_capacity(snapshots.len());
 
-    for snap in snapshots {
+    for (idx, snap) in snapshots.into_iter().enumerate() {
         if state.shutdown.is_cancelled() {
             return Err(SamError::Other(anyhow::anyhow!(
                 "Shutdown requested during SAM appraisal"
             )));
+        }
+        // Pace Discord REST history/pins bursts across channels (`PERF-10`) while staying
+        // immediately responsive to graceful shutdown.
+        if idx > 0 {
+            tokio::select! {
+                biased;
+                _ = state.shutdown.cancelled() => {
+                    return Err(SamError::Other(anyhow::anyhow!(
+                        "Shutdown requested during SAM appraisal"
+                    )));
+                }
+                _ = tokio::time::sleep(SAM_CHANNEL_PACING_DELAY) => {}
+            }
         }
         // Keep the channel ID in `active_ids` on transient Discord 429/5xx errors so
         // stale pruning never wipes a valid channel's report.
@@ -384,18 +398,19 @@ pub fn spawn_daily_appraisal_task(state: AppState) {
             if let Some(handle) = state.discord_handle().await {
                 let gids = state.active_guild_ids().await;
                 stream::iter(gids)
-                    .for_each_concurrent(4, |gid| {
+                    .for_each_concurrent(2, |gid| {
                         let handle = handle.clone();
                         let state = state.clone();
                         async move {
                             if state.shutdown.is_cancelled() {
                                 return;
                             }
-                            if !db::jobs::is_due(
+                            let sam_interval = ChronoDuration::hours(24);
+                            if !db::jobs::try_claim_due_job(
                                 &state.pool,
                                 gid,
                                 JOB_DAILY_SAM,
-                                ChronoDuration::hours(24),
+                                sam_interval,
                             )
                             .await
                             .unwrap_or(false)
@@ -422,8 +437,23 @@ pub fn spawn_daily_appraisal_task(state: AppState) {
                                     )
                                     .await;
                                 }
-                                Err(SamError::AlreadyRunning) => {}
+                                Err(SamError::AlreadyRunning) => {
+                                    let _ = db::jobs::release_claim_for_retry(
+                                        &state.pool,
+                                        gid,
+                                        JOB_DAILY_SAM,
+                                        sam_interval,
+                                    )
+                                    .await;
+                                }
                                 Err(err) => {
+                                    let _ = db::jobs::release_claim_for_retry(
+                                        &state.pool,
+                                        gid,
+                                        JOB_DAILY_SAM,
+                                        sam_interval,
+                                    )
+                                    .await;
                                     error!(
                                         guild_id = gid,
                                         error = %err,

@@ -19,7 +19,7 @@ pub(crate) const SHOP_UMBRELLA_MAX: i64 = 3;
 pub(super) const SHOP_REGULAR_PACK_COST: i64 = 120;
 pub(super) const SHOP_SPICY_COST: i64 = 85;
 pub(super) const SHOP_MYSTERY_COST: i64 = 150;
-pub(super) const SHOP_BASIL_PACK_COST: i64 = 90;
+pub(super) const SHOP_BASIL_PACK_COST: i64 = 105;
 pub(super) const SHOP_GIFT_CRATE_COST: i64 = 150;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
@@ -32,7 +32,7 @@ pub enum ShopItemChoice {
     Spicy,
     #[name = "🎲 Mystery Tomato (150c) · 1 chaotic wildcard tomato"]
     Mystery,
-    #[name = "🌿 Fresh Basil 3-Pack (90c) · garnish friends with /basil"]
+    #[name = "🌿 Fresh Basil 3-Pack (105c) · garnish friends with /basil"]
     BasilPack,
     #[name = "🎁 Gift Crate (150c) · 2 lootbox drops with Golden pity"]
     GiftCrate,

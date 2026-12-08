@@ -13,7 +13,9 @@ use crate::api::auth::{ApiError, OptionalPublicQaActor, PublicQaActor, RequiredG
 use crate::api::{OptionalConnectInfo, extract_client_rate_limit_key};
 use crate::bot::qa::{
     notify_author_answer_accepted, post_answer_mod_alert, post_question_mod_alert,
-    resolve_public_author_label, sync_question_forum_post, sync_question_forum_post_debounced,
+    refresh_pending_question_mod_alert, resolve_public_author_label,
+    sync_answer_forum_message_debounced, sync_question_and_answers_forum, sync_question_forum_post,
+    sync_question_forum_post_debounced,
 };
 use crate::db::qa::{
     self, PublicQuestionSort, QaAnswerRow, QaCategoryRow, QaError, QaQuestionRow, QaSettingsRow,
@@ -839,6 +841,7 @@ pub async fn list_my_qa_questions(
         &QuestionFilter {
             status: status_filter,
             approved_or_closed_only: false,
+            enabled_categories_only: false,
             category_id: None,
             tag_id: None,
             author_id: Some(actor.user_id),
@@ -938,7 +941,7 @@ pub async fn edit_public_qa_question(
         .await
         .unwrap_or_default();
 
-    if returned_to_pending && let Some(handle) = state.discord_handle().await {
+    if let Some(handle) = state.discord_handle().await {
         if updated.forum_thread_id.is_some() {
             let _ = sync_question_forum_post(
                 &handle.http,
@@ -949,16 +952,30 @@ pub async fn edit_public_qa_question(
             )
             .await;
         }
-        post_question_mod_alert(
-            &handle.http,
-            Some(&handle.cache),
-            &state,
-            guild_id,
-            &updated,
-            &tags,
-            true,
-        )
-        .await;
+        if returned_to_pending {
+            post_question_mod_alert(
+                &handle.http,
+                Some(&handle.cache),
+                &state,
+                guild_id,
+                &updated,
+                &tags,
+                true,
+            )
+            .await;
+        } else {
+            // Refresh existing pending mod-alert card in-place so staff always see the edited
+            // text and updated revision token (`QA-01`).
+            refresh_pending_question_mod_alert(
+                &handle.http,
+                Some(&handle.cache),
+                &state,
+                guild_id,
+                &updated,
+                &tags,
+            )
+            .await;
+        }
     }
 
     Ok(Json(to_my_question_dto(updated, tags)))
@@ -1029,7 +1046,7 @@ pub async fn accept_public_qa_answer(
         && let Ok(Some(question)) = qa::get_question(&state.pool, guild_id, question_id).await
     {
         notify_author_answer_accepted(&handle.http, &question, &accepted).await;
-        let _ = sync_question_forum_post(
+        let _ = sync_question_and_answers_forum(
             &handle.http,
             Some(&handle.cache),
             &state.pool,
@@ -1086,17 +1103,29 @@ pub async fn vote_public_qa(
     .await
     .map_err(map_qa_error)?;
 
-    if target_type == VoteTarget::Question
-        && let Some(handle) = state.discord_handle().await
-    {
-        let _ = sync_question_forum_post_debounced(
-            &handle.http,
-            Some(&handle.cache),
-            &state.pool,
-            guild_id,
-            payload.target_id,
-        )
-        .await;
+    if let Some(handle) = state.discord_handle().await {
+        match target_type {
+            VoteTarget::Question => {
+                let _ = sync_question_forum_post_debounced(
+                    &handle.http,
+                    Some(&handle.cache),
+                    &state.pool,
+                    guild_id,
+                    payload.target_id,
+                )
+                .await;
+            }
+            VoteTarget::Answer => {
+                let _ = sync_answer_forum_message_debounced(
+                    &handle.http,
+                    Some(&handle.cache),
+                    &state.pool,
+                    guild_id,
+                    payload.target_id,
+                )
+                .await;
+            }
+        }
     }
 
     Ok(Json(PublicQaVoteResponse {
