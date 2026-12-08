@@ -1,7 +1,10 @@
+use std::collections::{HashMap, HashSet};
+
 use poise::serenity_prelude as serenity;
 use serenity::{
     ChannelId, Color, CreateAllowedMentions, EditMessage, EditThread, GuildChannel, GuildId,
-    GuildThread, MessageFlags, MessageId, Permissions, RoleId, TargetId, ThreadId,
+    GuildThread, MessageFlags, MessageId, PermissionOverwriteType, Permissions, RoleId, TargetId,
+    ThreadId,
 };
 use tracing::{error, warn};
 
@@ -23,6 +26,31 @@ pub enum UnlockChannelError {
     GuildCacheUnavailable,
     Database(sqlx::Error),
     DiscordRestoreFailed,
+}
+
+pub(super) const LOCK_PERM_MASK: Permissions = Permissions::from_bits_truncate(
+    Permissions::SEND_MESSAGES.bits() | Permissions::SEND_MESSAGES_IN_THREADS.bits(),
+);
+
+/// Compute the surgical `/unlock` overwrite state for a role by restoring ONLY `LOCK_PERM_MASK`
+/// (`SEND_MESSAGES | SEND_MESSAGES_IN_THREADS`) from the pre-lock snapshot while preserving all
+/// unrelated allow/deny bits modified on Discord while the channel was locked (such as
+/// `DENY: VIEW_CHANNEL` added to privatize the channel mid-lock).
+///
+/// Returns `(should_delete, merged_allow, merged_deny)`. `should_delete` is `true` ONLY when the
+/// role had no overwrite prior to `/lock` AND both merged allow & deny bitmasks are empty.
+pub(super) fn merge_surgical_unlock_overwrite(
+    live_overwrite: Option<(Permissions, Permissions)>,
+    had_overwrite: bool,
+    prev_allow: Permissions,
+    prev_deny: Permissions,
+) -> (bool, Permissions, Permissions) {
+    let (live_allow, live_deny) =
+        live_overwrite.unwrap_or((Permissions::empty(), Permissions::empty()));
+    let merged_allow = (live_allow & !LOCK_PERM_MASK) | (prev_allow & LOCK_PERM_MASK);
+    let merged_deny = (live_deny & !LOCK_PERM_MASK) | (prev_deny & LOCK_PERM_MASK);
+    let should_delete = !had_overwrite && merged_allow.is_empty() && merged_deny.is_empty();
+    (should_delete, merged_allow, merged_deny)
 }
 
 pub(super) enum ChannelPermTarget<'a> {
@@ -148,57 +176,109 @@ pub(super) async fn unlock_channel_with_token(
             }
         }
     } else {
-        let Some(existing_roles): Option<std::collections::HashSet<RoleId>> = cache
+        let Some(existing_roles): Option<HashSet<RoleId>> = cache
             .guild(guild_id)
             .map(|g| g.roles.iter().map(|r| r.id).collect())
         else {
             return Err(UnlockChannelError::GuildCacheUnavailable);
         };
 
-        for snap in &snapshots {
-            let Some(role_nz) = from_db_id(snap.role_id) else {
-                continue;
-            };
-            let role_id = RoleId::new(role_nz.get());
-            if !existing_roles.contains(&role_id) {
-                warn!(
-                    channel_id = target_id.get(),
-                    role_id = role_id.get(),
-                    "Skipping deleted role during channel unlock"
-                );
-                continue;
-            }
-            if let Err(err) = apply_role_overwrite(
-                http,
-                target_id,
-                role_id,
-                snap.had_overwrite,
-                Permissions::from_bits_truncate(snap.prev_allow as u64),
-                Permissions::from_bits_truncate(snap.prev_deny as u64),
-                &safe_reason,
-            )
+        let live_overwrites: Option<HashMap<RoleId, (Permissions, Permissions)>> = match http
+            .get_channel(target_id.widen())
             .await
-            {
-                let is_not_found = matches!(
-                    err.as_ref(),
-                    serenity::Error::Http(e)
-                        if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND)
-                );
-                if is_not_found {
-                    warn!(
-                        channel_id = target_id.get(),
-                        "Locked channel no longer exists in Discord; clearing stale lock record"
-                    );
-                    channel_deleted = true;
-                    break;
-                }
+        {
+            Ok(serenity::Channel::GuildViewable(gc)) => Some(
+                gc.permission_overwrites
+                    .iter()
+                    .filter_map(|ow| match ow.kind {
+                        PermissionOverwriteType::Role(rid) => Some((rid, (ow.allow, ow.deny))),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            Ok(_) => {
                 error!(
                     channel_id = target_id.get(),
-                    role_id = role_id.get(),
-                    error = %err,
-                    "Failed to restore pre-lock permissions during unlock"
+                    "Unexpected non-guild channel type while fetching live overwrites for unlock"
                 );
                 return Err(UnlockChannelError::DiscordRestoreFailed);
+            }
+            Err(serenity::Error::Http(ref e))
+                if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+            {
+                warn!(
+                    channel_id = target_id.get(),
+                    "Locked channel no longer exists in Discord; clearing stale lock record"
+                );
+                channel_deleted = true;
+                None
+            }
+            Err(err) => {
+                error!(
+                    channel_id = target_id.get(),
+                    error = %err,
+                    "Failed to fetch live channel overwrites before unlock"
+                );
+                return Err(UnlockChannelError::DiscordRestoreFailed);
+            }
+        };
+
+        if let Some(live_overwrites) = live_overwrites {
+            for snap in &snapshots {
+                let Some(role_nz) = from_db_id(snap.role_id) else {
+                    continue;
+                };
+                let role_id = RoleId::new(role_nz.get());
+                if !existing_roles.contains(&role_id) {
+                    warn!(
+                        channel_id = target_id.get(),
+                        role_id = role_id.get(),
+                        "Skipping deleted role during channel unlock"
+                    );
+                    continue;
+                }
+                let live_ow = live_overwrites.get(&role_id).copied();
+                let (should_delete, merged_allow, merged_deny) = merge_surgical_unlock_overwrite(
+                    live_ow,
+                    snap.had_overwrite,
+                    Permissions::from_bits_truncate(snap.prev_allow as u64),
+                    Permissions::from_bits_truncate(snap.prev_deny as u64),
+                );
+                if live_ow.is_none() && merged_allow.is_empty() && merged_deny.is_empty() {
+                    continue;
+                }
+                if let Err(err) = apply_role_overwrite(
+                    http,
+                    target_id,
+                    role_id,
+                    !should_delete,
+                    merged_allow,
+                    merged_deny,
+                    &safe_reason,
+                )
+                .await
+                {
+                    let is_not_found = matches!(
+                        err.as_ref(),
+                        serenity::Error::Http(e)
+                            if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND)
+                    );
+                    if is_not_found {
+                        warn!(
+                            channel_id = target_id.get(),
+                            "Locked channel no longer exists in Discord; clearing stale lock record"
+                        );
+                        channel_deleted = true;
+                        break;
+                    }
+                    error!(
+                        channel_id = target_id.get(),
+                        role_id = role_id.get(),
+                        error = %err,
+                        "Failed to restore pre-lock permissions during unlock"
+                    );
+                    return Err(UnlockChannelError::DiscordRestoreFailed);
+                }
             }
         }
     }
@@ -417,7 +497,7 @@ pub(super) async fn apply_role_overwrite(
     reason: &str,
 ) -> Result<(), Box<serenity::Error>> {
     let target_id = TargetId::new(role_id.get());
-    if !had_overwrite || (allow.is_empty() && deny.is_empty()) {
+    if !had_overwrite && allow.is_empty() && deny.is_empty() {
         match http
             .delete_permission(channel_id, target_id, Some(reason))
             .await
@@ -440,5 +520,71 @@ pub(super) async fn apply_role_overwrite(
         http.create_permission(channel_id, target_id, &payload, Some(reason))
             .await
             .map_err(Box::new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surgical_unlock_deletes_when_no_prior_overwrite_and_no_mid_lock_edits() {
+        let (should_delete, allow, deny) = merge_surgical_unlock_overwrite(
+            Some((Permissions::empty(), LOCK_PERM_MASK)),
+            false,
+            Permissions::empty(),
+            Permissions::empty(),
+        );
+        assert!(should_delete);
+        assert!(allow.is_empty());
+        assert!(deny.is_empty());
+    }
+
+    #[test]
+    fn surgical_unlock_preserves_mid_lock_deny_view_channel_without_deleting() {
+        let (should_delete, allow, deny) = merge_surgical_unlock_overwrite(
+            Some((
+                Permissions::empty(),
+                LOCK_PERM_MASK | Permissions::VIEW_CHANNEL,
+            )),
+            false,
+            Permissions::empty(),
+            Permissions::empty(),
+        );
+        assert!(!should_delete);
+        assert!(allow.is_empty());
+        assert_eq!(deny, Permissions::VIEW_CHANNEL);
+    }
+
+    #[test]
+    fn surgical_unlock_merges_lock_bits_only_and_preserves_unrelated_edits() {
+        let (should_delete, allow, deny) = merge_surgical_unlock_overwrite(
+            Some((
+                Permissions::READ_MESSAGE_HISTORY,
+                LOCK_PERM_MASK | Permissions::VIEW_CHANNEL | Permissions::ATTACH_FILES,
+            )),
+            true,
+            Permissions::SEND_MESSAGES,
+            Permissions::ATTACH_FILES,
+        );
+        assert!(!should_delete);
+        assert_eq!(
+            allow,
+            Permissions::READ_MESSAGE_HISTORY | Permissions::SEND_MESSAGES
+        );
+        assert_eq!(deny, Permissions::VIEW_CHANNEL | Permissions::ATTACH_FILES);
+    }
+
+    #[test]
+    fn surgical_unlock_preserves_prior_empty_overwrite_when_had_overwrite_true() {
+        let (should_delete, allow, deny) = merge_surgical_unlock_overwrite(
+            Some((Permissions::empty(), LOCK_PERM_MASK)),
+            true,
+            Permissions::empty(),
+            Permissions::empty(),
+        );
+        assert!(!should_delete);
+        assert!(allow.is_empty());
+        assert!(deny.is_empty());
     }
 }

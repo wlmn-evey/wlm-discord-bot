@@ -1,8 +1,10 @@
+use std::collections::{HashMap, HashSet};
+
 use chrono::{Duration as ChronoDuration, Utc};
 use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, ChannelId, ChannelType, Color, CreateAllowedMentions, CreateButton, EditThread,
-    GenericChannelId, GuildId, PermissionOverwriteType, Permissions, RoleId,
+    GenericChannelId, GuildId, PermissionOverwrite, PermissionOverwriteType, Permissions, RoleId,
 };
 use tracing::{error, info, warn};
 
@@ -14,11 +16,82 @@ use crate::db::channel_locks::NewChannelLockEntry;
 use crate::serde_snowflake::{normalize_reason, parse_snowflake};
 
 use super::channel_ops::{
-    ChannelPermTarget, UnlockChannelError, apply_role_overwrite, check_channel_permissions,
-    format_lock_duration, unlock_channel_with_handle,
+    ChannelPermTarget, LOCK_PERM_MASK, UnlockChannelError, apply_role_overwrite,
+    check_channel_permissions, format_lock_duration, unlock_channel_with_handle,
 };
 use super::locks::{BTN_UNLOCK_CHANNEL_PREFIX, autocomplete_locked_channels};
 use super::mod_log::{ModLogCard, send_mod_log_v2};
+
+const LOCK_EXEMPT_STAFF_PERMS: Permissions = Permissions::from_bits_truncate(
+    Permissions::ADMINISTRATOR.bits()
+        | Permissions::MANAGE_GUILD.bits()
+        | Permissions::MANAGE_ROLES.bits()
+        | Permissions::MANAGE_CHANNELS.bits()
+        | Permissions::KICK_MEMBERS.bits()
+        | Permissions::BAN_MEMBERS.bits()
+        | Permissions::MODERATE_MEMBERS.bits()
+        | Permissions::MANAGE_MESSAGES.bits(),
+);
+
+#[derive(Debug, Clone, Copy)]
+struct GuildRoleMeta {
+    permissions: Permissions,
+    is_bot_role: bool,
+}
+
+/// Collect every role that `/lock` must lock on a guild text/news channel:
+/// 1. `@everyone` (always)
+/// 2. Configured `approval_member_role_id` and `approval_unapproved_role_id` (when present in guild)
+/// 3. Any non-staff, non-bot role carrying an explicit `Allow: SEND_MESSAGES` or
+///    `Allow: SEND_MESSAGES_IN_THREADS` overwrite on the target channel so custom supporter,
+///    level-reward, or booster overwrites cannot bypass a lock.
+fn collect_lock_target_roles(
+    guild_id: GuildId,
+    approval_member_role_id: Option<u64>,
+    approval_unapproved_role_id: Option<u64>,
+    welcome_wagon_role_id: Option<u64>,
+    flag_moderator_role_ids: &HashSet<u64>,
+    guild_roles: &HashMap<RoleId, GuildRoleMeta>,
+    overwrites: &[PermissionOverwrite],
+) -> Vec<RoleId> {
+    let mut roles_to_lock = vec![RoleId::new(guild_id.get())];
+
+    for raw_id in [approval_member_role_id, approval_unapproved_role_id]
+        .into_iter()
+        .flatten()
+    {
+        let rid = RoleId::new(raw_id);
+        if guild_roles.contains_key(&rid) && !roles_to_lock.contains(&rid) {
+            roles_to_lock.push(rid);
+        }
+    }
+
+    let mut extra_roles: Vec<RoleId> = Vec::new();
+    for ow in overwrites {
+        let PermissionOverwriteType::Role(rid) = ow.kind else {
+            continue;
+        };
+        if !ow.allow.intersects(LOCK_PERM_MASK) {
+            continue;
+        }
+        if roles_to_lock.contains(&rid) || extra_roles.contains(&rid) {
+            continue;
+        }
+        let Some(meta) = guild_roles.get(&rid) else {
+            continue;
+        };
+        let is_staff_or_bot = meta.is_bot_role
+            || meta.permissions.intersects(LOCK_EXEMPT_STAFF_PERMS)
+            || flag_moderator_role_ids.contains(&rid.get())
+            || welcome_wagon_role_id == Some(rid.get());
+        if !is_staff_or_bot {
+            extra_roles.push(rid);
+        }
+    }
+    extra_roles.sort_unstable();
+    roles_to_lock.extend(extra_roles);
+    roles_to_lock
+}
 
 /// Temporarily lock a channel or thread (with optional auto-unlock) and remember its permissions.
 #[poise::command(slash_command, guild_only)]
@@ -151,17 +224,40 @@ pub async fn lock(
             }
             let target_id = target_channel.id;
             let gcfg = ctx.data().guild_config(guild_id.get()).await;
-            let mut roles_to_lock = vec![RoleId::new(guild_id.get())];
-            if let Some(member_role_id) = gcfg.approval_member_role_id {
-                let mr = RoleId::new(member_role_id);
-                let role_exists = ctx
-                    .cache()
-                    .guild(guild_id)
-                    .is_some_and(|g| g.roles.contains_key(&mr));
-                if role_exists && !roles_to_lock.contains(&mr) {
-                    roles_to_lock.push(mr);
-                }
-            }
+            let bot_id = ctx.framework().bot_id();
+            let guild_roles: HashMap<RoleId, GuildRoleMeta> = ctx
+                .cache()
+                .guild(guild_id)
+                .map(|g| {
+                    let bot_role_ids: HashSet<RoleId> = g
+                        .members
+                        .get(&bot_id)
+                        .map(|m| m.roles.iter().copied().collect())
+                        .unwrap_or_default();
+                    g.roles
+                        .iter()
+                        .map(|r| {
+                            (
+                                r.id,
+                                GuildRoleMeta {
+                                    permissions: r.permissions,
+                                    is_bot_role: r.tags.bot_id.is_some()
+                                        || bot_role_ids.contains(&r.id),
+                                },
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let roles_to_lock = collect_lock_target_roles(
+                guild_id,
+                gcfg.approval_member_role_id,
+                gcfg.approval_unapproved_role_id,
+                gcfg.welcome_wagon_role_id,
+                &gcfg.flag_moderator_role_ids,
+                &guild_roles,
+                &target_channel.permission_overwrites,
+            );
             let snapshots: Vec<NewChannelLockEntry> = roles_to_lock
                 .iter()
                 .map(|&role_id| {
@@ -197,7 +293,7 @@ pub async fn lock(
                 return Ok(());
             };
 
-            let lock_bits = Permissions::SEND_MESSAGES | Permissions::SEND_MESSAGES_IN_THREADS;
+            let lock_bits = LOCK_PERM_MASK;
             let mut applied: Vec<NewChannelLockEntry> = Vec::new();
             for entry in &snapshots {
                 let role_id = RoleId::new(entry.role_id);
@@ -538,4 +634,143 @@ pub async fn unlock(
         Err(UnlockChannelError::Database(err)) => return Err(err.into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn role_ow(role_id: u64, allow: Permissions, deny: Permissions) -> PermissionOverwrite {
+        PermissionOverwrite {
+            allow,
+            deny,
+            kind: PermissionOverwriteType::Role(RoleId::new(role_id)),
+        }
+    }
+
+    #[test]
+    fn collect_lock_targets_includes_unapproved_and_non_staff_allow_overwrites() {
+        let guild_id = GuildId::new(100);
+        let member_role = RoleId::new(201);
+        let unapproved_role = RoleId::new(202);
+        let supporter_role = RoleId::new(203);
+        let booster_role = RoleId::new(204);
+        let view_only_role = RoleId::new(205);
+        let mod_role = RoleId::new(301);
+        let welcome_wagon_role = RoleId::new(302);
+        let staff_perm_role = RoleId::new(303);
+        let bot_role = RoleId::new(304);
+
+        let mut guild_roles = HashMap::new();
+        guild_roles.insert(
+            RoleId::new(100),
+            GuildRoleMeta {
+                permissions: Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+                is_bot_role: false,
+            },
+        );
+        for rid in [
+            member_role,
+            unapproved_role,
+            supporter_role,
+            booster_role,
+            view_only_role,
+        ] {
+            guild_roles.insert(
+                rid,
+                GuildRoleMeta {
+                    permissions: Permissions::VIEW_CHANNEL,
+                    is_bot_role: false,
+                },
+            );
+        }
+        guild_roles.insert(
+            mod_role,
+            GuildRoleMeta {
+                permissions: Permissions::VIEW_CHANNEL,
+                is_bot_role: false,
+            },
+        );
+        guild_roles.insert(
+            welcome_wagon_role,
+            GuildRoleMeta {
+                permissions: Permissions::VIEW_CHANNEL,
+                is_bot_role: false,
+            },
+        );
+        guild_roles.insert(
+            staff_perm_role,
+            GuildRoleMeta {
+                permissions: Permissions::MANAGE_MESSAGES,
+                is_bot_role: false,
+            },
+        );
+        guild_roles.insert(
+            bot_role,
+            GuildRoleMeta {
+                permissions: Permissions::SEND_MESSAGES,
+                is_bot_role: true,
+            },
+        );
+
+        let flag_mods: HashSet<u64> = [mod_role.get()].into_iter().collect();
+        let overwrites = vec![
+            role_ow(
+                supporter_role.get(),
+                Permissions::SEND_MESSAGES,
+                Permissions::empty(),
+            ),
+            role_ow(
+                booster_role.get(),
+                Permissions::SEND_MESSAGES_IN_THREADS,
+                Permissions::empty(),
+            ),
+            role_ow(
+                view_only_role.get(),
+                Permissions::VIEW_CHANNEL,
+                Permissions::empty(),
+            ),
+            role_ow(
+                mod_role.get(),
+                Permissions::SEND_MESSAGES,
+                Permissions::empty(),
+            ),
+            role_ow(
+                welcome_wagon_role.get(),
+                Permissions::SEND_MESSAGES,
+                Permissions::empty(),
+            ),
+            role_ow(
+                staff_perm_role.get(),
+                Permissions::SEND_MESSAGES,
+                Permissions::empty(),
+            ),
+            role_ow(
+                bot_role.get(),
+                Permissions::SEND_MESSAGES,
+                Permissions::empty(),
+            ),
+        ];
+
+        let targets = collect_lock_target_roles(
+            guild_id,
+            Some(member_role.get()),
+            Some(unapproved_role.get()),
+            Some(welcome_wagon_role.get()),
+            &flag_mods,
+            &guild_roles,
+            &overwrites,
+        );
+
+        assert_eq!(
+            targets,
+            vec![
+                RoleId::new(100),
+                member_role,
+                unapproved_role,
+                supporter_role,
+                booster_role,
+            ]
+        );
+    }
 }
