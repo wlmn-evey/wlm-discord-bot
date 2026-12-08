@@ -368,7 +368,9 @@ fn announcement_channel_locked(
 /// Daily scheduled SAM appraisal task backed by `scheduled_job_runs` so restarts never starve runs,
 /// reading the live `DiscordHandle` on each tick so reconnects never use a stale cache.
 pub fn spawn_daily_appraisal_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(90)) => {}

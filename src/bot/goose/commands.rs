@@ -453,6 +453,7 @@ pub async fn feed(ctx: BotContext<'_>) -> Result<(), BotError> {
             return Ok(());
         }
     };
+    ctx.data().invalidate_goose_active_rampage(guild_id);
 
     let feeder_name = invoker_display_name(ctx).await;
     let expires_ts = parse_utc_iso(&outcome.new_expires_at)

@@ -8,7 +8,7 @@ use serenity::{ChannelId, Color, CreateAllowedMentions, CreateMessage, GuildId, 
 use tracing::warn;
 
 use crate::bot::busy::{
-    BusyMode, ChannelBusyLevel, channel_busy_level_from_settings, spawn_auto_delete,
+    BusyMode, ChannelBusyLevel, channel_busy_level_from_config, spawn_auto_delete,
     try_claim_busy_notice_slot,
 };
 use crate::bot::ui::{container, divider, section_thumb, text, v2_channel_message};
@@ -19,8 +19,27 @@ use crate::db::xp_ledger::{
 };
 use crate::state::AppState;
 
-use super::exclusions::is_channel_xp_excluded_async;
+use super::exclusions::is_channel_xp_excluded_for_config;
+use super::negative_xp_cooldown;
 use super::rewards::{format_with_commas, grant_level_rewards_with_handles};
+
+/// Record the reaction XP cooldown for both awarded and non-awarded (`awarded == false`) outcomes
+/// so reaction toggles or daily-capped users cannot trigger per-reaction `FOR UPDATE` storms.
+pub fn record_reaction_xp_outcome_cooldown(
+    state: &AppState,
+    guild_id: u64,
+    user_id: u64,
+    now: Instant,
+    configured_cooldown: Duration,
+    awarded: bool,
+) {
+    let dur = if awarded {
+        configured_cooldown
+    } else {
+        negative_xp_cooldown(configured_cooldown)
+    };
+    state.record_xp_reaction_cooldown(guild_id, user_id, now, dur);
+}
 
 /// Award passive Reaction XP when a member adds a reaction to someone else's message.
 pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state: &AppState) {
@@ -57,21 +76,17 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
         return;
     }
 
-    // Fast-path in-memory cooldown BEFORE DB queries.
+    // Fast-path in-memory cooldown BEFORE any cached/DB work.
     let now_inst = Instant::now();
     if state.is_xp_reaction_cooldown_active(gid, uid, now_inst) {
         return;
     }
 
-    let gcfg = state.guild_config(gid).await;
-    if gcfg.approval_waiting_room_channel_id == Some(reaction.channel_id.get()) {
-        return;
-    }
-
-    let xp_cfg = match db::xp_ledger::get_xp_settings(&state.pool, guild_id.get()).await {
+    // Short-circuit reaction XP immediately from cached `xp_settings` (0 DB queries when disabled).
+    let xp_cfg = match state.xp_settings_cached(gid).await {
         Ok(cfg) => cfg,
         Err(err) => {
-            warn!(guild_id = guild_id.get(), error = %err, "Failed to load XP settings for reaction");
+            warn!(guild_id = gid, error = %err, "Failed to load XP settings for reaction");
             return;
         }
     };
@@ -79,6 +94,11 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
         return;
     }
     let cd_dur = Duration::from_secs(xp_cfg.reaction_cooldown_seconds.max(1) as u64);
+
+    let gcfg = state.guild_config(gid).await;
+    if gcfg.approval_waiting_room_channel_id == Some(reaction.channel_id.get()) {
+        return;
+    }
 
     // If gateway omitted message_author_id, fetch the message AFTER checking enabled + cooldown
     // and fail CLOSED on error so self-reaction XP farming is impossible.
@@ -109,29 +129,21 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
             .contains_key(&ChannelId::new(reaction.channel_id.get()))
     });
     if maybe_thread
-        && db::ask_mod::get_inquiry_by_thread(
-            &state.pool,
-            guild_id.get(),
-            reaction.channel_id.get(),
-        )
-        .await
-        .ok()
-        .flatten()
-        .is_some()
+        && db::ask_mod::get_inquiry_by_thread(&state.pool, gid, reaction.channel_id.get())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
     {
         return;
     }
 
-    let guild_settings = db::settings::get_guild_settings(&state.pool, guild_id.get())
-        .await
-        .ok()
-        .flatten();
-    if is_channel_xp_excluded_async(
+    if is_channel_xp_excluded_for_config(
         &ctx.http,
         &ctx.cache,
         guild_id,
         reaction.channel_id,
-        guild_settings.as_ref(),
+        &gcfg,
     )
     .await
     {
@@ -154,24 +166,29 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
     let member_role_ids = match member_role_ids_opt {
         Some(roles) => {
             if roles.iter().any(|rid| excluded_roles.contains(rid)) {
+                state.record_xp_reaction_cooldown(gid, uid, now_inst, negative_xp_cooldown(cd_dur));
                 return;
             }
             roles
         }
         None => {
             if !excluded_roles.is_empty() {
+                state.record_xp_reaction_cooldown(gid, uid, now_inst, negative_xp_cooldown(cd_dur));
                 return;
             }
             Vec::new()
         }
     };
 
-    // Fail-closed GDPR opt-out enforcement
+    // Fail-closed GDPR opt-out enforcement: record negative cooldown so opted-out users do not
+    // re-query PostgreSQL on every reaction.
     if state.is_privacy_restricted(gid, uid, "xp_tracking").await {
+        state.record_xp_reaction_cooldown(gid, uid, now_inst, negative_xp_cooldown(cd_dur));
         return;
     }
 
-    let multipliers = db::xp_ledger::list_role_multipliers(&state.pool, guild_id.get())
+    let multipliers = state
+        .xp_role_multipliers_cached(gid)
         .await
         .unwrap_or_default();
     let mult = effective_multiplier_for_roles(&multipliers, &member_role_ids);
@@ -184,21 +201,17 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
     };
     let xp_gain = apply_multiplier(base_roll, mult);
     if xp_gain <= 0 {
+        state.record_xp_reaction_cooldown(gid, uid, now_inst, negative_xp_cooldown(cd_dur));
         return;
     }
 
     // Key idempotency by `(guild, user, message)` (1 Reaction XP award per user per message,
     // blocking both remove/re-add and multi-emoji farming on the same message).
-    let idem_key = format!(
-        "reaction:{}:{}:{}",
-        guild_id.get(),
-        uid,
-        reaction.message_id.get()
-    );
+    let idem_key = format!("reaction:{}:{}:{}", gid, uid, reaction.message_id.get());
     let outcome = match db::xp_ledger::award_passive_xp(
         &state.pool,
         &PassiveXpAwardInput {
-            guild_id: guild_id.get(),
+            guild_id: gid,
             user_id: uid,
             source: XpSource::Reaction,
             amount: xp_gain,
@@ -218,9 +231,9 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
         }
     };
 
-    if outcome.awarded {
-        state.record_xp_reaction_cooldown(gid, uid, now_inst, cd_dur);
-    }
+    // Record cooldown even when `awarded == false` (daily-capped / toggled duplicate / DB cooldown)
+    // so rapid reaction toggling cannot hammer PostgreSQL with `FOR UPDATE` transactions.
+    record_reaction_xp_outcome_cooldown(state, gid, uid, now_inst, cd_dur, outcome.awarded);
     if !outcome.leveled_up() {
         return;
     }
@@ -246,7 +259,6 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
         outcome.total_xp,
         &unlocked_rewards,
         &gcfg,
-        guild_settings.as_ref(),
         Some(reaction.channel_id),
     )
     .await;
@@ -266,7 +278,6 @@ pub(crate) async fn announce_passive_level_up(
     total_xp: i64,
     unlocked_rewards: &[String],
     gcfg: &ResolvedGuildConfig,
-    guild_settings: Option<&db::settings::GuildSettingsRow>,
     fallback_channel: Option<serenity::GenericChannelId>,
 ) {
     if !gcfg.level_up_announcements {
@@ -359,8 +370,7 @@ pub(crate) async fn announce_passive_level_up(
         return;
     };
 
-    let busy_level =
-        channel_busy_level_from_settings(state, cache, guild_id, fallback_ch, guild_settings);
+    let busy_level = channel_busy_level_from_config(state, cache, guild_id, fallback_ch, gcfg);
 
     match busy_level {
         ChannelBusyLevel::Quiet => {
@@ -393,7 +403,7 @@ pub(crate) async fn announce_passive_level_up(
                     )
                     .await
                 {
-                    spawn_auto_delete(Arc::clone(http), state.shutdown.clone(), sent, ttl);
+                    spawn_auto_delete(state, Arc::clone(http), sent, ttl);
                 }
             }
             if effective_overflow_only
@@ -456,7 +466,7 @@ pub(crate) async fn announce_passive_level_up(
                     )
                     .await
             {
-                spawn_auto_delete(Arc::clone(http), state.shutdown.clone(), sent, 30);
+                spawn_auto_delete(state, Arc::clone(http), sent, 30);
             }
         }
     }

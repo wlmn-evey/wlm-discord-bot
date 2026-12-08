@@ -225,14 +225,12 @@ pub(super) async fn onboard_unapproved_member(
                     )
                     .await;
             }
-            if state.waiting_room_greetings.len() > 1000 {
-                state.waiting_room_greetings.retain(|_, (_, _, ts)| {
-                    ts.elapsed() < std::time::Duration::from_secs(7 * 86_400)
-                });
-            }
-            state.waiting_room_greetings.insert(
-                greeting_key,
-                (waiting_room_id, sent.id.get(), std::time::Instant::now()),
+            state.record_waiting_room_greeting(
+                gid,
+                uid,
+                waiting_room_id,
+                sent.id.get(),
+                std::time::Instant::now(),
             );
             info!(guild_id = gid, user = %member.user.name, user_id = uid, "Assigned unapproved role and greeted new member");
         }
@@ -341,12 +339,12 @@ pub async fn on_member_update(
                         .get(&warn_key)
                         .is_some_and(|ts| now_inst.duration_since(*ts) < cooldown);
                     if !on_cooldown {
-                        if state.pronoun_warning_cooldowns.len() > 1000 {
-                            state
-                                .pronoun_warning_cooldowns
-                                .retain(|_, ts| now_inst.duration_since(*ts) < cooldown);
-                        }
-                        state.pronoun_warning_cooldowns.insert(warn_key, now_inst);
+                        state.record_pronoun_warning_cooldown(
+                            gid,
+                            after.user.id.get(),
+                            now_inst,
+                            cooldown,
+                        );
                         let guild_name = ctx
                             .cache
                             .guild(after.guild_id)

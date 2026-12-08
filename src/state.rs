@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
+use std::future::Future;
 use std::hash::Hash;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum_extra::extract::cookie::Key;
 use chrono::{DateTime, Utc};
@@ -15,17 +17,25 @@ use sha2::{Digest, Sha512};
 use sqlx::PgPool;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::warn;
 
 use crate::config::{AppConfig, DEFAULT_BOT_NAME};
 use crate::db;
+use crate::db::goose::{GooseError, GooseRampageRow, GooseSettingsRow};
 use crate::db::guilds::ResolvedGuildConfig;
+use crate::db::xp_ledger::{XpError, XpRoleMultiplierRow, XpSettingsRow};
 
 const MAX_RATE_LIMIT_KEYS: usize = 4_096;
 const MAX_AUTOMOD_SPAM_KEYS: usize = 8_192;
 const MAX_INVALID_WEBHOOK_SIG_EVENTS_PER_GUILD: usize = 10_000;
 pub const MAX_GUILD_CONFIG_CACHE_ENTRIES: usize = 512;
 const GUILD_CONFIG_CACHE_TTL: Duration = Duration::from_secs(60);
+const XP_SETTINGS_CACHE_TTL: Duration = Duration::from_secs(60);
+const XP_ROLE_MULTIPLIERS_CACHE_TTL: Duration = Duration::from_secs(60);
+const GOOSE_ACTIVE_RAMPAGE_CACHE_TTL: Duration = Duration::from_secs(30);
+const GOOSE_SETTINGS_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_GUILD_HOT_CACHE_ENTRIES: usize = 512;
 const RECENT_BOT_NICKNAME_TTL: Duration = Duration::from_secs(10);
 const BOT_NICKNAME_UPDATES_PER_MINUTE: usize = 5;
 const MEMBER_NOT_FOUND_TTL: Duration = Duration::from_secs(60);
@@ -33,25 +43,155 @@ const MAX_MEMBER_NOT_FOUND_CACHE_ENTRIES: usize = 4_096;
 const MAX_FLAG_VELOCITY_CHANNELS: usize = 1_024;
 const MAX_FLAG_VELOCITY_ENTRIES_PER_CHANNEL: usize = 32;
 const FLAG_VELOCITY_PER_USER_DEDUP: Duration = Duration::from_secs(60);
-const XP_COOLDOWN_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
-const RECENT_BOT_NICKNAME_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
+pub const MAX_XP_COOLDOWN_ENTRIES: usize = 8_192;
+const XP_COOLDOWN_SOFT_PRUNE_THRESHOLD: usize = 1_000;
+const XP_COOLDOWN_PRUNE_INTERVAL_SECS: u64 = 30;
+const RECENT_BOT_NICKNAME_PRUNE_INTERVAL_SECS: u64 = 15;
+pub const MAX_CHANNEL_ACTIVITY_ENTRIES: usize = 2_048;
+pub const MAX_CHANNEL_COOLDOWN_ENTRIES: usize = 2_048;
+pub const MAX_USER_COOLDOWN_ENTRIES: usize = 4_096;
+pub const MAX_WAITING_ROOM_GREETING_ENTRIES: usize = 4_096;
+pub const MAX_RECENT_BOT_BAN_ENTRIES: usize = 1_024;
+pub const PUBLIC_QA_VIEW_CACHE_MAX_ENTRIES: usize = 4_000;
+pub const DEFAULT_MAP_PRUNE_INTERVAL_SECS: u64 = 20;
 
-/// Returns `true` at most once per `min_interval` so cooldown maps never pay an `O(N)` full-map
-/// `retain()` scan on every write once active entries exceed the soft threshold.
-fn should_run_throttled_prune(
-    last_prune: &std::sync::Mutex<Option<Instant>>,
-    now: Instant,
-    min_interval: Duration,
+/// Current Unix epoch seconds used for lock-free prune-sweep throttling across bounded DashMaps.
+#[inline]
+pub fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Lock-free prune throttle: returns `true` at most once per `min_interval_secs` so saturated maps
+/// never run `O(N)` all-shard `DashMap::retain()` sweeps on every write or request.
+pub fn try_acquire_prune_window(last_prune_epoch: &AtomicU64, min_interval_secs: u64) -> bool {
+    try_acquire_prune_window_at(last_prune_epoch, current_epoch_secs(), min_interval_secs)
+}
+
+/// Deterministic epoch-seconds variant of [`try_acquire_prune_window`] for tests and custom clocks.
+pub fn try_acquire_prune_window_at(
+    last_prune_epoch: &AtomicU64,
+    now_epoch_secs: u64,
+    min_interval_secs: u64,
 ) -> bool {
-    let Ok(mut guard) = last_prune.try_lock() else {
-        return false;
-    };
-    if guard.is_none_or(|prev| now.saturating_duration_since(prev) >= min_interval) {
-        *guard = Some(now);
-        true
-    } else {
-        false
+    let min_gap = min_interval_secs.max(1);
+    let mut prev = last_prune_epoch.load(Ordering::Relaxed);
+    loop {
+        if prev != 0 && now_epoch_secs.saturating_sub(prev) < min_gap {
+            return false;
+        }
+        // Store at least 1 so `0` stays reserved as the "never pruned yet" sentinel.
+        let next = now_epoch_secs.max(1);
+        match last_prune_epoch.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => prev = observed,
+        }
     }
+}
+
+/// Enforce both a hard entry cap (`max_entries`) and a lock-free `AtomicU64` prune throttle
+/// (`min_prune_interval_secs`) on any `DashMap<K, V>`.
+///
+/// - Below `soft_prune_threshold` (and below `max_entries`): O(1) no-op.
+/// - Above `soft_prune_threshold`: runs `retain(is_live)` at most once per `min_prune_interval_secs`.
+/// - At or above `max_entries`: when the prune window is open, drops expired entries first and, if
+///   still full, evicts the oldest 25% (bringing size to 75% for amortized O(1) inserts). While the
+///   prune window is throttled, performs O(1) sampled eviction (at most 8 entries inspected) so the
+///   hard cap is never violated and hot paths never stall on repeated O(N) all-shard scans.
+#[allow(clippy::too_many_arguments)]
+pub fn ensure_bounded_throttled_capacity_at<K, V, FAlive, FTime>(
+    map: &DashMap<K, V>,
+    incoming_key: &K,
+    last_prune_epoch: &AtomicU64,
+    now_epoch_secs: u64,
+    min_prune_interval_secs: u64,
+    soft_prune_threshold: usize,
+    max_entries: usize,
+    is_live: FAlive,
+    sort_timestamp: FTime,
+) where
+    K: Eq + Hash + Clone,
+    FAlive: Fn(&V) -> bool,
+    FTime: Fn(&V) -> Instant,
+{
+    if max_entries == 0 || map.contains_key(incoming_key) {
+        return;
+    }
+
+    let len = map.len();
+    if len < soft_prune_threshold && len < max_entries {
+        return;
+    }
+
+    if try_acquire_prune_window_at(last_prune_epoch, now_epoch_secs, min_prune_interval_secs) {
+        map.retain(|_, v| is_live(v));
+        if map.len() < max_entries {
+            return;
+        }
+        let target_len = (max_entries * 3) / 4;
+        let to_evict = map.len().saturating_sub(target_len).max(1);
+        let mut candidates: Vec<(Instant, K)> = map
+            .iter()
+            .map(|entry| (sort_timestamp(entry.value()), entry.key().clone()))
+            .collect();
+        candidates.sort_by_key(|(ts, _)| *ts);
+        for (_, key) in candidates.into_iter().take(to_evict) {
+            map.remove(&key);
+        }
+        return;
+    }
+
+    if map.len() >= max_entries {
+        let need = map
+            .len()
+            .saturating_sub(max_entries.saturating_sub(1))
+            .clamp(1, 8);
+        let mut sample: Vec<(Instant, K)> = map
+            .iter()
+            .take(need.max(8))
+            .map(|entry| (sort_timestamp(entry.value()), entry.key().clone()))
+            .collect();
+        sample.sort_by_key(|(ts, _)| *ts);
+        for (_, key) in sample.into_iter().take(need) {
+            map.remove(&key);
+        }
+    }
+}
+
+/// Wall-clock wrapper around [`ensure_bounded_throttled_capacity_at`].
+#[allow(clippy::too_many_arguments)]
+pub fn ensure_bounded_throttled_capacity<K, V, FAlive, FTime>(
+    map: &DashMap<K, V>,
+    incoming_key: &K,
+    last_prune_epoch: &AtomicU64,
+    min_prune_interval_secs: u64,
+    soft_prune_threshold: usize,
+    max_entries: usize,
+    is_live: FAlive,
+    sort_timestamp: FTime,
+) where
+    K: Eq + Hash + Clone,
+    FAlive: Fn(&V) -> bool,
+    FTime: Fn(&V) -> Instant,
+{
+    ensure_bounded_throttled_capacity_at(
+        map,
+        incoming_key,
+        last_prune_epoch,
+        current_epoch_secs(),
+        min_prune_interval_secs,
+        soft_prune_threshold,
+        max_entries,
+        is_live,
+        sort_timestamp,
+    );
 }
 
 /// Resolved bot identity & rename capability inside a specific Discord guild.
@@ -205,6 +345,8 @@ pub struct DiscordHandle {
 
 pub type QaVoteFlipKey = (u64, u64, &'static str, i64);
 pub type FlagVelocityAttempts = VecDeque<(Instant, u64)>;
+type XpRoleMultipliersCache = DashMap<u64, (Instant, Arc<Vec<XpRoleMultiplierRow>>)>;
+type GooseActiveRampageCache = DashMap<u64, (Instant, Option<Arc<GooseRampageRow>>)>;
 
 #[derive(Debug, Clone)]
 pub struct VoiceXpSession {
@@ -224,8 +366,22 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub cookie_key: Key,
     pub shutdown: CancellationToken,
+    /// Tracks background workers and critical detached tasks so graceful shutdown drains them cleanly.
+    pub tasks: TaskTracker,
     /// Cached per-guild resolved configuration (invalidated on settings / network mutations).
     pub guild_config_cache: Arc<DashMap<u64, (Instant, Arc<ResolvedGuildConfig>)>>,
+    /// Cached per-guild XP engine settings (60s TTL, invalidated on writes).
+    xp_settings_cache: Arc<DashMap<u64, (Instant, Arc<XpSettingsRow>)>>,
+    xp_settings_cache_last_prune: Arc<AtomicU64>,
+    /// Cached per-guild XP role multipliers (60s TTL, invalidated on writes).
+    xp_role_multipliers_cache: Arc<XpRoleMultipliersCache>,
+    xp_role_multipliers_cache_last_prune: Arc<AtomicU64>,
+    /// Cached per-guild active Goose rampage lookup including negative (`None`) cache (30s TTL).
+    goose_active_rampage_cache: Arc<GooseActiveRampageCache>,
+    goose_active_rampage_cache_last_prune: Arc<AtomicU64>,
+    /// Cached per-guild Goose settings (60s TTL, invalidated on writes).
+    goose_settings_cache: Arc<DashMap<u64, (Instant, Arc<GooseSettingsRow>)>>,
+    goose_settings_cache_last_prune: Arc<AtomicU64>,
     /// Per-guild locks preventing overlapping SAM channel appraisals & DB snapshot races.
     pub sam_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
     /// Prevents concurrent admin PostgreSQL snapshot backups.
@@ -244,15 +400,16 @@ pub struct AppState {
     pub onboarding_in_flight: Arc<DashSet<(u64, u64)>>,
     /// Fast-path in-memory message XP cooldown expirations (`expires_at`) keyed by `(guild_id, user_id)`.
     pub xp_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
-    xp_cooldowns_last_prune: Arc<std::sync::Mutex<Option<Instant>>>,
+    xp_cooldowns_last_prune: Arc<AtomicU64>,
     /// Fast-path in-memory reaction XP cooldown expirations (`expires_at`) keyed by `(guild_id, user_id)`.
     pub xp_reaction_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
-    xp_reaction_cooldowns_last_prune: Arc<std::sync::Mutex<Option<Instant>>>,
+    xp_reaction_cooldowns_last_prune: Arc<AtomicU64>,
     /// Active eligible voice sessions keyed by `(guild_id, user_id)` for interval-based Voice XP.
     pub voice_xp_sessions: Arc<DashMap<(u64, u64), VoiceXpSession>>,
     /// Per-guild locks serializing voice XP ticks against voice-state & member-leave updates.
     pub voice_xp_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
     pub tomato_msg_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
+    tomato_msg_cooldowns_last_prune: Arc<AtomicU64>,
     /// Prevents overlapping incoming tomatoes aimed at the same `(guild_id, target_id)` simultaneously.
     pub tomato_targets_in_flight: Arc<DashSet<(u64, u64)>>,
     /// Brief splat immunity per `(guild_id, target_id)` after getting hit.
@@ -268,16 +425,22 @@ pub struct AppState {
     /// Tracks recent bot-initiated bans/unbans `(guild_id, user_id, is_ban)` so native audit-log
     /// listeners never duplicate `/ban` or `/unban` entries.
     pub recent_bot_ban_events: Arc<DashMap<(u64, u64, bool), Instant>>,
+    recent_bot_ban_events_last_prune: Arc<AtomicU64>,
     /// Tracks waiting-room join greeting `(channel_id, message_id, posted_at)` per `(guild_id, user_id)`.
     pub waiting_room_greetings: Arc<DashMap<(u64, u64), WaitingRoomGreeting>>,
+    waiting_room_greetings_last_prune: Arc<AtomicU64>,
     /// Rate-limits proactive grace-window DMs when an approved member removes their pronouns `(guild_id, user_id)`.
     pub pronoun_warning_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
+    pronoun_warning_cooldowns_last_prune: Arc<AtomicU64>,
     /// Rolling 60-second human message window `(timestamp, author_id)` per channel for busy-awareness.
     pub channel_activity: Arc<DashMap<u64, VecDeque<(Instant, u64)>>>,
+    channel_activity_last_prune: Arc<AtomicU64>,
     /// Per-channel cooldown throttling passive 1-line celebrations in busy channels.
     pub busy_notice_cooldowns: Arc<DashMap<u64, Instant>>,
+    busy_notice_cooldowns_last_prune: Arc<AtomicU64>,
     /// Per-channel breather between `/tomato` throws while a channel is very busy.
     pub busy_tomato_channel_cooldowns: Arc<DashMap<u64, Instant>>,
+    busy_tomato_channel_cooldowns_last_prune: Arc<AtomicU64>,
     /// Per-`(guild_id, user_id)` cooldown for clicking `📢 Share in Chat` from private info cards.
     pub share_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
     /// Per-`(guild_id, user_id)` cooldown `(raised_at, flag_type)` for member `/yellow` and `/red` flags.
@@ -296,8 +459,10 @@ pub struct AppState {
     pub automod_spam_windows: Arc<DashMap<(u64, u64), VecDeque<Instant>>>,
     /// Per-(guild_id, user_id) 5-minute dedup window for Goose activity recharge tracking.
     pub goose_activity_dedup: Arc<DashMap<(u64, u64), Instant>>,
+    goose_activity_dedup_last_prune: Arc<AtomicU64>,
     /// Per-channel 60-second cooldown for subtle `🪿` Goose footprint reactions.
     pub goose_footprint_cooldowns: Arc<DashMap<u64, Instant>>,
+    goose_footprint_cooldowns_last_prune: Arc<AtomicU64>,
     /// Per-guild locks serializing concurrent Goose rampage lifecycle ticks and force-end transitions.
     pub goose_lifecycle_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
     /// Serializes Givebutter donation reconciliation sweeps (hourly worker, webhook catch-up, manual admin runs).
@@ -324,10 +489,11 @@ pub struct AppState {
     /// Short-lived post-REST confirmation cache `(confirmed_at, nick)` to prevent stale-cache
     /// flicker before Discord's `GUILD_MEMBER_UPDATE` gateway event arrives.
     pub recent_bot_nicknames: Arc<DashMap<u64, (Instant, Option<String>)>>,
-    recent_bot_nicknames_last_prune: Arc<std::sync::Mutex<Option<Instant>>>,
+    recent_bot_nicknames_last_prune: Arc<AtomicU64>,
     /// Per-instance debounce cache for Public Q&A question view count increments
     /// keyed by `(guild_id, question_id, viewer_bucket)`.
     pub public_qa_view_debounce: Arc<DashMap<(u64, i64, String), Instant>>,
+    public_qa_view_debounce_last_prune: Arc<AtomicU64>,
     /// Short-TTL negative cache for Discord REST `404` guild-member lookups keyed by `(guild_id, user_id)`
     /// to prevent repeated sequential 404 storms during multi-guild auth listing.
     member_not_found_cache: Arc<DashMap<(u64, u64), Instant>>,
@@ -361,7 +527,16 @@ impl AppState {
             http_client,
             cookie_key,
             shutdown,
+            tasks: TaskTracker::new(),
             guild_config_cache: Arc::new(DashMap::new()),
+            xp_settings_cache: Arc::new(DashMap::new()),
+            xp_settings_cache_last_prune: Arc::new(AtomicU64::new(0)),
+            xp_role_multipliers_cache: Arc::new(DashMap::new()),
+            xp_role_multipliers_cache_last_prune: Arc::new(AtomicU64::new(0)),
+            goose_active_rampage_cache: Arc::new(DashMap::new()),
+            goose_active_rampage_cache_last_prune: Arc::new(AtomicU64::new(0)),
+            goose_settings_cache: Arc::new(DashMap::new()),
+            goose_settings_cache_last_prune: Arc::new(AtomicU64::new(0)),
             sam_locks: Arc::new(DashMap::new()),
             backup_lock: Arc::new(Mutex::new(())),
             splatted_role_locks: Arc::new(DashMap::new()),
@@ -371,12 +546,13 @@ impl AppState {
             qa_forum_reconcile_locks: Arc::new(DashMap::new()),
             onboarding_in_flight: Arc::new(DashSet::new()),
             xp_cooldowns: Arc::new(DashMap::new()),
-            xp_cooldowns_last_prune: Arc::new(std::sync::Mutex::new(None)),
+            xp_cooldowns_last_prune: Arc::new(AtomicU64::new(0)),
             xp_reaction_cooldowns: Arc::new(DashMap::new()),
-            xp_reaction_cooldowns_last_prune: Arc::new(std::sync::Mutex::new(None)),
+            xp_reaction_cooldowns_last_prune: Arc::new(AtomicU64::new(0)),
             voice_xp_sessions: Arc::new(DashMap::new()),
             voice_xp_locks: Arc::new(DashMap::new()),
             tomato_msg_cooldowns: Arc::new(DashMap::new()),
+            tomato_msg_cooldowns_last_prune: Arc::new(AtomicU64::new(0)),
             tomato_targets_in_flight: Arc::new(DashSet::new()),
             tomato_target_cooldowns: Arc::new(DashMap::new()),
             tomato_active_duels: Arc::new(DashSet::new()),
@@ -384,11 +560,17 @@ impl AppState {
             caprese_active_channels: Arc::new(DashSet::new()),
             caprese_channel_cooldowns: Arc::new(DashMap::new()),
             recent_bot_ban_events: Arc::new(DashMap::new()),
+            recent_bot_ban_events_last_prune: Arc::new(AtomicU64::new(0)),
             waiting_room_greetings: Arc::new(DashMap::new()),
+            waiting_room_greetings_last_prune: Arc::new(AtomicU64::new(0)),
             pronoun_warning_cooldowns: Arc::new(DashMap::new()),
+            pronoun_warning_cooldowns_last_prune: Arc::new(AtomicU64::new(0)),
             channel_activity: Arc::new(DashMap::new()),
+            channel_activity_last_prune: Arc::new(AtomicU64::new(0)),
             busy_notice_cooldowns: Arc::new(DashMap::new()),
+            busy_notice_cooldowns_last_prune: Arc::new(AtomicU64::new(0)),
             busy_tomato_channel_cooldowns: Arc::new(DashMap::new()),
+            busy_tomato_channel_cooldowns_last_prune: Arc::new(AtomicU64::new(0)),
             share_cooldowns: Arc::new(DashMap::new()),
             flag_user_cooldowns: Arc::new(DashMap::new()),
             flag_channel_cooldowns: Arc::new(DashMap::new()),
@@ -398,7 +580,9 @@ impl AppState {
             public_dsr_rate_limits: Arc::new(DashMap::new()),
             automod_spam_windows: Arc::new(DashMap::new()),
             goose_activity_dedup: Arc::new(DashMap::new()),
+            goose_activity_dedup_last_prune: Arc::new(AtomicU64::new(0)),
             goose_footprint_cooldowns: Arc::new(DashMap::new()),
+            goose_footprint_cooldowns_last_prune: Arc::new(AtomicU64::new(0)),
             goose_lifecycle_locks: Arc::new(DashMap::new()),
             donation_reconcile_lock: Arc::new(Mutex::new(())),
             scheduled_messages_locks: Arc::new(DashMap::new()),
@@ -411,10 +595,20 @@ impl AppState {
             invalid_webhook_signatures: Arc::new(DashMap::new()),
             bot_nickname_rate_limits: Arc::new(DashMap::new()),
             recent_bot_nicknames: Arc::new(DashMap::new()),
-            recent_bot_nicknames_last_prune: Arc::new(std::sync::Mutex::new(None)),
+            recent_bot_nicknames_last_prune: Arc::new(AtomicU64::new(0)),
             public_qa_view_debounce: Arc::new(DashMap::new()),
+            public_qa_view_debounce_last_prune: Arc::new(AtomicU64::new(0)),
             member_not_found_cache: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Spawn a background task tracked by `self.tasks` so graceful shutdown drains in-flight work.
+    pub fn spawn_tracked<F>(&self, fut: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.tasks.spawn(fut)
     }
 
     /// Returns `true` if a recent Discord REST `404` confirmed `(guild_id, user_id)` is not a member.
@@ -467,16 +661,16 @@ impl AppState {
     /// flicker back to pre-update Serenity gateway cache values.
     pub fn record_recent_bot_nickname(&self, guild_id: u64, nickname: Option<String>) {
         let now = Instant::now();
-        if self.recent_bot_nicknames.len() > 256
-            && should_run_throttled_prune(
-                &self.recent_bot_nicknames_last_prune,
-                now,
-                RECENT_BOT_NICKNAME_PRUNE_INTERVAL,
-            )
-        {
-            self.recent_bot_nicknames
-                .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < RECENT_BOT_NICKNAME_TTL);
-        }
+        ensure_bounded_throttled_capacity(
+            &self.recent_bot_nicknames,
+            &guild_id,
+            &self.recent_bot_nicknames_last_prune,
+            RECENT_BOT_NICKNAME_PRUNE_INTERVAL_SECS,
+            256,
+            MAX_GUILD_HOT_CACHE_ENTRIES,
+            |(ts, _)| now.saturating_duration_since(*ts) < RECENT_BOT_NICKNAME_TTL,
+            |(ts, _)| *ts,
+        );
         self.recent_bot_nicknames.insert(guild_id, (now, nickname));
     }
 
@@ -918,8 +1112,8 @@ impl AppState {
             .is_some_and(|exp| *exp > now)
     }
 
-    /// Record a message XP cooldown expiration (`now + duration`), pruning only expired entries
-    /// across all guilds (throttled by timestamp so active servers don't scan O(N) on every write).
+    /// Record a message XP cooldown expiration (`now + duration`), bounded at `MAX_XP_COOLDOWN_ENTRIES`
+    /// with lock-free prune throttling so active servers never scan `O(N)` on every write.
     pub fn record_xp_cooldown(
         &self,
         guild_id: u64,
@@ -927,17 +1121,18 @@ impl AppState {
         now: Instant,
         duration: Duration,
     ) {
-        if self.xp_cooldowns.len() > 1_000
-            && should_run_throttled_prune(
-                &self.xp_cooldowns_last_prune,
-                now,
-                XP_COOLDOWN_PRUNE_INTERVAL,
-            )
-        {
-            self.xp_cooldowns.retain(|_, exp| *exp > now);
-        }
-        self.xp_cooldowns
-            .insert((guild_id, user_id), now + duration);
+        let key = (guild_id, user_id);
+        ensure_bounded_throttled_capacity(
+            &self.xp_cooldowns,
+            &key,
+            &self.xp_cooldowns_last_prune,
+            XP_COOLDOWN_PRUNE_INTERVAL_SECS,
+            XP_COOLDOWN_SOFT_PRUNE_THRESHOLD,
+            MAX_XP_COOLDOWN_ENTRIES,
+            |exp| *exp > now,
+            |exp| *exp,
+        );
+        self.xp_cooldowns.insert(key, now + duration);
     }
 
     /// Returns `true` if a reaction XP cooldown for `(guild_id, user_id)` has not yet expired.
@@ -952,8 +1147,8 @@ impl AppState {
             .is_some_and(|exp| *exp > now)
     }
 
-    /// Record a reaction XP cooldown expiration (`now + duration`), pruning only expired entries
-    /// across all guilds (throttled by timestamp so active servers don't scan O(N) on every write).
+    /// Record a reaction XP cooldown expiration (`now + duration`), bounded at `MAX_XP_COOLDOWN_ENTRIES`
+    /// with lock-free prune throttling so active servers never scan `O(N)` on every write.
     pub fn record_xp_reaction_cooldown(
         &self,
         guild_id: u64,
@@ -961,23 +1156,415 @@ impl AppState {
         now: Instant,
         duration: Duration,
     ) {
-        if self.xp_reaction_cooldowns.len() > 1_000
-            && should_run_throttled_prune(
-                &self.xp_reaction_cooldowns_last_prune,
-                now,
-                XP_COOLDOWN_PRUNE_INTERVAL,
-            )
+        let key = (guild_id, user_id);
+        ensure_bounded_throttled_capacity(
+            &self.xp_reaction_cooldowns,
+            &key,
+            &self.xp_reaction_cooldowns_last_prune,
+            XP_COOLDOWN_PRUNE_INTERVAL_SECS,
+            XP_COOLDOWN_SOFT_PRUNE_THRESHOLD,
+            MAX_XP_COOLDOWN_ENTRIES,
+            |exp| *exp > now,
+            |exp| *exp,
+        );
+        self.xp_reaction_cooldowns.insert(key, now + duration);
+    }
+
+    /// Record a waiting-room greeting with bounded hard cap and throttled 7-day TTL pruning.
+    pub fn record_waiting_room_greeting(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        channel_id: u64,
+        message_id: u64,
+        now: Instant,
+    ) {
+        let key = (guild_id, user_id);
+        let ttl = Duration::from_secs(7 * 86_400);
+        ensure_bounded_throttled_capacity(
+            &self.waiting_room_greetings,
+            &key,
+            &self.waiting_room_greetings_last_prune,
+            XP_COOLDOWN_PRUNE_INTERVAL_SECS,
+            1_000,
+            MAX_WAITING_ROOM_GREETING_ENTRIES,
+            |(_, _, ts)| now.saturating_duration_since(*ts) < ttl,
+            |(_, _, ts)| *ts,
+        );
+        self.waiting_room_greetings
+            .insert(key, (channel_id, message_id, now));
+    }
+
+    /// Record a pronoun-removal grace-window DM cooldown with bounded capacity and throttled pruning.
+    pub fn record_pronoun_warning_cooldown(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        now: Instant,
+        cooldown: Duration,
+    ) {
+        let key = (guild_id, user_id);
+        ensure_bounded_throttled_capacity(
+            &self.pronoun_warning_cooldowns,
+            &key,
+            &self.pronoun_warning_cooldowns_last_prune,
+            XP_COOLDOWN_PRUNE_INTERVAL_SECS,
+            1_000,
+            MAX_USER_COOLDOWN_ENTRIES,
+            |ts| now.saturating_duration_since(*ts) < cooldown,
+            |ts| *ts,
+        );
+        self.pronoun_warning_cooldowns.insert(key, now);
+    }
+
+    /// Enforce bounded capacity + throttled pruning before inserting into `channel_activity`.
+    pub fn ensure_channel_activity_capacity(
+        &self,
+        channel_id: u64,
+        now: Instant,
+        window: Duration,
+    ) {
+        ensure_bounded_throttled_capacity(
+            &self.channel_activity,
+            &channel_id,
+            &self.channel_activity_last_prune,
+            DEFAULT_MAP_PRUNE_INTERVAL_SECS,
+            500,
+            MAX_CHANNEL_ACTIVITY_ENTRIES,
+            |q| {
+                q.back()
+                    .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) < window)
+            },
+            |q| q.back().map(|(ts, _)| *ts).unwrap_or(now),
+        );
+    }
+
+    /// Enforce bounded capacity + throttled pruning before inserting into `busy_notice_cooldowns`.
+    pub fn ensure_busy_notice_capacity(&self, channel_id: u64, now: Instant) {
+        ensure_bounded_throttled_capacity(
+            &self.busy_notice_cooldowns,
+            &channel_id,
+            &self.busy_notice_cooldowns_last_prune,
+            DEFAULT_MAP_PRUNE_INTERVAL_SECS,
+            500,
+            MAX_CHANNEL_COOLDOWN_ENTRIES,
+            |until| *until > now,
+            |until| *until,
+        );
+    }
+
+    /// Enforce bounded capacity + throttled pruning before inserting into `busy_tomato_channel_cooldowns`.
+    pub fn ensure_busy_tomato_channel_capacity(&self, channel_id: u64, now: Instant) {
+        ensure_bounded_throttled_capacity(
+            &self.busy_tomato_channel_cooldowns,
+            &channel_id,
+            &self.busy_tomato_channel_cooldowns_last_prune,
+            DEFAULT_MAP_PRUNE_INTERVAL_SECS,
+            500,
+            MAX_CHANNEL_COOLDOWN_ENTRIES,
+            |until| *until > now,
+            |until| *until,
+        );
+    }
+
+    /// Record a Goose footprint channel cooldown with bounded capacity and throttled pruning.
+    pub fn record_goose_footprint_cooldown(
+        &self,
+        channel_id: u64,
+        now: Instant,
+        cooldown: Duration,
+    ) {
+        ensure_bounded_throttled_capacity(
+            &self.goose_footprint_cooldowns,
+            &channel_id,
+            &self.goose_footprint_cooldowns_last_prune,
+            DEFAULT_MAP_PRUNE_INTERVAL_SECS,
+            500,
+            MAX_CHANNEL_COOLDOWN_ENTRIES,
+            |ts| now.saturating_duration_since(*ts) < cooldown,
+            |ts| *ts,
+        );
+        self.goose_footprint_cooldowns.insert(channel_id, now);
+    }
+
+    /// Record a Goose chat activity dedup entry with bounded capacity and throttled pruning.
+    pub fn record_goose_activity_dedup(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        now: Instant,
+        window: Duration,
+    ) {
+        let key = (guild_id, user_id);
+        ensure_bounded_throttled_capacity(
+            &self.goose_activity_dedup,
+            &key,
+            &self.goose_activity_dedup_last_prune,
+            DEFAULT_MAP_PRUNE_INTERVAL_SECS,
+            2_000,
+            MAX_USER_COOLDOWN_ENTRIES,
+            |ts| now.saturating_duration_since(*ts) < window,
+            |ts| *ts,
+        );
+        self.goose_activity_dedup.insert(key, now);
+    }
+
+    /// Record a Tomato message drop cooldown with bounded capacity and throttled pruning.
+    pub fn record_tomato_msg_cooldown(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        now: Instant,
+        window: Duration,
+    ) {
+        let key = (guild_id, user_id);
+        ensure_bounded_throttled_capacity(
+            &self.tomato_msg_cooldowns,
+            &key,
+            &self.tomato_msg_cooldowns_last_prune,
+            DEFAULT_MAP_PRUNE_INTERVAL_SECS,
+            1_000,
+            MAX_USER_COOLDOWN_ENTRIES,
+            |ts| now.saturating_duration_since(*ts) < window,
+            |ts| *ts,
+        );
+        self.tomato_msg_cooldowns.insert(key, now);
+    }
+
+    /// Record a recent bot-initiated ban/unban dedup entry with bounded capacity and throttled pruning.
+    pub fn record_recent_bot_ban_event(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        is_ban: bool,
+        now: Instant,
+        ttl: Duration,
+    ) {
+        let key = (guild_id, user_id, is_ban);
+        ensure_bounded_throttled_capacity(
+            &self.recent_bot_ban_events,
+            &key,
+            &self.recent_bot_ban_events_last_prune,
+            DEFAULT_MAP_PRUNE_INTERVAL_SECS,
+            256,
+            MAX_RECENT_BOT_BAN_ENTRIES,
+            |ts| now.saturating_duration_since(*ts) < ttl,
+            |ts| *ts,
+        );
+        self.recent_bot_ban_events.insert(key, now);
+    }
+
+    /// Debounce Public Q&A question view increments with a hard entry cap and throttled `retain()`
+    /// sweep (at most once per `DEFAULT_MAP_PRUNE_INTERVAL_SECS`) so saturated maps never pay an
+    /// `O(4,000)` all-shard lock sweep on every unauthenticated GET request.
+    pub fn try_record_public_qa_view(
+        &self,
+        guild_id: u64,
+        question_id: i64,
+        viewer_key: String,
+        now: Instant,
+        window: Duration,
+    ) -> bool {
+        self.try_record_public_qa_view_at(
+            guild_id,
+            question_id,
+            viewer_key,
+            now,
+            current_epoch_secs(),
+            window,
+        )
+    }
+
+    /// Deterministic epoch-seconds variant of [`Self::try_record_public_qa_view`] for testing.
+    pub fn try_record_public_qa_view_at(
+        &self,
+        guild_id: u64,
+        question_id: i64,
+        viewer_key: String,
+        now: Instant,
+        now_epoch_secs: u64,
+        window: Duration,
+    ) -> bool {
+        let map = &self.public_qa_view_debounce;
+        let key = (guild_id, question_id, viewer_key);
+        if let Some(prev) = map.get(&key)
+            && now.saturating_duration_since(*prev) < window
         {
-            self.xp_reaction_cooldowns.retain(|_, exp| *exp > now);
+            return false;
         }
-        self.xp_reaction_cooldowns
-            .insert((guild_id, user_id), now + duration);
+        if !map.contains_key(&key) && map.len() >= PUBLIC_QA_VIEW_CACHE_MAX_ENTRIES {
+            if try_acquire_prune_window_at(
+                &self.public_qa_view_debounce_last_prune,
+                now_epoch_secs,
+                DEFAULT_MAP_PRUNE_INTERVAL_SECS,
+            ) {
+                map.retain(|_, ts| now.saturating_duration_since(*ts) < window);
+            }
+            if map.len() >= PUBLIC_QA_VIEW_CACHE_MAX_ENTRIES {
+                // Saturated under high anonymous rotation: fail fast in O(1) without growing or
+                // re-scanning all shards on every unauthenticated GET.
+                return false;
+            }
+        }
+        map.insert(key, now);
+        true
+    }
+
+    /// Cached per-guild XP engine settings (60s TTL, bounded, explicitly invalidated on writes).
+    pub async fn xp_settings_cached(&self, guild_id: u64) -> Result<Arc<XpSettingsRow>, XpError> {
+        let now = Instant::now();
+        if let Some(entry) = self.xp_settings_cache.get(&guild_id) {
+            if now.saturating_duration_since(entry.0) < XP_SETTINGS_CACHE_TTL {
+                return Ok(Arc::clone(&entry.1));
+            }
+            drop(entry);
+            self.xp_settings_cache.remove_if(&guild_id, |_, (ts, _)| {
+                now.saturating_duration_since(*ts) >= XP_SETTINGS_CACHE_TTL
+            });
+        }
+        let fresh = Arc::new(db::xp_ledger::get_xp_settings(&self.pool, guild_id).await?);
+        ensure_bounded_throttled_capacity(
+            &self.xp_settings_cache,
+            &guild_id,
+            &self.xp_settings_cache_last_prune,
+            XP_COOLDOWN_PRUNE_INTERVAL_SECS,
+            256,
+            MAX_GUILD_HOT_CACHE_ENTRIES,
+            |(ts, _)| now.saturating_duration_since(*ts) < XP_SETTINGS_CACHE_TTL,
+            |(ts, _)| *ts,
+        );
+        self.xp_settings_cache
+            .insert(guild_id, (now, Arc::clone(&fresh)));
+        Ok(fresh)
+    }
+
+    /// Invalidate cached XP settings for `guild_id` after any settings write.
+    pub fn invalidate_xp_settings(&self, guild_id: u64) {
+        self.xp_settings_cache.remove(&guild_id);
+    }
+
+    /// Cached per-guild XP role multipliers (60s TTL, bounded, explicitly invalidated on writes).
+    pub async fn xp_role_multipliers_cached(
+        &self,
+        guild_id: u64,
+    ) -> Result<Arc<Vec<XpRoleMultiplierRow>>, XpError> {
+        let now = Instant::now();
+        if let Some(entry) = self.xp_role_multipliers_cache.get(&guild_id) {
+            if now.saturating_duration_since(entry.0) < XP_ROLE_MULTIPLIERS_CACHE_TTL {
+                return Ok(Arc::clone(&entry.1));
+            }
+            drop(entry);
+            self.xp_role_multipliers_cache
+                .remove_if(&guild_id, |_, (ts, _)| {
+                    now.saturating_duration_since(*ts) >= XP_ROLE_MULTIPLIERS_CACHE_TTL
+                });
+        }
+        let fresh = Arc::new(db::xp_ledger::list_role_multipliers(&self.pool, guild_id).await?);
+        ensure_bounded_throttled_capacity(
+            &self.xp_role_multipliers_cache,
+            &guild_id,
+            &self.xp_role_multipliers_cache_last_prune,
+            XP_COOLDOWN_PRUNE_INTERVAL_SECS,
+            256,
+            MAX_GUILD_HOT_CACHE_ENTRIES,
+            |(ts, _)| now.saturating_duration_since(*ts) < XP_ROLE_MULTIPLIERS_CACHE_TTL,
+            |(ts, _)| *ts,
+        );
+        self.xp_role_multipliers_cache
+            .insert(guild_id, (now, Arc::clone(&fresh)));
+        Ok(fresh)
+    }
+
+    /// Invalidate cached XP role multipliers for `guild_id` after any multiplier mutation.
+    pub fn invalidate_xp_role_multipliers(&self, guild_id: u64) {
+        self.xp_role_multipliers_cache.remove(&guild_id);
+    }
+
+    /// Cached per-guild active Goose rampage lookup (30s TTL including `None` idle cache,
+    /// explicitly invalidated on spawn/end/feed/extend mutations).
+    pub async fn goose_active_rampage_cached(
+        &self,
+        guild_id: u64,
+    ) -> Result<Option<Arc<GooseRampageRow>>, GooseError> {
+        let now = Instant::now();
+        if let Some(entry) = self.goose_active_rampage_cache.get(&guild_id) {
+            if now.saturating_duration_since(entry.0) < GOOSE_ACTIVE_RAMPAGE_CACHE_TTL {
+                return Ok(entry.1.clone());
+            }
+            drop(entry);
+            self.goose_active_rampage_cache
+                .remove_if(&guild_id, |_, (ts, _)| {
+                    now.saturating_duration_since(*ts) >= GOOSE_ACTIVE_RAMPAGE_CACHE_TTL
+                });
+        }
+        let fresh = db::goose::get_active_rampage(&self.pool, guild_id)
+            .await?
+            .map(Arc::new);
+        ensure_bounded_throttled_capacity(
+            &self.goose_active_rampage_cache,
+            &guild_id,
+            &self.goose_active_rampage_cache_last_prune,
+            XP_COOLDOWN_PRUNE_INTERVAL_SECS,
+            256,
+            MAX_GUILD_HOT_CACHE_ENTRIES,
+            |(ts, _)| now.saturating_duration_since(*ts) < GOOSE_ACTIVE_RAMPAGE_CACHE_TTL,
+            |(ts, _)| *ts,
+        );
+        self.goose_active_rampage_cache
+            .insert(guild_id, (now, fresh.clone()));
+        Ok(fresh)
+    }
+
+    /// Invalidate cached active Goose rampage for `guild_id` after spawn/end/feed/extend writes.
+    pub fn invalidate_goose_active_rampage(&self, guild_id: u64) {
+        self.goose_active_rampage_cache.remove(&guild_id);
+    }
+
+    /// Cached per-guild Goose settings (60s TTL, bounded, explicitly invalidated on writes).
+    pub async fn goose_settings_cached(
+        &self,
+        guild_id: u64,
+    ) -> Result<Arc<GooseSettingsRow>, GooseError> {
+        let now = Instant::now();
+        if let Some(entry) = self.goose_settings_cache.get(&guild_id) {
+            if now.saturating_duration_since(entry.0) < GOOSE_SETTINGS_CACHE_TTL {
+                return Ok(Arc::clone(&entry.1));
+            }
+            drop(entry);
+            self.goose_settings_cache
+                .remove_if(&guild_id, |_, (ts, _)| {
+                    now.saturating_duration_since(*ts) >= GOOSE_SETTINGS_CACHE_TTL
+                });
+        }
+        let fresh = Arc::new(db::goose::get_settings(&self.pool, guild_id).await?);
+        ensure_bounded_throttled_capacity(
+            &self.goose_settings_cache,
+            &guild_id,
+            &self.goose_settings_cache_last_prune,
+            XP_COOLDOWN_PRUNE_INTERVAL_SECS,
+            256,
+            MAX_GUILD_HOT_CACHE_ENTRIES,
+            |(ts, _)| now.saturating_duration_since(*ts) < GOOSE_SETTINGS_CACHE_TTL,
+            |(ts, _)| *ts,
+        );
+        self.goose_settings_cache
+            .insert(guild_id, (now, Arc::clone(&fresh)));
+        Ok(fresh)
+    }
+
+    /// Invalidate cached Goose settings for `guild_id` after settings updates.
+    pub fn invalidate_goose_settings(&self, guild_id: u64) {
+        self.goose_settings_cache.remove(&guild_id);
     }
 
     /// Purge all guild-keyed in-memory runtime caches, locks, sessions, and cooldowns when the
     /// bot leaves a guild (`GuildDelete`) or reconciles offline removals on `Ready`.
     pub fn cleanup_guild_runtime_state(&self, guild_id: u64) {
         self.guild_config_cache.remove(&guild_id);
+        self.xp_settings_cache.remove(&guild_id);
+        self.xp_role_multipliers_cache.remove(&guild_id);
+        self.goose_active_rampage_cache.remove(&guild_id);
+        self.goose_settings_cache.remove(&guild_id);
         self.sam_locks.remove(&guild_id);
         self.splatted_role_locks.remove(&guild_id);
         self.splatted_role_priority_checked

@@ -119,6 +119,13 @@ fn suggestion_sync_lock_for(guild_id: u64, suggestion_id: i64) -> Arc<Mutex<()>>
         .clone()
 }
 
+/// Purge idle per-suggestion sync locks belonging to a departed guild (`GuildDelete`).
+pub fn cleanup_guild_state(guild_id: u64) {
+    if let Some(map) = SUGGESTION_SYNC_LOCKS.get() {
+        map.retain(|(g, _), lock| *g != guild_id || Arc::strong_count(lock) > 1);
+    }
+}
+
 struct ForumStatusTagResolution {
     target_tag: Option<ForumTagId>,
     managed_status_tag_ids: HashSet<ForumTagId>,

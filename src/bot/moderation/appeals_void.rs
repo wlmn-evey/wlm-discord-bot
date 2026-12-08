@@ -805,7 +805,9 @@ pub async fn modundo(
 /// Never marks `lifted_at` until Discord confirms the unban (or 404 Already Unbanned),
 /// scheduling exponential retry backoff on transient Discord errors.
 pub fn spawn_temp_ban_expiry_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -976,7 +978,9 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
 
 /// Background worker running every 15 minutes to auto-uphold pending appeals past their 72h deadline.
 pub fn spawn_appeal_timeout_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

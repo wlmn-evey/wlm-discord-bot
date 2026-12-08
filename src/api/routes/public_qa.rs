@@ -99,7 +99,6 @@ fn require_active_member(actor: &PublicQaActor) -> Result<u64, ApiError> {
 }
 
 const PUBLIC_QA_VIEW_DEBOUNCE_SECS: u64 = 60;
-const PUBLIC_QA_VIEW_CACHE_MAX_ENTRIES: usize = 4_000;
 
 fn should_increment_public_view(
     state: &AppState,
@@ -109,16 +108,8 @@ fn should_increment_public_view(
     headers: &HeaderMap,
     peer_addr: Option<SocketAddr>,
 ) -> bool {
-    let map = &state.public_qa_view_debounce;
     let now = Instant::now();
     let window = Duration::from_secs(PUBLIC_QA_VIEW_DEBOUNCE_SECS);
-    if map.len() >= PUBLIC_QA_VIEW_CACHE_MAX_ENTRIES {
-        map.retain(|_, ts| now.saturating_duration_since(*ts) < window);
-        if map.len() >= PUBLIC_QA_VIEW_CACHE_MAX_ENTRIES {
-            // Saturated under high anonymous rotation: skip DB write rather than growing unboundedly.
-            return false;
-        }
-    }
 
     let viewer_key = if let Some(uid) = viewer_id {
         format!("u:{uid}")
@@ -129,14 +120,7 @@ fn should_increment_public_view(
         format!("a:{ip_bucket}")
     };
 
-    let key = (guild_id, question_id, viewer_key);
-    if let Some(prev) = map.get(&key)
-        && now.saturating_duration_since(*prev) < window
-    {
-        return false;
-    }
-    map.insert(key, now);
-    true
+    state.try_record_public_qa_view(guild_id, question_id, viewer_key, now, window)
 }
 
 fn with_public_cache_headers<T: Serialize>(body: T, cacheable: bool) -> Response {

@@ -28,7 +28,9 @@ const ESCALATION_TIERS: &[(i64, i64, &str, &str)] = &[
 /// Background worker: periodically awards XP for accepted answers and highly-voted Q&A when
 /// `qa_settings.xp_awards_enabled` is turned ON.
 pub fn spawn_qa_xp_award_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let mut ticker = tokio::time::interval(XP_SWEEP_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Let startup settle before first sweep.
@@ -126,7 +128,9 @@ async fn run_qa_xp_sweep_for_guild(state: &AppState, guild_id: u64) -> usize {
 /// Background worker: every 30 minutes, checks for stale unanswered approved questions (24h/48h/72h)
 /// and alerts the configured helper channel/role across all active guilds.
 pub fn spawn_qa_stale_escalation_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let mut ticker = tokio::time::interval(ESCALATION_SWEEP_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
@@ -334,7 +338,9 @@ async fn post_stale_escalation_alert(
 /// Background worker: hourly reconciliation ensuring cached `vote_score` & `answer_count` stay exact
 /// across all active guilds.
 pub fn spawn_qa_counter_reconciliation_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let mut ticker = tokio::time::interval(RECONCILE_SWEEP_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;

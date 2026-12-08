@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -20,35 +22,102 @@ use crate::bot::ui::{
 use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditTargetType};
-use crate::db::settings::{GuildSettingsRow, SamExclusionTarget};
+use crate::db::guilds::ResolvedGuildConfig;
+use crate::db::settings::SamExclusionTarget;
+use crate::state::{current_epoch_secs, ensure_bounded_throttled_capacity_at};
 
 use super::admin::is_admin_or_owner;
 
 const FIELD_XP_EXCL_ACTION: &str = "xp_excl_action";
 const FIELD_XP_EXCL_TARGET: &str = "xp_excl_target";
 const EXCL_MODAL_WAIT_SECS: u64 = 120;
-const THREAD_PARENT_CACHE_TTL: Duration = Duration::from_secs(300);
+pub const THREAD_PARENT_CACHE_TTL: Duration = Duration::from_secs(300);
+pub const THREAD_PARENT_CACHE_SOFT_PRUNE_THRESHOLD: usize = 2_000;
+pub const THREAD_PARENT_CACHE_MAX_ENTRIES: usize = 4_096;
+const THREAD_PARENT_CACHE_PRUNE_INTERVAL_SECS: u64 = 30;
 
 /// Short-TTL cache mapping uncached channel/thread IDs to their resolved `parent_id` (channel for
 /// threads, category for guild channels) so XP exclusion checks don't fail open on uncached threads.
 static THREAD_PARENT_CACHE: LazyLock<DashMap<u64, (Option<u64>, Instant)>> =
     LazyLock::new(DashMap::new);
+static THREAD_PARENT_CACHE_LAST_PRUNE: AtomicU64 = AtomicU64::new(0);
+
+/// Insert a resolved channel/thread parent into `THREAD_PARENT_CACHE`, enforcing bounded capacity
+/// and throttled TTL pruning across ALL insert arms (including `Ok(_)`).
+pub fn insert_thread_parent_cache_entry_at(
+    channel_id: u64,
+    parent_id: Option<u64>,
+    now: Instant,
+    now_epoch_secs: u64,
+) {
+    ensure_bounded_throttled_capacity_at(
+        &THREAD_PARENT_CACHE,
+        &channel_id,
+        &THREAD_PARENT_CACHE_LAST_PRUNE,
+        now_epoch_secs,
+        THREAD_PARENT_CACHE_PRUNE_INTERVAL_SECS,
+        THREAD_PARENT_CACHE_SOFT_PRUNE_THRESHOLD,
+        THREAD_PARENT_CACHE_MAX_ENTRIES,
+        |(_, ts)| now.saturating_duration_since(*ts) < THREAD_PARENT_CACHE_TTL,
+        |(_, ts)| *ts,
+    );
+    THREAD_PARENT_CACHE.insert(channel_id, (parent_id, now));
+}
+
+fn insert_thread_parent_cache_entry(channel_id: u64, parent_id: Option<u64>, now: Instant) {
+    insert_thread_parent_cache_entry_at(channel_id, parent_id, now, current_epoch_secs());
+}
+
+/// Purge cached entries whose channel ID or parent ID belonged to a departed guild (`GuildDelete`).
+pub fn cleanup_thread_parent_cache_channels(channel_ids: &[u64]) {
+    if channel_ids.is_empty() || THREAD_PARENT_CACHE.is_empty() {
+        return;
+    }
+    let departing: HashSet<u64> = channel_ids.iter().copied().collect();
+    THREAD_PARENT_CACHE.retain(|cid, (pid, _)| {
+        !departing.contains(cid) && pid.is_none_or(|p| !departing.contains(&p))
+    });
+}
+
+/// Inspect current entry count in `THREAD_PARENT_CACHE` (used for diagnostics and tests).
+pub fn thread_parent_cache_len() -> usize {
+    THREAD_PARENT_CACHE.len()
+}
+
+/// Check whether `channel_id` is currently cached in `THREAD_PARENT_CACHE`.
+pub fn thread_parent_cache_contains(channel_id: u64) -> bool {
+    THREAD_PARENT_CACHE.contains_key(&channel_id)
+}
 
 /// Check whether a channel (or its thread parent / category) is excluded from earning XP using
-/// cache first, then a short-TTL REST lookup for uncached threads (failing closed on HTTP error
-/// whenever exclusions are configured).
-pub(super) async fn is_channel_xp_excluded_async(
+/// already-cached `ResolvedGuildConfig` exclusion sets (zero DB queries) and cache-first +
+/// short-TTL REST lookup for uncached threads (failing closed on HTTP error whenever exclusions exist).
+pub(super) async fn is_channel_xp_excluded_for_config(
     http: &serenity::Http,
     cache: &serenity::Cache,
     guild_id: GuildId,
     channel_id: GenericChannelId,
-    settings: Option<&GuildSettingsRow>,
+    gcfg: &ResolvedGuildConfig,
 ) -> bool {
-    let Some(settings) = settings else {
-        return false;
-    };
-    let excl_channels = settings.excluded_xp_channels();
-    let excl_categories = settings.excluded_xp_categories();
+    is_channel_xp_excluded_sets_async(
+        http,
+        cache,
+        guild_id,
+        channel_id,
+        &gcfg.xp_excluded_channel_ids,
+        &gcfg.xp_excluded_category_ids,
+    )
+    .await
+}
+
+async fn is_channel_xp_excluded_sets_async(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    channel_id: GenericChannelId,
+    excl_channels: &HashSet<u64>,
+    excl_categories: &HashSet<u64>,
+) -> bool {
     if excl_channels.is_empty() && excl_categories.is_empty() {
         return false;
     }
@@ -93,26 +162,16 @@ pub(super) async fn is_channel_xp_excluded_async(
         match channel_id.to_channel(http, None).await {
             Ok(serenity::Channel::GuildThread(th)) => {
                 let pid = Some(th.parent_id.get());
-                if THREAD_PARENT_CACHE.len() > 2_000 {
-                    THREAD_PARENT_CACHE.retain(|_, (_, ts)| {
-                        now.saturating_duration_since(*ts) < THREAD_PARENT_CACHE_TTL
-                    });
-                }
-                THREAD_PARENT_CACHE.insert(raw_id, (pid, now));
+                insert_thread_parent_cache_entry(raw_id, pid, now);
                 Some(pid)
             }
             Ok(serenity::Channel::GuildViewable(ch)) => {
                 let pid = ch.parent_id.map(|p| p.get());
-                if THREAD_PARENT_CACHE.len() > 2_000 {
-                    THREAD_PARENT_CACHE.retain(|_, (_, ts)| {
-                        now.saturating_duration_since(*ts) < THREAD_PARENT_CACHE_TTL
-                    });
-                }
-                THREAD_PARENT_CACHE.insert(raw_id, (pid, now));
+                insert_thread_parent_cache_entry(raw_id, pid, now);
                 Some(pid)
             }
             Ok(_) => {
-                THREAD_PARENT_CACHE.insert(raw_id, (None, now));
+                insert_thread_parent_cache_entry(raw_id, None, now);
                 Some(None)
             }
             Err(err) => {

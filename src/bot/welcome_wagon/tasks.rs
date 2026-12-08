@@ -34,7 +34,9 @@ pub enum SuggestReportError {
 /// Uses `scheduled_job_runs` persistence so daily suggestions are never starved by restarts,
 /// and reads the live `DiscordHandle` on each tick so reconnects never use a stale cache.
 pub fn spawn_suggest_graduates_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(60)) => {}
@@ -265,7 +267,9 @@ pub async fn run_suggest_graduates_once(
 /// Fallback queue poller (handles graduations queued while the bot was temporarily offline).
 /// Rows are deleted after Discord confirms removal or returns permanent 400/403/404.
 pub fn spawn_graduation_queue_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

@@ -24,7 +24,9 @@ const JOB_ENFORCE_PRONOUNS: &str = "enforce_pronouns";
 /// Uses persistent `scheduled_job_runs` so restarts do not starve the hourly cadence, and reads the
 /// live `DiscordHandle` on each tick so gateway reconnects never use a stale cache.
 pub fn spawn_enforce_pronouns_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         // Brief initial delay so guild member chunking completes first.
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
@@ -390,14 +392,12 @@ async fn run_pronoun_enforcement_once(
                         )
                         .await;
                 }
-                if state.waiting_room_greetings.len() > 1000 {
-                    state.waiting_room_greetings.retain(|_, (_, _, ts)| {
-                        ts.elapsed() < std::time::Duration::from_secs(7 * 86_400)
-                    });
-                }
-                state.waiting_room_greetings.insert(
-                    greeting_key,
-                    (wr_id, sent.id.get(), std::time::Instant::now()),
+                state.record_waiting_room_greeting(
+                    gid,
+                    user_id.get(),
+                    wr_id,
+                    sent.id.get(),
+                    std::time::Instant::now(),
                 );
             }
         }

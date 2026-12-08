@@ -872,7 +872,7 @@ pub async fn request_member_donation_claim(
     // the submitted email matches a donor (eliminating the timing side-channel).
     let bg_state = state.clone();
     let bg_hash_secret = hash_secret.to_string();
-    tokio::spawn(async move {
+    state.spawn_tracked(async move {
         let mut has_qualifying = match db::donations::email_hash_has_qualifying_donation(
             &bg_state.pool,
             ledger_guild_id,

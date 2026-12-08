@@ -352,7 +352,9 @@ async fn deliver_single_scheduled_message(
 
 /// 1-minute background worker that delivers due scheduled announcements.
 pub fn spawn_scheduled_messages_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(15)) => {}
@@ -758,7 +760,9 @@ fn month_name(m: u32) -> &'static str {
 /// 15-minute background worker that posts daily birthday announcements once the guild's
 /// configured local hour is reached (idempotent per user per local calendar date).
 pub fn spawn_birthday_announcements_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(45)) => {}

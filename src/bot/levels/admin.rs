@@ -760,6 +760,7 @@ pub async fn xp_multipliers(
                 }
                 Err(err) => return Err(err.into()),
             };
+            ctx.data().invalidate_xp_role_multipliers(guild_id.get());
 
             let _ = db::moderation::record_action(
                 &ctx.data().pool,
@@ -844,6 +845,7 @@ pub async fn xp_multipliers(
             )
             .await?;
             if removed {
+                ctx.data().invalidate_xp_role_multipliers(guild_id.get());
                 let _ = db::moderation::record_action(
                     &ctx.data().pool,
                     guild_id.get(),

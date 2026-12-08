@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use poise::serenity_prelude as serenity;
 use serenity::{ChannelId, GenericChannelId, GuildId, Message, MessageType};
-use tokio_util::sync::CancellationToken;
 
 use crate::bot::ui::unicode_emoji;
 use crate::db::guilds::ResolvedGuildConfig;
@@ -120,12 +119,7 @@ pub fn record_human_message(state: &AppState, message: &Message, gcfg: &Resolved
 
 /// Low-level activity recorder (exposed directly for deterministic testing).
 pub fn record_activity_sample(state: &AppState, channel_id: u64, author_id: u64, now: Instant) {
-    if state.channel_activity.len() > 500 {
-        state.channel_activity.retain(|_, q| {
-            q.back()
-                .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) < ACTIVITY_WINDOW)
-        });
-    }
+    state.ensure_channel_activity_capacity(channel_id, now, ACTIVITY_WINDOW);
     let mut entry = state
         .channel_activity
         .entry(channel_id)
@@ -237,14 +231,15 @@ pub fn channel_busy_level_from_settings(
     classify_busy_level(mode, msgs, speakers)
 }
 
-/// Fetch resolved per-guild config and evaluate a channel's current busy level.
-pub async fn channel_busy_level(
+/// Evaluate a channel's current busy level using an already-resolved `ResolvedGuildConfig`
+/// (zero database queries).
+pub fn channel_busy_level_from_config(
     state: &AppState,
     cache: &serenity::Cache,
     guild_id: GuildId,
     channel_id: GenericChannelId,
+    gcfg: &ResolvedGuildConfig,
 ) -> ChannelBusyLevel {
-    let gcfg = state.guild_config(guild_id.get()).await;
     let mode = BusyMode::from_str_lossy(&gcfg.busy_mode);
     if mode == BusyMode::Off {
         return ChannelBusyLevel::Quiet;
@@ -262,13 +257,22 @@ pub async fn channel_busy_level(
     classify_busy_level(mode, msgs, speakers)
 }
 
+/// Fetch resolved per-guild config and evaluate a channel's current busy level.
+pub async fn channel_busy_level(
+    state: &AppState,
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    channel_id: GenericChannelId,
+) -> ChannelBusyLevel {
+    let gcfg = state.guild_config(guild_id.get()).await;
+    channel_busy_level_from_config(state, cache, guild_id, channel_id, &gcfg)
+}
+
 /// Atomically claim the passive celebration slot for a busy channel (`true` = allowed to post a
 /// compact 1-line toast; `false` = another passive notice posted recently, so use a reaction).
 pub fn try_claim_busy_notice_slot(state: &AppState, channel_id: u64) -> bool {
     let now = Instant::now();
-    if state.busy_notice_cooldowns.len() > 500 {
-        state.busy_notice_cooldowns.retain(|_, until| *until > now);
-    }
+    state.ensure_busy_notice_capacity(channel_id, now);
     let next = now + BUSY_PASSIVE_NOTICE_COOLDOWN;
     match state.busy_notice_cooldowns.entry(channel_id) {
         dashmap::mapref::entry::Entry::Occupied(mut occ) => {
@@ -299,11 +303,7 @@ pub fn very_busy_tomato_remaining(state: &AppState, channel_id: u64) -> Option<u
 /// Returns `None` if allowed, or `Some(remaining_secs)` if the channel needs a short breather.
 pub fn try_claim_very_busy_tomato_slot(state: &AppState, channel_id: u64) -> Option<u64> {
     let now = Instant::now();
-    if state.busy_tomato_channel_cooldowns.len() > 500 {
-        state
-            .busy_tomato_channel_cooldowns
-            .retain(|_, until| *until > now);
-    }
+    state.ensure_busy_tomato_channel_capacity(channel_id, now);
     let next = now + VERY_BUSY_TOMATO_CHANNEL_COOLDOWN;
     match state.busy_tomato_channel_cooldowns.entry(channel_id) {
         dashmap::mapref::entry::Entry::Occupied(mut occ) => {
@@ -326,14 +326,16 @@ pub async fn react_emoji_silent(http: &serenity::Http, message: &Message, emoji:
     let _ = message.react(http, unicode_emoji(emoji)).await;
 }
 
-/// Delete a transient notification message after `delay_secs` (or immediately on graceful shutdown).
+/// Delete a transient notification message after `delay_secs` (or immediately on graceful shutdown),
+/// tracked via `state.tasks` so shutdown drains the Discord delete call cleanly.
 pub fn spawn_auto_delete(
+    state: &AppState,
     http: Arc<serenity::Http>,
-    shutdown: CancellationToken,
     msg: Message,
     delay_secs: u64,
 ) {
-    tokio::spawn(async move {
+    let shutdown = state.shutdown.clone();
+    state.spawn_tracked(async move {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
             _ = shutdown.cancelled() => {}

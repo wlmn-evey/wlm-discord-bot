@@ -1,16 +1,19 @@
 mod admin;
-mod exclusions;
+pub mod exclusions;
 mod leaderboard;
-mod reactions;
+pub mod reactions;
 mod rewards;
-mod voice;
+pub mod voice;
 
 pub use admin::xp;
 pub use leaderboard::leaderboard;
 pub use reactions::on_reaction_add;
 pub use rewards::format_with_commas;
 pub(crate) use rewards::grant_level_rewards_with_handles;
-pub use voice::{clear_voice_session, on_voice_state_update, spawn_voice_xp_tick_task};
+pub use voice::{
+    clear_voice_session, flush_all_sessions_on_shutdown, on_voice_state_update,
+    spawn_voice_xp_tick_task,
+};
 
 use std::time::{Duration, Instant};
 
@@ -23,7 +26,7 @@ use serenity::{
 use tracing::warn;
 
 use crate::bot::busy::{
-    BusyMode, ChannelBusyLevel, channel_busy_level_from_settings, react_emoji_silent,
+    BusyMode, ChannelBusyLevel, channel_busy_level_from_config, react_emoji_silent,
     send_ephemeral_with_share, spawn_auto_delete, try_claim_busy_notice_slot,
 };
 use crate::bot::ui::{
@@ -31,8 +34,48 @@ use crate::bot::ui::{
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
+
+/// Upper bound (seconds) on negative/skip cooldowns recorded when passive XP is not awarded
+/// (daily cap reached, GDPR opt-out, excluded role, or duplicate/toggling events).
+pub const MAX_NEGATIVE_XP_COOLDOWN_SECS: u64 = 60;
+
+/// Compute the short negative/skip cooldown duration for a non-awarded passive XP check.
+/// Keeps spam and toggles from re-querying PostgreSQL while capping at 60s so opt-in, role,
+/// or UTC-midnight daily-cap changes recover quickly.
+pub fn negative_xp_cooldown(configured_cooldown: Duration) -> Duration {
+    configured_cooldown.clamp(
+        Duration::from_secs(1),
+        Duration::from_secs(MAX_NEGATIVE_XP_COOLDOWN_SECS),
+    )
+}
+
+/// Record the message XP cooldown for both awarded and non-awarded (`awarded == false`) outcomes
+/// so daily-capped or DB-deduplicated chatters cannot trigger per-message `FOR UPDATE` storms.
+pub fn record_message_xp_outcome_cooldown(
+    state: &AppState,
+    guild_id: u64,
+    user_id: u64,
+    now: Instant,
+    configured_cooldown: Duration,
+    awarded: bool,
+) {
+    let dur = if awarded {
+        configured_cooldown
+    } else {
+        negative_xp_cooldown(configured_cooldown)
+    };
+    state.record_xp_cooldown(guild_id, user_id, now, dur);
+}
+
+/// Purge module-level static XP caches (`THREAD_PARENT_CACHE`, `PENDING_DEPARTED_VOICE_SETTLEMENTS`)
+/// belonging to a departed guild (`GuildDelete`).
+pub fn cleanup_guild_state(guild_id: u64, channel_ids: &[u64]) {
+    exclusions::cleanup_thread_parent_cache_channels(channel_ids);
+    voice::cleanup_guild_voice_state(guild_id);
+}
 
 fn roll_xp_range(min_xp: i64, max_xp: i64) -> i64 {
     let low = min_xp.max(0);
@@ -57,6 +100,26 @@ pub fn render_progress_bar(current: i64, total: i64, width: usize) -> String {
 /// Award XP on non-bot regular messages outside `#waiting-room` and excluded channels/categories
 /// (60-second per-user cooldown).
 pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppState) {
+    let Some(guild_id) = message.guild_id else {
+        return;
+    };
+    let gid = guild_id.get();
+    if !state.is_guild_allowed(gid) {
+        return;
+    }
+    let gcfg = state.guild_config(gid).await;
+    on_message_with_config(ctx, message, state, &gcfg, false).await;
+}
+
+/// Dispatch-optimized message XP handler accepting pre-resolved `gcfg` and `known_not_ask_mod_thread`
+/// from `FullEvent::Message` so hot-path messages never repeat guild-config or Ask-a-Mod queries.
+pub async fn on_message_with_config(
+    ctx: &serenity::Context,
+    message: &Message,
+    state: &AppState,
+    gcfg: &ResolvedGuildConfig,
+    known_not_ask_mod_thread: bool,
+) {
     if message.author.bot() {
         return;
     }
@@ -73,38 +136,38 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     if !state.is_guild_allowed(gid) {
         return;
     }
-    let gcfg = state.guild_config(gid).await;
     if gcfg.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
         return;
     }
 
-    // Fast-path in-memory cooldown BEFORE any database queries (`get_inquiry_by_thread`,
-    // `get_xp_settings`, `get_guild_settings`).
+    // Fast-path in-memory cooldown BEFORE any database queries.
     let uid = message.author.id.get();
     let now_inst = Instant::now();
     if state.is_xp_cooldown_active(gid, uid, now_inst) {
         return;
     }
 
-    // Automatically skip private Ask-a-Mod inquiry threads so sensitive mod conversations
-    // never get interrupted by chat XP or level-up cards (only query DB for threads).
-    let maybe_thread = ctx.cache.guild(guild_id).is_none_or(|g| {
-        !g.viewable_channels
-            .contains_key(&ChannelId::new(message.channel_id.get()))
-    });
-    if maybe_thread
-        && db::ask_mod::get_inquiry_by_thread(&state.pool, guild_id.get(), message.channel_id.get())
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-    {
-        return;
+    // Skip private Ask-a-Mod inquiry threads when invoked outside the top-level dispatcher.
+    if !known_not_ask_mod_thread {
+        let maybe_thread = ctx.cache.guild(guild_id).is_none_or(|g| {
+            !g.viewable_channels
+                .contains_key(&ChannelId::new(message.channel_id.get()))
+        });
+        if maybe_thread
+            && db::ask_mod::get_inquiry_by_thread(&state.pool, gid, message.channel_id.get())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return;
+        }
     }
 
-    let xp_cfg = db::xp_ledger::get_xp_settings(&state.pool, guild_id.get())
-        .await
-        .unwrap_or_else(|_| db::xp_ledger::XpSettingsRow::defaults_for(guild_id.get()));
+    let xp_cfg = match state.xp_settings_cached(gid).await {
+        Ok(cfg) => cfg,
+        Err(_) => std::sync::Arc::new(db::xp_ledger::XpSettingsRow::defaults_for(gid)),
+    };
     if !xp_cfg.message_xp_enabled || xp_cfg.message_xp_max <= 0 {
         return;
     }
@@ -117,16 +180,12 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     let cooldown_secs = xp_cfg.message_cooldown_seconds.max(1) as u64;
     let cooldown_dur = Duration::from_secs(cooldown_secs);
 
-    let settings = db::settings::get_guild_settings(&state.pool, guild_id.get())
-        .await
-        .ok()
-        .flatten();
-    if exclusions::is_channel_xp_excluded_async(
+    if exclusions::is_channel_xp_excluded_for_config(
         &ctx.http,
         &ctx.cache,
         guild_id,
         message.channel_id,
-        settings.as_ref(),
+        gcfg,
     )
     .await
     {
@@ -150,38 +209,44 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     let member_role_ids = match member_role_ids_opt {
         Some(roles) => {
             if roles.iter().any(|rid| excluded_roles.contains(rid)) {
+                state.record_xp_cooldown(gid, uid, now_inst, negative_xp_cooldown(cooldown_dur));
                 return;
             }
             roles
         }
         None => {
             if !excluded_roles.is_empty() {
+                state.record_xp_cooldown(gid, uid, now_inst, negative_xp_cooldown(cooldown_dur));
                 return;
             }
             Vec::new()
         }
     };
 
-    // Fail-closed GDPR opt-out enforcement: skip XP tracking when the user has opted out.
+    // Fail-closed GDPR opt-out enforcement: record a short negative cooldown so opted-out
+    // chatters do not re-query PostgreSQL on every message.
     if state.is_privacy_restricted(gid, uid, "xp_tracking").await {
+        state.record_xp_cooldown(gid, uid, now_inst, negative_xp_cooldown(cooldown_dur));
         return;
     }
 
-    let multipliers = db::xp_ledger::list_role_multipliers(&state.pool, guild_id.get())
+    let multipliers = state
+        .xp_role_multipliers_cached(gid)
         .await
         .unwrap_or_default();
     let mult = db::xp_ledger::effective_multiplier_for_roles(&multipliers, &member_role_ids);
     let base_xp = roll_xp_range(xp_cfg.message_xp_min, xp_cfg.message_xp_max);
     let xp_gain = db::xp_ledger::apply_multiplier(base_xp, mult);
     if xp_gain <= 0 {
+        state.record_xp_cooldown(gid, uid, now_inst, negative_xp_cooldown(cooldown_dur));
         return;
     }
 
-    let idem_key = format!("message:{}:{}:{}", guild_id.get(), uid, message.id.get());
+    let idem_key = format!("message:{}:{}:{}", gid, uid, message.id.get());
     let outcome = match db::xp_ledger::award_passive_xp(
         &state.pool,
         &db::xp_ledger::PassiveXpAwardInput {
-            guild_id: guild_id.get(),
+            guild_id: gid,
             user_id: uid,
             source: db::xp_ledger::XpSource::Message,
             amount: xp_gain,
@@ -201,9 +266,9 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         }
     };
 
-    if outcome.awarded {
-        state.record_xp_cooldown(gid, uid, now_inst, cooldown_dur);
-    }
+    // Record cooldown even when `awarded == false` (daily-capped / DB-cooldown / duplicate)
+    // so subsequent chat bursts do not trigger per-message `FOR UPDATE` transactions.
+    record_message_xp_outcome_cooldown(state, gid, uid, now_inst, cooldown_dur, outcome.awarded);
 
     if !outcome.leveled_up() {
         return;
@@ -232,13 +297,8 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     let overflow_only = gcfg.level_up_overflow_only;
     let busy_mode = BusyMode::from_str_lossy(&gcfg.busy_mode);
     let effective_overflow_only = overflow_only && busy_mode != BusyMode::Off;
-    let busy_level = channel_busy_level_from_settings(
-        state,
-        &ctx.cache,
-        guild_id,
-        message.channel_id,
-        settings.as_ref(),
-    );
+    let busy_level =
+        channel_busy_level_from_config(state, &ctx.cache, guild_id, message.channel_id, gcfg);
 
     // Prefer guild nickname (which includes pronouns) & server avatar.
     let (display_name, avatar_url) = ctx
@@ -347,7 +407,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
                     )
                     .await
                 {
-                    spawn_auto_delete(ctx.http.clone(), state.shutdown.clone(), sent, ttl);
+                    spawn_auto_delete(state, ctx.http.clone(), sent, ttl);
                 }
             } else {
                 react_emoji_silent(&ctx.http, message, "🎉").await;
@@ -404,7 +464,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
                     )
                     .await
             {
-                spawn_auto_delete(ctx.http.clone(), state.shutdown.clone(), sent, 30);
+                spawn_auto_delete(state, ctx.http.clone(), sent, 30);
             }
         }
     }
@@ -575,10 +635,12 @@ pub(crate) async fn show_rank_for_member(
     };
 
     let next_reward = rewards.into_iter().find(|r| r.level > level);
-    let xp_cfg = db::xp_ledger::get_xp_settings(pool, guild_id.get())
-        .await
-        .unwrap_or_else(|_| db::xp_ledger::XpSettingsRow::defaults_for(guild_id.get()));
-    let multipliers = db::xp_ledger::list_role_multipliers(pool, guild_id.get())
+    let xp_cfg = match state.xp_settings_cached(guild_id.get()).await {
+        Ok(cfg) => cfg,
+        Err(_) => std::sync::Arc::new(db::xp_ledger::XpSettingsRow::defaults_for(guild_id.get())),
+    };
+    let multipliers = state
+        .xp_role_multipliers_cached(guild_id.get())
         .await
         .unwrap_or_default();
     let target_roles: Vec<u64> = ctx

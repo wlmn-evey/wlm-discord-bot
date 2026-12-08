@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
@@ -15,14 +16,17 @@ use crate::db::xp_ledger::{
     PassiveXpAwardInput, XpRoleMultiplierRow, XpSettingsRow, XpSource, apply_multiplier,
     effective_multiplier_for_roles,
 };
-use crate::state::{AppState, VoiceXpSession};
+use crate::state::{AppState, VoiceXpSession, ensure_bounded_throttled_capacity};
 
-use super::exclusions::is_channel_xp_excluded_async;
+use super::exclusions::is_channel_xp_excluded_for_config;
 use super::reactions::announce_passive_level_up;
 use super::rewards::grant_level_rewards_with_handles;
 
 const VOICE_XP_GUILD_CONCURRENCY: usize = 4;
 const MAX_DEPARTED_SETTLE_RETRY_ATTEMPTS: u8 = 10;
+const PENDING_DEPARTED_VOICE_SOFT_PRUNE_THRESHOLD: usize = 1_000;
+const PENDING_DEPARTED_VOICE_MAX_ENTRIES: usize = 2_048;
+const PENDING_DEPARTED_VOICE_PRUNE_INTERVAL_SECS: u64 = 30;
 
 /// Departed voice session whose final settlement transiently failed in PostgreSQL, frozen at
 /// `ended_at_utc` so retries credit only the intervals earned before departure.
@@ -32,11 +36,59 @@ struct PendingDepartedVoiceSettlement {
     ended_at_utc: DateTime<Utc>,
     role_ids: Vec<u64>,
     attempts: u8,
+    inserted_at: Instant,
 }
 
 static PENDING_DEPARTED_VOICE_SETTLEMENTS: LazyLock<
     DashMap<(u64, u64), PendingDepartedVoiceSettlement>,
 > = LazyLock::new(DashMap::new);
+static PENDING_DEPARTED_VOICE_LAST_PRUNE: AtomicU64 = AtomicU64::new(0);
+
+/// Queue a departed voice session whose final settlement needs retry (bounded + throttled).
+pub fn record_pending_departed_voice_settlement(
+    guild_id: u64,
+    user_id: u64,
+    session: VoiceXpSession,
+    ended_at_utc: DateTime<Utc>,
+    role_ids: Vec<u64>,
+    attempts: u8,
+) {
+    let key = (guild_id, user_id);
+    let now_inst = Instant::now();
+    ensure_bounded_throttled_capacity(
+        &PENDING_DEPARTED_VOICE_SETTLEMENTS,
+        &key,
+        &PENDING_DEPARTED_VOICE_LAST_PRUNE,
+        PENDING_DEPARTED_VOICE_PRUNE_INTERVAL_SECS,
+        PENDING_DEPARTED_VOICE_SOFT_PRUNE_THRESHOLD,
+        PENDING_DEPARTED_VOICE_MAX_ENTRIES,
+        |v| v.attempts < MAX_DEPARTED_SETTLE_RETRY_ATTEMPTS,
+        |v| v.inserted_at,
+    );
+    PENDING_DEPARTED_VOICE_SETTLEMENTS.insert(
+        key,
+        PendingDepartedVoiceSettlement {
+            session,
+            ended_at_utc,
+            role_ids,
+            attempts,
+            inserted_at: now_inst,
+        },
+    );
+}
+
+/// Purge any pending departed voice settlements for a departed guild (`GuildDelete`).
+pub fn cleanup_guild_voice_state(guild_id: u64) {
+    PENDING_DEPARTED_VOICE_SETTLEMENTS.retain(|(g, _), _| *g != guild_id);
+}
+
+/// Count queued departed voice settlements for `guild_id` (used for diagnostics and tests).
+pub fn pending_departed_voice_settlement_count(guild_id: u64) -> usize {
+    PENDING_DEPARTED_VOICE_SETTLEMENTS
+        .iter()
+        .filter(|e| e.key().0 == guild_id)
+        .count()
+}
 
 /// A5: Deafened (`deaf` / `self_deaf`) and Stage-suppressed (`suppress`) members do not earn
 /// Voice XP or count toward `voice_min_channel_members` human occupancy; `self_mute` listeners
@@ -122,8 +174,7 @@ pub async fn clear_voice_session(state: &AppState, guild_id: u64, user_id: u64) 
 /// encountered a transient database error and the unsettled intervals must be retained for retry.
 #[allow(clippy::too_many_arguments)]
 async fn settle_session_intervals(
-    http: &Arc<serenity::Http>,
-    cache: &serenity::Cache,
+    discord: Option<(&Arc<serenity::Http>, &serenity::Cache)>,
     state: &AppState,
     guild_id: GuildId,
     user_id: u64,
@@ -131,7 +182,6 @@ async fn settle_session_intervals(
     session: &mut VoiceXpSession,
     xp_cfg: &XpSettingsRow,
     gcfg: &ResolvedGuildConfig,
-    guild_settings: Option<&db::settings::GuildSettingsRow>,
     multipliers: &[XpRoleMultiplierRow],
     now: DateTime<Utc>,
 ) -> bool {
@@ -213,7 +263,9 @@ async fn settle_session_intervals(
         Ok(outcome) => {
             session.last_settled_at_utc = next_settled_at;
             session.intervals_awarded = next_total_intervals;
-            if outcome.leveled_up() {
+            if outcome.leveled_up()
+                && let Some((http, cache)) = discord
+            {
                 let uid_obj = UserId::new(user_id);
                 let unlocked = grant_level_rewards_with_handles(
                     http,
@@ -235,7 +287,6 @@ async fn settle_session_intervals(
                     outcome.total_xp,
                     &unlocked,
                     gcfg,
-                    guild_settings,
                     None,
                 )
                 .await;
@@ -247,6 +298,130 @@ async fn settle_session_intervals(
             false
         }
     }
+}
+
+/// Flush all in-flight `voice_xp_sessions` and `PENDING_DEPARTED_VOICE_SETTLEMENTS` to PostgreSQL
+/// during graceful shutdown so completed voice intervals are never lost on rolling deploys.
+/// Returns the number of sessions settled cleanly.
+pub async fn flush_all_sessions_on_shutdown(state: &AppState) -> usize {
+    let mut guild_ids: HashSet<u64> = state.voice_xp_sessions.iter().map(|e| e.key().0).collect();
+    for entry in PENDING_DEPARTED_VOICE_SETTLEMENTS.iter() {
+        guild_ids.insert(entry.key().0);
+    }
+    if guild_ids.is_empty() {
+        return 0;
+    }
+
+    let handle = state.discord_handle().await;
+    let discord_refs = handle.as_ref().map(|h| (&h.http, h.cache.as_ref()));
+    let now = Utc::now();
+    let mut settled_count = 0usize;
+
+    for gid in guild_ids {
+        let lock = state.voice_xp_lock_for(gid);
+        let _guard = lock.lock().await;
+        let guild_id = GuildId::new(gid);
+
+        let xp_cfg = match state.xp_settings_cached(gid).await {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                warn!(guild_id = gid, error = %err, "Failed to load XP settings during shutdown voice flush");
+                continue;
+            }
+        };
+        if !xp_cfg.voice_xp_enabled || xp_cfg.voice_xp_per_interval <= 0 {
+            state.voice_xp_sessions.retain(|(g, _), _| *g != gid);
+            PENDING_DEPARTED_VOICE_SETTLEMENTS.retain(|(g, _), _| *g != gid);
+            continue;
+        }
+
+        let gcfg = state.guild_config(gid).await;
+        let multipliers = state
+            .xp_role_multipliers_cached(gid)
+            .await
+            .unwrap_or_default();
+        let excluded_roles = xp_cfg.excluded_roles();
+
+        // 1. Flush pending departed settlements (roles & end timestamp are already frozen).
+        let pending_keys: Vec<(u64, u64)> = PENDING_DEPARTED_VOICE_SETTLEMENTS
+            .iter()
+            .filter(|e| e.key().0 == gid)
+            .map(|e| *e.key())
+            .collect();
+        for pkey @ (_, puid) in pending_keys {
+            let Some((_, mut pending)) = PENDING_DEPARTED_VOICE_SETTLEMENTS.remove(&pkey) else {
+                continue;
+            };
+            if settle_session_intervals(
+                discord_refs,
+                state,
+                guild_id,
+                puid,
+                &pending.role_ids,
+                &mut pending.session,
+                &xp_cfg,
+                &gcfg,
+                &multipliers,
+                pending.ended_at_utc,
+            )
+            .await
+            {
+                settled_count += 1;
+            }
+        }
+
+        // 2. Flush active ongoing voice sessions up to `now`.
+        let active_keys: Vec<(u64, u64)> = state
+            .voice_xp_sessions
+            .iter()
+            .filter(|e| e.key().0 == gid)
+            .map(|e| *e.key())
+            .collect();
+        for key @ (_, uid) in active_keys {
+            let Some((_, mut sess)) = state.voice_xp_sessions.remove(&key) else {
+                continue;
+            };
+            let roles_opt: Option<Vec<u64>> = handle.as_ref().and_then(|h| {
+                h.cache.guild(guild_id).and_then(|g| {
+                    g.members
+                        .get(&UserId::new(uid))
+                        .map(|m| m.roles.iter().map(|r| r.get()).collect())
+                })
+            });
+            let roles_for_settle = match roles_opt {
+                Some(roles) => roles,
+                None if !excluded_roles.is_empty() => {
+                    // Fail closed if excluded roles exist and we cannot inspect member roles.
+                    continue;
+                }
+                None => Vec::new(),
+            };
+            if settle_session_intervals(
+                discord_refs,
+                state,
+                guild_id,
+                uid,
+                &roles_for_settle,
+                &mut sess,
+                &xp_cfg,
+                &gcfg,
+                &multipliers,
+                now,
+            )
+            .await
+            {
+                settled_count += 1;
+            }
+        }
+    }
+
+    if settled_count > 0 {
+        info!(
+            settled_count,
+            "Flushed in-flight voice XP sessions on shutdown"
+        );
+    }
+    settled_count
 }
 
 /// Synchronize active eligible voice sessions against live `guild.voice_states`, settling
@@ -261,7 +436,7 @@ pub async fn reconcile_and_settle_voice_xp(
     let lock = state.voice_xp_lock_for(gid);
     let _guard = lock.lock().await;
 
-    let xp_cfg = match db::xp_ledger::get_xp_settings(&state.pool, gid).await {
+    let xp_cfg = match state.xp_settings_cached(gid).await {
         Ok(cfg) => cfg,
         Err(err) => {
             warn!(guild_id = gid, error = %err, "Failed to load XP settings for voice");
@@ -277,11 +452,8 @@ pub async fn reconcile_and_settle_voice_xp(
         return;
     };
     let gcfg = state.guild_config(gid).await;
-    let guild_settings = db::settings::get_guild_settings(&state.pool, gid)
-        .await
-        .ok()
-        .flatten();
-    let multipliers = db::xp_ledger::list_role_multipliers(&state.pool, gid)
+    let multipliers = state
+        .xp_role_multipliers_cached(gid)
         .await
         .unwrap_or_default();
     let excluded_roles = xp_cfg.excluded_roles();
@@ -299,8 +471,7 @@ pub async fn reconcile_and_settle_voice_xp(
             continue;
         };
         let settled = settle_session_intervals(
-            http,
-            cache,
+            Some((http, cache)),
             state,
             guild_id,
             puid,
@@ -308,14 +479,19 @@ pub async fn reconcile_and_settle_voice_xp(
             &mut pending.session,
             &xp_cfg,
             &gcfg,
-            guild_settings.as_ref(),
             &multipliers,
             pending.ended_at_utc,
         )
         .await;
         if !settled && pending.attempts < MAX_DEPARTED_SETTLE_RETRY_ATTEMPTS {
-            pending.attempts = pending.attempts.saturating_add(1);
-            PENDING_DEPARTED_VOICE_SETTLEMENTS.insert(pkey, pending);
+            record_pending_departed_voice_settlement(
+                gid,
+                puid,
+                pending.session,
+                pending.ended_at_utc,
+                pending.role_ids,
+                pending.attempts.saturating_add(1),
+            );
         }
     }
 
@@ -328,12 +504,12 @@ pub async fn reconcile_and_settle_voice_xp(
         if members.len() < min_members {
             continue;
         }
-        if is_channel_xp_excluded_async(
+        if is_channel_xp_excluded_for_config(
             http,
             cache,
             guild_id,
             ChannelId::new(*ch_id).widen(),
-            guild_settings.as_ref(),
+            &gcfg,
         )
         .await
         {
@@ -379,8 +555,7 @@ pub async fn reconcile_and_settle_voice_xp(
             Some((new_ch, _)) if *new_ch == sess.channel_id => {
                 // Still in the same eligible voice channel — settle elapsed intervals and keep running
                 settle_session_intervals(
-                    http,
-                    cache,
+                    Some((http, cache)),
                     state,
                     guild_id,
                     uid,
@@ -388,7 +563,6 @@ pub async fn reconcile_and_settle_voice_xp(
                     &mut sess,
                     &xp_cfg,
                     &gcfg,
-                    guild_settings.as_ref(),
                     &multipliers,
                     now,
                 )
@@ -401,8 +575,7 @@ pub async fn reconcile_and_settle_voice_xp(
                 // Switched to a different eligible voice channel — settle elapsed intervals and
                 // preserve `last_settled_at_utc` (and partial progress) across the eligible VC switch.
                 let _ = settle_session_intervals(
-                    http,
-                    cache,
+                    Some((http, cache)),
                     state,
                     guild_id,
                     uid,
@@ -410,7 +583,6 @@ pub async fn reconcile_and_settle_voice_xp(
                     &mut sess,
                     &xp_cfg,
                     &gcfg,
-                    guild_settings.as_ref(),
                     &multipliers,
                     now,
                 )
@@ -424,8 +596,7 @@ pub async fn reconcile_and_settle_voice_xp(
                 // Left voice, deafened/suppressed, moved to AFK/excluded channel, or channel dropped below min members -> settle & end.
                 // If `award_passive_xp` transiently errors, retain the unsettled session frozen at `now` for retry on the next tick.
                 let settled = settle_session_intervals(
-                    http,
-                    cache,
+                    Some((http, cache)),
                     state,
                     guild_id,
                     uid,
@@ -433,24 +604,18 @@ pub async fn reconcile_and_settle_voice_xp(
                     &mut sess,
                     &xp_cfg,
                     &gcfg,
-                    guild_settings.as_ref(),
                     &multipliers,
                     now,
                 )
                 .await;
                 if !settled {
-                    if PENDING_DEPARTED_VOICE_SETTLEMENTS.len() > 2_000 {
-                        PENDING_DEPARTED_VOICE_SETTLEMENTS
-                            .retain(|_, v| v.attempts < MAX_DEPARTED_SETTLE_RETRY_ATTEMPTS);
-                    }
-                    PENDING_DEPARTED_VOICE_SETTLEMENTS.insert(
-                        key,
-                        PendingDepartedVoiceSettlement {
-                            session: sess,
-                            ended_at_utc: now,
-                            role_ids: roles_for_settle,
-                            attempts: 1,
-                        },
+                    record_pending_departed_voice_settlement(
+                        gid,
+                        uid,
+                        sess,
+                        now,
+                        roles_for_settle,
+                        1,
                     );
                 }
             }
@@ -500,12 +665,15 @@ pub async fn on_voice_state_update(
 
 /// Background 60-second ticker that settles elapsed Voice XP intervals for ongoing voice sessions.
 pub fn spawn_voice_xp_tick_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(30)) => {}
         }
         let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = state.shutdown.cancelled() => {

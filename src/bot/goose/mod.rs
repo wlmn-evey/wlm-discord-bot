@@ -23,6 +23,7 @@ use crate::db::goose::{
     GooseError, GooseGazetteData, GooseRampageRow, GooseResult, GooseSpawnSource,
     format_duration_minutes, generate_goose_name, parse_utc_iso,
 };
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
@@ -185,13 +186,14 @@ pub async fn maybe_trigger_natural_spawn(
     if !state.is_guild_allowed(guild_id) {
         return None;
     }
-    let settings = db::goose::get_settings(&state.pool, guild_id).await.ok()?;
+    let settings = state.goose_settings_cached(guild_id).await.ok()?;
     if !settings.enabled || settings.spawn_chance <= 0.0 {
         return None;
     }
 
     // Fast pre-check so we skip RNG/DB writes while a goose is already active.
-    if db::goose::get_active_rampage(&state.pool, guild_id)
+    if state
+        .goose_active_rampage_cached(guild_id)
         .await
         .ok()?
         .is_some()
@@ -259,6 +261,7 @@ pub async fn maybe_trigger_natural_spawn(
             return None;
         }
     };
+    state.invalidate_goose_active_rampage(guild_id);
 
     let (watch_thread_id, _) = announce_spawn_and_setup_thread(
         http,
@@ -269,6 +272,7 @@ pub async fn maybe_trigger_natural_spawn(
         &settings,
     )
     .await;
+    state.invalidate_goose_active_rampage(guild_id);
 
     info!(
         guild_id,
@@ -339,6 +343,7 @@ pub async fn force_spawn_rampage(
         interval_roll,
     )
     .await?;
+    state.invalidate_goose_active_rampage(guild_id);
 
     if let (Some(cid), Some(handle)) = (target_channel_id, handle) {
         announce_spawn_and_setup_thread(
@@ -350,6 +355,7 @@ pub async fn force_spawn_rampage(
             &settings,
         )
         .await;
+        state.invalidate_goose_active_rampage(guild_id);
     }
 
     // Re-read so returned row reflects attached watch_thread_id & channel_id.
@@ -373,6 +379,7 @@ pub async fn force_end_rampage(
 
     let (gazette, webhook) =
         db::goose::finalize_rampage(&state.pool, guild_id, "force_ended", now).await?;
+    state.invalidate_goose_active_rampage(guild_id);
 
     award_crew_ammo_drops(
         state,
@@ -565,6 +572,7 @@ pub async fn handle_goose_interaction(
     .await
     {
         Ok(outcome) => {
+            state.invalidate_goose_active_rampage(guild_id);
             let display_name = comp
                 .member
                 .as_deref()
@@ -744,6 +752,26 @@ async fn followup_component_ephemeral(
 /// Guild message listener: records 5-minute-deduped human activity for Goose activity recharges
 /// (5 unique chatters in 15 min = +10 min) and occasionally leaves a subtle `🪿` footprint reaction.
 pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppState) {
+    let Some(guild_id) = message.guild_id.map(|g| g.get()) else {
+        return;
+    };
+    if !state.is_guild_allowed(guild_id) {
+        return;
+    }
+    let gcfg = state.guild_config(guild_id).await;
+    on_message_with_config(ctx, message, state, &gcfg, false).await;
+}
+
+/// Dispatch-optimized Goose message listener accepting pre-resolved `gcfg` and
+/// `known_not_ask_mod_thread` from `FullEvent::Message` and using bounded TTL caches so idle
+/// chat bursts perform zero database queries.
+pub async fn on_message_with_config(
+    ctx: &serenity::Context,
+    message: &Message,
+    state: &AppState,
+    gcfg: &ResolvedGuildConfig,
+    known_not_ask_mod_thread: bool,
+) {
     if message.author.bot() {
         return;
     }
@@ -759,13 +787,12 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     if !state.is_guild_allowed(guild_id) {
         return;
     }
-    let gcfg = state.guild_config(guild_id).await;
     if gcfg.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
         return;
     }
 
-    // Fast path: skip DB activity writes when no rampage is active.
-    let active = match db::goose::get_active_rampage(&state.pool, guild_id).await {
+    // Fast path: cached active-rampage check (caches `None` for 30s, invalidated on spawn/end).
+    let active = match state.goose_active_rampage_cached(guild_id).await {
         Ok(Some(r)) => r,
         _ => return,
     };
@@ -773,25 +800,27 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
 
-    let settings = match db::goose::get_settings(&state.pool, guild_id).await {
+    let settings = match state.goose_settings_cached(guild_id).await {
         Ok(s) if s.enabled => s,
         _ => return,
     };
 
     // Never leave Goose footprints or track activity inside private Ask-a-Mod threads
-    // (skip the DB lookup when the cache confirms this is a top-level non-thread channel).
-    let maybe_thread = ctx.cache.guild(GuildId::new(guild_id)).is_none_or(|g| {
-        !g.viewable_channels
-            .contains_key(&ChannelId::new(message.channel_id.get()))
-    });
-    if maybe_thread
-        && db::ask_mod::get_inquiry_by_thread(&state.pool, guild_id, message.channel_id.get())
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-    {
-        return;
+    // (skip DB check when the top-level dispatcher already confirmed this is not an Ask-a-Mod thread).
+    if !known_not_ask_mod_thread {
+        let maybe_thread = ctx.cache.guild(GuildId::new(guild_id)).is_none_or(|g| {
+            !g.viewable_channels
+                .contains_key(&ChannelId::new(message.channel_id.get()))
+        });
+        if maybe_thread
+            && db::ask_mod::get_inquiry_by_thread(&state.pool, guild_id, message.channel_id.get())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return;
+        }
     }
 
     let uid = message.author.id.get();
@@ -826,12 +855,11 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
                         .flatten()
                         .is_some_and(|s| s.opted_out);
                 if !tomato_opted_out {
-                    if state.goose_footprint_cooldowns.len() > 500 {
-                        state.goose_footprint_cooldowns.retain(|_, ts| {
-                            now_inst.duration_since(*ts) < FOOTPRINT_CHANNEL_COOLDOWN
-                        });
-                    }
-                    state.goose_footprint_cooldowns.insert(cid, now_inst);
+                    state.record_goose_footprint_cooldown(
+                        cid,
+                        now_inst,
+                        FOOTPRINT_CHANNEL_COOLDOWN,
+                    );
                     react_emoji_silent(&ctx.http, message, "🪿").await;
                 }
             }
@@ -849,12 +877,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
 
-    if state.goose_activity_dedup.len() > 2_000 {
-        state
-            .goose_activity_dedup
-            .retain(|_, ts| now_inst.duration_since(*ts) < ACTIVITY_DEDUP_WINDOW);
-    }
-    state.goose_activity_dedup.insert(dedup_key, now_inst);
+    state.record_goose_activity_dedup(guild_id, uid, now_inst, ACTIVITY_DEDUP_WINDOW);
 
     match db::goose::record_activity_and_check_recharge(
         &state.pool,
@@ -866,6 +889,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     .await
     {
         Ok(outcome) if outcome.recharged => {
+            state.invalidate_goose_active_rampage(guild_id);
             if let (Some(name), Some(exp)) = (&outcome.goose_name, &outcome.new_expires_at) {
                 let exp_ts = parse_utc_iso(exp)
                     .map(|dt| format!("<t:{}:R>", dt.timestamp()))
@@ -928,7 +952,7 @@ pub async fn on_member_join(ctx: &serenity::Context, new_member: &Member, state:
         return;
     }
 
-    let settings = match db::goose::get_settings(&state.pool, guild_id).await {
+    let settings = match state.goose_settings_cached(guild_id).await {
         Ok(s) if s.enabled && s.new_member_bonus_enabled => s,
         _ => return,
     };
@@ -943,6 +967,7 @@ pub async fn on_member_join(ctx: &serenity::Context, new_member: &Member, state:
     .await
     {
         Ok(Some(outcome)) => {
+            state.invalidate_goose_active_rampage(guild_id);
             let exp_ts = parse_utc_iso(&outcome.new_expires_at)
                 .map(|dt| format!("<t:{}:R>", dt.timestamp()))
                 .unwrap_or_else(|| outcome.new_expires_at.clone());
