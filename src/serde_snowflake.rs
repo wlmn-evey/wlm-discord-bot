@@ -1,5 +1,6 @@
 //! Safe 64-bit Discord snowflake parsing/serialization and UTF-8-safe text helpers.
 
+use std::borrow::Cow;
 use std::num::NonZeroU64;
 
 use serde::Serializer;
@@ -79,11 +80,23 @@ pub fn tail_chars(input: &str, max_chars: usize) -> String {
     format!("...\n{suffix}")
 }
 
-/// Safely normalize a moderation reason or note: trims whitespace, falls back to
-/// `"No reason provided"` if empty (preventing Discord HTTP 400 on empty embed fields),
-/// and truncates cleanly on a UTF-8 char boundary (clamping fallback strictly to `max_chars`).
+/// Strip all embedded NUL characters (`\0` / `U+0000`) from a string without allocating when clean.
+/// PostgreSQL rejects `0x00` in UTF-8 `TEXT` columns with SQLSTATE `22021`, whereas Discord and
+/// JSON permit `\u0000` — stripping NUL bytes prevents silent audit/tempban loss and HTTP 500s.
+pub fn strip_nul_bytes(input: &str) -> Cow<'_, str> {
+    if input.contains('\0') {
+        Cow::Owned(input.replace('\0', ""))
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
+/// Safely normalize a moderation reason or note: strips embedded NUL bytes, trims whitespace,
+/// falls back to `"No reason provided"` if empty (preventing Discord HTTP 400 on empty embed
+/// fields), and truncates cleanly on a UTF-8 char boundary (clamping fallback strictly to `max_chars`).
 pub fn normalize_reason(input: &str, max_chars: usize) -> String {
-    let trimmed = input.trim();
+    let cleaned = strip_nul_bytes(input);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         truncate_chars("No reason provided", max_chars)
     } else {
@@ -183,5 +196,18 @@ mod tests {
         assert_eq!(tail_chars("abcdef", 5), "...\nf");
         assert_eq!(normalize_reason("", 10).chars().count(), 10);
         assert_eq!(normalize_reason("", 50), "No reason provided");
+    }
+
+    #[test]
+    fn strip_nul_bytes_and_normalize_reason_eliminate_embedded_nuls() {
+        assert!(matches!(
+            strip_nul_bytes("clean text"),
+            Cow::Borrowed("clean text")
+        ));
+        assert_eq!(strip_nul_bytes("Spam\0paste\0!"), "Spampaste!");
+        assert_eq!(normalize_reason("Spam\0paste", 100), "Spampaste");
+        assert_eq!(normalize_reason("  \0\0\t\0  ", 100), "No reason provided");
+        assert_eq!(normalize_reason("\0  🍅\0hello\0  ", 50), "🍅hello");
+        assert!(!normalize_reason("bad\0input", 5).contains('\0'));
     }
 }

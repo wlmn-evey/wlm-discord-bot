@@ -386,6 +386,32 @@ pub struct ErasureSummary {
     pub steps: Vec<ErasureStepResult>,
 }
 
+/// Optional execution controls for GDPR right-to-erasure.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ErasureExecutionOptions<'a> {
+    /// Hashed `sessions.id` of the caller's own active session during self-initiated
+    /// guild-scoped erasure (`PRIV-07`). When set under a non-platform scope, this session
+    /// stays active as a `member` session (staff grants for the erased guild(s) are stripped,
+    /// erased guilds are removed from `manageable_guilds_json`, and no
+    /// `session_guild_revocations` marker is written for it).
+    pub preserve_session_id: Option<&'a str>,
+}
+
+/// Rich outcome returned by `execute_member_erasure_scoped_with_options` and
+/// `execute_dsr_erasure_with_audit_outcome`.
+#[derive(Debug, Clone)]
+pub struct ErasureExecutionOutcome {
+    pub summary: ErasureSummary,
+    /// Guilds where active verified Givebutter Supporter links were deleted (for live role removal).
+    pub verified_donor_guilds: Vec<u64>,
+    /// Open/claimed Ask-a-Mod `(guild_id, thread_id)` pairs closed during erasure so callers can
+    /// best-effort lock and archive the live Discord threads post-commit (`CHAOS-06`).
+    pub closed_ask_mod_threads: Vec<(u64, u64)>,
+    /// True when the caller's session was deleted/invalidated by this erasure (always `true` for
+    /// platform-wide erasure or when no `preserve_session_id` was preserved).
+    pub session_cleared: bool,
+}
+
 fn has_remaining_manageable_guilds_outside(
     raw_json: Option<&str>,
     excluded_guild_ids: &[String],
@@ -402,6 +428,212 @@ fn has_remaining_manageable_guilds_outside(
             .map(str::trim)
             .is_some_and(|id| !id.is_empty() && !excluded_guild_ids.iter().any(|ex| ex == id))
     })
+}
+
+/// Remove any guild entry whose `id` is in `excluded_guild_ids` from a `manageable_guilds_json`
+/// JSON array. Returns `Some(updated_option)` only when at least one entry was removed.
+fn strip_guilds_from_manageable_guilds_json(
+    raw_json: Option<&str>,
+    excluded_guild_ids: &[String],
+) -> Option<Option<String>> {
+    let raw = raw_json.map(str::trim).filter(|s| !s.is_empty())?;
+    let items = serde_json::from_str::<Vec<serde_json::Value>>(raw).ok()?;
+    let orig_len = items.len();
+    let kept: Vec<serde_json::Value> = items
+        .into_iter()
+        .filter(|item| {
+            let item_id = item
+                .get("id")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(|s| s.trim().to_string())
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .unwrap_or_default();
+            item_id.is_empty() || !excluded_guild_ids.iter().any(|ex| ex == &item_id)
+        })
+        .collect();
+    if kept.len() == orig_len {
+        return None;
+    }
+    if kept.is_empty() {
+        Some(None)
+    } else {
+        serde_json::to_string(&kept).ok().map(Some)
+    }
+}
+
+fn json_id_matches_user(val: &serde_json::Value, user_id: u64, user_id_str: &str) -> bool {
+    val.as_str().map(str::trim) == Some(user_id_str)
+        || val.as_u64() == Some(user_id)
+        || val.as_i64().and_then(|n| u64::try_from(n).ok()) == Some(user_id)
+}
+
+async fn count_flag_notify_user_refs(
+    pool: &PgPool,
+    user_id: u64,
+    guild_filter: Option<&[i64]>,
+) -> PrivacyResult<i64> {
+    let rows: Vec<(Option<String>,)> = match guild_filter {
+        Some(gids) => sqlx::query_as(
+            "SELECT flag_notify_user_ids FROM guild_settings WHERE flag_notify_user_ids IS NOT NULL AND guild_id = ANY($1)",
+        )
+        .bind(gids)
+        .fetch_all(pool)
+        .await?,
+        None => sqlx::query_as(
+            "SELECT flag_notify_user_ids FROM guild_settings WHERE flag_notify_user_ids IS NOT NULL",
+        )
+        .fetch_all(pool)
+        .await?,
+    };
+    let uid_str = user_id.to_string();
+    let mut matched = 0i64;
+    for (raw_opt,) in rows {
+        if let Some(raw) = raw_opt
+            && let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+            && items
+                .iter()
+                .any(|v| json_id_matches_user(v, user_id, &uid_str))
+        {
+            matched += 1;
+        }
+    }
+    Ok(matched)
+}
+
+async fn scrub_flag_notify_user_refs_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: u64,
+    guild_filter: Option<&[i64]>,
+) -> PrivacyResult<i64> {
+    let rows: Vec<(i64, Option<String>)> = match guild_filter {
+        Some(gids) => sqlx::query_as(
+            "SELECT guild_id, flag_notify_user_ids FROM guild_settings WHERE flag_notify_user_ids IS NOT NULL AND guild_id = ANY($1) FOR UPDATE",
+        )
+        .bind(gids)
+        .fetch_all(&mut **tx)
+        .await?,
+        None => sqlx::query_as(
+            "SELECT guild_id, flag_notify_user_ids FROM guild_settings WHERE flag_notify_user_ids IS NOT NULL FOR UPDATE",
+        )
+        .fetch_all(&mut **tx)
+        .await?,
+    };
+    let uid_str = user_id.to_string();
+    let mut updated = 0i64;
+    for (gid, raw_opt) in rows {
+        let Some(raw) = raw_opt else {
+            continue;
+        };
+        let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+            continue;
+        };
+        let orig_len = items.len();
+        let kept: Vec<serde_json::Value> = items
+            .into_iter()
+            .filter(|v| !json_id_matches_user(v, user_id, &uid_str))
+            .collect();
+        if kept.len() == orig_len {
+            continue;
+        }
+        let next_json = serde_json::to_string(&kept).unwrap_or_else(|_| "[]".to_string());
+        sqlx::query(
+            "UPDATE guild_settings SET flag_notify_user_ids = $2, updated_at = utc_now_iso() WHERE guild_id = $1",
+        )
+        .bind(gid)
+        .bind(&next_json)
+        .execute(&mut **tx)
+        .await?;
+        updated += 1;
+    }
+    Ok(updated)
+}
+
+async fn count_community_network_creator_refs(
+    pool: &PgPool,
+    uid: i64,
+    scope: &PrivacyScope,
+) -> PrivacyResult<i64> {
+    let (n,): (i64,) = match scope {
+        PrivacyScope::PlatformAll => {
+            sqlx::query_as("SELECT COUNT(*) FROM community_networks WHERE created_by = $1")
+                .bind(uid)
+                .fetch_one(pool)
+                .await?
+        }
+        PrivacyScope::Network { network_id, .. } => {
+            sqlx::query_as(
+                "SELECT COUNT(*) FROM community_networks WHERE created_by = $1 AND id = $2",
+            )
+            .bind(uid)
+            .bind(*network_id)
+            .fetch_one(pool)
+            .await?
+        }
+        PrivacyScope::Guild { guild_id, .. } => {
+            sqlx::query_as(
+                r#"
+                SELECT COUNT(*)
+                FROM community_networks n
+                WHERE n.created_by = $1
+                  AND n.id IN (SELECT g.network_id FROM guilds g WHERE g.guild_id = $2 AND g.network_id IS NOT NULL)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM guilds peer
+                      WHERE peer.network_id = n.id AND peer.guild_id <> $2 AND peer.is_active = TRUE
+                  )
+                "#,
+            )
+            .bind(uid)
+            .bind(*guild_id as i64)
+            .fetch_one(pool)
+            .await?
+        }
+    };
+    Ok(n)
+}
+
+async fn scrub_community_network_creator_refs_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    uid: i64,
+    scope: &PrivacyScope,
+) -> PrivacyResult<i64> {
+    let affected = match scope {
+        PrivacyScope::PlatformAll => sqlx::query(
+            "UPDATE community_networks SET created_by = NULL, updated_at = utc_now_iso() WHERE created_by = $1",
+        )
+        .bind(uid)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected(),
+        PrivacyScope::Network { network_id, .. } => sqlx::query(
+            "UPDATE community_networks SET created_by = NULL, updated_at = utc_now_iso() WHERE created_by = $1 AND id = $2",
+        )
+        .bind(uid)
+        .bind(*network_id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected(),
+        PrivacyScope::Guild { guild_id, .. } => sqlx::query(
+            r#"
+            UPDATE community_networks n
+            SET created_by = NULL,
+                updated_at = utc_now_iso()
+            WHERE n.created_by = $1
+              AND n.id IN (SELECT g.network_id FROM guilds g WHERE g.guild_id = $2 AND g.network_id IS NOT NULL)
+              AND NOT EXISTS (
+                  SELECT 1 FROM guilds peer
+                  WHERE peer.network_id = n.id AND peer.guild_id <> $2 AND peer.is_active = TRUE
+              )
+            "#,
+        )
+        .bind(uid)
+        .bind(*guild_id as i64)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected(),
+    };
+    Ok(affected as i64)
 }
 
 fn step(
@@ -1163,8 +1395,8 @@ pub async fn preview_member_erasure_scoped(
                 .await?
                 + count_guilds_rows(
                     pool,
-                    "SELECT COUNT(*) FROM moderation_appeals WHERE reviewer_id = $1",
-                    "SELECT COUNT(*) FROM moderation_appeals WHERE reviewer_id = $1 AND guild_id = ANY($2)",
+                    "SELECT COUNT(*) FROM moderation_appeals WHERE original_moderator_id = $1 OR reviewer_id = $1",
+                    "SELECT COUNT(*) FROM moderation_appeals WHERE (original_moderator_id = $1 OR reviewer_id = $1) AND guild_id = ANY($2)",
                     uid,
                     guild_filter,
                 )
@@ -1184,8 +1416,104 @@ pub async fn preview_member_erasure_scoped(
                     uid,
                     guild_filter,
                 )
-                .await?,
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM warnings WHERE (user_id IS NOT NULL AND moderator_id = $1) OR resolved_by = $1",
+                    "SELECT COUNT(*) FROM warnings WHERE ((user_id IS NOT NULL AND moderator_id = $1) OR resolved_by = $1) AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM moderation_logs WHERE moderator_id = $1 OR voided_by = $1",
+                    "SELECT COUNT(*) FROM moderation_logs WHERE (moderator_id = $1 OR voided_by = $1) AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM temp_bans WHERE moderator_id = $1",
+                    "SELECT COUNT(*) FROM temp_bans WHERE moderator_id = $1 AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM channel_locks WHERE locked_by = $1",
+                    "SELECT COUNT(*) FROM channel_locks WHERE locked_by = $1 AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM moderation_templates WHERE created_by = $1",
+                    "SELECT COUNT(*) FROM moderation_templates WHERE created_by = $1 AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM automod_rules WHERE created_by = $1",
+                    "SELECT COUNT(*) FROM automod_rules WHERE created_by = $1 AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM raid_mode_state WHERE activated_by = $1",
+                    "SELECT COUNT(*) FROM raid_mode_state WHERE activated_by = $1 AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM qa_categories WHERE created_by = $1",
+                    "SELECT COUNT(*) FROM qa_categories WHERE created_by = $1 AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_community_network_creator_refs(pool, uid, scope).await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM donor_member_links WHERE member_id <> $1 AND (linked_by = $1 OR verified_by = $1 OR revoked_by = $1)",
+                    "SELECT COUNT(*) FROM donor_member_links WHERE member_id <> $1 AND (linked_by = $1 OR verified_by = $1 OR revoked_by = $1) AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM data_subject_requests WHERE identity_verified_by = $1 OR completed_by = $1",
+                    "SELECT COUNT(*) FROM data_subject_requests WHERE (identity_verified_by = $1 OR completed_by = $1) AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_flag_notify_user_refs(pool, user_id, guild_filter).await?,
             "Staff actor IDs scrubbed while preserving server moderation and community records",
+        ),
+        step(
+            "channel_flag_reports",
+            "Channel Safety Flag Reports Filed",
+            "anonymize",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM warnings WHERE user_id IS NULL AND moderator_id = $1",
+                "SELECT COUNT(*) FROM warnings WHERE user_id IS NULL AND moderator_id = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Reporter ID scrubbed while preserving server channel safety history",
         ),
         step(
             "qa_questions",
@@ -1249,13 +1577,23 @@ pub async fn preview_member_erasure_scoped(
             "anonymize",
             count_guilds_rows(
                 pool,
-                "SELECT COUNT(*) FROM ask_mod_messages WHERE author_id = $1",
-                "SELECT COUNT(*) FROM ask_mod_messages WHERE author_id = $1 AND guild_id = ANY($2)",
+                "SELECT COUNT(*) FROM ask_mod_messages m
+                 WHERE m.author_id = $1
+                    OR EXISTS (
+                        SELECT 1 FROM ask_mod_threads t
+                        WHERE t.id = m.inquiry_id AND t.author_id = $1
+                    )",
+                "SELECT COUNT(*) FROM ask_mod_messages m
+                 WHERE (m.author_id = $1 AND m.guild_id = ANY($2))
+                    OR EXISTS (
+                        SELECT 1 FROM ask_mod_threads t
+                        WHERE t.id = m.inquiry_id AND t.author_id = $1 AND t.guild_id = ANY($2)
+                    )",
                 uid,
                 guild_filter,
             )
             .await?,
-            "Text redacted and author removed",
+            "Text and attachments redacted across member messages and replies inside erased private inquiries",
         ),
         step(
             "goose_rampages",
@@ -1412,6 +1750,74 @@ pub async fn preview_member_erasure_scoped(
             "Member identifiers scrubbed from non-exempt administrative audit entries",
         ),
         step(
+            "data_subject_requests_closed_pii",
+            "Finalized Data Subject Request PII",
+            "anonymize",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM data_subject_requests
+                 WHERE discord_user_id = $1
+                   AND status IN ('completed', 'rejected')
+                   AND (discord_username IS NOT NULL OR (requester_notes <> '' AND requester_notes <> '[redacted]'))",
+                "SELECT COUNT(*) FROM data_subject_requests
+                 WHERE discord_user_id = $1
+                   AND status IN ('completed', 'rejected')
+                   AND (discord_username IS NOT NULL OR (requester_notes <> '' AND requester_notes <> '[redacted]'))
+                   AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Discord username and requester notes scrubbed on finalized DSRs awaiting compliance archiving",
+        ),
+        step(
+            "data_subject_requests_active",
+            "Active Data Subject Requests",
+            "exempt",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM data_subject_requests
+                 WHERE discord_user_id = $1 AND status IN ('pending', 'in_progress')",
+                "SELECT COUNT(*) FROM data_subject_requests
+                 WHERE discord_user_id = $1 AND status IN ('pending', 'in_progress') AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Retained under GDPR Art. 17(3)(b) while the active request is being fulfilled (auto-scrubbed after 90 days if abandoned)",
+        ),
+        step(
+            "donation_records",
+            "Financial Donation Ledger (donor_email_hash / masked_email)",
+            "exempt",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM donation_records d
+                 WHERE d.donor_email_hash IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1 FROM donor_member_links l
+                       WHERE l.member_id = $1
+                         AND l.guild_id = d.guild_id
+                         AND l.donor_email_hash = d.donor_email_hash
+                         AND (l.status = 'verified' OR l.verified_at IS NOT NULL)
+                   )",
+                "SELECT COUNT(*) FROM donation_records d
+                 WHERE d.guild_id = ANY($2)
+                   AND d.donor_email_hash IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1 FROM donor_member_links l
+                       WHERE l.member_id = $1
+                         AND l.guild_id = d.guild_id
+                         AND l.donor_email_hash = d.donor_email_hash
+                         AND (l.status = 'verified' OR l.verified_at IS NOT NULL)
+                   )",
+                uid,
+                donation_filter,
+            )
+            .await?,
+            "Retained under GDPR Art. 17(3)(b) financial/accounting obligations (donor_email_hash and masked_email remain unlinked from your Discord account after supporter links are erased)",
+        ),
+        step(
             "admin_audit_target_exempt",
             "Admin Audit Log Safety & Privacy Compliance Entries",
             "exempt",
@@ -1430,12 +1836,15 @@ pub async fn preview_member_erasure_scoped(
     Ok(finalize_summary(scope.label(), true, steps))
 }
 
-/// Atomically execute right-to-erasure inside an existing PostgreSQL transaction under `scope`.
-pub(crate) async fn execute_member_erasure_in_tx(
+/// Atomically execute right-to-erasure inside an existing PostgreSQL transaction under `scope`
+/// with explicit execution options (such as preserving the caller's own member session during
+/// guild-scoped self-erasure) and full post-commit cleanup metadata.
+pub(crate) async fn execute_member_erasure_in_tx_with_options(
     tx: &mut Transaction<'_, Postgres>,
     user_id: u64,
     scope: &PrivacyScope,
-) -> PrivacyResult<(ErasureSummary, Vec<u64>)> {
+    options: ErasureExecutionOptions<'_>,
+) -> PrivacyResult<ErasureExecutionOutcome> {
     let uid = user_id as i64;
     let guild_filter_vec = scope.guild_filter_i64();
     let guild_filter = guild_filter_vec.as_deref();
@@ -1814,22 +2223,47 @@ pub(crate) async fn execute_member_erasure_in_tx(
         (r, c, "hard_delete", "Right to erasure")
     };
 
-    let del_sessions = match guild_filter {
+    let (del_sessions, session_cleared) = match guild_filter {
         Some(gids) => {
-            let touched_session_ids: Vec<String> = sqlx::query_scalar(
-                r#"
-                DELETE FROM session_guild_access
-                WHERE guild_id = ANY($2)
-                  AND session_id IN (SELECT id FROM sessions WHERE user_id = $1)
-                RETURNING session_id
-                "#,
-            )
-            .bind(uid)
-            .bind(gids)
-            .fetch_all(&mut **tx)
-            .await?;
+            let excluded_gids: Vec<String> = gids.iter().map(|gid| gid.to_string()).collect();
+            let preserve_sid = options.preserve_session_id.filter(|s| !s.is_empty());
 
-            if touched_session_ids.is_empty() {
+            // 1. Delete guild access for all sessions EXCEPT any explicitly preserved self-erasure session.
+            let touched_session_ids: Vec<String> = match preserve_sid {
+                Some(keep_sid) => {
+                    sqlx::query_scalar(
+                        r#"
+                    DELETE FROM session_guild_access
+                    WHERE guild_id = ANY($2)
+                      AND session_id IN (
+                          SELECT id FROM sessions WHERE user_id = $1 AND id <> $3
+                      )
+                    RETURNING session_id
+                    "#,
+                    )
+                    .bind(uid)
+                    .bind(gids)
+                    .bind(keep_sid)
+                    .fetch_all(&mut **tx)
+                    .await?
+                }
+                None => {
+                    sqlx::query_scalar(
+                        r#"
+                    DELETE FROM session_guild_access
+                    WHERE guild_id = ANY($2)
+                      AND session_id IN (SELECT id FROM sessions WHERE user_id = $1)
+                    RETURNING session_id
+                    "#,
+                    )
+                    .bind(uid)
+                    .bind(gids)
+                    .fetch_all(&mut **tx)
+                    .await?
+                }
+            };
+
+            let removed_other_sessions = if touched_session_ids.is_empty() {
                 0
             } else {
                 let removed_access = touched_session_ids.len() as i64;
@@ -1857,7 +2291,6 @@ pub(crate) async fn execute_member_erasure_in_tx(
                 .fetch_all(&mut **tx)
                 .await?;
 
-                let excluded_gids: Vec<String> = gids.iter().map(|gid| gid.to_string()).collect();
                 let orphan_ids_to_delete: Vec<String> = orphan_candidates
                     .into_iter()
                     .filter(|(_, mg_json)| {
@@ -1878,7 +2311,8 @@ pub(crate) async fn execute_member_erasure_in_tx(
 
                 // For any surviving touched multi-guild session, durably record per-guild
                 // revocations so live Discord role checks cannot silently re-hydrate access for
-                // the erased guild(s). Never write revocations for untouched sessions.
+                // the erased guild(s). Never write revocations for untouched sessions or the
+                // preserved self-erasure session.
                 let _ = sqlx::query(
                     r#"
                     INSERT INTO session_guild_revocations (session_id, guild_id, revoked_at)
@@ -1898,14 +2332,154 @@ pub(crate) async fn execute_member_erasure_in_tx(
                 .await?;
 
                 removed_access.max(removed_orphan_sessions)
-            }
-        }
-        None => sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            };
+
+            // 2. Strip erased guild IDs from `manageable_guilds_json` on ALL surviving sessions (`PRIV-04`).
+            let surviving_mg_rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT id, manageable_guilds_json FROM sessions WHERE user_id = $1 AND manageable_guilds_json IS NOT NULL FOR UPDATE",
+            )
             .bind(uid)
-            .execute(&mut **tx)
-            .await?
-            .rows_affected() as i64,
+            .fetch_all(&mut **tx)
+            .await?;
+            for (sid, raw_mg) in surviving_mg_rows {
+                if let Some(updated_mg) =
+                    strip_guilds_from_manageable_guilds_json(raw_mg.as_deref(), &excluded_gids)
+                {
+                    sqlx::query("UPDATE sessions SET manageable_guilds_json = $2 WHERE id = $1")
+                        .bind(&sid)
+                        .bind(&updated_mg)
+                        .execute(&mut **tx)
+                        .await?;
+                }
+            }
+
+            // 3. When preserving the caller's active session during guild-scoped self-erasure
+            //    (`PRIV-07`), keep the session row alive as a `member` session (strip staff grants
+            //    for the erased guild(s) without inserting `session_guild_revocations`).
+            let (stripped_preserved_staff, cleared) = if let Some(keep_sid) = preserve_sid {
+                let kept_session: Option<(Option<String>,)> = sqlx::query_as(
+                    "SELECT manageable_guilds_json FROM sessions WHERE id = $1 AND user_id = $2",
+                )
+                .bind(keep_sid)
+                .bind(uid)
+                .fetch_optional(&mut **tx)
+                .await?;
+
+                if let Some((remaining_mg,)) = kept_session {
+                    let stripped_grants = sqlx::query(
+                        r#"
+                        UPDATE session_guild_access
+                        SET is_admin = FALSE,
+                            is_moderator = FALSE,
+                            is_welcome_wagon = FALSE,
+                            updated_at = utc_now_iso()
+                        WHERE session_id = $1
+                          AND guild_id = ANY($2)
+                          AND (is_admin OR is_moderator OR is_welcome_wagon)
+                        "#,
+                    )
+                    .bind(keep_sid)
+                    .bind(gids)
+                    .execute(&mut **tx)
+                    .await?
+                    .rows_affected() as i64;
+
+                    let (remaining_staff_grants,): (i64,) = sqlx::query_as(
+                        r#"
+                        SELECT COUNT(*)
+                        FROM session_guild_access
+                        WHERE session_id = $1
+                          AND (is_admin OR is_moderator OR is_welcome_wagon)
+                        "#,
+                    )
+                    .bind(keep_sid)
+                    .fetch_one(&mut **tx)
+                    .await?;
+
+                    let has_other_manageable = has_remaining_manageable_guilds_outside(
+                        remaining_mg.as_deref(),
+                        &excluded_gids,
+                    );
+
+                    if remaining_staff_grants == 0 && !has_other_manageable {
+                        let _ = sqlx::query(
+                            r#"
+                            UPDATE sessions
+                            SET is_admin = FALSE,
+                                is_moderator = FALSE,
+                                is_welcome_wagon = FALSE,
+                                session_scope = 'member'
+                            WHERE id = $1 AND user_id = $2
+                            "#,
+                        )
+                        .bind(keep_sid)
+                        .bind(uid)
+                        .execute(&mut **tx)
+                        .await?;
+                    } else if scope.includes_primary_guild() {
+                        let _ = sqlx::query(
+                            r#"
+                            UPDATE sessions
+                            SET is_admin = FALSE,
+                                is_moderator = FALSE,
+                                is_welcome_wagon = FALSE
+                            WHERE id = $1 AND user_id = $2
+                            "#,
+                        )
+                        .bind(keep_sid)
+                        .bind(uid)
+                        .execute(&mut **tx)
+                        .await?;
+                    }
+
+                    (stripped_grants, false)
+                } else {
+                    (0, true)
+                }
+            } else {
+                (0, false)
+            };
+
+            (removed_other_sessions + stripped_preserved_staff, cleared)
+        }
+        None => {
+            let deleted = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+                .bind(uid)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected() as i64;
+            (deleted, true)
+        }
     };
+
+    // Count financial donation_records matched via verified/previously-verified donor links
+    // BEFORE deleting `donor_member_links`, so the erasure receipt explicitly discloses retained
+    // `donor_email_hash` / `masked_email` accounting records (`PRIV-04`).
+    let exempt_donation_records = count_guilds_rows_in_tx(
+        tx,
+        "SELECT COUNT(*) FROM donation_records d
+         WHERE d.donor_email_hash IS NOT NULL
+           AND EXISTS (
+               SELECT 1 FROM donor_member_links l
+               WHERE l.member_id = $1
+                 AND l.guild_id = d.guild_id
+                 AND l.donor_email_hash = d.donor_email_hash
+                 AND (l.status = 'verified' OR l.verified_at IS NOT NULL)
+           )",
+        "SELECT COUNT(*) FROM donation_records d
+         WHERE d.guild_id = ANY($2)
+           AND d.donor_email_hash IS NOT NULL
+           AND EXISTS (
+               SELECT 1 FROM donor_member_links l
+               WHERE l.member_id = $1
+                 AND l.guild_id = d.guild_id
+                 AND l.donor_email_hash = d.donor_email_hash
+                 AND (l.status = 'verified' OR l.verified_at IS NOT NULL)
+           )",
+        uid,
+        donation_filter,
+    )
+    .await?;
 
     let (
         donor_links_cnt,
@@ -2126,8 +2700,26 @@ pub(crate) async fn execute_member_erasure_in_tx(
 
     let anon_qa_q = exec_guilds(
         tx,
-        "UPDATE qa_questions SET title = '[redacted]', body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1",
-        "UPDATE qa_questions SET title = '[redacted]', body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1 AND guild_id = ANY($2)",
+        "UPDATE qa_questions
+         SET title = '[redacted]',
+             body = '[redacted]',
+             moderation_reason = CASE WHEN moderation_reason IS NOT NULL THEN '[redacted]' ELSE NULL END,
+             close_reason = CASE WHEN close_reason IS NOT NULL THEN '[redacted]' ELSE NULL END,
+             internal_close_note = NULL,
+             author_id = 0,
+             show_author_name = FALSE,
+             updated_at = utc_now_iso()
+         WHERE author_id = $1",
+        "UPDATE qa_questions
+         SET title = '[redacted]',
+             body = '[redacted]',
+             moderation_reason = CASE WHEN moderation_reason IS NOT NULL THEN '[redacted]' ELSE NULL END,
+             close_reason = CASE WHEN close_reason IS NOT NULL THEN '[redacted]' ELSE NULL END,
+             internal_close_note = NULL,
+             author_id = 0,
+             show_author_name = FALSE,
+             updated_at = utc_now_iso()
+         WHERE author_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -2135,8 +2727,20 @@ pub(crate) async fn execute_member_erasure_in_tx(
 
     let anon_qa_a = exec_guilds(
         tx,
-        "UPDATE qa_answers SET body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1",
-        "UPDATE qa_answers SET body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1 AND guild_id = ANY($2)",
+        "UPDATE qa_answers
+         SET body = '[redacted]',
+             moderation_reason = CASE WHEN moderation_reason IS NOT NULL THEN '[redacted]' ELSE NULL END,
+             author_id = 0,
+             show_author_name = FALSE,
+             updated_at = utc_now_iso()
+         WHERE author_id = $1",
+        "UPDATE qa_answers
+         SET body = '[redacted]',
+             moderation_reason = CASE WHEN moderation_reason IS NOT NULL THEN '[redacted]' ELSE NULL END,
+             author_id = 0,
+             show_author_name = FALSE,
+             updated_at = utc_now_iso()
+         WHERE author_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -2144,17 +2748,101 @@ pub(crate) async fn execute_member_erasure_in_tx(
 
     let anon_sug = exec_guilds(
         tx,
-        "UPDATE suggestions SET title = '[redacted]', body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1",
-        "UPDATE suggestions SET title = '[redacted]', body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1 AND guild_id = ANY($2)",
+        "UPDATE suggestions
+         SET title = '[redacted]',
+             body = '[redacted]',
+             staff_response = CASE WHEN staff_response IS NOT NULL THEN '[redacted]' ELSE NULL END,
+             internal_note = NULL,
+             author_id = 0,
+             show_author_name = FALSE,
+             updated_at = utc_now_iso()
+         WHERE author_id = $1",
+        "UPDATE suggestions
+         SET title = '[redacted]',
+             body = '[redacted]',
+             staff_response = CASE WHEN staff_response IS NOT NULL THEN '[redacted]' ELSE NULL END,
+             internal_note = NULL,
+             author_id = 0,
+             show_author_name = FALSE,
+             updated_at = utc_now_iso()
+         WHERE author_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
+    // Capture all Ask-a-Mod inquiries authored by the user BEFORE zeroing `author_id` so we can:
+    // (a) redact staff replies inside the user's private inquiries (`PRIV-04`), and
+    // (b) mark open/claimed threads closed & return their Discord thread IDs for locking/archiving (`CHAOS-06`).
+    let authored_ask_threads: Vec<(i64, i64, i64, String)> = match guild_filter {
+        Some(gids) => sqlx::query_as(
+            "SELECT id, guild_id, thread_id, status FROM ask_mod_threads WHERE author_id = $1 AND guild_id = ANY($2) FOR UPDATE",
+        )
+        .bind(uid)
+        .bind(gids)
+        .fetch_all(&mut **tx)
+        .await?,
+        None => sqlx::query_as(
+            "SELECT id, guild_id, thread_id, status FROM ask_mod_threads WHERE author_id = $1 FOR UPDATE",
+        )
+        .bind(uid)
+        .fetch_all(&mut **tx)
+        .await?,
+    };
+    let erased_inquiry_ids: Vec<i64> = authored_ask_threads
+        .iter()
+        .map(|(id, _, _, _)| *id)
+        .collect();
+    let closed_ask_mod_threads: Vec<(u64, u64)> = authored_ask_threads
+        .iter()
+        .filter(|(_, _, _, status)| matches!(status.as_str(), "open" | "claimed"))
+        .filter_map(|(_, raw_gid, raw_tid, _)| {
+            Some((from_db_id(*raw_gid)?.get(), from_db_id(*raw_tid)?.get()))
+        })
+        .collect();
+
     let anon_ask_threads = exec_guilds(
         tx,
-        "UPDATE ask_mod_threads SET subject = '[redacted]', initial_message = '[redacted]', close_summary = NULL, author_id = 0, last_message_by = CASE WHEN last_message_by = $1 THEN NULL ELSE last_message_by END, updated_at = utc_now_iso() WHERE author_id = $1",
-        "UPDATE ask_mod_threads SET subject = '[redacted]', initial_message = '[redacted]', close_summary = NULL, author_id = 0, last_message_by = CASE WHEN last_message_by = $1 THEN NULL ELSE last_message_by END, updated_at = utc_now_iso() WHERE author_id = $1 AND guild_id = ANY($2)",
+        "UPDATE ask_mod_threads
+         SET subject = '[redacted]',
+             initial_message = '[redacted]',
+             internal_note = NULL,
+             close_summary = CASE
+                 WHEN status IN ('open', 'claimed') THEN 'Closed due to GDPR erasure'
+                 ELSE NULL
+             END,
+             status = CASE
+                 WHEN status IN ('open', 'claimed') THEN 'closed'
+                 ELSE status
+             END,
+             closed_at = CASE
+                 WHEN status IN ('open', 'claimed') THEN COALESCE(closed_at, utc_now_iso())
+                 ELSE closed_at
+             END,
+             author_id = 0,
+             last_message_by = CASE WHEN last_message_by = $1 THEN NULL ELSE last_message_by END,
+             updated_at = utc_now_iso()
+         WHERE author_id = $1",
+        "UPDATE ask_mod_threads
+         SET subject = '[redacted]',
+             initial_message = '[redacted]',
+             internal_note = NULL,
+             close_summary = CASE
+                 WHEN status IN ('open', 'claimed') THEN 'Closed due to GDPR erasure'
+                 ELSE NULL
+             END,
+             status = CASE
+                 WHEN status IN ('open', 'claimed') THEN 'closed'
+                 ELSE status
+             END,
+             closed_at = CASE
+                 WHEN status IN ('open', 'claimed') THEN COALESCE(closed_at, utc_now_iso())
+                 ELSE closed_at
+             END,
+             author_id = 0,
+             last_message_by = CASE WHEN last_message_by = $1 THEN NULL ELSE last_message_by END,
+             updated_at = utc_now_iso()
+         WHERE author_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -2169,14 +2857,52 @@ pub(crate) async fn execute_member_erasure_in_tx(
     )
     .await?;
 
-    let anon_ask_msgs = exec_guilds(
-        tx,
-        "UPDATE ask_mod_messages SET content = '[redacted]', attachments_json = '[]', author_id = 0, author_name = '[deleted]' WHERE author_id = $1",
-        "UPDATE ask_mod_messages SET content = '[redacted]', attachments_json = '[]', author_id = 0, author_name = '[deleted]' WHERE author_id = $1 AND guild_id = ANY($2)",
-        uid,
-        guild_filter,
-    )
-    .await?;
+    let anon_ask_msgs = if erased_inquiry_ids.is_empty() {
+        exec_guilds(
+            tx,
+            "UPDATE ask_mod_messages SET content = '[redacted]', attachments_json = '[]', author_id = 0, author_name = '[deleted]' WHERE author_id = $1",
+            "UPDATE ask_mod_messages SET content = '[redacted]', attachments_json = '[]', author_id = 0, author_name = '[deleted]' WHERE author_id = $1 AND guild_id = ANY($2)",
+            uid,
+            guild_filter,
+        )
+        .await?
+    } else {
+        match guild_filter {
+            Some(gids) => sqlx::query(
+                r#"
+                UPDATE ask_mod_messages
+                SET content = '[redacted]',
+                    attachments_json = '[]',
+                    author_id = CASE WHEN author_id = $1 THEN 0 ELSE author_id END,
+                    author_name = CASE WHEN author_id = $1 THEN '[deleted]' ELSE author_name END
+                WHERE (author_id = $1 AND guild_id = ANY($2))
+                   OR inquiry_id = ANY($3)
+                "#,
+            )
+            .bind(uid)
+            .bind(gids)
+            .bind(&erased_inquiry_ids)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected() as i64,
+            None => sqlx::query(
+                r#"
+                UPDATE ask_mod_messages
+                SET content = '[redacted]',
+                    attachments_json = '[]',
+                    author_id = CASE WHEN author_id = $1 THEN 0 ELSE author_id END,
+                    author_name = CASE WHEN author_id = $1 THEN '[deleted]' ELSE author_name END
+                WHERE author_id = $1
+                   OR inquiry_id = ANY($2)
+                "#,
+            )
+            .bind(uid)
+            .bind(&erased_inquiry_ids)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected() as i64,
+        }
+    };
 
     let anon_goose_rampages = exec_guilds(
         tx,
@@ -2196,10 +2922,39 @@ pub(crate) async fn execute_member_erasure_in_tx(
     )
     .await?;
 
+    // Auto-withdraw pending appeals on GDPR erasure (`CHAOS-01`) and redact `reviewer_reason` (`PRIV-04`).
     let anon_mod_appeals = exec_guilds(
         tx,
-        "UPDATE moderation_appeals SET reason = '[redacted]', appellant_id = 0, updated_at = utc_now_iso() WHERE appellant_id = $1",
-        "UPDATE moderation_appeals SET reason = '[redacted]', appellant_id = 0, updated_at = utc_now_iso() WHERE appellant_id = $1 AND guild_id = ANY($2)",
+        "UPDATE moderation_appeals
+         SET reason = '[redacted]',
+             appellant_id = 0,
+             status = CASE WHEN status = 'pending' THEN 'withdrawn' ELSE status END,
+             resolved_at = CASE
+                 WHEN status = 'pending' THEN COALESCE(resolved_at, utc_now_iso())
+                 ELSE resolved_at
+             END,
+             reviewer_reason = CASE
+                 WHEN status = 'pending' THEN 'Withdrawn due to GDPR data erasure'
+                 WHEN reviewer_reason IS NOT NULL THEN '[redacted]'
+                 ELSE NULL
+             END,
+             updated_at = utc_now_iso()
+         WHERE appellant_id = $1",
+        "UPDATE moderation_appeals
+         SET reason = '[redacted]',
+             appellant_id = 0,
+             status = CASE WHEN status = 'pending' THEN 'withdrawn' ELSE status END,
+             resolved_at = CASE
+                 WHEN status = 'pending' THEN COALESCE(resolved_at, utc_now_iso())
+                 ELSE resolved_at
+             END,
+             reviewer_reason = CASE
+                 WHEN status = 'pending' THEN 'Withdrawn due to GDPR data erasure'
+                 WHEN reviewer_reason IS NOT NULL THEN '[redacted]'
+                 ELSE NULL
+             END,
+             updated_at = utc_now_iso()
+         WHERE appellant_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -2209,6 +2964,50 @@ pub(crate) async fn execute_member_erasure_in_tx(
         tx,
         "UPDATE safety_flag_abuse_events SET user_id = NULL, summary = '[redacted]' WHERE user_id = $1",
         "UPDATE safety_flag_abuse_events SET user_id = NULL, summary = '[redacted]' WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    // Scrub channel-flag reporter IDs (`warnings.moderator_id` where `user_id IS NULL`) (`PRIV-04`).
+    let anon_channel_flag_reports = exec_guilds(
+        tx,
+        "UPDATE warnings SET moderator_id = 0 WHERE user_id IS NULL AND moderator_id = $1",
+        "UPDATE warnings SET moderator_id = 0 WHERE user_id IS NULL AND moderator_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    // Scrub finalized DSR PII (`discord_username`, `requester_notes`) not yet moved to compliance archive (`PRIV-04`).
+    let anon_closed_dsr_pii = exec_guilds(
+        tx,
+        "UPDATE data_subject_requests
+         SET discord_username = NULL,
+             requester_notes = CASE WHEN requester_notes <> '' THEN '[redacted]' ELSE '' END,
+             updated_at = utc_now_iso()
+         WHERE discord_user_id = $1
+           AND status IN ('completed', 'rejected')
+           AND (discord_username IS NOT NULL OR (requester_notes <> '' AND requester_notes <> '[redacted]'))",
+        "UPDATE data_subject_requests
+         SET discord_username = NULL,
+             requester_notes = CASE WHEN requester_notes <> '' THEN '[redacted]' ELSE '' END,
+             updated_at = utc_now_iso()
+         WHERE discord_user_id = $1
+           AND status IN ('completed', 'rejected')
+           AND (discord_username IS NOT NULL OR (requester_notes <> '' AND requester_notes <> '[redacted]'))
+           AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let exempt_active_dsrs = count_guilds_rows_in_tx(
+        tx,
+        "SELECT COUNT(*) FROM data_subject_requests
+         WHERE discord_user_id = $1 AND status IN ('pending', 'in_progress')",
+        "SELECT COUNT(*) FROM data_subject_requests
+         WHERE discord_user_id = $1 AND status IN ('pending', 'in_progress') AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -2280,10 +3079,18 @@ pub(crate) async fn execute_member_erasure_in_tx(
     )
     .await?;
 
-    let anon_appeal_reviewer = exec_guilds(
+    let anon_appeal_staff = exec_guilds(
         tx,
-        "UPDATE moderation_appeals SET reviewer_id = NULL WHERE reviewer_id = $1",
-        "UPDATE moderation_appeals SET reviewer_id = NULL WHERE reviewer_id = $1 AND guild_id = ANY($2)",
+        "UPDATE moderation_appeals
+         SET original_moderator_id = CASE WHEN original_moderator_id = $1 THEN 0 ELSE original_moderator_id END,
+             reviewer_id = CASE WHEN reviewer_id = $1 THEN NULL ELSE reviewer_id END,
+             updated_at = utc_now_iso()
+         WHERE original_moderator_id = $1 OR reviewer_id = $1",
+        "UPDATE moderation_appeals
+         SET original_moderator_id = CASE WHEN original_moderator_id = $1 THEN 0 ELSE original_moderator_id END,
+             reviewer_id = CASE WHEN reviewer_id = $1 THEN NULL ELSE reviewer_id END,
+             updated_at = utc_now_iso()
+         WHERE (original_moderator_id = $1 OR reviewer_id = $1) AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -2325,15 +3132,152 @@ pub(crate) async fn execute_member_erasure_in_tx(
     )
     .await?;
 
+    let anon_warnings_staff = exec_guilds(
+        tx,
+        "UPDATE warnings
+         SET moderator_id = CASE WHEN user_id IS NOT NULL AND moderator_id = $1 THEN 0 ELSE moderator_id END,
+             resolved_by = CASE WHEN resolved_by = $1 THEN NULL ELSE resolved_by END
+         WHERE (user_id IS NOT NULL AND moderator_id = $1) OR resolved_by = $1",
+        "UPDATE warnings
+         SET moderator_id = CASE WHEN user_id IS NOT NULL AND moderator_id = $1 THEN 0 ELSE moderator_id END,
+             resolved_by = CASE WHEN resolved_by = $1 THEN NULL ELSE resolved_by END
+         WHERE ((user_id IS NOT NULL AND moderator_id = $1) OR resolved_by = $1) AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_mod_logs_staff = exec_guilds(
+        tx,
+        "UPDATE moderation_logs
+         SET moderator_id = CASE WHEN moderator_id = $1 THEN 0 ELSE moderator_id END,
+             voided_by = CASE WHEN voided_by = $1 THEN NULL ELSE voided_by END
+         WHERE moderator_id = $1 OR voided_by = $1",
+        "UPDATE moderation_logs
+         SET moderator_id = CASE WHEN moderator_id = $1 THEN 0 ELSE moderator_id END,
+             voided_by = CASE WHEN voided_by = $1 THEN NULL ELSE voided_by END
+         WHERE (moderator_id = $1 OR voided_by = $1) AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_temp_bans_staff = exec_guilds(
+        tx,
+        "UPDATE temp_bans SET moderator_id = 0 WHERE moderator_id = $1",
+        "UPDATE temp_bans SET moderator_id = 0 WHERE moderator_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_channel_locks_staff = exec_guilds(
+        tx,
+        "UPDATE channel_locks SET locked_by = 0 WHERE locked_by = $1",
+        "UPDATE channel_locks SET locked_by = 0 WHERE locked_by = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_mod_templates_staff = exec_guilds(
+        tx,
+        "UPDATE moderation_templates SET created_by = 0 WHERE created_by = $1",
+        "UPDATE moderation_templates SET created_by = 0 WHERE created_by = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_automod_rules_staff = exec_guilds(
+        tx,
+        "UPDATE automod_rules SET created_by = 0 WHERE created_by = $1",
+        "UPDATE automod_rules SET created_by = 0 WHERE created_by = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_raid_mode_staff = exec_guilds(
+        tx,
+        "UPDATE raid_mode_state SET activated_by = NULL, updated_at = utc_now_iso() WHERE activated_by = $1",
+        "UPDATE raid_mode_state SET activated_by = NULL, updated_at = utc_now_iso() WHERE activated_by = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_qa_categories_staff = exec_guilds(
+        tx,
+        "UPDATE qa_categories SET created_by = 0, updated_at = utc_now_iso() WHERE created_by = $1",
+        "UPDATE qa_categories SET created_by = 0, updated_at = utc_now_iso() WHERE created_by = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_networks_staff = scrub_community_network_creator_refs_in_tx(tx, uid, scope).await?;
+
+    let anon_donor_links_staff = exec_guilds(
+        tx,
+        "UPDATE donor_member_links
+         SET linked_by = CASE WHEN linked_by = $1 THEN NULL ELSE linked_by END,
+             verified_by = CASE WHEN verified_by = $1 THEN NULL ELSE verified_by END,
+             revoked_by = CASE WHEN revoked_by = $1 THEN NULL ELSE revoked_by END,
+             updated_at = utc_now_iso()
+         WHERE member_id <> $1 AND (linked_by = $1 OR verified_by = $1 OR revoked_by = $1)",
+        "UPDATE donor_member_links
+         SET linked_by = CASE WHEN linked_by = $1 THEN NULL ELSE linked_by END,
+             verified_by = CASE WHEN verified_by = $1 THEN NULL ELSE verified_by END,
+             revoked_by = CASE WHEN revoked_by = $1 THEN NULL ELSE revoked_by END,
+             updated_at = utc_now_iso()
+         WHERE member_id <> $1 AND (linked_by = $1 OR verified_by = $1 OR revoked_by = $1) AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_dsr_staff = exec_guilds(
+        tx,
+        "UPDATE data_subject_requests
+         SET identity_verified_by = CASE WHEN identity_verified_by = $1 THEN NULL ELSE identity_verified_by END,
+             completed_by = CASE WHEN completed_by = $1 THEN NULL ELSE completed_by END,
+             updated_at = utc_now_iso()
+         WHERE identity_verified_by = $1 OR completed_by = $1",
+        "UPDATE data_subject_requests
+         SET identity_verified_by = CASE WHEN identity_verified_by = $1 THEN NULL ELSE identity_verified_by END,
+             completed_by = CASE WHEN completed_by = $1 THEN NULL ELSE completed_by END,
+             updated_at = utc_now_iso()
+         WHERE (identity_verified_by = $1 OR completed_by = $1) AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_flag_notify_settings =
+        scrub_flag_notify_user_refs_in_tx(tx, user_id, guild_filter).await?;
+
     let anon_staff_actor_refs = anon_member_notes_author
         + anon_ask_mod_staff
         + anon_case_comments
         + anon_qa_q_staff
         + anon_qa_a_staff
         + anon_sug_staff
-        + anon_appeal_reviewer
+        + anon_appeal_staff
         + anon_flag_restriction_staff
-        + anon_automod_proposals_staff;
+        + anon_automod_proposals_staff
+        + anon_warnings_staff
+        + anon_mod_logs_staff
+        + anon_temp_bans_staff
+        + anon_channel_locks_staff
+        + anon_mod_templates_staff
+        + anon_automod_rules_staff
+        + anon_raid_mode_staff
+        + anon_qa_categories_staff
+        + anon_networks_staff
+        + anon_donor_links_staff
+        + anon_dsr_staff
+        + anon_flag_notify_settings;
 
     // Count legal-exempt moderation records (retained per GDPR Art. 17(3)(e))
     let exempt_warnings = count_guilds_rows_in_tx(
@@ -2621,6 +3565,13 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "Staff actor IDs scrubbed while preserving server moderation and community records",
         ),
         step(
+            "channel_flag_reports",
+            "Channel Safety Flag Reports Filed",
+            "anonymize",
+            anon_channel_flag_reports,
+            "Reporter ID scrubbed while preserving server channel safety history",
+        ),
+        step(
             "qa_questions",
             "Community Q&A Questions",
             "anonymize",
@@ -2653,7 +3604,7 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "Ask a Mod Messages",
             "anonymize",
             anon_ask_msgs,
-            "Text redacted and author removed",
+            "Text and attachments redacted across member messages and replies inside erased private inquiries",
         ),
         step(
             "goose_rampages",
@@ -2733,6 +3684,27 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "Member identifiers scrubbed from non-exempt administrative audit entries",
         ),
         step(
+            "data_subject_requests_closed_pii",
+            "Finalized Data Subject Request PII",
+            "anonymize",
+            anon_closed_dsr_pii,
+            "Discord username and requester notes scrubbed on finalized DSRs awaiting compliance archiving",
+        ),
+        step(
+            "data_subject_requests_active",
+            "Active Data Subject Requests",
+            "exempt",
+            exempt_active_dsrs,
+            "Retained under GDPR Art. 17(3)(b) while the active request is being fulfilled (auto-scrubbed after 90 days if abandoned)",
+        ),
+        step(
+            "donation_records",
+            "Financial Donation Ledger (donor_email_hash / masked_email)",
+            "exempt",
+            exempt_donation_records,
+            "Retained under GDPR Art. 17(3)(b) financial/accounting obligations (donor_email_hash and masked_email remain unlinked from your Discord account after supporter links are erased)",
+        ),
+        step(
             "admin_audit_target_exempt",
             "Admin Audit Log Safety & Privacy Compliance Entries",
             "exempt",
@@ -2741,10 +3713,27 @@ pub(crate) async fn execute_member_erasure_in_tx(
         ),
     ];
 
-    Ok((
-        finalize_summary(scope.label(), false, steps),
+    Ok(ErasureExecutionOutcome {
+        summary: finalize_summary(scope.label(), false, steps),
         verified_donor_guilds,
-    ))
+        closed_ask_mod_threads,
+        session_cleared,
+    })
+}
+
+/// Atomically execute right-to-erasure under an explicit `PrivacyScope` with options and full
+/// post-commit cleanup metadata (closed Ask-a-Mod threads, donor role guilds, session status).
+pub async fn execute_member_erasure_scoped_with_options(
+    pool: &PgPool,
+    user_id: u64,
+    scope: &PrivacyScope,
+    options: ErasureExecutionOptions<'_>,
+) -> PrivacyResult<ErasureExecutionOutcome> {
+    let mut tx = pool.begin().await?;
+    let outcome =
+        execute_member_erasure_in_tx_with_options(&mut tx, user_id, scope, options).await?;
+    tx.commit().await?;
+    Ok(outcome)
 }
 
 /// Atomically execute right-to-erasure under an explicit `PrivacyScope`.
@@ -2753,25 +3742,34 @@ pub async fn execute_member_erasure_scoped(
     user_id: u64,
     scope: &PrivacyScope,
 ) -> PrivacyResult<(ErasureSummary, Vec<u64>)> {
-    let mut tx = pool.begin().await?;
-    let result = execute_member_erasure_in_tx(&mut tx, user_id, scope).await?;
-    tx.commit().await?;
-    Ok(result)
+    let outcome = execute_member_erasure_scoped_with_options(
+        pool,
+        user_id,
+        scope,
+        ErasureExecutionOptions::default(),
+    )
+    .await?;
+    Ok((outcome.summary, outcome.verified_donor_guilds))
 }
 
 /// Atomically execute Bot-Owner network-wide right-to-erasure across every guild in `network_id`,
-/// its shared `net:<id>` Tomato/privacy scopes, and (when applicable) the shared Givebutter ledger,
-/// returning `(summary, verified_donor_guilds_for_role_revocation)`.
-pub async fn execute_network_member_erasure(
+/// returning the full [`ErasureExecutionOutcome`] (including Ask-a-Mod threads closed for locking).
+pub async fn execute_network_member_erasure_outcome(
     pool: &PgPool,
     network_id: i64,
     user_id: u64,
     actor_id: u64,
-) -> PrivacyResult<(ErasureSummary, Vec<u64>)> {
+) -> PrivacyResult<ErasureExecutionOutcome> {
     let mut tx = pool.begin().await?;
     let scope = PrivacyScope::for_network_in_tx(&mut tx, network_id).await?;
-    let (summary, verified_donor_guilds) =
-        execute_member_erasure_in_tx(&mut tx, user_id, &scope).await?;
+    let outcome = execute_member_erasure_in_tx_with_options(
+        &mut tx,
+        user_id,
+        &scope,
+        ErasureExecutionOptions::default(),
+    )
+    .await?;
+    let summary = &outcome.summary;
 
     let audit_guild_id = match &scope {
         PrivacyScope::Network {
@@ -2827,7 +3825,21 @@ pub async fn execute_network_member_erasure(
     .await?;
 
     tx.commit().await?;
-    Ok((summary, verified_donor_guilds))
+    Ok(outcome)
+}
+
+/// Atomically execute Bot-Owner network-wide right-to-erasure across every guild in `network_id`,
+/// its shared `net:<id>` Tomato/privacy scopes, and (when applicable) the shared Givebutter ledger,
+/// returning `(summary, verified_donor_guilds_for_role_revocation)`.
+pub async fn execute_network_member_erasure(
+    pool: &PgPool,
+    network_id: i64,
+    user_id: u64,
+    actor_id: u64,
+) -> PrivacyResult<(ErasureSummary, Vec<u64>)> {
+    let outcome =
+        execute_network_member_erasure_outcome(pool, network_id, user_id, actor_id).await?;
+    Ok((outcome.summary, outcome.verified_donor_guilds))
 }
 
 /// Atomically execute platform-wide right-to-erasure in a single PostgreSQL transaction,

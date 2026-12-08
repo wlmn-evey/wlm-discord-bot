@@ -2,16 +2,19 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use poise::serenity_prelude as serenity;
+use serde_json::Value;
 use serenity::{ChannelId, Color, CreateAllowedMentions};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use super::givebutter::fetch_givebutter_transactions_with_meta;
+use super::givebutter::parse_transaction_value;
 use super::roles::{
     revoke_supporter_role_across_participating_guilds_checked, send_refund_revocation_dm,
 };
 use crate::bot::ui::{container, divider, safe_v2_text, text, v2_channel_message};
 use crate::db;
-use crate::db::donations::DonationReconciliationRunRow;
+use crate::db::donations::{DonationReconciliationRunRow, UpsertDonationRecordInput};
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
@@ -24,6 +27,345 @@ pub const CLAIM_REFRESH_MAX_PAGES: usize = 3;
 /// Minimum guild-wide interval between member-triggered Givebutter freshness syncs (10 minutes).
 pub const CLAIM_REFRESH_COOLDOWN_SECS: u64 = 600;
 pub const TRUNCATION_ALERT_COOLDOWN_HOURS: i64 = 24;
+
+const MAX_RATE_LIMIT_RETRIES: usize = 4;
+const MAX_FETCH_PAGES_CEILING: usize = 500;
+const LARGE_SCAN_PACING_START_PAGE: usize = 25;
+const LARGE_SCAN_PACING_DELAY_MS: u64 = 125;
+
+#[derive(Debug, Default)]
+struct StreamedReconcileStats {
+    pages_fetched: usize,
+    provider_count: i64,
+    records_upserted: i64,
+    drift_count: i64,
+    refunds_processed: i64,
+    refunded_email_hashes: HashSet<String>,
+    truncated: bool,
+    stopped_on_duplicate_page: bool,
+    last_page: Option<usize>,
+    total_transactions: Option<u64>,
+    cancelled: bool,
+}
+
+/// Compact 128-bit dedup fingerprint for Givebutter external transaction IDs so cross-page dedup
+/// uses ~16 bytes/entry with zero per-ID heap `String` allocations across 25,000-row scans.
+fn tx_id_fingerprint(tx_id: &str) -> [u8; 16] {
+    let digest = Sha256::digest(tx_id.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+fn read_meta_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
+    for &k in keys {
+        if let Some(val) = obj.get(k) {
+            if let Some(n) = val.as_u64() {
+                return Some(n);
+            }
+            if let Some(s) = val.as_str()
+                && let Ok(n) = s.trim().parse::<u64>()
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn parse_retry_after_delay(
+    header_val: Option<&reqwest::header::HeaderValue>,
+    attempt: usize,
+) -> Duration {
+    if let Some(raw) = header_val.and_then(|v| v.to_str().ok()).map(str::trim) {
+        if let Ok(secs) = raw.parse::<u64>() {
+            return if secs == 0 {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_secs(secs.min(60))
+            };
+        }
+        if let Ok(secs_f) = raw.parse::<f64>()
+            && secs_f.is_finite()
+            && secs_f >= 0.0
+        {
+            let ms = ((secs_f.min(60.0)) * 1000.0).round() as u64;
+            return Duration::from_millis(ms.max(20));
+        }
+    }
+    let backoff_secs = (1u64 << attempt.min(5)).min(30);
+    Duration::from_secs(backoff_secs)
+}
+
+async fn sleep_or_cancelled(delay: Duration, shutdown: &CancellationToken) -> bool {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => true,
+        _ = tokio::time::sleep(delay) => false,
+    }
+}
+
+async fn upsert_page_records(
+    pool: &sqlx::PgPool,
+    inputs: &[UpsertDonationRecordInput],
+    collect_refund_hashes: bool,
+    shutdown: &CancellationToken,
+    stats: &mut StreamedReconcileStats,
+) {
+    if inputs.is_empty() {
+        return;
+    }
+    match db::donations::records::upsert_donation_records_batch(pool, inputs).await {
+        Ok(batch) => {
+            stats.records_upserted += batch.records_upserted;
+            stats.drift_count += batch.drift_count;
+            stats.refunds_processed += batch.refunds_processed;
+            if collect_refund_hashes {
+                for hash in batch.refunded_email_hashes {
+                    stats.refunded_email_hashes.insert(hash);
+                }
+            }
+        }
+        Err(err) => {
+            warn!(
+                batch_size = inputs.len(),
+                error = %err,
+                "Batched Givebutter page upsert failed; falling back to per-row upserts for this page"
+            );
+            for input in inputs {
+                if shutdown.is_cancelled() {
+                    stats.cancelled = true;
+                    break;
+                }
+                match db::donations::upsert_donation_record(pool, input).await {
+                    Ok(outcome) => {
+                        stats.records_upserted += 1;
+                        if outcome.changed {
+                            stats.drift_count += 1;
+                        }
+                        if outcome.record.is_fully_refunded() {
+                            if outcome.transitioned_to_refunded {
+                                stats.refunds_processed += 1;
+                            }
+                            if collect_refund_hashes
+                                && let Some(hash) = outcome.record.donor_email_hash
+                            {
+                                stats.refunded_email_hashes.insert(hash);
+                            }
+                        }
+                    }
+                    Err(row_err) => {
+                        warn!(
+                            tx_id = %input.external_transaction_id,
+                            error = %row_err,
+                            "Failed to upsert Givebutter donation record during fallback"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Stream Givebutter REST API v1 transaction pages one page at a time (`<= 100` rows per page),
+/// batch-upserting each page into PostgreSQL immediately so peak RAM stays bounded to a single
+/// page inside the 256 MB container, while checking `shutdown` between pages and during sleeps.
+#[allow(clippy::too_many_arguments)]
+async fn stream_and_upsert_givebutter_pages(
+    pool: &sqlx::PgPool,
+    client: &reqwest::Client,
+    api_base_url: &str,
+    api_key: &str,
+    guild_id: u64,
+    hash_secret: &str,
+    max_pages: usize,
+    collect_refund_hashes: bool,
+    shutdown: &CancellationToken,
+    stats: &mut StreamedReconcileStats,
+) -> Result<(), String> {
+    let base = api_base_url.trim_end_matches('/');
+    let page_cap = max_pages.clamp(1, MAX_FETCH_PAGES_CEILING);
+    let mut seen_ids: HashSet<[u8; 16]> = HashSet::new();
+
+    for page in 1..=page_cap {
+        if shutdown.is_cancelled() {
+            stats.cancelled = true;
+            return Ok(());
+        }
+
+        let url = format!("{base}/transactions?page={page}&per_page=100");
+        let mut resp_opt = None;
+        for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
+            let send_res = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    stats.cancelled = true;
+                    return Ok(());
+                }
+                res = client
+                    .get(&url)
+                    .bearer_auth(api_key)
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .send() => res,
+            };
+            let resp = send_res.map_err(|e| format!("Failed to reach Givebutter API: {e}"))?;
+
+            let status = resp.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                if attempt >= MAX_RATE_LIMIT_RETRIES {
+                    return Err(format!(
+                        "Givebutter API returned HTTP 429 on page {page} after {MAX_RATE_LIMIT_RETRIES} retries."
+                    ));
+                }
+                let delay = parse_retry_after_delay(
+                    resp.headers().get(reqwest::header::RETRY_AFTER),
+                    attempt,
+                );
+                warn!(
+                    page,
+                    attempt = attempt + 1,
+                    delay_ms = delay.as_millis() as u64,
+                    "Givebutter API rate-limited (HTTP 429); backing off before retry"
+                );
+                if sleep_or_cancelled(delay, shutdown).await {
+                    stats.cancelled = true;
+                    return Ok(());
+                }
+                continue;
+            }
+            if !status.is_success() {
+                return Err(format!(
+                    "Givebutter API returned HTTP {} on page {page}.",
+                    status.as_u16()
+                ));
+            }
+            resp_opt = Some(resp);
+            break;
+        }
+        let resp = resp_opt
+            .ok_or_else(|| format!("Givebutter API failed to return a response on page {page}."))?;
+
+        let body_res = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                stats.cancelled = true;
+                return Ok(());
+            }
+            res = resp.json::<Value>() => res,
+        };
+        let body =
+            body_res.map_err(|e| format!("Failed to parse Givebutter API response JSON: {e}"))?;
+
+        stats.pages_fetched = page;
+
+        let meta = body.get("meta");
+        let page_last_page = meta
+            .and_then(|m| read_meta_u64(m, &["last_page"]))
+            .and_then(|lp| usize::try_from(lp).ok());
+        if page_last_page.is_some() {
+            stats.last_page = page_last_page;
+        }
+        if let Some(total) = meta.and_then(|m| read_meta_u64(m, &["total", "total_count"])) {
+            stats.total_transactions = Some(total);
+        }
+
+        let items = body
+            .get("data")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        if items.is_empty() {
+            break;
+        }
+
+        let mut parsed_on_page = 0usize;
+        let mut unseen_on_page = 0usize;
+        let mut page_inputs: Vec<UpsertDonationRecordInput> = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(parsed) = parse_transaction_value(item, None) {
+                parsed_on_page += 1;
+                if seen_ids.insert(tx_id_fingerprint(&parsed.external_transaction_id)) {
+                    unseen_on_page += 1;
+                    match parsed.into_upsert_input(guild_id, "reconciliation", hash_secret) {
+                        Ok(inp) => page_inputs.push(inp),
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "Skipping Givebutter transaction due to hashing error during reconciliation"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        stats.provider_count += unseen_on_page as i64;
+
+        let has_next_link = body
+            .get("links")
+            .and_then(|l| l.get("next"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+
+        // When `meta.last_page` is present, treat it as authoritative so a malformed/stale
+        // `links.next` cannot push pagination past the final page.
+        let has_more_pages = match stats.last_page {
+            Some(lp) => page < lp,
+            None => has_next_link,
+        };
+
+        // Guard against misbehaving/looping pagination that keeps returning already-seen pages.
+        if parsed_on_page == items.len() && unseen_on_page == 0 {
+            if has_more_pages {
+                stats.truncated = true;
+                stats.stopped_on_duplicate_page = true;
+                warn!(
+                    page,
+                    item_count = items.len(),
+                    last_page = ?stats.last_page,
+                    total_transactions = ?stats.total_transactions,
+                    "Givebutter transaction pagination returned zero unseen transaction IDs while more pages remained; aborting loop as truncated"
+                );
+            } else {
+                info!(
+                    page,
+                    item_count = items.len(),
+                    "Givebutter transaction pagination returned zero unseen transaction IDs on final page; finishing cleanly"
+                );
+            }
+            break;
+        }
+
+        // Persist this page immediately in a single batched transaction and release page memory.
+        upsert_page_records(pool, &page_inputs, collect_refund_hashes, shutdown, stats).await;
+        drop(page_inputs);
+
+        if stats.cancelled {
+            return Ok(());
+        }
+
+        if !has_more_pages {
+            break;
+        }
+        if page == page_cap {
+            stats.truncated = true;
+            warn!(
+                page_cap,
+                fetched = stats.provider_count,
+                last_page = ?stats.last_page,
+                total_transactions = ?stats.total_transactions,
+                "Givebutter transaction pagination reached the {page_cap}-page ceiling; older transactions/refunds may be truncated"
+            );
+        } else if page >= LARGE_SCAN_PACING_START_PAGE
+            && sleep_or_cancelled(Duration::from_millis(LARGE_SCAN_PACING_DELAY_MS), shutdown).await
+        {
+            stats.cancelled = true;
+            return Ok(());
+        }
+    }
+
+    Ok(())
+}
 
 fn is_member_claim_trigger(trigger: &str) -> bool {
     matches!(trigger, "claim_refresh" | "claim_sync")
@@ -170,11 +512,18 @@ async fn run_claim_freshness_sync_locked(state: &AppState, guild_id: u64) -> Res
         return Ok(0);
     };
 
-    let fetch_result = fetch_givebutter_transactions_with_meta(
+    let mut stats = StreamedReconcileStats::default();
+    stream_and_upsert_givebutter_pages(
+        &state.pool,
         &state.http_client,
         &state.config.givebutter_api_base_url,
         api_key,
+        guild_id,
+        hash_secret,
         CLAIM_REFRESH_MAX_PAGES,
+        false,
+        &state.shutdown,
+        &mut stats,
     )
     .await
     .map_err(|err| {
@@ -187,44 +536,18 @@ async fn run_claim_freshness_sync_locked(state: &AppState, guild_id: u64) -> Res
         err
     })?;
 
-    let pages_fetched = fetch_result.pages_fetched;
-    let provider_count = fetch_result.transactions.len() as i64;
-    let mut records_upserted = 0i64;
-
-    for tx in fetch_result.transactions {
-        let input = match tx.into_upsert_input(guild_id, "reconciliation", hash_secret) {
-            Ok(inp) => inp,
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "Skipping Givebutter transaction due to hashing error during claim refresh"
-                );
-                continue;
-            }
-        };
-        match db::donations::upsert_donation_record(&state.pool, &input).await {
-            Ok(_) => records_upserted += 1,
-            Err(err) => {
-                warn!(
-                    tx_id = %input.external_transaction_id,
-                    error = %err,
-                    "Failed to upsert Givebutter donation record during claim refresh"
-                );
-            }
-        }
-    }
-
     info!(
         guild_id,
         trigger = "claim_refresh",
-        pages_fetched,
+        pages_fetched = stats.pages_fetched,
         max_pages = CLAIM_REFRESH_MAX_PAGES,
-        provider_count,
-        records_upserted,
+        provider_count = stats.provider_count,
+        records_upserted = stats.records_upserted,
+        cancelled = stats.cancelled,
         "Givebutter claim freshness sync finished"
     );
 
-    Ok(records_upserted)
+    Ok(stats.records_upserted)
 }
 
 /// Mark a started reconciliation run as `"failed"` so no error path after `create_reconciliation_run`
@@ -368,73 +691,97 @@ pub async fn run_donation_reconciliation(
         RECONCILE_MAX_PAGES
     };
 
-    let fetch_result = match fetch_givebutter_transactions_with_meta(
+    let mut stats = StreamedReconcileStats::default();
+    if let Err(err) = stream_and_upsert_givebutter_pages(
+        &state.pool,
         &state.http_client,
         &state.config.givebutter_api_base_url,
         api_key,
+        guild_id,
+        hash_secret,
         max_pages,
+        true,
+        &state.shutdown,
+        &mut stats,
     )
     .await
     {
-        Ok(res) => res,
-        Err(err) => {
-            error!(guild_id, trigger, error = %err, "Givebutter reconciliation fetch failed");
-            let completed =
-                finalize_failed_reconciliation_run(&state.pool, run.id, initial_ledger_count, &err)
-                    .await?;
-            if should_notify_reconciliation_alert(trigger, &completed.status, false, 0, 0, false) {
-                let _ =
-                    notify_reconciliation_alert(state, settings.alert_channel_id, &completed).await;
-            }
-            return Ok(completed);
-        }
-    };
-
-    let truncated = fetch_result.truncated;
-    let stopped_on_duplicate_page = fetch_result.stopped_on_duplicate_page;
-    let pages_fetched = fetch_result.pages_fetched;
-    let last_page = fetch_result.last_page;
-    let total_transactions = fetch_result.total_transactions;
-    let transactions = fetch_result.transactions;
-    let provider_count = transactions.len() as i64;
-    let mut records_upserted = 0i64;
-    let mut drift_count = 0i64;
-    let mut refunds_processed = 0i64;
-    let mut roles_revoked = 0i64;
-    let mut refunded_email_hashes: HashSet<String> = HashSet::new();
-
-    for tx in transactions {
-        let input = match tx.into_upsert_input(guild_id, "reconciliation", hash_secret) {
-            Ok(inp) => inp,
-            Err(err) => {
-                warn!(error = %err, "Skipping Givebutter transaction due to hashing error");
-                continue;
-            }
+        error!(guild_id, trigger, error = %err, "Givebutter reconciliation fetch failed");
+        let completed = if stats.records_upserted == 0 && stats.provider_count == 0 {
+            finalize_failed_reconciliation_run(&state.pool, run.id, initial_ledger_count, &err)
+                .await?
+        } else {
+            let partial_ledger_count = db::donations::count_ledger_records(&state.pool, guild_id)
+                .await
+                .unwrap_or(initial_ledger_count);
+            let completed = db::donations::complete_reconciliation_run(
+                &state.pool,
+                run.id,
+                "failed",
+                stats.provider_count,
+                partial_ledger_count,
+                stats.records_upserted,
+                stats.refunds_processed,
+                0,
+                stats.drift_count,
+                Some(&err),
+            )
+            .await
+            .map_err(|e| format!("Failed to record failed reconciliation run: {e}"))?;
+            let _ = db::jobs::record_run(
+                &state.pool,
+                db::jobs::GLOBAL_JOB_GUILD_ID,
+                "donation_reconciliation",
+            )
+            .await;
+            completed
         };
-        match db::donations::upsert_donation_record(&state.pool, &input).await {
-            Ok(outcome) => {
-                records_upserted += 1;
-                if outcome.changed {
-                    drift_count += 1;
-                }
-                if outcome.record.is_fully_refunded() {
-                    if outcome.transitioned_to_refunded {
-                        refunds_processed += 1;
-                    }
-                    if let Some(hash) = outcome.record.donor_email_hash {
-                        refunded_email_hashes.insert(hash);
-                    }
-                }
-            }
-            Err(err) => {
-                warn!(
-                    tx_id = %input.external_transaction_id,
-                    error = %err,
-                    "Failed to upsert Givebutter donation record during reconciliation"
-                );
-            }
+        if should_notify_reconciliation_alert(trigger, &completed.status, false, 0, 0, false) {
+            let _ = notify_reconciliation_alert(state, settings.alert_channel_id, &completed).await;
         }
+        return Ok(completed);
     }
+
+    if stats.cancelled {
+        let partial_ledger_count = db::donations::count_ledger_records(&state.pool, guild_id)
+            .await
+            .unwrap_or(initial_ledger_count);
+        let completed = db::donations::complete_reconciliation_run(
+            &state.pool,
+            run.id,
+            "failed",
+            stats.provider_count,
+            partial_ledger_count,
+            stats.records_upserted,
+            stats.refunds_processed,
+            0,
+            stats.drift_count,
+            Some("Reconciliation interrupted by graceful shutdown."),
+        )
+        .await
+        .map_err(|e| format!("Failed to finalize interrupted reconciliation run: {e}"))?;
+        info!(
+            guild_id,
+            trigger,
+            pages_fetched = stats.pages_fetched,
+            provider_count = stats.provider_count,
+            records_upserted = stats.records_upserted,
+            "Givebutter donation reconciliation stopped early due to graceful shutdown"
+        );
+        return Ok(completed);
+    }
+
+    let truncated = stats.truncated;
+    let stopped_on_duplicate_page = stats.stopped_on_duplicate_page;
+    let pages_fetched = stats.pages_fetched;
+    let last_page = stats.last_page;
+    let total_transactions = stats.total_transactions;
+    let provider_count = stats.provider_count;
+    let records_upserted = stats.records_upserted;
+    let drift_count = stats.drift_count;
+    let refunds_processed = stats.refunds_processed;
+    let refunded_email_hashes = stats.refunded_email_hashes;
+    let mut roles_revoked = 0i64;
 
     let mut participating_guilds =
         db::guilds::list_givebutter_participating_guild_ids(&state.pool, Some(guild_id))
@@ -453,6 +800,9 @@ pub async fn run_donation_reconciliation(
 
     if settings.auto_revoke_on_refund {
         for email_hash in refunded_email_hashes {
+            if state.shutdown.is_cancelled() {
+                break;
+            }
             match db::donations::revoke_links_for_refunded_email_across_guilds(
                 &state.pool,
                 guild_id,
@@ -490,58 +840,63 @@ pub async fn run_donation_reconciliation(
     // Sweep ALL revoked links whose Discord Supporter role removal has not yet been confirmed
     // (including newly revoked links AND retries from earlier runs when Discord was offline or
     // rate-limited). Links stay pending retry until Discord confirms every participating guild.
-    match db::donations::list_revoked_members_needing_role_cleanup(
-        &state.pool,
-        &participating_guilds,
-    )
-    .await
-    {
-        Ok(pending_cleanups) => {
-            for pending in pending_cleanups {
-                let outcome = revoke_supporter_role_across_participating_guilds_checked(
-                    state,
-                    pending.member_id,
-                    "Auto-revoked after full Givebutter refund/chargeback",
-                )
-                .await;
-                if outcome.removed_count > 0 {
-                    roles_revoked += outcome.removed_count as i64;
-                }
-                if outcome.all_guilds_confirmed {
-                    if let Err(err) = db::donations::mark_revoked_links_role_synced_for_member(
-                        &state.pool,
-                        &participating_guilds,
+    if !state.shutdown.is_cancelled() {
+        match db::donations::list_revoked_members_needing_role_cleanup(
+            &state.pool,
+            &participating_guilds,
+        )
+        .await
+        {
+            Ok(pending_cleanups) => {
+                for pending in pending_cleanups {
+                    if state.shutdown.is_cancelled() {
+                        break;
+                    }
+                    let outcome = revoke_supporter_role_across_participating_guilds_checked(
+                        state,
                         pending.member_id,
+                        "Auto-revoked after full Givebutter refund/chargeback",
                     )
-                    .await
-                    {
+                    .await;
+                    if outcome.removed_count > 0 {
+                        roles_revoked += outcome.removed_count as i64;
+                    }
+                    if outcome.all_guilds_confirmed {
+                        if let Err(err) = db::donations::mark_revoked_links_role_synced_for_member(
+                            &state.pool,
+                            &participating_guilds,
+                            pending.member_id,
+                        )
+                        .await
+                        {
+                            warn!(
+                                member_id = pending.member_id,
+                                error = %err,
+                                "Failed to mark revoked donor links role-synced after Discord cleanup"
+                            );
+                        }
+                        if outcome.removed_count > 0
+                            && pending.is_auto_refund
+                            && settings.send_confirmation_dm
+                        {
+                            send_refund_revocation_dm(state, pending.member_id).await;
+                        }
+                    } else {
                         warn!(
                             member_id = pending.member_id,
-                            error = %err,
-                            "Failed to mark revoked donor links role-synced after Discord cleanup"
+                            removed = outcome.removed_count,
+                            "Discord Supporter role cleanup incomplete (offline or transient error); will retry on next reconciliation run"
                         );
                     }
-                    if outcome.removed_count > 0
-                        && pending.is_auto_refund
-                        && settings.send_confirmation_dm
-                    {
-                        send_refund_revocation_dm(state, pending.member_id).await;
-                    }
-                } else {
-                    warn!(
-                        member_id = pending.member_id,
-                        removed = outcome.removed_count,
-                        "Discord Supporter role cleanup incomplete (offline or transient error); will retry on next reconciliation run"
-                    );
                 }
             }
-        }
-        Err(err) => {
-            warn!(
-                guild_id,
-                error = %err,
-                "Failed to query pending revoked donor role cleanups"
-            );
+            Err(err) => {
+                warn!(
+                    guild_id,
+                    error = %err,
+                    "Failed to query pending revoked donor role cleanups"
+                );
+            }
         }
     }
 
@@ -760,7 +1115,9 @@ async fn notify_reconciliation_alert(
 /// Spawn the hourly Givebutter donation reconciliation background task (runs against the primary
 /// guild ledger and fans out refund revocations across all participating networked guilds).
 pub fn spawn_donation_reconciliation_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(RECONCILE_STARTUP_DELAY_SECS)) => {}

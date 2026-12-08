@@ -622,14 +622,22 @@ pub async fn execute_owner_network_privacy_erasure(
         .await
         .map_err(|err| internal_db_error("list_network_guild_ids", err))?;
     let guild_count = network_guild_ids.len();
-    let (summary, verified_donor_guilds) =
-        db::privacy::execute_network_member_erasure(&state.pool, network_id, uid, actor_id)
+    let outcome =
+        db::privacy::execute_network_member_erasure_outcome(&state.pool, network_id, uid, actor_id)
             .await
             .map_err(map_owner_privacy_error)?;
+    let summary = outcome.summary;
+    let verified_donor_guilds = outcome.verified_donor_guilds;
+    let closed_ask_mod_threads = outcome.closed_ask_mod_threads;
 
     for &gid in &network_guild_ids {
         state.voice_xp_sessions.remove(&(gid, uid));
+        state.invalidate_guild_config(gid);
     }
+
+    // Best-effort lock & archive open Ask-a-Mod Discord threads closed during network erasure (`CHAOS-06`).
+    crate::bot::privacy::lock_and_archive_erased_ask_mod_threads(&state, &closed_ask_mod_threads)
+        .await;
 
     super::privacy::revoke_erased_supporter_roles(
         &state,
@@ -639,7 +647,7 @@ pub async fn execute_owner_network_privacy_erasure(
     )
     .await;
 
-    // Note: `db::privacy::execute_network_member_erasure` already atomically writes the
+    // Note: `db::privacy::execute_network_member_erasure_outcome` already atomically writes the
     // canonical `privacy.network_erasure_executed` entry under `AuditCategory::Privacy`.
 
     info!(

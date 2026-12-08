@@ -548,6 +548,71 @@ pub async fn set_restriction_case_id(
     Ok(())
 }
 
+/// Return the `created_at` timestamp of the user's most recent safety flag restriction in this
+/// guild (whether currently active, expired/served, or staff-lifted) so flags created before
+/// that restriction cannot re-trigger repeat-pattern alerts or automatic re-restrictions.
+pub async fn get_latest_restriction_created_at(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+) -> FlagAbuseResult<Option<DateTime<Utc>>> {
+    let row: Option<(String,)> = sqlx::query_as(
+        r#"
+        SELECT created_at
+        FROM safety_flag_restrictions
+        WHERE guild_id = $1
+          AND user_id = $2
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.and_then(|(raw,)| {
+        DateTime::parse_from_rfc3339(&raw)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+    }))
+}
+
+/// Returns `true` when `reporter_id`'s most recent non-deleted channel flag in `(guild_id, channel_id)`
+/// since `since` is a `yellow` flag (meaning it has not yet been escalated to `red` in this channel
+/// and qualifies for the 5-minute same-channel crisis `/yellow -> /red` daily-cap exemption).
+pub async fn has_escalatable_yellow_flag(
+    pool: &PgPool,
+    guild_id: u64,
+    reporter_id: u64,
+    channel_id: u64,
+    since: DateTime<Utc>,
+) -> FlagAbuseResult<bool> {
+    let since_iso = since.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let row: Option<(String,)> = sqlx::query_as(
+        r#"
+        SELECT warning_type
+        FROM warnings
+        WHERE guild_id = $1
+          AND channel_id = $2
+          AND user_id IS NULL
+          AND moderator_id = $3
+          AND deleted_at IS NULL
+          AND created_at >= $4
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(channel_id as i64)
+    .bind(reporter_id as i64)
+    .bind(&since_iso)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.is_some_and(|(wt,)| wt == "yellow"))
+}
+
 /// Returns the user's currently active, non-expired safety flag restriction (real-time expiry check).
 pub async fn get_active_restriction(
     pool: &PgPool,
@@ -1103,8 +1168,8 @@ pub async fn list_reporter_recent_false_alarms(
           AND deleted_at IS NULL
           AND resolution_outcome = 'false_alarm'
           AND resolved_at IS NOT NULL
-          AND resolved_at >= $3
-        ORDER BY resolved_at DESC, id DESC
+          AND created_at >= $3
+        ORDER BY created_at DESC, id DESC
         LIMIT 200
         "#,
     )

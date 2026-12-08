@@ -756,10 +756,72 @@ pub(crate) async fn apply_splatted_status(
     Ok(Some(until.timestamp()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoveCheck {
     Proceed,
     Done,
-    RetryLater,
+    RetryLater(&'static str),
+}
+
+/// Decide whether `remove_role_if_safe` should proceed with Discord role removal, mark the
+/// record done, or defer/retry later.
+///
+/// Crucially, recoverable misconfigurations (elevated/dangerous permissions temporarily added to
+/// the splatted role, or the role temporarily dragged at/above the bot's highest role) return
+/// `RetryLater` rather than `Done`, so `tomato_splatted_states` is retained and the background
+/// expiry sweeper automatically cleans up stuck wearers once staff fixes the role.
+#[allow(clippy::too_many_arguments)]
+fn classify_splatted_role_removal_check(
+    guild_id: u64,
+    role_id: u64,
+    managed: bool,
+    permissions: Permissions,
+    role_position: i16,
+    bot_top_rank: Option<(i16, std::cmp::Reverse<u64>)>,
+    gcfg: &ResolvedGuildConfig,
+    supporter_role_id: Option<u64>,
+    check_cached_member_has_role: bool,
+    cached_member_has_role: Option<bool>,
+) -> RemoveCheck {
+    if check_cached_member_has_role && cached_member_has_role == Some(false) {
+        return RemoveCheck::Done;
+    }
+    if supporter_role_id == Some(role_id)
+        || role_id == guild_id
+        || managed
+        || is_reserved_splatted_role(guild_id, role_id, gcfg)
+    {
+        return RemoveCheck::Done;
+    }
+    if permissions.intersects(dangerous_splatted_permissions()) {
+        return RemoveCheck::RetryLater(
+            "role currently carries elevated permissions; keeping expiry state for retry",
+        );
+    }
+    let target_rank = (role_position, std::cmp::Reverse(role_id));
+    if bot_top_rank.is_none_or(|bot_top| bot_top <= target_rank) {
+        return RemoveCheck::RetryLater(
+            "role sits at or above the bot's highest role; keeping expiry state for retry",
+        );
+    }
+    RemoveCheck::Proceed
+}
+
+/// Only `Unknown Member` (10007) and `Unknown Role` (10011) are permanent Discord REST errors
+/// for `remove_member_role`. Recoverable `403 Missing Permissions` / hierarchy errors (`50013`),
+/// `429`, `5xx`, and network errors MUST remain retryable so the sweeper clears stuck roles once
+/// staff restores bot permissions or hierarchy.
+fn is_permanent_splatted_remove_http_error(discord_error_code: Option<i64>) -> bool {
+    matches!(discord_error_code, Some(10007 | 10011))
+}
+
+fn is_permanent_splatted_remove_error(err: &serenity::Error) -> bool {
+    match err {
+        serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp)) => {
+            is_permanent_splatted_remove_http_error(Some(resp.error.code.0 as i64))
+        }
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -773,31 +835,45 @@ async fn remove_role_if_safe(
     check_cached_member_has_role: bool,
     audit_reason: &str,
 ) -> bool {
-    if guild_supporter_role_id(state, guild_id).await == Some(role_id.get()) {
+    let supporter_role_id = guild_supporter_role_id(state, guild_id).await;
+    if supporter_role_id == Some(role_id.get()) {
         return true;
     }
     let gcfg = state.guild_config(guild_id.get()).await;
     let bot_id = cache.current_user().id;
     let check = match cache.guild(guild_id) {
-        None => RemoveCheck::RetryLater,
+        None => RemoveCheck::RetryLater("guild not yet cached"),
         Some(g) => {
             if !g.members.contains_key(&bot_id) {
-                RemoveCheck::RetryLater
+                RemoveCheck::RetryLater("bot member not yet cached")
             } else {
                 match g.roles.get(&role_id) {
                     None => RemoveCheck::Done,
                     Some(role) => {
-                        let invalid_role =
-                            validate_cosmetic_splatted_role(&g, bot_id, role, &gcfg).is_err();
-                        let already_removed = check_cached_member_has_role
-                            && g.members
-                                .get(&user_id)
-                                .is_some_and(|m| !m.roles.contains(&role_id));
-                        if invalid_role || already_removed {
-                            RemoveCheck::Done
-                        } else {
-                            RemoveCheck::Proceed
-                        }
+                        let bot_top_rank = g.members.get(&bot_id).and_then(|bm| {
+                            bm.roles
+                                .iter()
+                                .filter_map(|r| {
+                                    g.roles
+                                        .get(r)
+                                        .map(|rl| (rl.position, std::cmp::Reverse(rl.id.get())))
+                                })
+                                .max()
+                        });
+                        let cached_member_has_role =
+                            g.members.get(&user_id).map(|m| m.roles.contains(&role_id));
+                        classify_splatted_role_removal_check(
+                            guild_id.get(),
+                            role.id.get(),
+                            role.managed(),
+                            role.permissions,
+                            role.position,
+                            bot_top_rank,
+                            &gcfg,
+                            supporter_role_id,
+                            check_cached_member_has_role,
+                            cached_member_has_role,
+                        )
                     }
                 }
             }
@@ -805,7 +881,16 @@ async fn remove_role_if_safe(
     };
     match check {
         RemoveCheck::Done => return true,
-        RemoveCheck::RetryLater => return false,
+        RemoveCheck::RetryLater(reason) => {
+            warn!(
+                guild_id = guild_id.get(),
+                user_id = user_id.get(),
+                role_id = role_id.get(),
+                reason,
+                "Deferring 🍅 Splatted role removal for later retry"
+            );
+            return false;
+        }
         RemoveCheck::Proceed => {}
     }
 
@@ -814,22 +899,23 @@ async fn remove_role_if_safe(
         .await
     {
         Ok(()) => true,
-        Err(serenity::Error::Http(ref http_err)) if matches!(http_err.status_code(), Some(s) if s.as_u16() == 404 || s.as_u16() == 403) =>
-        {
+        Err(ref err) if is_permanent_splatted_remove_error(err) => {
             warn!(
+                guild_id = guild_id.get(),
                 user_id = user_id.get(),
                 role_id = role_id.get(),
-                error = %http_err,
-                "Permanent error removing 🍅 Splatted role; clearing DB record"
+                error = %err,
+                "Permanent Discord error (Unknown Member/Role) removing 🍅 Splatted role; clearing DB record"
             );
             true
         }
         Err(err) => {
             warn!(
+                guild_id = guild_id.get(),
                 user_id = user_id.get(),
                 role_id = role_id.get(),
                 error = %err,
-                "Transient error removing 🍅 Splatted role; will retry"
+                "Recoverable or transient error removing 🍅 Splatted role; keeping DB record to retry"
             );
             false
         }
@@ -982,7 +1068,9 @@ pub async fn clear_splatted_across_tomato_network(
 /// Best-effort background cleanup when an admin disables or changes the configured `🍅 Splatted`
 /// role in the dashboard, removing the previous cosmetic role from any currently tracked wearers.
 pub fn spawn_old_splatted_role_cleanup(state: AppState, guild_id: GuildId, old_role_id: RoleId) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let Some(handle) = state.discord_handle().await else {
             return;
         };
@@ -997,6 +1085,13 @@ pub fn spawn_old_splatted_role_cleanup(state: AppState, guild_id: GuildId, old_r
             db::tomato::list_expired_splatted_users(&state.pool, gid, &now_iso).await
         {
             user_ids.extend(expired);
+        }
+        if let Some(guild) = handle.cache.guild(guild_id) {
+            for member in guild.members.iter() {
+                if member.roles.contains(&old_role_id) {
+                    user_ids.insert(member.user.id.get());
+                }
+            }
         }
         for uid in user_ids {
             if state.shutdown.is_cancelled() {
@@ -1019,7 +1114,9 @@ pub fn spawn_old_splatted_role_cleanup(state: AppState, guild_id: GuildId, old_r
 
 /// Background sweeper that removes expired `🍅 Splatted` roles every 60 seconds (survives restarts).
 pub fn spawn_splatted_cleanup_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let start = tokio::time::Instant::now() + Duration::from_secs(15);
         let mut interval = tokio::time::interval_at(start, Duration::from_secs(60));
         loop {
@@ -1244,4 +1341,203 @@ pub async fn splatted(ctx: BotContext<'_>) -> Result<(), BotError> {
     })
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Reverse;
+    use std::collections::HashSet;
+
+    fn sample_gcfg(guild_id: u64) -> ResolvedGuildConfig {
+        ResolvedGuildConfig {
+            guild_id,
+            guild_name: Some("Test Guild".into()),
+            icon_hash: None,
+            is_active: true,
+            is_primary: true,
+            setup_completed_at: None,
+            network_id: None,
+            network_slug: None,
+            network_name: None,
+            tomato_scope_key: format!("guild:{guild_id}"),
+            privacy_scope_key: format!("guild:{guild_id}"),
+            share_tomato_economy: false,
+            share_privacy_preferences: false,
+            share_givebutter_supporters: false,
+            bot_nickname: None,
+            approval_enabled: false,
+            approval_waiting_room_channel_id: None,
+            approval_unapproved_role_id: Some(2001),
+            approval_member_role_id: Some(2002),
+            pronoun_regex: String::new(),
+            pronoun_format_hint: None,
+            welcome_wagon_enabled: false,
+            welcome_wagon_role_id: Some(2003),
+            welcome_new_in_town_role_id: None,
+            welcome_wagon_report_channel_id: None,
+            welcome_celebration_channel_id: None,
+            welcome_graduation_threshold: 5,
+            flag_moderator_role_ids: HashSet::from([2004]),
+            flag_notify_user_ids: Vec::new(),
+            mod_log_channel_id: None,
+            flag_alert_channel_id: None,
+            level_up_channel_id: None,
+            level_up_announcements: false,
+            level_up_overflow_only: false,
+            sam_excluded_channel_ids: HashSet::new(),
+            sam_excluded_category_ids: HashSet::new(),
+            sam_report_channel_id: None,
+            sam_digest_cadence: "weekly".into(),
+            xp_excluded_channel_ids: HashSet::new(),
+            xp_excluded_category_ids: HashSet::new(),
+            tomato_splatted_role_id: Some(5001),
+            tomato_splatted_role_enabled: true,
+            tomato_splatted_role_disabled: false,
+            tomato_chat_drops_enabled: true,
+            busy_mode: "off".into(),
+            busy_exempt_channel_ids: HashSet::new(),
+            busy_exempt_category_ids: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn splatted_removal_retries_on_hierarchy_inversion_and_elevated_perms() {
+        let gcfg = sample_gcfg(1000);
+        // Role dragged above bot -> RetryLater (must NOT delete DB expiry state)
+        let hierarchy_check = classify_splatted_role_removal_check(
+            1000,
+            5001,
+            false,
+            Permissions::empty(),
+            12,
+            Some((10, Reverse(900))),
+            &gcfg,
+            None,
+            true,
+            Some(true),
+        );
+        assert!(matches!(hierarchy_check, RemoveCheck::RetryLater(_)));
+
+        // Bot top rank unavailable -> RetryLater
+        let no_bot_rank = classify_splatted_role_removal_check(
+            1000,
+            5001,
+            false,
+            Permissions::empty(),
+            5,
+            None,
+            &gcfg,
+            None,
+            true,
+            Some(true),
+        );
+        assert!(matches!(no_bot_rank, RemoveCheck::RetryLater(_)));
+
+        // Dangerous perm temporarily added to cosmetic role -> RetryLater
+        let elevated_perm = classify_splatted_role_removal_check(
+            1000,
+            5001,
+            false,
+            Permissions::MANAGE_NICKNAMES,
+            5,
+            Some((10, Reverse(900))),
+            &gcfg,
+            None,
+            true,
+            Some(true),
+        );
+        assert!(matches!(elevated_perm, RemoveCheck::RetryLater(_)));
+
+        // Once fixed -> Proceed
+        let fixed = classify_splatted_role_removal_check(
+            1000,
+            5001,
+            false,
+            Permissions::empty(),
+            5,
+            Some((10, Reverse(900))),
+            &gcfg,
+            None,
+            true,
+            Some(true),
+        );
+        assert_eq!(fixed, RemoveCheck::Proceed);
+    }
+
+    #[test]
+    fn splatted_removal_done_for_already_removed_or_reserved_roles() {
+        let gcfg = sample_gcfg(1000);
+        // Cached member confirmed not wearing role -> Done
+        let already_clean = classify_splatted_role_removal_check(
+            1000,
+            5001,
+            false,
+            Permissions::MANAGE_NICKNAMES,
+            12,
+            Some((10, Reverse(900))),
+            &gcfg,
+            None,
+            true,
+            Some(false),
+        );
+        assert_eq!(already_clean, RemoveCheck::Done);
+
+        // Supporter / system / managed roles -> Done (never touch)
+        assert_eq!(
+            classify_splatted_role_removal_check(
+                1000,
+                6001,
+                false,
+                Permissions::empty(),
+                5,
+                Some((10, Reverse(900))),
+                &gcfg,
+                Some(6001),
+                false,
+                Some(true),
+            ),
+            RemoveCheck::Done
+        );
+        assert_eq!(
+            classify_splatted_role_removal_check(
+                1000,
+                2004,
+                false,
+                Permissions::empty(),
+                5,
+                Some((10, Reverse(900))),
+                &gcfg,
+                None,
+                false,
+                Some(true),
+            ),
+            RemoveCheck::Done
+        );
+        assert_eq!(
+            classify_splatted_role_removal_check(
+                1000,
+                5001,
+                true,
+                Permissions::empty(),
+                5,
+                Some((10, Reverse(900))),
+                &gcfg,
+                None,
+                false,
+                Some(true),
+            ),
+            RemoveCheck::Done
+        );
+    }
+
+    #[test]
+    fn splatted_http_error_only_treats_unknown_member_and_unknown_role_as_permanent() {
+        assert!(is_permanent_splatted_remove_http_error(Some(10007))); // Unknown Member
+        assert!(is_permanent_splatted_remove_http_error(Some(10011))); // Unknown Role
+        assert!(!is_permanent_splatted_remove_http_error(Some(50013))); // Missing Permissions (403)
+        assert!(!is_permanent_splatted_remove_http_error(Some(50001))); // Missing Access (403)
+        assert!(!is_permanent_splatted_remove_http_error(Some(10004))); // Unknown Guild
+        assert!(!is_permanent_splatted_remove_http_error(None));
+    }
 }

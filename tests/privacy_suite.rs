@@ -112,10 +112,27 @@ async fn public_policy_and_dsr_form_are_idempotent_sanitized_and_rate_limited() 
         !t["label"].as_str().unwrap().is_empty() && !t["description"].as_str().unwrap().is_empty()
     }));
 
-    // First submission creates DSR with control characters stripped
-    let payload = serde_json::json!({
+    // Embedded NUL bytes are rejected upfront with 400 Bad Request by the API NUL-byte middleware
+    let nul_payload = serde_json::json!({
         "discord_user_id": MEMBER_ID.to_string(),
         "discord_username": "member\u{0000}name",
+        "request_type": "access",
+        "notes": "Please send my data"
+    });
+    let (s_nul, _, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/public/privacy/request",
+        None,
+        Some(nul_payload),
+    )
+    .await;
+    assert_eq!(s_nul, StatusCode::BAD_REQUEST);
+
+    // First valid submission creates DSR with non-NUL control characters stripped
+    let payload = serde_json::json!({
+        "discord_user_id": MEMBER_ID.to_string(),
+        "discord_username": "member\u{0007}name",
         "request_type": "access",
         "notes": "Please send my data\u{0007}\u{001b} thanks"
     });
@@ -973,7 +990,9 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
             .unwrap();
     assert_eq!(guild_b_runs, 1);
 
-    // 4. Retention fails closed (503) when PRIVACY_ARCHIVE_HASH_SECRET is unset!
+    // 4. Decision 4A (`PRIV-02`): When PRIVACY_ARCHIVE_HASH_SECRET is unset, retention succeeds
+    //    (200 OK) with `dsr_archive_skipped_missing_secret = true` while operational cleanup Steps
+    //    2–12 still execute, and settings reports `archive_hash_secret_configured = false`!
     let mut no_secret_env = HashMap::new();
     no_secret_env.insert("GUILD_ID".into(), GUILD_ID.to_string());
     no_secret_env.insert(
@@ -996,7 +1015,36 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
     )
     .await;
     let no_secret_app = build_router(no_secret_state);
-    let (st_no_secret, _, _) = send_req(
+    let (st_cfg, _, cfg_body) = send_req(
+        &no_secret_app,
+        Method::GET,
+        "/api/admin/privacy/settings",
+        Some(&no_secret_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK);
+    let cfg_json: serde_json::Value = serde_json::from_str(&cfg_body).unwrap();
+    assert_eq!(cfg_json["archive_hash_secret_configured"], false);
+
+    // Seed an old SAM history row to prove operational cleanup Steps 2-12 still run without secret!
+    let (old_run_id_2,): (i64,) = sqlx::query_as(
+        "INSERT INTO sam_appraisal_runs (guild_id, channel_count, avg_score, underutilized_count, triggered_by, created_at) VALUES ($1, 1, 55.0, 0, 'test', '2020-01-01T00:00:00Z') RETURNING id",
+    )
+    .bind(GUILD_ID as i64)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sam_report_history (run_id, guild_id, channel_id, channel_name, category_name, health_score, message_count_14d, moderation_actions_14d, is_underutilized, recorded_at) VALUES ($1, $2, 102, 'old-channel-4a', 'cat', 55, 5, 0, FALSE, '2020-01-01T00:00:00Z')",
+    )
+    .bind(old_run_id_2)
+    .bind(GUILD_ID as i64)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let (st_no_secret, _, no_secret_body) = send_req(
         &no_secret_app,
         Method::POST,
         "/api/admin/privacy/retention/run",
@@ -1004,7 +1052,11 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
         None,
     )
     .await;
-    assert_eq!(st_no_secret, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(st_no_secret, StatusCode::OK);
+    let no_secret_report: serde_json::Value = serde_json::from_str(&no_secret_body).unwrap();
+    assert_eq!(no_secret_report["dsr_archive_skipped_missing_secret"], true);
+    assert_eq!(no_secret_report["dsrs_archived"], 0);
+    assert!(no_secret_report["sam_history_pruned"].as_i64().unwrap() >= 1);
 
     // 5. Untrusted proxy cannot bypass public DSR rate limit by spoofing X-Forwarded-For!
     for i in 0..4 {

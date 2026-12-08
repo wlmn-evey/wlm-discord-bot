@@ -363,6 +363,26 @@ pub(super) async fn ensure_configured_guild(
 
 /// Grant occasional coin or free lootbox rewards for active chatting outside `#waiting-room` (5+ words, 45s cooldown).
 pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppState) {
+    let Some(guild_id) = message.guild_id else {
+        return;
+    };
+    let gid = guild_id.get();
+    if !state.is_guild_allowed(gid) {
+        return;
+    }
+    let gcfg = state.guild_config(gid).await;
+    on_message_with_config(ctx, message, state, &gcfg, false).await;
+}
+
+/// Dispatch-optimized Tomato chat-drop listener accepting pre-resolved `gcfg` and
+/// `known_not_ask_mod_thread` from `FullEvent::Message`.
+pub async fn on_message_with_config(
+    ctx: &serenity::Context,
+    message: &Message,
+    state: &AppState,
+    gcfg: &crate::db::guilds::ResolvedGuildConfig,
+    known_not_ask_mod_thread: bool,
+) {
     if message.author.bot() {
         return;
     }
@@ -382,7 +402,6 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     if message.content.split_whitespace().count() < 5 {
         return;
     }
-    let gcfg = state.guild_config(gid).await;
     if !gcfg.tomato_chat_drops_enabled {
         return;
     }
@@ -403,18 +422,20 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     }
 
     // Never interrupt active private Ask a Mod threads with chat drops or notices.
-    let is_known_top_level_channel = ctx.cache.guild(guild_id).is_some_and(|g| {
-        g.viewable_channels
-            .contains_key(&serenity::ChannelId::new(message.channel_id.get()))
-    });
-    if !is_known_top_level_channel
-        && db::ask_mod::get_inquiry_by_thread(&state.pool, gid, message.channel_id.get())
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-    {
-        return;
+    if !known_not_ask_mod_thread {
+        let is_known_top_level_channel = ctx.cache.guild(guild_id).is_some_and(|g| {
+            g.viewable_channels
+                .contains_key(&serenity::ChannelId::new(message.channel_id.get()))
+        });
+        if !is_known_top_level_channel
+            && db::ask_mod::get_inquiry_by_thread(&state.pool, gid, message.channel_id.get())
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return;
+        }
     }
 
     if state
@@ -423,12 +444,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     {
         return;
     }
-    if state.tomato_msg_cooldowns.len() > 1000 {
-        state
-            .tomato_msg_cooldowns
-            .retain(|_, ts| now_inst.duration_since(*ts) < cooldown_dur);
-    }
-    state.tomato_msg_cooldowns.insert(cd_key, now_inst);
+    state.record_tomato_msg_cooldown(gid, user_id, now_inst, cooldown_dur);
 
     let scope_key = gcfg.tomato_scope_key.as_str();
     let next_gap = roll_range(15, 30);
@@ -564,7 +580,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         .await
     {
         Ok(sent) => {
-            spawn_auto_delete(ctx.http.clone(), state.shutdown.clone(), sent, final_ttl);
+            spawn_auto_delete(state, ctx.http.clone(), sent, final_ttl);
         }
         Err(err) => {
             warn!(channel_id = message.channel_id.get(), error = %err, "Could not send activity reward notice");

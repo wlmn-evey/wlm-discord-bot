@@ -260,6 +260,23 @@ pub async fn census_cmd(ctx: BotContext<'_>) -> Result<(), BotError> {
         .await?;
         return Ok(());
     }
+    if state
+        .is_privacy_restricted(gid, ctx.author().id.get(), "census_data")
+        .await
+    {
+        send_v2_deferred(
+            ctx,
+            vec![container(
+                Color::GOLD,
+                vec![text(
+                    "### 🛡️ Census Data Paused\nYou have paused or revoked `census_data` consent for this server, so new census responses are blocked and any previous answers were cleared.\n\nRe-enable `census_data` in **Member Privacy Settings** or via `/privacy grant-consent` if you want to participate again.",
+                )],
+            )],
+            CreateAllowedMentions::new(),
+        )
+        .await?;
+        return Ok(());
+    }
 
     let settings = census::get_settings(&state.pool, gid).await?;
     let categories = census::list_categories_with_options(&state.pool, gid, true).await?;
@@ -487,6 +504,23 @@ pub async fn handle_census_interaction(
                 .await;
                 return true;
             }
+            if state
+                .is_privacy_restricted(gid, user_id.get(), "census_data")
+                .await
+            {
+                edit_comp_v2(
+                    &ctx.http,
+                    comp,
+                    vec![container(
+                        Color::GOLD,
+                        vec![text(
+                            "### 🛡️ Census Data Paused\nYou have paused or revoked `census_data` consent for this server, so census submissions are currently disabled.\n\nRe-enable `census_data` in **Member Privacy Settings** or via `/privacy grant-consent` if you want to participate again.",
+                        )],
+                    )],
+                )
+                .await;
+                return true;
+            }
             let settings = census::get_settings(&state.pool, gid)
                 .await
                 .unwrap_or_else(|_| CensusSettingsRow::default_for(gid));
@@ -571,6 +605,23 @@ pub async fn handle_census_interaction(
                     vec![container(
                         Color::GOLD,
                         vec![text(format!("### ⏳ Not Yet Available\n{msg}"))],
+                    )],
+                )
+                .await;
+                return true;
+            }
+            if state
+                .is_privacy_restricted(gid, user_id.get(), "census_data")
+                .await
+            {
+                edit_comp_v2(
+                    &ctx.http,
+                    comp,
+                    vec![container(
+                        Color::GOLD,
+                        vec![text(
+                            "### 🛡️ Census Data Paused\nYou have paused or revoked `census_data` consent for this server, so new census selections cannot be saved.\n\nRe-enable `census_data` in **Member Privacy Settings** or via `/privacy grant-consent` first.",
+                        )],
                     )],
                 )
                 .await;
@@ -865,9 +916,9 @@ pub async fn handle_census_interaction(
                 .await
                 .unwrap_or_default();
             let note = if deleted > 0 {
-                "🧹 Cleared all of your Onboarding Census answers and revoked `census_data` consent."
+                "🧹 Cleared all of your Onboarding Census answers and revoked `census_data` consent. Re-enable `census_data` via `/privacy` if you want to submit answers again."
             } else {
-                "ℹ️ You didn't have any saved census answers."
+                "ℹ️ You didn't have any saved census answers (`census_data` consent is revoked)."
             };
             let card = render_member_census_picker(
                 gid,

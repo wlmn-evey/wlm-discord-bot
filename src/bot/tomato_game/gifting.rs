@@ -128,12 +128,7 @@ async fn send_gift_receipt(
     };
     let sent = send_v2_deferred(ctx, card, mentions).await?;
     if busy_level == ChannelBusyLevel::VeryBusy {
-        spawn_auto_delete(
-            ctx.serenity_context().http.clone(),
-            state.shutdown.clone(),
-            sent,
-            30,
-        );
+        spawn_auto_delete(&state, ctx.serenity_context().http.clone(), sent, 30);
     }
     Ok(())
 }

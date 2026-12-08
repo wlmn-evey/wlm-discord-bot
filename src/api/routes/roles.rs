@@ -512,7 +512,7 @@ pub async fn get_roles_matrix(
     // Fetch live roles, bot member, actor member (when non-owner/non-bypass), and all 15
     // bot-config role-usage sources concurrently so capability flags and badges are never stale.
     let guild_id = GuildId::new(gid);
-    let (usage_snapshot, live_roles_res, live_bot_member_res, live_actor_member) = tokio::join!(
+    let (usage_snapshot, live_roles_res, live_bot_member_res, live_actor_member_res) = tokio::join!(
         collect_guild_role_usage_snapshot(&state.pool, &gcfg, &state.config, gid),
         guild_id.roles(&handle.http),
         guild_id.member(&handle.http, bot_uid),
@@ -521,7 +521,7 @@ pub async fn get_roles_matrix(
                 return None;
             }
             match actor_uid {
-                Some(uid) => guild_id.member(&handle.http, UserId::new(uid)).await.ok(),
+                Some(uid) => Some(guild_id.member(&handle.http, UserId::new(uid)).await),
                 None => None,
             }
         },
@@ -661,9 +661,15 @@ pub async fn get_roles_matrix(
     let bot_top_rank = bot_top.map(|(pos, rev, _)| (pos, rev));
     let bot_role_set: HashSet<RoleId> = bot_role_ids.iter().copied().collect();
 
-    let actor_role_ids_effective: Option<Vec<RoleId>> = match &live_actor_member {
-        Some(am) => Some(am.roles.iter().copied().collect()),
-        None => actor_role_ids,
+    let actor_role_ids_effective: Option<Vec<RoleId>> = match &live_actor_member_res {
+        Some(Ok(am)) => Some(am.roles.iter().copied().collect()),
+        Some(Err(serenity::Error::Http(err)))
+            if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+        {
+            // Actor is confirmed absent from this Discord server — fail closed (do not fall back to stale cache).
+            None
+        }
+        Some(Err(_)) | None => actor_role_ids,
     };
     let actor_is_guild_owner = actor_uid.is_some_and(|uid| UserId::new(uid) == guild_owner_id);
     let (actor_raw_perms, raw_actor_top_rank) = match actor_role_ids_effective.as_deref() {
@@ -737,6 +743,40 @@ pub async fn get_roles_matrix(
     // Order roles from highest priority down to @everyone.
     let mut sorted_roles: Vec<_> = roles_map.values().collect();
     sorted_roles.sort_by_key(|r| Reverse((r.position, Reverse(r.id.get()))));
+
+    // [STUDIO-03] Filter channels strictly to those the requesting staff actor can view in Discord
+    // unless the actor is Owner, Bot Owner, local bypass, or live Discord Administrator.
+    let actor_sees_all_channels = actor_unrestricted || actor_access.actor_is_discord_admin;
+    let (channels, actor_hidden_channel_count) = if actor_sees_all_channels {
+        (channels, 0usize)
+    } else {
+        let mut visible = Vec::with_capacity(channels.len());
+        let mut hidden = 0usize;
+        for ch in channels {
+            let can_view = match (actor_uid, actor_role_ids_effective.as_deref()) {
+                (Some(uid), Some(a_roles)) => {
+                    let perms = compute_live_member_channel_permissions(
+                        guild_owner_id,
+                        everyone_role_id,
+                        everyone_perms,
+                        &roles_map,
+                        UserId::new(uid),
+                        a_roles,
+                        &ch.overwrites,
+                    );
+                    perms.administrator() || perms.contains(Permissions::VIEW_CHANNEL)
+                }
+                _ => false,
+            };
+            if can_view {
+                visible.push(ch);
+            } else {
+                hidden += 1;
+            }
+        }
+        (visible, hidden)
+    };
+    let hidden_channel_count = hidden_channel_count.saturating_add(actor_hidden_channel_count);
 
     // Order channels by category & Discord position.
     let channels_by_id: HashMap<ChannelId, &MatrixChannelSnapshot> =
@@ -1115,17 +1155,27 @@ pub async fn get_roles_matrix(
     let waiting_room_role_id_str = gcfg.approval_unapproved_role_id.map(|id| id.to_string());
     let waiting_room_channel_id_str = gcfg
         .approval_waiting_room_channel_id
+        .filter(|cid| channels_by_id.contains_key(&ChannelId::new(*cid)))
         .map(|id| id.to_string());
     let member_role_id_str = gcfg.approval_member_role_id.map(|id| id.to_string());
 
     let mut sensitive_channel_ids = Vec::new();
-    if let Some(cid) = gcfg.mod_log_channel_id {
+    if let Some(cid) = gcfg
+        .mod_log_channel_id
+        .filter(|cid| channels_by_id.contains_key(&ChannelId::new(*cid)))
+    {
         sensitive_channel_ids.push((cid.to_string(), "Mod Log channel".to_string()));
     }
-    if let Some(cid) = gcfg.flag_alert_channel_id {
+    if let Some(cid) = gcfg
+        .flag_alert_channel_id
+        .filter(|cid| channels_by_id.contains_key(&ChannelId::new(*cid)))
+    {
         sensitive_channel_ids.push((cid.to_string(), "Flag Alert channel".to_string()));
     }
-    if let Some(cid) = gcfg.welcome_wagon_report_channel_id {
+    if let Some(cid) = gcfg
+        .welcome_wagon_report_channel_id
+        .filter(|cid| channels_by_id.contains_key(&ChannelId::new(*cid)))
+    {
         sensitive_channel_ids.push((cid.to_string(), "Welcome Wagon Report channel".to_string()));
     }
 
@@ -1524,7 +1574,8 @@ pub async fn update_channel_role_overwrite(
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
 
     let (handle, channel_name, role_name) =
-        verify_channel_overwrite_access(&state, gid, &actor, channel_id, role_id, allow).await?;
+        verify_channel_overwrite_access(&state, gid, &actor, channel_id, role_id, allow, deny)
+            .await?;
 
     let audit_reason = format!(
         "Channel permissions updated from Staff Dashboard by {}.",
@@ -1675,6 +1726,7 @@ pub async fn delete_channel_role_overwrite(
         channel_id,
         role_id,
         Permissions::empty(),
+        Permissions::empty(),
     )
     .await?;
 
@@ -1751,9 +1803,20 @@ pub async fn delete_channel_role_overwrite(
     }))
 }
 
+/// Symmetric XOR diff of all permission bits added, removed, or modified across both `allow`
+/// and `deny` on a single channel overwrite (matching Discord's overwrite permission ceiling).
+fn compute_single_overwrite_diff_bits(
+    existing_allow: Permissions,
+    existing_deny: Permissions,
+    target_allow: Permissions,
+    target_deny: Permissions,
+) -> Permissions {
+    (existing_allow ^ target_allow) | (existing_deny ^ target_deny)
+}
+
 /// Pure actor-level RBAC check for editing/deleting a channel role permission overwrite.
 /// Prevents confused-deputy privilege escalation where a `MANAGE_GUILD` dashboard admin asks the
-/// bot to grant permissions or edit overwrites on channels/roles the actor could not modify
+/// bot to grant, deny, or clear permissions on channels/roles the actor could not modify
 /// directly in Discord.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_channel_overwrite_actor_access(
@@ -1764,7 +1827,10 @@ fn evaluate_channel_overwrite_actor_access(
     actor_channel_perms: Option<Permissions>,
     actor_top_rank: Option<(i16, Reverse<u64>)>,
     target_role_rank: (i16, Reverse<u64>),
-    allow: Permissions,
+    existing_allow: Permissions,
+    existing_deny: Permissions,
+    target_allow: Permissions,
+    target_deny: Permissions,
 ) -> Result<(), &'static str> {
     if actor_is_local_bypass || actor_is_bot_owner || actor_is_guild_owner {
         return Ok(());
@@ -1793,9 +1859,15 @@ fn evaluate_channel_overwrite_actor_access(
         );
     }
 
-    if !allow.is_empty() && !channel_perms.contains(allow) {
+    let modified_bits = compute_single_overwrite_diff_bits(
+        existing_allow,
+        existing_deny,
+        target_allow,
+        target_deny,
+    );
+    if !modified_bits.is_empty() && !channel_perms.contains(modified_bits) {
         return Err(
-            "You cannot grant channel permissions that you do not hold yourself in this channel.",
+            "You cannot grant, deny, or clear channel permissions that you do not hold yourself in this channel.",
         );
     }
 
@@ -1808,7 +1880,8 @@ async fn verify_channel_overwrite_access(
     actor: &StaffSession,
     channel_id: ChannelId,
     role_id: RoleId,
-    allow: Permissions,
+    target_allow: Permissions,
+    target_deny: Permissions,
 ) -> Result<(crate::state::DiscordHandle, String, String), ApiError> {
     let handle = state.discord_handle().await.ok_or_else(|| {
         ApiError::new(
@@ -1823,7 +1896,9 @@ async fn verify_channel_overwrite_access(
     let actor_uid = parse_actor_uid(actor);
     let actor_is_bot_owner = actor_uid.is_some_and(|uid| state.config.bot_owner_ids.contains(&uid));
 
-    let (channel_name, role_name, bot_can_manage) = handle
+    // Snapshot guild owner + cached bot/actor roles and fast-fail obvious RBAC violations before
+    // hitting Discord REST, while always verifying live REST roles/channel/member below.
+    let (guild_owner_id, cached_bot_roles, is_guild_owner) = handle
         .cache
         .guild(guild_id)
         .ok_or_else(|| {
@@ -1833,74 +1908,271 @@ async fn verify_channel_overwrite_access(
             )
         })
         .and_then(|guild| {
-            let ch = guild.viewable_channels.get(&channel_id).ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "Channel not found or not viewable by the bot.",
-                )
-            })?;
-            let role = guild.roles.get(&role_id).ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "Role not found in this Discord server.",
-                )
-            })?;
-            let target_role_rank = (role.position, Reverse(role.id.get()));
+            let owner_id = guild.owner_id;
+            let is_g_owner = actor_uid.is_some_and(|uid| UserId::new(uid) == owner_id);
+            let privileged = is_local_bypass || actor_is_bot_owner || is_g_owner;
 
-            if !is_local_bypass && !actor_is_bot_owner {
-                let uid = actor_uid.ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        "Could not verify your Discord identity for channel permission changes.",
-                    )
-                })?;
-                let actor_user_id = UserId::new(uid);
-                let is_guild_owner = guild.owner_id == actor_user_id;
-                let actor_member = guild.members.get(&actor_user_id);
-                let actor_guild_perms = actor_member.map(|m| guild.member_permissions(m));
-                let actor_channel_perms = actor_member.map(|m| guild.user_permissions_in(ch, m));
-                let actor_top_rank = actor_member.and_then(|m| {
-                    m.roles
-                        .iter()
-                        .filter_map(|rid| {
-                            guild
-                                .roles
-                                .get(rid)
-                                .map(|r| (r.position, Reverse(r.id.get())))
-                        })
-                        .max()
-                });
+            if !privileged && actor_uid.is_none() {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Could not verify your Discord identity for channel permission changes.",
+                ));
+            }
+
+            if !privileged
+                && let (Some(ch), Some(role), Some(uid)) = (
+                    guild.viewable_channels.get(&channel_id),
+                    guild.roles.get(&role_id),
+                    actor_uid,
+                )
+                && let Some(actor_member) = guild.members.get(&UserId::new(uid))
+            {
+                let (cached_ex_allow, cached_ex_deny) = ch
+                    .permission_overwrites
+                    .iter()
+                    .find(|ow| ow.kind == PermissionOverwriteType::Role(role_id))
+                    .map(|ow| (ow.allow, ow.deny))
+                    .unwrap_or((Permissions::empty(), Permissions::empty()));
+                let target_role_rank = (role.position, Reverse(role.id.get()));
+                let actor_guild_perms = Some(guild.member_permissions(actor_member));
+                let actor_channel_perms = Some(guild.user_permissions_in(ch, actor_member));
+                let actor_top_rank = actor_member
+                    .roles
+                    .iter()
+                    .filter_map(|rid| {
+                        guild
+                            .roles
+                            .get(rid)
+                            .map(|r| (r.position, Reverse(r.id.get())))
+                    })
+                    .max();
                 evaluate_channel_overwrite_actor_access(
                     is_local_bypass,
                     actor_is_bot_owner,
-                    is_guild_owner,
+                    is_g_owner,
                     actor_guild_perms,
                     actor_channel_perms,
                     actor_top_rank,
                     target_role_rank,
-                    allow,
+                    cached_ex_allow,
+                    cached_ex_deny,
+                    target_allow,
+                    target_deny,
                 )
                 .map_err(|msg| ApiError::new(StatusCode::FORBIDDEN, msg))?;
             }
 
-            let bot_can_manage = guild.members.get(&bot_uid).is_some_and(|bm| {
-                let perms = guild.user_permissions_in(ch, bm);
-                perms.administrator()
-                    || (perms.contains(Permissions::VIEW_CHANNEL)
-                        && perms.contains(Permissions::MANAGE_ROLES))
-            });
-            Ok((
-                ch.base.name.to_string(),
-                role.name.to_string(),
-                bot_can_manage,
-            ))
+            let bot_roles: Vec<RoleId> = guild
+                .members
+                .get(&bot_uid)
+                .map(|bm| bm.roles.iter().copied().collect())
+                .unwrap_or_default();
+            Ok((owner_id, bot_roles, is_g_owner))
         })?;
+
+    let actor_is_privileged_owner = is_local_bypass || actor_is_bot_owner || is_guild_owner;
+
+    // Fetch live Discord roles, live channel overwrites, live bot member, and (for non-owners)
+    // live actor member concurrently so stale cache can never bypass DENY/cleared-overwrite ceilings.
+    let (live_roles_res, live_channel_res, live_bot_member_res, live_actor_member_res) = tokio::join!(
+        guild_id.roles(&handle.http),
+        handle.http.get_channel(channel_id.widen()),
+        guild_id.member(&handle.http, bot_uid),
+        async {
+            if actor_is_privileged_owner {
+                None
+            } else {
+                let uid = actor_uid?;
+                Some(guild_id.member(&handle.http, UserId::new(uid)).await)
+            }
+        },
+    );
+
+    let live_roles_vec = live_roles_res.map_err(|err| {
+        warn!(guild_id = gid, error = %err, "Failed to fetch live guild roles for overwrite check");
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "Could not load live roles from Discord. Please try again.",
+        )
+    })?;
+    let live_roles_map: HashMap<RoleId, serenity::model::guild::Role> =
+        live_roles_vec.into_iter().map(|r| (r.id, r)).collect();
+
+    let live_channel = match live_channel_res {
+        Ok(serenity::model::channel::Channel::GuildViewable(gc))
+            if gc.base.guild_id == guild_id =>
+        {
+            gc
+        }
+        Ok(_) => {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "Channel not found in this Discord server.",
+            ));
+        }
+        Err(serenity::Error::Http(ref err))
+            if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+        {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "Channel not found in this Discord server.",
+            ));
+        }
+        Err(err) => {
+            warn!(
+                guild_id = gid,
+                channel_id = channel_id.get(),
+                error = %err,
+                "Failed to fetch live channel state for overwrite check"
+            );
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "Could not load live channel permissions from Discord. Please try again.",
+            ));
+        }
+    };
+
+    let live_role = live_roles_map.get(&role_id).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Role not found in this Discord server.",
+        )
+    })?;
+    let live_target_role_rank = (live_role.position, Reverse(live_role.id.get()));
+
+    let (live_existing_allow, live_existing_deny) = live_channel
+        .permission_overwrites
+        .iter()
+        .find(|ow| ow.kind == PermissionOverwriteType::Role(role_id))
+        .map(|ow| (ow.allow, ow.deny))
+        .unwrap_or((Permissions::empty(), Permissions::empty()));
+
+    let everyone_role_id = RoleId::new(gid);
+    let live_everyone_perms = live_roles_map
+        .get(&everyone_role_id)
+        .map(|r| r.permissions)
+        .unwrap_or_else(Permissions::empty);
+
+    if !actor_is_privileged_owner {
+        let uid = actor_uid.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Could not verify your Discord identity for channel permission changes.",
+            )
+        })?;
+        let actor_member = match live_actor_member_res {
+            Some(Ok(m)) => m,
+            Some(Err(serenity::Error::Http(ref err)))
+                if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+            {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Could not verify your live Discord membership in this server.",
+                ));
+            }
+            Some(Err(err)) => {
+                warn!(
+                    guild_id = gid,
+                    actor_uid = uid,
+                    error = %err,
+                    "Failed to fetch live actor member for channel overwrite check"
+                );
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "Could not verify your live Discord permissions right now. Please try again.",
+                ));
+            }
+            None => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Could not verify your Discord identity for channel permission changes.",
+                ));
+            }
+        };
+
+        let actor_role_ids: Vec<RoleId> = actor_member.roles.iter().copied().collect();
+        let mut live_actor_guild_perms = live_everyone_perms;
+        let mut live_actor_top_rank: Option<(i16, Reverse<u64>)> = None;
+        for rid in &actor_role_ids {
+            if let Some(r) = live_roles_map.get(rid) {
+                live_actor_guild_perms |= r.permissions;
+                let rank = (r.position, Reverse(r.id.get()));
+                if live_actor_top_rank.is_none_or(|cur| rank > cur) {
+                    live_actor_top_rank = Some(rank);
+                }
+            }
+        }
+        let live_actor_channel_perms = compute_live_member_channel_permissions(
+            guild_owner_id,
+            everyone_role_id,
+            live_everyone_perms,
+            &live_roles_map,
+            UserId::new(uid),
+            &actor_role_ids,
+            &live_channel.permission_overwrites,
+        );
+        evaluate_channel_overwrite_actor_access(
+            is_local_bypass,
+            actor_is_bot_owner,
+            is_guild_owner,
+            Some(live_actor_guild_perms),
+            Some(live_actor_channel_perms),
+            live_actor_top_rank,
+            live_target_role_rank,
+            live_existing_allow,
+            live_existing_deny,
+            target_allow,
+            target_deny,
+        )
+        .map_err(|msg| ApiError::new(StatusCode::FORBIDDEN, msg))?;
+    }
+
+    let live_bot_role_ids: Vec<RoleId> = match live_bot_member_res {
+        Ok(bm) => bm.roles.iter().copied().collect(),
+        Err(_) => cached_bot_roles,
+    };
+    let live_bot_channel_perms = compute_live_member_channel_permissions(
+        guild_owner_id,
+        everyone_role_id,
+        live_everyone_perms,
+        &live_roles_map,
+        bot_uid,
+        &live_bot_role_ids,
+        &live_channel.permission_overwrites,
+    );
+    let modified_bits = compute_single_overwrite_diff_bits(
+        live_existing_allow,
+        live_existing_deny,
+        target_allow,
+        target_deny,
+    );
+    let bot_can_manage = live_bot_channel_perms.administrator()
+        || (live_bot_channel_perms.contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_ROLES)
+            && live_bot_channel_perms.contains(modified_bits));
+
+    let channel_name = live_channel.base.name.to_string();
+    let role_name = live_role.name.to_string();
 
     if !bot_can_manage {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             format!(
-                "The bot needs View Channel + Manage Roles permissions in #{channel_name} to edit overwrites."
+                "The bot needs View Channel, Manage Roles, and every permission being modified in #{channel_name} to edit overwrites."
+            ),
+        ));
+    }
+
+    // [MOD-03 / CHAOS-03] Active /lock guard (matching channels_studio.rs): prevent silently
+    // breaking an active channel lock or letting timed auto-unlock clobber edits made during lock.
+    let active_locks = db::channel_locks::get_lock_snapshots(&state.pool, gid, channel_id.get())
+        .await
+        .map_err(|err| super::internal_db_error("get_lock_snapshots", err))?;
+    if !active_locks.is_empty() {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "channel_locked",
+            format!(
+                "#{channel_name} currently has an active /lock. Unlock it first before editing channel permission overwrites."
             ),
         ));
     }
@@ -1929,7 +2201,10 @@ mod tests {
                 None,
                 None,
                 higher_role,
+                Permissions::empty(),
+                Permissions::empty(),
                 Permissions::MANAGE_WEBHOOKS,
+                Permissions::empty(),
             )
             .is_ok()
         );
@@ -1942,7 +2217,10 @@ mod tests {
                 None,
                 None,
                 higher_role,
+                Permissions::empty(),
+                Permissions::empty(),
                 Permissions::MANAGE_WEBHOOKS,
+                Permissions::empty(),
             )
             .is_ok()
         );
@@ -1955,7 +2233,10 @@ mod tests {
                 None,
                 None,
                 higher_role,
+                Permissions::empty(),
+                Permissions::empty(),
                 Permissions::MANAGE_WEBHOOKS,
+                Permissions::empty(),
             )
             .is_ok()
         );
@@ -1968,7 +2249,10 @@ mod tests {
                 Some(Permissions::empty()),
                 actor_top,
                 higher_role,
+                Permissions::empty(),
+                Permissions::empty(),
                 Permissions::MANAGE_WEBHOOKS,
+                Permissions::empty(),
             )
             .is_ok()
         );
@@ -1983,7 +2267,10 @@ mod tests {
                 None,
                 None,
                 lower_role,
+                Permissions::empty(),
+                Permissions::empty(),
                 Permissions::SEND_MESSAGES,
+                Permissions::empty(),
             )
             .is_err()
         );
@@ -1998,7 +2285,10 @@ mod tests {
                 Some(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES),
                 actor_top,
                 lower_role,
+                Permissions::empty(),
+                Permissions::empty(),
                 Permissions::SEND_MESSAGES,
+                Permissions::empty(),
             )
             .is_err()
         );
@@ -2013,6 +2303,9 @@ mod tests {
                 Some(Permissions::MANAGE_ROLES),
                 actor_top,
                 lower_role,
+                Permissions::empty(),
+                Permissions::empty(),
+                Permissions::empty(),
                 Permissions::empty(),
             )
             .is_err()
@@ -2033,46 +2326,119 @@ mod tests {
                     ),
                     actor_top,
                     bad_target,
+                    Permissions::empty(),
+                    Permissions::empty(),
                     Permissions::SEND_MESSAGES,
+                    Permissions::empty(),
                 )
                 .is_err()
             );
         }
 
         // Granting permission bits the actor does not hold in the channel is blocked.
+        let scoped_channel_perms =
+            Permissions::VIEW_CHANNEL | Permissions::MANAGE_ROLES | Permissions::SEND_MESSAGES;
         assert!(
             evaluate_channel_overwrite_actor_access(
                 false,
                 false,
                 false,
                 Some(Permissions::MANAGE_GUILD | Permissions::MANAGE_ROLES),
-                Some(
-                    Permissions::VIEW_CHANNEL
-                        | Permissions::MANAGE_ROLES
-                        | Permissions::SEND_MESSAGES
-                ),
+                Some(scoped_channel_perms),
                 actor_top,
                 lower_role,
+                Permissions::empty(),
+                Permissions::empty(),
                 Permissions::SEND_MESSAGES | Permissions::MANAGE_WEBHOOKS,
+                Permissions::empty(),
             )
             .is_err()
         );
 
-        // Actor with VIEW_CHANNEL + MANAGE_ROLES + strictly higher rank + all granted bits succeeds.
+        // [STUDIO-02] Setting DENY bits the actor does not hold is blocked.
         assert!(
             evaluate_channel_overwrite_actor_access(
                 false,
                 false,
                 false,
                 Some(Permissions::MANAGE_GUILD | Permissions::MANAGE_ROLES),
-                Some(
-                    Permissions::VIEW_CHANNEL
-                        | Permissions::MANAGE_ROLES
-                        | Permissions::SEND_MESSAGES
-                ),
+                Some(scoped_channel_perms),
                 actor_top,
                 lower_role,
+                Permissions::empty(),
+                Permissions::empty(),
+                Permissions::empty(),
+                Permissions::MANAGE_WEBHOOKS,
+            )
+            .is_err()
+        );
+
+        // [STUDIO-02] Clearing existing out-of-ceiling allow or deny bits (including DELETE) is blocked.
+        assert!(
+            evaluate_channel_overwrite_actor_access(
+                false,
+                false,
+                false,
+                Some(Permissions::MANAGE_GUILD | Permissions::MANAGE_ROLES),
+                Some(scoped_channel_perms),
+                actor_top,
+                lower_role,
+                Permissions::MANAGE_WEBHOOKS,
+                Permissions::empty(),
+                Permissions::empty(),
+                Permissions::empty(),
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_channel_overwrite_actor_access(
+                false,
+                false,
+                false,
+                Some(Permissions::MANAGE_GUILD | Permissions::MANAGE_ROLES),
+                Some(scoped_channel_perms),
+                actor_top,
+                lower_role,
+                Permissions::empty(),
+                Permissions::MANAGE_CHANNELS,
+                Permissions::empty(),
+                Permissions::empty(),
+            )
+            .is_err()
+        );
+
+        // [STUDIO-02] Preserving untouched out-of-ceiling bits while modifying an in-ceiling bit succeeds.
+        assert!(
+            evaluate_channel_overwrite_actor_access(
+                false,
+                false,
+                false,
+                Some(Permissions::MANAGE_GUILD | Permissions::MANAGE_ROLES),
+                Some(scoped_channel_perms),
+                actor_top,
+                lower_role,
+                Permissions::MANAGE_WEBHOOKS,
+                Permissions::MANAGE_CHANNELS | Permissions::SEND_MESSAGES,
+                Permissions::MANAGE_WEBHOOKS | Permissions::SEND_MESSAGES,
+                Permissions::MANAGE_CHANNELS,
+            )
+            .is_ok()
+        );
+
+        // Actor with VIEW_CHANNEL + MANAGE_ROLES + strictly higher rank + all modified bits succeeds.
+        assert!(
+            evaluate_channel_overwrite_actor_access(
+                false,
+                false,
+                false,
+                Some(Permissions::MANAGE_GUILD | Permissions::MANAGE_ROLES),
+                Some(scoped_channel_perms),
+                actor_top,
+                lower_role,
+                Permissions::empty(),
+                Permissions::empty(),
                 Permissions::SEND_MESSAGES,
+                Permissions::empty(),
             )
             .is_ok()
         );

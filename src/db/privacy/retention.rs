@@ -9,6 +9,8 @@ use super::{DsrArchiveRow, DsrRow, PrivacyResult, dsr, hash_user_id_for_archive}
 pub struct RetentionRunReport {
     pub dsrs_archived: i64,
     pub dsrs_skipped_integrity: i64,
+    pub dsr_archive_skipped_missing_secret: bool,
+    pub abandoned_dsrs_scrubbed: i64,
     pub lifted_restrictions_anonymized: i64,
     pub revoked_consents_scrubbed: i64,
     pub stale_sessions_pruned: i64,
@@ -30,119 +32,161 @@ pub struct RetentionRunReport {
 /// Daily GDPR data-retention sweep:
 /// 1. Archives finalized DSRs past `dsr_archive_days` into `dsr_compliance_archive` with RFC 2104
 ///    HMAC-SHA256 user-ID hashes (requiring a >=32-char dedicated secret), verifying byte-for-byte
-///    archive integrity BEFORE deleting live rows (fail-closed).
+///    archive integrity BEFORE deleting live rows (fail-closed). If `PRIVACY_ARCHIVE_HASH_SECRET`
+///    is missing or shorter than 32 chars, Step 1 is skipped with
+///    `report.dsr_archive_skipped_missing_secret = true`, while Steps 2–12 still execute daily.
+///    Also closes & scrubs abandoned unclosed DSRs older than 90 days.
 /// 2. Anonymizes `lifted_by` on lifted `processing_restrictions` older than 365 days.
 /// 3. Prunes expired/revoked `sessions`.
 /// 4. Scrubs old revoked consent rows older than 730 days (`user_id = 0` to preserve Art. 7 evidence).
 /// 5. Prunes aged guild-scoped SAM runs (cascading history), Goose arsenal/activity/credits, and
 ///    donation challenges/webhooks/reconciliation runs/claim audit events.
-pub async fn run_retention_cleanup(
+pub async fn run_retention_cleanup<'a>(
     pool: &PgPool,
     guild_id: u64,
-    archive_hash_secret: &str,
+    archive_hash_secret: impl Into<Option<&'a str>>,
 ) -> PrivacyResult<RetentionRunReport> {
-    // Fail closed upfront if PRIVACY_ARCHIVE_HASH_SECRET is missing or shorter than 32 chars.
-    let _ = hash_user_id_for_archive(0, archive_hash_secret)?;
-
     let settings = dsr::get_privacy_settings(pool, guild_id).await?;
     let mut report = RetentionRunReport::default();
 
-    let dsr_cutoff = (Utc::now() - Duration::days(settings.dsr_archive_days))
+    // 1a. Scrub and close abandoned unclosed DSRs (>90 days without activity) so plaintext
+    //     requester PII (`discord_username`, `requester_notes`) cannot linger indefinitely.
+    let abandoned_dsr_cutoff = (Utc::now() - Duration::days(90))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
-
-    let old_dsrs: Vec<DsrRow> = sqlx::query_as(
+    report.abandoned_dsrs_scrubbed = sqlx::query(
         r#"
-        SELECT
-            id, guild_id, discord_user_id, discord_username, request_type, status,
-            identity_verified, identity_verified_by, identity_verified_at,
-            requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
-        FROM data_subject_requests
+        UPDATE data_subject_requests
+        SET status = 'rejected',
+            discord_username = NULL,
+            requester_notes = CASE WHEN requester_notes = '' THEN '' ELSE '[redacted]' END,
+            admin_notes = CASE
+                WHEN admin_notes = '' THEN 'Auto-closed after 90 days of inactivity (GDPR storage limitation).'
+                ELSE admin_notes || E'\nAuto-closed after 90 days of inactivity (GDPR storage limitation).'
+            END,
+            completed_at = COALESCE(completed_at, utc_now_iso()),
+            updated_at = utc_now_iso()
         WHERE guild_id = $1
-          AND status IN ('completed', 'rejected')
-          AND COALESCE(completed_at, updated_at) < $2
-        ORDER BY id ASC
-        LIMIT 500
+          AND status IN ('pending', 'in_progress')
+          AND updated_at < $2
         "#,
     )
     .bind(guild_id as i64)
-    .bind(&dsr_cutoff)
-    .fetch_all(pool)
-    .await?;
+    .bind(&abandoned_dsr_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
 
-    for row in old_dsrs {
-        let user_hash = hash_user_id_for_archive(row.discord_user_id, archive_hash_secret)?;
-        let mut tx = pool.begin().await?;
+    // 1b. Archive finalized DSRs past `dsr_archive_days` when a valid >=32-char secret is set.
+    let valid_secret = archive_hash_secret
+        .into()
+        .map(str::trim)
+        .filter(|s| hash_user_id_for_archive(0, s).is_ok());
 
-        let inserted: Option<(i64,)> = sqlx::query_as(
+    if let Some(secret) = valid_secret {
+        let dsr_cutoff = (Utc::now() - Duration::days(settings.dsr_archive_days))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+
+        let old_dsrs: Vec<DsrRow> = sqlx::query_as(
             r#"
-            INSERT INTO dsr_compliance_archive (
-                guild_id, original_dsr_id, user_id_hash, request_type, final_status,
-                identity_verified, requested_at, completed_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            ON CONFLICT (original_dsr_id) DO NOTHING
-            RETURNING id
+            SELECT
+                id, guild_id, discord_user_id, discord_username, request_type, status,
+                identity_verified, identity_verified_by, identity_verified_at,
+                requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
+            FROM data_subject_requests
+            WHERE guild_id = $1
+              AND status IN ('completed', 'rejected')
+              AND COALESCE(completed_at, updated_at) < $2
+            ORDER BY id ASC
+            LIMIT 500
             "#,
         )
-        .bind(row.guild_id)
-        .bind(row.id)
-        .bind(&user_hash)
-        .bind(&row.request_type)
-        .bind(&row.status)
-        .bind(row.identity_verified)
-        .bind(&row.created_at)
-        .bind(&row.completed_at)
-        .fetch_optional(&mut *tx)
+        .bind(guild_id as i64)
+        .bind(&dsr_cutoff)
+        .fetch_all(pool)
         .await?;
 
-        let verified_archive = if inserted.is_some() {
-            true
-        } else {
-            // Archive row already exists — verify every integrity field before deleting live row (fail-closed!)
-            let existing: Option<DsrArchiveRow> = sqlx::query_as(
+        for row in old_dsrs {
+            let user_hash = hash_user_id_for_archive(row.discord_user_id, secret)?;
+            let mut tx = pool.begin().await?;
+
+            let inserted: Option<(i64,)> = sqlx::query_as(
                 r#"
-                SELECT
-                    id, original_dsr_id, user_id_hash, request_type, final_status,
-                    identity_verified, requested_at, completed_at, archived_at
-                FROM dsr_compliance_archive
-                WHERE original_dsr_id = $1
+                INSERT INTO dsr_compliance_archive (
+                    guild_id, original_dsr_id, user_id_hash, request_type, final_status,
+                    identity_verified, requested_at, completed_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT (original_dsr_id) DO NOTHING
+                RETURNING id
                 "#,
             )
+            .bind(row.guild_id)
             .bind(row.id)
+            .bind(&user_hash)
+            .bind(&row.request_type)
+            .bind(&row.status)
+            .bind(row.identity_verified)
+            .bind(&row.created_at)
+            .bind(&row.completed_at)
             .fetch_optional(&mut *tx)
             .await?;
 
-            match existing {
-                Some(arch) => {
-                    arch.user_id_hash == user_hash
-                        && arch.request_type == row.request_type
-                        && arch.final_status == row.status
-                        && arch.identity_verified == row.identity_verified
-                        && arch.requested_at == row.created_at
-                        && arch.completed_at == row.completed_at
+            let verified_archive = if inserted.is_some() {
+                true
+            } else {
+                // Archive row already exists — verify every integrity field before deleting live row (fail-closed!)
+                let existing: Option<DsrArchiveRow> = sqlx::query_as(
+                    r#"
+                    SELECT
+                        id, original_dsr_id, user_id_hash, request_type, final_status,
+                        identity_verified, requested_at, completed_at, archived_at
+                    FROM dsr_compliance_archive
+                    WHERE original_dsr_id = $1
+                    "#,
+                )
+                .bind(row.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+                match existing {
+                    Some(arch) => {
+                        arch.user_id_hash == user_hash
+                            && arch.request_type == row.request_type
+                            && arch.final_status == row.status
+                            && arch.identity_verified == row.identity_verified
+                            && arch.requested_at == row.created_at
+                            && arch.completed_at == row.completed_at
+                    }
+                    None => false,
                 }
-                None => false,
+            };
+
+            if !verified_archive {
+                warn!(
+                    dsr_id = row.id,
+                    "DSR compliance archive integrity mismatch; retaining live row for manual inspection"
+                );
+                tx.rollback().await?;
+                report.dsrs_skipped_integrity += 1;
+                continue;
             }
-        };
 
-        if !verified_archive {
-            warn!(
-                dsr_id = row.id,
-                "DSR compliance archive integrity mismatch; retaining live row for manual inspection"
-            );
-            tx.rollback().await?;
-            report.dsrs_skipped_integrity += 1;
-            continue;
+            sqlx::query("DELETE FROM data_subject_requests WHERE id = $1")
+                .bind(row.id)
+                .execute(&mut *tx)
+                .await?;
+
+            tx.commit().await?;
+            report.dsrs_archived += 1;
         }
-
-        sqlx::query("DELETE FROM data_subject_requests WHERE id = $1")
-            .bind(row.id)
-            .execute(&mut *tx)
-            .await?;
-
-        tx.commit().await?;
-        report.dsrs_archived += 1;
+    } else {
+        report.dsr_archive_skipped_missing_secret = true;
+        warn!(
+            guild_id,
+            "Skipping DSR compliance archiving (Step 1): PRIVACY_ARCHIVE_HASH_SECRET (min 32 chars) is not configured; continuing with retention Steps 2–12"
+        );
     }
 
     // 2. Anonymize lifted_by on lifted restrictions older than 365 days within this guild's privacy scope

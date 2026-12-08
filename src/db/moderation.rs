@@ -101,6 +101,8 @@ pub async fn record_case_with_id(
     severity_weight: i64,
     duration_minutes: Option<i64>,
 ) -> sqlx::Result<i64> {
+    let clean_action = serde_snowflake::strip_nul_bytes(action);
+    let clean_reason = serde_snowflake::strip_nul_bytes(reason);
     let clean_track = if track == "content" {
         "content"
     } else {
@@ -118,11 +120,11 @@ pub async fn record_case_with_id(
     )
     .bind(case_id)
     .bind(guild_id as i64)
-    .bind(action)
+    .bind(clean_action.as_ref())
     .bind(target_user_id.map(|id| id as i64))
     .bind(channel_id.map(|id| id as i64))
     .bind(moderator_id as i64)
-    .bind(reason)
+    .bind(clean_reason.as_ref())
     .bind(clean_track)
     .bind(severity_weight.max(0))
     .bind(duration_minutes)
@@ -145,6 +147,8 @@ pub async fn record_case(
     severity_weight: i64,
     duration_minutes: Option<i64>,
 ) -> sqlx::Result<i64> {
+    let clean_action = serde_snowflake::strip_nul_bytes(action);
+    let clean_reason = serde_snowflake::strip_nul_bytes(reason);
     let clean_track = if track == "content" {
         "content"
     } else {
@@ -161,11 +165,11 @@ pub async fn record_case(
         "#,
     )
     .bind(guild_id as i64)
-    .bind(action)
+    .bind(clean_action.as_ref())
     .bind(target_user_id.map(|id| id as i64))
     .bind(channel_id.map(|id| id as i64))
     .bind(moderator_id as i64)
-    .bind(reason)
+    .bind(clean_reason.as_ref())
     .bind(clean_track)
     .bind(severity_weight.max(0))
     .bind(duration_minutes)
@@ -180,15 +184,32 @@ pub async fn list_actions_filtered(
     guild_id: u64,
     filter: &ModerationLogFilter<'_>,
 ) -> sqlx::Result<(Vec<ModerationLogRow>, i64)> {
-    let action_clean = filter.action.map(str::trim).filter(|s| !s.is_empty());
-    let category_clean = filter.category.map(str::trim).filter(|s| !s.is_empty());
+    let action_clean = filter
+        .action
+        .map(serde_snowflake::strip_nul_bytes)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let category_clean = filter
+        .category
+        .map(serde_snowflake::strip_nul_bytes)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let search_escaped = filter
         .search
-        .map(str::trim)
+        .map(serde_snowflake::strip_nul_bytes)
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .map(crate::db::escape_like_pattern);
-    let from_clean = filter.from.map(str::trim).filter(|s| !s.is_empty());
-    let to_clean = filter.to.map(str::trim).filter(|s| !s.is_empty());
+        .map(|s| crate::db::escape_like_pattern(&s));
+    let from_clean = filter
+        .from
+        .map(serde_snowflake::strip_nul_bytes)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let to_clean = filter
+        .to
+        .map(serde_snowflake::strip_nul_bytes)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let limit = filter.limit.clamp(1, 200);
     let offset = filter.offset.max(0);
 
@@ -215,14 +236,14 @@ pub async fn list_actions_filtered(
         "#,
     )
     .bind(guild_id as i64)
-    .bind(action_clean)
-    .bind(category_clean)
+    .bind(action_clean.as_deref())
+    .bind(category_clean.as_deref())
     .bind(filter.target_user_id.map(|id| id as i64))
     .bind(filter.moderator_id.map(|id| id as i64))
     .bind(filter.channel_id.map(|id| id as i64))
     .bind(search_escaped.as_deref())
-    .bind(from_clean)
-    .bind(to_clean)
+    .bind(from_clean.as_deref())
+    .bind(to_clean.as_deref())
     .bind(filter.disciplinary_only)
     .fetch_one(pool)
     .await?;
@@ -253,14 +274,14 @@ pub async fn list_actions_filtered(
         "#,
     )
     .bind(guild_id as i64)
-    .bind(action_clean)
-    .bind(category_clean)
+    .bind(action_clean.as_deref())
+    .bind(category_clean.as_deref())
     .bind(filter.target_user_id.map(|id| id as i64))
     .bind(filter.moderator_id.map(|id| id as i64))
     .bind(filter.channel_id.map(|id| id as i64))
     .bind(search_escaped.as_deref())
-    .bind(from_clean)
-    .bind(to_clean)
+    .bind(from_clean.as_deref())
+    .bind(to_clean.as_deref())
     .bind(filter.disciplinary_only)
     .bind(limit)
     .bind(offset)

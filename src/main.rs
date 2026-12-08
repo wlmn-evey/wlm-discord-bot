@@ -72,7 +72,7 @@ async fn main() -> anyhow::Result<()> {
     info!(addr = %config.api_bind_addr, "Dashboard API listening");
 
     let server_shutdown = shutdown.clone();
-    axum::serve(
+    let server_res = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
@@ -80,12 +80,20 @@ async fn main() -> anyhow::Result<()> {
         server_shutdown.cancelled().await;
         info!("Shutting down Dashboard API server...");
     })
-    .await
-    .context("API server exited with error")?;
+    .await;
+
+    state.shutdown.cancel();
 
     if let Some(handle) = bot_handle {
-        let _ = handle.await;
+        match tokio::time::timeout(std::time::Duration::from_secs(5), handle).await {
+            Ok(_) => {}
+            Err(_) => warn!("Timed out waiting for Discord bot gateway loop to exit"),
+        }
     }
+
+    bot::shutdown_runtime_gracefully(&state, std::time::Duration::from_secs(20)).await;
+
+    server_res.context("API server exited with error")?;
 
     info!("Shutdown complete.");
     Ok(())

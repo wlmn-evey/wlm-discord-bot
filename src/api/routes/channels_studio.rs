@@ -591,16 +591,53 @@ pub fn compute_channel_sync_status(
     }
 }
 
-fn compute_overwrites_allow_bits(overwrites: &[PermissionOverwrite]) -> Permissions {
-    overwrites
-        .iter()
-        .fold(Permissions::empty(), |acc, ow| acc | ow.allow)
+/// Compute the symmetric permission diff bitmask across every added, removed, or changed `allow`
+/// and `deny` bit when replacing `existing_overwrites` with `target_overwrites` (`[STUDIO-02]`).
+/// For new/cloned channels (`existing_overwrites = &[]`), unions `ow.allow | ow.deny` for every target.
+fn compute_overwrite_diff_bits(
+    existing_overwrites: &[PermissionOverwrite],
+    target_overwrites: &[PermissionOverwrite],
+) -> Permissions {
+    let to_map =
+        |ows: &[PermissionOverwrite]| -> HashMap<OverwriteKey, (Permissions, Permissions)> {
+            let mut map = HashMap::with_capacity(ows.len());
+            for ow in ows {
+                if ow.allow.is_empty() && ow.deny.is_empty() {
+                    continue;
+                }
+                let key = match ow.kind {
+                    PermissionOverwriteType::Role(rid) => OverwriteKey::Role(rid.get()),
+                    PermissionOverwriteType::Member(uid) => OverwriteKey::Member(uid.get()),
+                    _ => continue,
+                };
+                map.insert(key, (ow.allow, ow.deny));
+            }
+            map
+        };
+
+    let existing_map = to_map(existing_overwrites);
+    let target_map = to_map(target_overwrites);
+    let mut diff = Permissions::empty();
+
+    for (key, &(ex_allow, ex_deny)) in &existing_map {
+        let (t_allow, t_deny) = target_map
+            .get(key)
+            .copied()
+            .unwrap_or((Permissions::empty(), Permissions::empty()));
+        diff |= (ex_allow ^ t_allow) | (ex_deny ^ t_deny);
+    }
+    for (key, &(t_allow, t_deny)) in &target_map {
+        if !existing_map.contains_key(key) {
+            diff |= t_allow | t_deny;
+        }
+    }
+    diff
 }
 
 /// Pure actor-level RBAC check for Channels & Categories Studio mutations.
 /// Prevents confused-deputy escalation by requiring live Discord `MANAGE_CHANNELS`
-/// (plus `VIEW_CHANNEL` on existing channels, and `MANAGE_ROLES` + holding every copied `allow`
-/// bit whenever syncing or copying permission overwrites).
+/// (plus `VIEW_CHANNEL` on existing channels, and `MANAGE_ROLES` + holding every modified
+/// `allow | deny` diff bit whenever syncing or copying permission overwrites).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_channel_studio_actor_access(
     actor_is_local_bypass: bool,
@@ -609,7 +646,7 @@ pub fn evaluate_channel_studio_actor_access(
     actor_guild_perms: Option<Permissions>,
     actor_channel_perms: Option<Permissions>,
     require_manage_roles: bool,
-    grant_allow_bits: Permissions,
+    required_overwrite_bits: Permissions,
 ) -> Result<(), &'static str> {
     if actor_is_local_bypass || actor_is_bot_owner || actor_is_guild_owner {
         return Ok(());
@@ -638,9 +675,11 @@ pub fn evaluate_channel_studio_actor_access(
                     "You need Manage Permissions (Manage Roles) in Discord to sync or copy channel permissions.",
                 );
             }
-            if !grant_allow_bits.is_empty() && !channel_perms.contains(grant_allow_bits) {
+            if !required_overwrite_bits.is_empty()
+                && !channel_perms.contains(required_overwrite_bits)
+            {
                 return Err(
-                    "You cannot sync or copy channel permission overwrites that grant permissions you do not hold yourself.",
+                    "You cannot sync or copy channel permission overwrites that grant, deny, or clear permissions you do not hold yourself.",
                 );
             }
         }
@@ -654,9 +693,9 @@ pub fn evaluate_channel_studio_actor_access(
         if !guild_perms.contains(Permissions::MANAGE_ROLES) {
             return Err("You need Manage Roles in Discord to sync or copy channel permissions.");
         }
-        if !grant_allow_bits.is_empty() && !guild_perms.contains(grant_allow_bits) {
+        if !required_overwrite_bits.is_empty() && !guild_perms.contains(required_overwrite_bits) {
             return Err(
-                "You cannot sync or copy channel permission overwrites that grant permissions you do not hold yourself.",
+                "You cannot sync or copy channel permission overwrites that grant, deny, or clear permissions you do not hold yourself.",
             );
         }
     }
@@ -1803,6 +1842,9 @@ struct LiveStudioGuildContext {
     actor_role_ids: Option<Vec<RoleId>>,
     actor_guild_perms: Option<Permissions>,
     channels: HashMap<ChannelId, GuildChannel>,
+    /// True child count per category across ALL live guild channels (including hidden channels)
+    /// so Discord's 50-channel-per-category limit is enforced accurately without leaking hidden items.
+    category_child_counts: HashMap<ChannelId, usize>,
 }
 
 impl LiveStudioGuildContext {
@@ -1862,17 +1904,52 @@ impl LiveStudioGuildContext {
         if perms.administrator() {
             return true;
         }
-        let required_allow = compute_overwrites_allow_bits(target_overwrites);
+        let required_bits =
+            compute_overwrite_diff_bits(&ch.permission_overwrites, target_overwrites);
         perms.contains(
             Permissions::VIEW_CHANNEL | Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES,
-        ) && perms.contains(required_allow)
+        ) && perms.contains(required_bits)
+    }
+
+    fn bot_can_create_with_overwrites(
+        &self,
+        parent: Option<&GuildChannel>,
+        overwrites: &[PermissionOverwrite],
+    ) -> bool {
+        if self.bot_is_admin {
+            return true;
+        }
+        let required_bits = compute_overwrite_diff_bits(&[], overwrites);
+        match parent {
+            Some(p) => {
+                let perms = self.bot_perms_in(p);
+                perms.administrator()
+                    || (perms.contains(
+                        Permissions::VIEW_CHANNEL
+                            | Permissions::MANAGE_CHANNELS
+                            | Permissions::MANAGE_ROLES,
+                    ) && perms.contains(required_bits))
+            }
+            None => {
+                self.bot_can_manage_channels
+                    && self.bot_can_manage_roles
+                    && self.bot_guild_perms.contains(required_bits)
+            }
+        }
+    }
+
+    fn category_child_count(&self, category_id: ChannelId) -> usize {
+        self.category_child_counts
+            .get(&category_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn verify_actor_access(
         &self,
         channel: Option<&GuildChannel>,
         require_manage_roles: bool,
-        grant_allow_bits: Permissions,
+        required_overwrite_bits: Permissions,
     ) -> Result<(), ApiError> {
         let ch_perms = channel.and_then(|ch| self.actor_perms_in(ch));
         evaluate_channel_studio_actor_access(
@@ -1882,7 +1959,7 @@ impl LiveStudioGuildContext {
             self.actor_guild_perms,
             ch_perms,
             require_manage_roles,
-            grant_allow_bits,
+            required_overwrite_bits,
         )
         .map_err(|msg| ApiError::new(StatusCode::FORBIDDEN, msg))
     }
@@ -1934,8 +2011,48 @@ fn partition_viewable_channels(
     (viewable, hidden)
 }
 
-/// Loads live Discord channels + bot member (with cache fallback) and extracts lightweight guild
-/// metadata, dropping the Serenity `DashMap` read guard immediately before returning.
+#[allow(clippy::too_many_arguments)]
+fn partition_actor_viewable_channels(
+    bot_viewable: HashMap<ChannelId, GuildChannel>,
+    actor_sees_all: bool,
+    guild_owner_id: UserId,
+    everyone_role_id: RoleId,
+    everyone_perms: Permissions,
+    roles_map: &HashMap<RoleId, serenity::model::guild::Role>,
+    actor_uid: Option<UserId>,
+    actor_role_ids: Option<&[RoleId]>,
+) -> (HashMap<ChannelId, GuildChannel>, usize) {
+    if actor_sees_all {
+        return (bot_viewable, 0);
+    }
+    let (Some(uid), Some(roles)) = (actor_uid, actor_role_ids) else {
+        let hidden = bot_viewable.len();
+        return (HashMap::new(), hidden);
+    };
+    let mut visible = HashMap::with_capacity(bot_viewable.len());
+    let mut hidden = 0usize;
+    for (cid, ch) in bot_viewable {
+        let perms = compute_live_member_channel_perms(
+            guild_owner_id,
+            everyone_role_id,
+            everyone_perms,
+            roles_map,
+            uid,
+            roles,
+            &ch.permission_overwrites,
+        );
+        if perms.administrator() || perms.contains(Permissions::VIEW_CHANNEL) {
+            visible.insert(cid, ch);
+        } else {
+            hidden += 1;
+        }
+    }
+    (visible, hidden)
+}
+
+/// Loads live Discord channels, roles, bot member, and actor member (with safe cache fallback for
+/// read-only snapshots) and extracts lightweight guild metadata, dropping the Serenity `DashMap`
+/// read guard immediately before returning.
 async fn load_live_studio_context(
     state: &AppState,
     gid: u64,
@@ -1947,9 +2064,26 @@ async fn load_live_studio_context(
     let guild_id = GuildId::new(gid);
     let bot_uid = handle.cache.current_user().id;
 
-    let (live_channels_res, live_bot_member_res) = tokio::join!(
+    let is_local_bypass =
+        actor.session_id.is_none() && state.config.local_unauthenticated_bypass_enabled();
+    let actor_uid_u64 = parse_actor_uid(actor);
+    let actor_is_bot_owner =
+        actor_uid_u64.is_some_and(|uid| state.config.bot_owner_ids.contains(&uid));
+    let actor_uid = actor_uid_u64.map(UserId::new);
+
+    let (live_channels_res, live_roles_res, live_bot_member_res, live_actor_member_res) = tokio::join!(
         guild_id.channels(&handle.http),
+        guild_id.roles(&handle.http),
         guild_id.member(&handle.http, bot_uid),
+        async {
+            if is_local_bypass || actor_is_bot_owner {
+                return None;
+            }
+            match actor_uid {
+                Some(uid) => Some(guild_id.member(&handle.http, uid).await),
+                None => None,
+            }
+        },
     );
     let live_channels_opt: Option<HashMap<ChannelId, GuildChannel>> =
         live_channels_res.ok().map(|extract_map| {
@@ -1959,14 +2093,10 @@ async fn load_live_studio_context(
                 .map(|ch| (ch.id, ch))
                 .collect()
         });
+    let live_roles_opt: Option<HashMap<RoleId, serenity::model::guild::Role>> = live_roles_res
+        .ok()
+        .map(|roles| roles.into_iter().map(|r| (r.id, r)).collect());
     let live_bot_member = live_bot_member_res.ok();
-
-    let is_local_bypass =
-        actor.session_id.is_none() && state.config.local_unauthenticated_bypass_enabled();
-    let actor_uid_u64 = parse_actor_uid(actor);
-    let actor_is_bot_owner =
-        actor_uid_u64.is_some_and(|uid| state.config.bot_owner_ids.contains(&uid));
-    let actor_uid = actor_uid_u64.map(UserId::new);
 
     // Clone all required guild metadata and immediately drop the DashMap read guard.
     let cached = handle.cache.guild(guild_id).map(|guild| {
@@ -1994,8 +2124,10 @@ async fn load_live_studio_context(
                 .cmp(&b.name.to_ascii_lowercase())
         });
 
-        let roles_map: HashMap<RoleId, serenity::model::guild::Role> =
-            guild.roles.iter().map(|r| (r.id, r.clone())).collect();
+        let roles_map: HashMap<RoleId, serenity::model::guild::Role> = match live_roles_opt {
+            Some(live_map) => live_map,
+            None => guild.roles.iter().map(|r| (r.id, r.clone())).collect(),
+        };
 
         let cached_bot_member = guild.members.get(&bot_uid);
         let has_cached_bot_member = cached_bot_member.is_some();
@@ -2003,7 +2135,7 @@ async fn load_live_studio_context(
             .map(|m| m.roles.iter().copied().collect())
             .unwrap_or_default();
 
-        let actor_role_ids: Option<Vec<RoleId>> = actor_uid
+        let cached_actor_role_ids: Option<Vec<RoleId>> = actor_uid
             .and_then(|uid| guild.members.get(&uid))
             .map(|m| m.roles.iter().copied().collect());
 
@@ -2029,7 +2161,7 @@ async fn load_live_studio_context(
             roles_map,
             has_cached_bot_member,
             cached_bot_roles,
-            actor_role_ids,
+            cached_actor_role_ids,
             fallback_channels,
         )
     });
@@ -2045,7 +2177,7 @@ async fn load_live_studio_context(
         roles_map,
         has_cached_bot_member,
         cached_bot_roles,
-        actor_role_ids,
+        cached_actor_role_ids,
         fallback_channels,
     )) = cached
     else {
@@ -2079,7 +2211,18 @@ async fn load_live_studio_context(
         bot_is_admin || bot_guild_perms.contains(Permissions::MANAGE_CHANNELS);
     let bot_can_manage_roles = bot_is_admin || bot_guild_perms.contains(Permissions::MANAGE_ROLES);
 
-    let (channels, hidden_channel_count) = match live_channels_opt {
+    // Count true children per category across all live channels BEFORE actor visibility filtering.
+    let mut category_child_counts: HashMap<ChannelId, usize> = HashMap::new();
+    let count_source = live_channels_opt.as_ref().unwrap_or(&fallback_channels);
+    for ch in count_source.values() {
+        if ch.base.kind != ChannelType::Category
+            && let Some(pid) = ch.parent_id
+        {
+            *category_child_counts.entry(pid).or_insert(0) += 1;
+        }
+    }
+
+    let (bot_viewable_channels, bot_hidden_channel_count) = match live_channels_opt {
         Some(all_live) => partition_viewable_channels(
             all_live,
             bot_is_admin,
@@ -2095,22 +2238,19 @@ async fn load_live_studio_context(
     };
 
     let actor_is_guild_owner = actor_uid.is_some_and(|uid| uid == guild_owner_id);
-    // Fallback to live Discord REST lookup if the acting admin is not cached in `guild.members`
-    // (for example on large servers before full member chunking), still failing closed if REST fails.
-    let actor_role_ids = if actor_role_ids.is_some()
-        || is_local_bypass
-        || actor_is_bot_owner
-        || actor_is_guild_owner
-    {
-        actor_role_ids
-    } else if let Some(uid) = actor_uid {
-        guild_id
-            .member(&handle.http, uid)
-            .await
-            .ok()
-            .map(|m| m.roles.iter().copied().collect())
+    let actor_role_ids = if is_local_bypass || actor_is_bot_owner || actor_is_guild_owner {
+        cached_actor_role_ids
     } else {
-        None
+        match live_actor_member_res {
+            Some(Ok(m)) => Some(m.roles.iter().copied().collect()),
+            Some(Err(serenity::Error::Http(ref err)))
+                if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+            {
+                // Member confirmed absent from this server — fail closed.
+                None
+            }
+            Some(Err(_)) | None => cached_actor_role_ids,
+        }
     };
     let actor_guild_perms = match (actor_uid, actor_role_ids.as_deref()) {
         (Some(uid), Some(roles)) => Some(compute_live_member_guild_perms(
@@ -2122,6 +2262,24 @@ async fn load_live_studio_context(
         )),
         _ => None,
     };
+
+    // [STUDIO-03] Filter visible channels strictly to those the requesting actor can view in
+    // Discord unless the actor is Owner, Bot Owner, local bypass, or live Discord Administrator.
+    let actor_sees_all = is_local_bypass
+        || actor_is_bot_owner
+        || actor_is_guild_owner
+        || actor_guild_perms.is_some_and(Permissions::administrator);
+    let (channels, actor_hidden_channel_count) = partition_actor_viewable_channels(
+        bot_viewable_channels,
+        actor_sees_all,
+        guild_owner_id,
+        everyone_role_id,
+        everyone_perms,
+        &roles_map,
+        actor_uid,
+        actor_role_ids.as_deref(),
+    );
+    let hidden_channel_count = bot_hidden_channel_count.saturating_add(actor_hidden_channel_count);
 
     let has_community = features.iter().any(|f| f == "COMMUNITY");
     let has_news_feature = has_community || features.iter().any(|f| f == "NEWS");
@@ -2156,6 +2314,7 @@ async fn load_live_studio_context(
         actor_role_ids,
         actor_guild_perms,
         channels,
+        category_child_counts,
     }))
 }
 
@@ -2265,10 +2424,10 @@ fn build_studio_channel_dto(
     let actor_can_manage = ctx
         .verify_actor_access(Some(ch), false, Permissions::empty())
         .is_ok();
-    let parent_allow_bits = compute_overwrites_allow_bits(parent_ows);
+    let sync_diff_bits = compute_overwrite_diff_bits(&ch.permission_overwrites, parent_ows);
     let actor_can_sync_permissions = parent_ch.is_some()
         && ctx
-            .verify_actor_access(Some(ch), true, parent_allow_bits)
+            .verify_actor_access(Some(ch), true, sync_diff_bits)
             .is_ok();
 
     let available_tags: Vec<StudioForumTagDto> = ch
@@ -2521,11 +2680,7 @@ pub async fn create_channel_api(
                 "Parent channel must be a Category.",
             ));
         }
-        let child_count = ctx
-            .channels
-            .values()
-            .filter(|c| c.parent_id == Some(cid))
-            .count();
+        let child_count = ctx.category_child_count(cid);
         if child_count >= MAX_CATEGORY_CHILDREN {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -2544,25 +2699,33 @@ pub async fn create_channel_api(
     } else {
         Vec::new()
     };
-    let required_allow = compute_overwrites_allow_bits(&sync_overwrites);
+    let required_bits = compute_overwrite_diff_bits(&[], &sync_overwrites);
 
-    ctx.verify_actor_access(parent_ch, validated.sync_with_category, required_allow)?;
+    ctx.verify_actor_access(parent_ch, validated.sync_with_category, required_bits)?;
 
-    if !ctx.bot_can_manage_channels {
+    if let Some(parent) = parent_ch {
+        if !ctx.bot_can_manage_channel(parent) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "The bot needs View Channel and Manage Channels in category '{}' to create channels inside it.",
+                    parent.base.name
+                ),
+            ));
+        }
+    } else if !ctx.bot_can_manage_channels {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "The bot needs the Manage Channels permission in Discord to create channels.",
         ));
     }
-    if validated.sync_with_category {
-        let bot_ok = ctx.bot_is_admin
-            || (ctx.bot_can_manage_roles && ctx.bot_guild_perms.contains(required_allow));
-        if !bot_ok {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "The bot needs Manage Roles and all permissions present in the category overwrites to sync permissions on create.",
-            ));
-        }
+    if validated.sync_with_category
+        && !ctx.bot_can_create_with_overwrites(parent_ch, &sync_overwrites)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "The bot needs Manage Roles and all permissions present in the category overwrites to sync permissions on create.",
+        ));
     }
 
     let audit_reason = format!(
@@ -2750,10 +2913,7 @@ pub async fn update_channel_api(
     let ctx = require_live_studio_context(&state, gid, &actor, "editing a channel").await?;
 
     let ch = ctx.channels.get(&channel_id).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::NOT_FOUND,
-            "Channel not found or not viewable by the bot.",
-        )
+        ApiError::new(StatusCode::NOT_FOUND, "Channel not found or not viewable.")
     })?;
 
     ctx.verify_actor_access(Some(ch), false, Permissions::empty())?;
@@ -2808,6 +2968,16 @@ pub async fn update_channel_api(
     match &payload.parent_id {
         PatchField::Missing => {}
         PatchField::Null => {
+            if ch.parent_id.is_some() {
+                // [STUDIO-04] Moving a channel out of a category into guild root requires guild-wide MANAGE_CHANNELS.
+                ctx.verify_actor_access(None, false, Permissions::empty())?;
+                if !ctx.bot_can_manage_channels {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "The bot needs guild-wide Manage Channels to move a channel out of a category into uncategorized.",
+                    ));
+                }
+            }
             patch.parent_id = Some(None);
             new_parent_id_audit = None;
             changed_fields.push("parent_id".to_string());
@@ -2815,6 +2985,16 @@ pub async fn update_channel_api(
         PatchField::Value(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
+                if ch.parent_id.is_some() {
+                    // [STUDIO-04] Moving a channel out of a category into guild root requires guild-wide MANAGE_CHANNELS.
+                    ctx.verify_actor_access(None, false, Permissions::empty())?;
+                    if !ctx.bot_can_manage_channels {
+                        return Err(ApiError::new(
+                            StatusCode::FORBIDDEN,
+                            "The bot needs guild-wide Manage Channels to move a channel out of a category into uncategorized.",
+                        ));
+                    }
+                }
                 patch.parent_id = Some(None);
                 new_parent_id_audit = None;
                 changed_fields.push("parent_id".to_string());
@@ -2838,11 +3018,16 @@ pub async fn update_channel_api(
                 }
                 if ch.parent_id != Some(pid) {
                     ctx.verify_actor_access(Some(parent), false, Permissions::empty())?;
-                    let count = ctx
-                        .channels
-                        .values()
-                        .filter(|c| c.parent_id == Some(pid))
-                        .count();
+                    if !ctx.bot_can_manage_channel(parent) {
+                        return Err(ApiError::new(
+                            StatusCode::FORBIDDEN,
+                            format!(
+                                "The bot needs View Channel and Manage Channels in category '{}' to move channels into it.",
+                                parent.base.name
+                            ),
+                        ));
+                    }
+                    let count = ctx.category_child_count(pid);
                     if count >= MAX_CATEGORY_CHILDREN {
                         return Err(ApiError::new(
                             StatusCode::BAD_REQUEST,
@@ -3147,6 +3332,15 @@ pub async fn update_channel_positions_api(
                 }
                 if ch.parent_id != Some(pid) {
                     ctx.verify_actor_access(Some(parent), false, Permissions::empty())?;
+                    if !ctx.bot_can_manage_channel(parent) {
+                        return Err(ApiError::new(
+                            StatusCode::FORBIDDEN,
+                            format!(
+                                "The bot needs View Channel and Manage Channels in category '{}' to move channels into it.",
+                                parent.base.name
+                            ),
+                        ));
+                    }
                 }
                 simulated_parents.insert(cid, Some(pid));
 
@@ -3161,13 +3355,16 @@ pub async fn update_channel_positions_api(
                             ),
                         ));
                     }
-                    let req_allow = compute_overwrites_allow_bits(&parent.permission_overwrites);
-                    ctx.verify_actor_access(Some(ch), true, req_allow)?;
+                    let req_bits = compute_overwrite_diff_bits(
+                        &ch.permission_overwrites,
+                        &parent.permission_overwrites,
+                    );
+                    ctx.verify_actor_access(Some(ch), true, req_bits)?;
                     if !ctx.bot_can_sync_overwrites(ch, &parent.permission_overwrites) {
                         return Err(ApiError::new(
                             StatusCode::FORBIDDEN,
                             format!(
-                                "The bot needs Manage Roles and all category overwrite permissions in #{} to sync permissions on move.",
+                                "The bot needs Manage Roles and all modified category overwrite permissions in #{} to sync permissions on move.",
                                 ch.base.name
                             ),
                         ));
@@ -3175,6 +3372,10 @@ pub async fn update_channel_positions_api(
                     synced_moves_count += 1;
                 }
             } else {
+                if ch.parent_id.is_some() {
+                    // [STUDIO-04] Moving out of a category into guild root requires guild-wide MANAGE_CHANNELS.
+                    ctx.verify_actor_access(None, false, Permissions::empty())?;
+                }
                 simulated_parents.insert(cid, None);
             }
         }
@@ -3269,10 +3470,7 @@ pub async fn sync_channel_permissions_api(
         require_live_studio_context(&state, gid, &actor, "syncing channel permissions").await?;
 
     let ch = ctx.channels.get(&channel_id).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::NOT_FOUND,
-            "Channel not found or not viewable by the bot.",
-        )
+        ApiError::new(StatusCode::NOT_FOUND, "Channel not found or not viewable.")
     })?;
     if ch.base.kind == ChannelType::Category {
         return Err(ApiError::new(
@@ -3287,10 +3485,7 @@ pub async fn sync_channel_permissions_api(
         )
     })?;
     let parent = ctx.channels.get(&parent_id).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Parent category is not viewable by the bot.",
-        )
+        ApiError::new(StatusCode::BAD_REQUEST, "Parent category is not viewable.")
     })?;
 
     // Active /lock safety guard: never overwrite lock snapshots silently.
@@ -3308,13 +3503,14 @@ pub async fn sync_channel_permissions_api(
         ));
     }
 
-    let required_allow = compute_overwrites_allow_bits(&parent.permission_overwrites);
-    ctx.verify_actor_access(Some(ch), true, required_allow)?;
+    let required_bits =
+        compute_overwrite_diff_bits(&ch.permission_overwrites, &parent.permission_overwrites);
+    ctx.verify_actor_access(Some(ch), true, required_bits)?;
     if !ctx.bot_can_sync_overwrites(ch, &parent.permission_overwrites) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             format!(
-                "The bot needs View Channel, Manage Channels, Manage Roles, and every allowed permission from '{}' to sync #{}.",
+                "The bot needs View Channel, Manage Channels, Manage Roles, and every modified permission from '{}' to sync #{}.",
                 parent.base.name, ch.base.name
             ),
         ));
@@ -3428,10 +3624,7 @@ pub async fn clone_channel_api(
     let ctx = require_live_studio_context(&state, gid, &actor, "cloning a channel").await?;
 
     let source = ctx.channels.get(&source_id).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::NOT_FOUND,
-            "Source channel not found or not viewable by the bot.",
-        )
+        ApiError::new(StatusCode::NOT_FOUND, "Channel not found or not viewable.")
     })?;
     if source.base.kind == ChannelType::Category {
         return Err(ApiError::new(
@@ -3463,11 +3656,7 @@ pub async fn clone_channel_api(
                 "Destination parent must be a Category.",
             ));
         }
-        let child_count = ctx
-            .channels
-            .values()
-            .filter(|c| c.parent_id == Some(pid))
-            .count();
+        let child_count = ctx.category_child_count(pid);
         if child_count >= MAX_CATEGORY_CHILDREN {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -3495,31 +3684,41 @@ pub async fn clone_channel_api(
         }
     }
 
-    let required_allow = if payload.copy_permissions {
-        compute_overwrites_allow_bits(&source.permission_overwrites)
+    let required_bits = if payload.copy_permissions {
+        compute_overwrite_diff_bits(&[], &source.permission_overwrites)
     } else {
         Permissions::empty()
     };
-    ctx.verify_actor_access(Some(source), payload.copy_permissions, required_allow)?;
+    ctx.verify_actor_access(Some(source), payload.copy_permissions, required_bits)?;
     if let Some(tp) = target_parent {
-        ctx.verify_actor_access(Some(tp), false, Permissions::empty())?;
-    }
-
-    if !ctx.bot_can_manage_channels {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "The bot needs Manage Channels in Discord to clone channels.",
-        ));
-    }
-    if payload.copy_permissions {
-        let bot_ok = ctx.bot_is_admin
-            || (ctx.bot_can_manage_roles && ctx.bot_guild_perms.contains(required_allow));
-        if !bot_ok {
+        ctx.verify_actor_access(Some(tp), payload.copy_permissions, required_bits)?;
+        if !ctx.bot_can_manage_channel(tp) {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
-                "The bot needs Manage Roles and all permissions granted in the source overwrites to copy permissions.",
+                format!(
+                    "The bot needs View Channel and Manage Channels in category '{}' to clone channels into it.",
+                    tp.base.name
+                ),
             ));
         }
+    } else {
+        // [STUDIO-04] Cloning at uncategorized guild root requires guild-wide MANAGE_CHANNELS
+        // (and guild-wide MANAGE_ROLES + required overwrite bits when copying permissions).
+        ctx.verify_actor_access(None, payload.copy_permissions, required_bits)?;
+        if !ctx.bot_can_manage_channels {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "The bot needs Manage Channels in Discord to clone channels into uncategorized.",
+            ));
+        }
+    }
+    if payload.copy_permissions
+        && !ctx.bot_can_create_with_overwrites(target_parent, &source.permission_overwrites)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "The bot needs Manage Roles and all permissions present in the source overwrites to copy permissions.",
+        ));
     }
 
     let clone_name = custom_name.unwrap_or_else(|| {
@@ -3723,10 +3922,7 @@ pub async fn delete_channel_api(
     let ctx = require_live_studio_context(&state, gid, &actor, "deleting a channel").await?;
 
     let ch = ctx.channels.get(&channel_id).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::NOT_FOUND,
-            "Channel not found or not viewable by the bot.",
-        )
+        ApiError::new(StatusCode::NOT_FOUND, "Channel not found or not viewable.")
     })?;
 
     ctx.verify_actor_access(Some(ch), false, Permissions::empty())?;
@@ -3916,18 +4112,30 @@ pub async fn bulk_update_channels_api(
                     ));
                 }
                 ctx.verify_actor_access(Some(p), false, Permissions::empty())?;
+                if !ctx.bot_can_manage_channel(p) {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        format!(
+                            "The bot needs View Channel and Manage Channels in category '{}' to move channels into it.",
+                            p.base.name
+                        ),
+                    ));
+                }
                 Some(p)
             } else {
+                // [STUDIO-04] Moving channels into uncategorized guild root requires guild-wide MANAGE_CHANNELS.
+                ctx.verify_actor_access(None, false, Permissions::empty())?;
+                if !ctx.bot_can_manage_channels {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "The bot needs guild-wide Manage Channels to move channels into uncategorized.",
+                    ));
+                }
                 None
             };
 
             let mut existing_dest_children = dest_parent
-                .map(|p| {
-                    ctx.channels
-                        .values()
-                        .filter(|c| c.parent_id == Some(p.id))
-                        .count()
-                })
+                .map(|p| ctx.category_child_count(p.id))
                 .unwrap_or(0);
             let mut next_position: u16 = dest_parent
                 .map(|p| {
@@ -3985,14 +4193,30 @@ pub async fn bulk_update_channels_api(
                     });
                     continue;
                 }
-                let req_allow = if lock_permissions {
+                if ch.parent_id.is_some()
+                    && dest_parent.is_none()
+                    && let Err(err) = ctx.verify_actor_access(None, false, Permissions::empty())
+                {
+                    failed.push(BulkChannelFailureDto {
+                        channel_id: id_u64.to_string(),
+                        name: ch.base.name.to_string(),
+                        error: err.message,
+                    });
+                    continue;
+                }
+                let req_bits = if lock_permissions {
                     dest_parent
-                        .map(|p| compute_overwrites_allow_bits(&p.permission_overwrites))
+                        .map(|p| {
+                            compute_overwrite_diff_bits(
+                                &ch.permission_overwrites,
+                                &p.permission_overwrites,
+                            )
+                        })
                         .unwrap_or_else(Permissions::empty)
                 } else {
                     Permissions::empty()
                 };
-                if let Err(err) = ctx.verify_actor_access(Some(ch), lock_permissions, req_allow) {
+                if let Err(err) = ctx.verify_actor_access(Some(ch), lock_permissions, req_bits) {
                     failed.push(BulkChannelFailureDto {
                         channel_id: id_u64.to_string(),
                         name: ch.base.name.to_string(),
@@ -4125,7 +4349,10 @@ pub async fn bulk_update_channels_api(
                             continue;
                         }
                         need_roles = true;
-                        req_allow = compute_overwrites_allow_bits(&parent.permission_overwrites);
+                        req_allow = compute_overwrite_diff_bits(
+                            &ch.permission_overwrites,
+                            &parent.permission_overwrites,
+                        );
                         if !ctx.bot_can_sync_overwrites(ch, &parent.permission_overwrites) {
                             failed.push(BulkChannelFailureDto {
                                 channel_id: id_u64.to_string(),
@@ -4661,5 +4888,125 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn compute_overwrite_diff_bits_captures_deny_and_cleared_existing_overwrites() {
+        let existing = vec![
+            role_ow(
+                10,
+                Permissions::VIEW_CHANNEL | Permissions::MANAGE_WEBHOOKS,
+                Permissions::MANAGE_MESSAGES,
+            ),
+            role_ow(20, Permissions::empty(), Permissions::MANAGE_CHANNELS),
+        ];
+        // Target preserves role 10's MANAGE_WEBHOOKS allow, adds EMBED_LINKS deny, and deletes role 20's overwrite.
+        let target = vec![
+            role_ow(
+                10,
+                Permissions::VIEW_CHANNEL | Permissions::MANAGE_WEBHOOKS,
+                Permissions::MANAGE_MESSAGES | Permissions::EMBED_LINKS,
+            ),
+            member_ow(30, Permissions::empty(), Permissions::ATTACH_FILES),
+        ];
+        let diff = compute_overwrite_diff_bits(&existing, &target);
+        // Unchanged bits (VIEW_CHANNEL, MANAGE_WEBHOOKS, MANAGE_MESSAGES) cancel out via XOR.
+        assert!(!diff.contains(Permissions::VIEW_CHANNEL));
+        assert!(!diff.contains(Permissions::MANAGE_WEBHOOKS));
+        assert!(!diff.contains(Permissions::MANAGE_MESSAGES));
+        // Added DENY bits (EMBED_LINKS, ATTACH_FILES) and cleared existing DENY bit (MANAGE_CHANNELS) are captured.
+        assert!(diff.contains(Permissions::EMBED_LINKS));
+        assert!(diff.contains(Permissions::ATTACH_FILES));
+        assert!(diff.contains(Permissions::MANAGE_CHANNELS));
+
+        // Syncing a protected channel to an empty category must capture every cleared allow & deny bit.
+        let wipe_diff = compute_overwrite_diff_bits(&existing, &[]);
+        assert_eq!(
+            wipe_diff,
+            Permissions::VIEW_CHANNEL
+                | Permissions::MANAGE_WEBHOOKS
+                | Permissions::MANAGE_MESSAGES
+                | Permissions::MANAGE_CHANNELS
+        );
+
+        // Creating/cloning a new channel captures BOTH allow and deny bits.
+        let new_diff = compute_overwrite_diff_bits(&[], &target);
+        assert!(new_diff.contains(Permissions::MANAGE_WEBHOOKS));
+        assert!(new_diff.contains(Permissions::MANAGE_MESSAGES));
+        assert!(new_diff.contains(Permissions::EMBED_LINKS));
+        assert!(new_diff.contains(Permissions::ATTACH_FILES));
+    }
+
+    #[test]
+    fn partition_actor_viewable_channels_hides_private_channels_from_non_admins() {
+        let gid = 1_000_000_000_000_000_000u64;
+        let everyone_role = RoleId::new(gid);
+        let owner_uid = UserId::new(10);
+        let actor_uid = UserId::new(30);
+        let roles_map: HashMap<RoleId, serenity::model::guild::Role> = HashMap::new();
+
+        let mut ch_public = GuildChannel::default();
+        ch_public.id = ChannelId::new(100);
+        ch_public.base.kind = ChannelType::Text;
+        ch_public.base.name = FixedString::from_str_trunc("general");
+
+        let mut ch_private = GuildChannel::default();
+        ch_private.id = ChannelId::new(200);
+        ch_private.base.kind = ChannelType::Text;
+        ch_private.base.name = FixedString::from_str_trunc("exec-private");
+        ch_private.permission_overwrites = [role_ow(
+            gid,
+            Permissions::empty(),
+            Permissions::VIEW_CHANNEL,
+        )]
+        .into();
+
+        let mut bot_viewable = HashMap::new();
+        bot_viewable.insert(ch_public.id, ch_public.clone());
+        bot_viewable.insert(ch_private.id, ch_private.clone());
+
+        // Non-admin actor sees only public channel; private channel is counted as hidden.
+        let (visible, hidden) = partition_actor_viewable_channels(
+            bot_viewable.clone(),
+            false,
+            owner_uid,
+            everyone_role,
+            Permissions::VIEW_CHANNEL | Permissions::MANAGE_GUILD,
+            &roles_map,
+            Some(actor_uid),
+            Some(&[]),
+        );
+        assert_eq!(visible.len(), 1);
+        assert!(visible.contains_key(&ch_public.id));
+        assert!(!visible.contains_key(&ch_private.id));
+        assert_eq!(hidden, 1);
+
+        // Administrator / Owner sees all channels.
+        let (admin_visible, admin_hidden) = partition_actor_viewable_channels(
+            bot_viewable.clone(),
+            true,
+            owner_uid,
+            everyone_role,
+            Permissions::VIEW_CHANNEL,
+            &roles_map,
+            Some(actor_uid),
+            Some(&[]),
+        );
+        assert_eq!(admin_visible.len(), 2);
+        assert_eq!(admin_hidden, 0);
+
+        // Missing actor role list fails closed (0 channels visible).
+        let (fail_closed, fail_hidden) = partition_actor_viewable_channels(
+            bot_viewable,
+            false,
+            owner_uid,
+            everyone_role,
+            Permissions::VIEW_CHANNEL,
+            &roles_map,
+            Some(actor_uid),
+            None,
+        );
+        assert!(fail_closed.is_empty());
+        assert_eq!(fail_hidden, 2);
     }
 }

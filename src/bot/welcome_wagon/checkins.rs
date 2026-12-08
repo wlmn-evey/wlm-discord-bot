@@ -212,7 +212,9 @@ pub async fn post_welcome_escalation_card(
 
 /// Background worker delivering scheduled onboarding check-in DMs every 5 minutes.
 pub fn spawn_checkin_dm_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(75)) => {}
@@ -449,7 +451,9 @@ pub fn spawn_checkin_dm_task(state: AppState) {
 
 /// Daily background worker flagging approved newcomers with 0 messages and 0 XP after `falling_off_days`.
 pub fn spawn_falling_off_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(90)) => {}

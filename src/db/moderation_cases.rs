@@ -566,6 +566,105 @@ pub async fn get_appeal(
     Ok(row)
 }
 
+/// Fetch an appeal together with its authoritative case target and original moderator IDs,
+/// falling back to `moderation_logs` when `appellant_id` or `original_moderator_id` was
+/// anonymized to `0` by GDPR erasure (`CHAOS-01`).
+///
+/// Returns `(appeal, effective_target_user_id, effective_original_moderator_id)`.
+pub async fn get_appeal_with_case_target(
+    pool: &PgPool,
+    guild_id: u64,
+    appeal_id: i64,
+) -> ModCaseResult<Option<(AppealRow, Option<u64>, i64)>> {
+    #[derive(sqlx::FromRow)]
+    struct AppealWithCaseRow {
+        id: i64,
+        guild_id: i64,
+        case_id: i64,
+        appellant_id: i64,
+        original_moderator_id: i64,
+        action: String,
+        reason: String,
+        status: String,
+        reviewer_id: Option<i64>,
+        reviewer_reason: Option<String>,
+        timeout_at: String,
+        resolved_at: Option<String>,
+        created_at: String,
+        updated_at: String,
+        effective_target_user_id: Option<i64>,
+        effective_original_moderator_id: i64,
+    }
+
+    let row: Option<AppealWithCaseRow> = sqlx::query_as(
+        r#"
+        SELECT a.id, a.guild_id, a.case_id, a.appellant_id, a.original_moderator_id, a.action, a.reason,
+               a.status, a.reviewer_id, a.reviewer_reason, a.timeout_at, a.resolved_at, a.created_at, a.updated_at,
+               COALESCE(NULLIF(a.appellant_id, 0), ml.target_user_id) AS effective_target_user_id,
+               COALESCE(NULLIF(a.original_moderator_id, 0), ml.moderator_id, 0) AS effective_original_moderator_id
+        FROM moderation_appeals a
+        LEFT JOIN moderation_logs ml
+               ON ml.guild_id = a.guild_id AND ml.id = a.case_id
+        WHERE a.guild_id = $1 AND a.id = $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(appeal_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.map(|r| {
+        let effective_target = r
+            .effective_target_user_id
+            .and_then(serde_snowflake::from_db_id)
+            .map(|nz| nz.get());
+        let effective_orig_mod = r.effective_original_moderator_id;
+        let appeal = AppealRow {
+            id: r.id,
+            guild_id: r.guild_id,
+            case_id: r.case_id,
+            appellant_id: r.appellant_id,
+            original_moderator_id: r.original_moderator_id,
+            action: r.action,
+            reason: r.reason,
+            status: r.status,
+            reviewer_id: r.reviewer_id,
+            reviewer_reason: r.reviewer_reason,
+            timeout_at: r.timeout_at,
+            resolved_at: r.resolved_at,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        };
+        (appeal, effective_target, effective_orig_mod)
+    }))
+}
+
+/// Fetch appeals matching any of `case_ids` in `guild_id`, including GDPR-erased/withdrawn rows
+/// where `appellant_id = 0` (`CHAOS-01`).
+pub async fn list_appeals_for_case_ids(
+    pool: &PgPool,
+    guild_id: u64,
+    case_ids: &[i64],
+) -> ModCaseResult<Vec<AppealRow>> {
+    if case_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<AppealRow> = sqlx::query_as(
+        r#"
+        SELECT id, guild_id, case_id, appellant_id, original_moderator_id, action, reason,
+               status, reviewer_id, reviewer_reason, timeout_at, resolved_at, created_at, updated_at
+        FROM moderation_appeals
+        WHERE guild_id = $1 AND case_id = ANY($2)
+        ORDER BY created_at DESC, id DESC
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(case_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 pub async fn get_appeal_by_case(
     pool: &PgPool,
     guild_id: u64,
@@ -701,10 +800,13 @@ pub async fn list_appeals(
 ) -> ModCaseResult<(Vec<AppealRow>, i64)> {
     let status_clean = status.map(str::trim).filter(|s| !s.is_empty());
     if let Some(st) = status_clean
-        && !matches!(st, "pending" | "upheld" | "reduced" | "overturned")
+        && !matches!(
+            st,
+            "pending" | "upheld" | "reduced" | "overturned" | "withdrawn"
+        )
     {
         return Err(ModCaseError::Validation(
-            "Status filter must be pending, upheld, reduced, or overturned.".to_string(),
+            "Status filter must be pending, upheld, reduced, overturned, or withdrawn.".to_string(),
         ));
     }
     let limit = limit.clamp(1, 100);
@@ -845,9 +947,10 @@ pub async fn resolve_appeal(
         ));
     }
 
-    let existing = get_appeal(pool, guild_id, appeal_id)
-        .await?
-        .ok_or_else(|| ModCaseError::NotFound(format!("Appeal #{appeal_id} was not found.")))?;
+    let (existing, effective_target_uid, effective_orig_mod_id) =
+        get_appeal_with_case_target(pool, guild_id, appeal_id)
+            .await?
+            .ok_or_else(|| ModCaseError::NotFound(format!("Appeal #{appeal_id} was not found.")))?;
 
     if existing.status != "pending" {
         return Err(ModCaseError::Conflict(format!(
@@ -856,14 +959,15 @@ pub async fn resolve_appeal(
         )));
     }
 
-    // Conflict-of-interest lock: neither the appellant nor the issuing moderator may resolve the appeal.
-    if reviewer_id > 0 && existing.appellant_id == reviewer_id as i64 {
+    // Conflict-of-interest lock using COALESCE(NULLIF(a.appellant_id, 0), ml.target_user_id) and
+    // COALESCE(NULLIF(a.original_moderator_id, 0), ml.moderator_id) so GDPR erasure cannot bypass COI (`CHAOS-01`).
+    if reviewer_id > 0 && effective_target_uid == Some(reviewer_id) {
         return Err(ModCaseError::Forbidden(
             "Conflict of interest: you cannot review an appeal for a moderation action against your own account."
                 .to_string(),
         ));
     }
-    if reviewer_id > 0 && existing.original_moderator_id == reviewer_id as i64 {
+    if reviewer_id > 0 && effective_orig_mod_id == reviewer_id as i64 {
         return Err(ModCaseError::Forbidden(
             "Conflict of interest: you cannot review an appeal for a moderation action you issued."
                 .to_string(),
@@ -873,18 +977,27 @@ pub async fn resolve_appeal(
     let mut tx = pool.begin().await?;
     let updated: Option<AppealRow> = sqlx::query_as(
         r#"
-        UPDATE moderation_appeals
+        UPDATE moderation_appeals a
         SET status = $3,
             reviewer_id = $4,
             reviewer_reason = $5,
             resolved_at = utc_now_iso(),
             updated_at = utc_now_iso()
-        WHERE guild_id = $1
-          AND id = $2
-          AND status = 'pending'
-          AND ($4 <= 0 OR (original_moderator_id <> $4 AND appellant_id <> $4))
-        RETURNING id, guild_id, case_id, appellant_id, original_moderator_id, action, reason,
-                  status, reviewer_id, reviewer_reason, timeout_at, resolved_at, created_at, updated_at
+        FROM moderation_logs ml
+        WHERE a.guild_id = $1
+          AND a.id = $2
+          AND ml.guild_id = a.guild_id
+          AND ml.id = a.case_id
+          AND a.status = 'pending'
+          AND (
+              $4 <= 0
+              OR (
+                  COALESCE(NULLIF(a.original_moderator_id, 0), ml.moderator_id, 0) <> $4
+                  AND COALESCE(NULLIF(a.appellant_id, 0), ml.target_user_id, 0) <> $4
+              )
+          )
+        RETURNING a.id, a.guild_id, a.case_id, a.appellant_id, a.original_moderator_id, a.action, a.reason,
+                  a.status, a.reviewer_id, a.reviewer_reason, a.timeout_at, a.resolved_at, a.created_at, a.updated_at
         "#,
     )
     .bind(guild_id as i64)
@@ -942,7 +1055,7 @@ pub async fn resolve_appeal(
         pool,
         guild_id,
         "appeal_resolved",
-        u64::try_from(resolved.appellant_id).ok(),
+        effective_target_uid,
         None,
         reviewer_id,
         &format!(
@@ -1020,6 +1133,7 @@ pub async fn create_temp_ban(
             "Temporary ban duration must be between 1 minute and {MAX_TEMP_BAN_MINUTES} minutes (365 days)."
         )));
     }
+    let clean_reason = sanitize_control_chars(reason);
     let expires_at = (Utc::now() + Duration::minutes(duration_minutes))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
@@ -1055,7 +1169,7 @@ pub async fn create_temp_ban(
     .bind(user_id as i64)
     .bind(case_id)
     .bind(moderator_id as i64)
-    .bind(reason)
+    .bind(&clean_reason)
     .bind(&expires_at)
     .fetch_one(&mut *tx)
     .await?;
@@ -1108,6 +1222,7 @@ pub async fn mark_temp_ban_lifted(
     user_id: u64,
     lifted_reason: &str,
 ) -> ModCaseResult<bool> {
+    let clean_lifted = sanitize_control_chars(lifted_reason);
     let res = sqlx::query(
         r#"
         UPDATE temp_bans
@@ -1118,7 +1233,7 @@ pub async fn mark_temp_ban_lifted(
     )
     .bind(guild_id as i64)
     .bind(user_id as i64)
-    .bind(lifted_reason)
+    .bind(&clean_lifted)
     .execute(pool)
     .await?;
     Ok(res.rows_affected() > 0)
@@ -1155,6 +1270,7 @@ pub async fn mark_temp_ban_lifted_by_id(
     temp_ban_id: i64,
     lifted_reason: &str,
 ) -> ModCaseResult<bool> {
+    let clean_lifted = sanitize_control_chars(lifted_reason);
     let res = sqlx::query(
         r#"
         UPDATE temp_bans
@@ -1166,7 +1282,7 @@ pub async fn mark_temp_ban_lifted_by_id(
     )
     .bind(guild_id as i64)
     .bind(temp_ban_id)
-    .bind(lifted_reason)
+    .bind(&clean_lifted)
     .execute(pool)
     .await?;
     Ok(res.rows_affected() > 0)

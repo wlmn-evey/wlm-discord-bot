@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 
 use crate::db::levels::{MAX_USER_XP, XpAdjustment, level_for_total_xp};
 use crate::db::privacy::sanitize_control_chars;
@@ -1849,41 +1849,41 @@ pub async fn list_xp_ledger(
     let clamped_limit = limit.clamp(1, 100);
     let clamped_offset = offset.clamp(0, 100_000);
     let uid_bind = user_id_filter.map(|u| u as i64);
-    let src_bind = source_filter.map(|s| s.as_str().to_string());
+    let src_bind = source_filter.map(XpSource::as_str);
 
-    let (total,): (i64,) = sqlx::query_as(
-        r#"
-        SELECT COUNT(*)
-        FROM xp_ledger
-        WHERE guild_id = $1
-          AND ($2::bigint IS NULL OR user_id = $2)
-          AND ($3::text IS NULL OR source = $3)
-        "#,
-    )
-    .bind(guild_id as i64)
-    .bind(uid_bind)
-    .bind(&src_bind)
-    .fetch_one(pool)
-    .await?;
+    let mut count_qb =
+        QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM xp_ledger WHERE guild_id = ");
+    count_qb.push_bind(guild_id as i64);
+    if let Some(uid) = uid_bind {
+        count_qb.push(" AND user_id = ").push_bind(uid);
+    }
+    if let Some(src) = src_bind {
+        count_qb.push(" AND source = ").push_bind(src);
+    }
+    let (total,): (i64,) = count_qb.build_query_as().fetch_one(pool).await?;
 
-    let rows: Vec<XpLedgerRow> = sqlx::query_as(
-        r#"
-        SELECT id, guild_id, user_id, amount, source, reason, actor_id, idempotency_key, created_at
-        FROM xp_ledger
-        WHERE guild_id = $1
-          AND ($2::bigint IS NULL OR user_id = $2)
-          AND ($3::text IS NULL OR source = $3)
-        ORDER BY created_at DESC, id DESC
-        LIMIT $4 OFFSET $5
-        "#,
-    )
-    .bind(guild_id as i64)
-    .bind(uid_bind)
-    .bind(&src_bind)
-    .bind(clamped_limit)
-    .bind(clamped_offset)
-    .fetch_all(pool)
-    .await?;
+    if total == 0 {
+        return Ok((Vec::new(), 0));
+    }
+
+    let mut rows_qb = QueryBuilder::<Postgres>::new(
+        "SELECT id, guild_id, user_id, amount, source, reason, actor_id, idempotency_key, created_at \
+         FROM xp_ledger WHERE guild_id = ",
+    );
+    rows_qb.push_bind(guild_id as i64);
+    if let Some(uid) = uid_bind {
+        rows_qb.push(" AND user_id = ").push_bind(uid);
+    }
+    if let Some(src) = src_bind {
+        rows_qb.push(" AND source = ").push_bind(src);
+    }
+    rows_qb
+        .push(" ORDER BY created_at DESC, id DESC LIMIT ")
+        .push_bind(clamped_limit)
+        .push(" OFFSET ")
+        .push_bind(clamped_offset);
+
+    let rows: Vec<XpLedgerRow> = rows_qb.build_query_as().fetch_all(pool).await?;
 
     Ok((rows, total))
 }
@@ -2000,32 +2000,42 @@ pub async fn execute_guild_reset(
     .fetch_all(&mut *tx)
     .await?;
 
-    let ledger_reason = format_admin_ledger_reason(if reason.trim().is_empty() {
-        "Guild-wide XP reset"
-    } else {
-        reason
-    });
+    let ledger_reason =
+        sanitize_ledger_reason(&format_admin_ledger_reason(if reason.trim().is_empty() {
+            "Guild-wide XP reset"
+        } else {
+            reason
+        }));
 
     let mut total_cleared = 0i64;
     let mut reset_user_ids: Vec<i64> = Vec::with_capacity(members.len());
-    for (uid, xp) in &members {
-        total_cleared = total_cleared.saturating_add(*xp);
-        reset_user_ids.push(*uid);
-        insert_ledger_entry_in_tx(
-            &mut tx,
-            guild_id,
-            *uid as u64,
-            -*xp,
-            XpSource::Reset,
-            &ledger_reason,
-            Some(requested_by),
-            None,
-            &now_iso,
-        )
-        .await?;
+    let mut reset_deltas: Vec<i64> = Vec::with_capacity(members.len());
+    for &(uid, xp) in &members {
+        total_cleared = total_cleared.saturating_add(xp);
+        reset_user_ids.push(uid);
+        reset_deltas.push(xp.saturating_neg());
     }
 
     if !reset_user_ids.is_empty() {
+        sqlx::query(
+            r#"
+            INSERT INTO xp_ledger (
+                guild_id, user_id, amount, source, reason, actor_id, idempotency_key, created_at
+            )
+            SELECT $1, u.user_id, u.amount, $2, $3, $4, NULL, $5
+            FROM UNNEST($6::bigint[], $7::bigint[]) AS u(user_id, amount)
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(XpSource::Reset.as_str())
+        .bind(&ledger_reason)
+        .bind(requested_by as i64)
+        .bind(&now_iso)
+        .bind(&reset_user_ids)
+        .bind(&reset_deltas)
+        .execute(&mut *tx)
+        .await?;
+
         sqlx::query(
             r#"
             UPDATE users

@@ -259,6 +259,7 @@ pub fn build_router(state: AppState) -> Router {
             "/public/leaderboard/tomato",
             get(routes::get_public_tomato_leaderboard),
         )
+        .layer(middleware::from_fn(reject_nul_bytes_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             csrf_public_member_middleware,
@@ -849,6 +850,7 @@ pub fn build_router(state: AppState) -> Router {
             "/channels/{channel_id}/clone",
             post(routes::clone_channel_api),
         )
+        .layer(middleware::from_fn(reject_nul_bytes_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             csrf_staff_middleware,
@@ -890,6 +892,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/owner/backup", post(routes::download_sqlite_backup))
         .route("/owner/audit-log", get(routes::list_owner_audit_log))
+        .layer(middleware::from_fn(reject_nul_bytes_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             csrf_staff_middleware,
@@ -945,6 +948,155 @@ pub fn build_router(state: AppState) -> Router {
             security_headers_middleware,
         ))
         .layer(TraceLayer::new_for_http())
+}
+
+/// Maximum request body inspected by [`reject_nul_bytes_middleware`], matching Axum's default
+/// 2 MiB `DefaultBodyLimit`.
+const MAX_NUL_CHECK_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+fn path_contains_nul(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            0 => return true,
+            b'%' if i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit() =>
+            {
+                if bytes[i + 1] == b'0' && bytes[i + 2] == b'0' {
+                    return true;
+                }
+                i += 3;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn query_contains_nul(query: &str) -> bool {
+    if query.contains('\0') {
+        return true;
+    }
+    url::form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k.contains('\0') || v.contains('\0'))
+}
+
+fn json_value_contains_nul(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::String(s) => s.contains('\0'),
+        serde_json::Value::Array(items) => items.iter().any(json_value_contains_nul),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains('\0') || json_value_contains_nul(v)),
+        _ => false,
+    }
+}
+
+fn has_unescaped_json_nul_escape(bytes: &[u8]) -> bool {
+    if bytes.len() < 6 {
+        return false;
+    }
+    for i in 0..=(bytes.len() - 6) {
+        if bytes[i..i + 6].eq_ignore_ascii_case(b"\\u0000") {
+            let mut preceding_backslashes = 0usize;
+            let mut j = i;
+            while j > 0 && bytes[j - 1] == b'\\' {
+                preceding_backslashes += 1;
+                j -= 1;
+            }
+            if preceding_backslashes.is_multiple_of(2) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn body_contains_nul(bytes: &[u8], content_type: Option<&str>) -> bool {
+    if bytes.contains(&0) {
+        return true;
+    }
+    let ct_base = content_type
+        .and_then(|ct| ct.split(';').next())
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    if ct_base.as_deref() == Some("application/x-www-form-urlencoded") {
+        return std::str::from_utf8(bytes).is_ok_and(query_contains_nul);
+    }
+
+    let is_json = match ct_base.as_deref() {
+        Some(ct) => ct == "application/json" || ct.ends_with("+json"),
+        None => bytes
+            .iter()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|b| matches!(b, b'{' | b'[' | b'"')),
+    };
+
+    if is_json && bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"\\u0000")) {
+        return match serde_json::from_slice::<serde_json::Value>(bytes) {
+            Ok(val) => json_value_contains_nul(&val),
+            Err(_) => has_unescaped_json_nul_escape(bytes),
+        };
+    }
+
+    false
+}
+
+fn nul_byte_rejection_response() -> Response {
+    ApiError::with_code(
+        StatusCode::BAD_REQUEST,
+        "invalid_input",
+        "NUL bytes are not permitted.",
+    )
+    .into_response()
+}
+
+/// Reject embedded NUL bytes (`%00` / `\0` in decoded paths or query strings, and raw `\0` or JSON
+/// `\u0000` in request bodies) with HTTP `400 Bad Request` (`invalid_input`) before handlers run,
+/// preventing PostgreSQL UTF-8 `22021` `500 Internal Server Error` failures across all API routes.
+///
+/// Webhook ingress routes (`/webhooks/*`) are intentionally excluded (both by router tier and by
+/// explicit path guard here) so raw signature-verified payloads remain byte-for-byte untouched.
+async fn reject_nul_bytes_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if path.starts_with("/webhooks/") || path.starts_with("/api/webhooks/") {
+        return next.run(req).await;
+    }
+    if path_contains_nul(path) || req.uri().query().is_some_and(query_contains_nul) {
+        return nul_byte_rejection_response();
+    }
+
+    if matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        let (parts, body) = req.into_parts();
+        let bytes = match axum::body::to_bytes(body, MAX_NUL_CHECK_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(_) => {
+                return ApiError::with_code(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "payload_too_large",
+                    "Request body exceeds maximum allowed size.",
+                )
+                .into_response();
+            }
+        };
+        if !bytes.is_empty() {
+            let content_type = parts
+                .headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok());
+            if body_contains_nul(&bytes, content_type) {
+                return nul_byte_rejection_response();
+            }
+        }
+        let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+        return next.run(req).await;
+    }
+
+    next.run(req).await
 }
 
 /// Intercept `/api/guilds/{guild_id}/{rest}` (after `.nest("/api", ...).nest_service("/guilds", ...)`
@@ -1334,5 +1486,55 @@ mod tests {
                 "expected origin to be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn nul_byte_detectors_catch_smuggled_nuls_without_false_positives() {
+        // Paths
+        assert!(path_contains_nul("/public/qa/questions/bad%00id"));
+        assert!(path_contains_nul("/public/qa/questions/bad%%00id"));
+        assert!(!path_contains_nul("/public/qa/questions/literal%2500id"));
+        assert!(!path_contains_nul("/public/qa/questions/normal-123"));
+
+        // Queries
+        assert!(query_contains_nul("q=%00"));
+        assert!(query_contains_nul("q=hello%00world"));
+        assert!(query_contains_nul("q=%%00"));
+        assert!(query_contains_nul("%00=value"));
+        assert!(!query_contains_nul("q=%2500"));
+        assert!(!query_contains_nul("q=hello+world&page=2"));
+
+        // JSON bodies
+        assert!(body_contains_nul(
+            br#"{"reason":"Spam\u0000paste","duration_minutes":60}"#,
+            Some("application/json"),
+        ));
+        assert!(body_contains_nul(
+            br#"{"bad\u0000key":"value"}"#,
+            Some("application/json; charset=utf-8"),
+        ));
+        assert!(body_contains_nul(
+            b"{\"reason\":\"raw\0nul\"}",
+            Some("application/json"),
+        ));
+        // Escaped literal backslash + `u0000` (`\\u0000`) decodes to literal `\u0000`, NOT NUL!
+        assert!(!body_contains_nul(
+            br#"{"body":"Avoid \\u0000 in Postgres"}"#,
+            Some("application/json"),
+        ));
+        // Normal JSON body with UTF-8 emoji
+        assert!(!body_contains_nul(
+            r#"{"reason":"Clean moderation note 🍅"}"#.as_bytes(),
+            Some("application/json"),
+        ));
+        // Form-urlencoded body
+        assert!(body_contains_nul(
+            b"reason=hello%00world",
+            Some("application/x-www-form-urlencoded"),
+        ));
+        assert!(!body_contains_nul(
+            b"reason=hello%2500world",
+            Some("application/x-www-form-urlencoded"),
+        ));
     }
 }

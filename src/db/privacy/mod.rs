@@ -16,6 +16,8 @@ pub const ACTIVE_RESTRICTION_TYPES: &[(&str, &str)] = &[
     ("qa_participation", "Q&A participation"),
     ("birthday_announcements", "Birthday announcements"),
     ("checkin_dms", "Onboarding check-in DMs"),
+    ("profile_data", "Community profile & details"),
+    ("census_data", "Onboarding census responses"),
 ];
 
 /// Full schema allowlist (retains legacy keys so historical restrictions can still be lifted/labeled).
@@ -25,12 +27,14 @@ pub const RESTRICTION_TYPES: &[(&str, &str)] = &[
     ("qa_participation", "Q&A participation"),
     ("birthday_announcements", "Birthday announcements"),
     ("checkin_dms", "Onboarding check-in DMs"),
+    ("profile_data", "Community profile & details"),
+    ("census_data", "Onboarding census responses"),
     ("profile_analytics", "Profile analytics"),
 ];
 
-/// Active consent categories corresponding to implemented bot/web features.
+/// Active consent categories corresponding to real, runtime-enforced bot/web features.
+/// Legacy `"data_processing"` is retained only in [`CONSENT_TYPES`] for historical export/audit.
 pub const ACTIVE_CONSENT_TYPES: &[(&str, &str)] = &[
-    ("data_processing", "General data processing"),
     ("xp_tracking", "XP & leveling tracking"),
     ("game_participation", "Community game participation"),
     ("qa_participation", "Community Q&A participation"),
@@ -47,6 +51,69 @@ pub const CONSENT_TYPES: &[(&str, &str)] = &[
     ("profile_data", "Profile details"),
     ("census_data", "Community census responses"),
 ];
+
+/// Overlapping categories whose `privacy_consents` and `processing_restrictions` rows stay
+/// synchronized 1:1 (revoking consent activates the restriction; granting lifts it, and vice versa).
+pub fn synced_restriction_for_consent(consent_type: &str) -> Option<&'static str> {
+    match consent_type {
+        "xp_tracking" => Some("xp_tracking"),
+        "game_participation" => Some("game_participation"),
+        "qa_participation" => Some("qa_participation"),
+        _ => None,
+    }
+}
+
+/// All consent categories backed by a real runtime enforcement key (overlapping opt-outs plus
+/// `profile_data` and `census_data`).
+pub fn enforced_restriction_for_consent(consent_type: &str) -> Option<&'static str> {
+    match consent_type {
+        "xp_tracking" => Some("xp_tracking"),
+        "game_participation" => Some("game_participation"),
+        "qa_participation" => Some("qa_participation"),
+        "profile_data" => Some("profile_data"),
+        "census_data" => Some("census_data"),
+        _ => None,
+    }
+}
+
+/// Clear saved `onboarding_census_responses` for `user_id` across the guild(s) represented by
+/// `scope_key` (`guild:<id>` or `net:<id>`) when `census_data` consent is revoked or restricted.
+pub(crate) async fn clear_census_responses_for_scope_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope_key: &str,
+    user_id: u64,
+) -> PrivacyResult<i64> {
+    let uid = user_id as i64;
+    if let Some(raw_gid) = scope_key.strip_prefix("guild:")
+        && let Ok(gid) = raw_gid.parse::<i64>()
+    {
+        let res = sqlx::query(
+            "DELETE FROM onboarding_census_responses WHERE guild_id = $1 AND user_id = $2",
+        )
+        .bind(gid)
+        .bind(uid)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(res.rows_affected() as i64);
+    }
+    if let Some(raw_nid) = scope_key.strip_prefix("net:")
+        && let Ok(nid) = raw_nid.parse::<i64>()
+    {
+        let res = sqlx::query(
+            r#"
+            DELETE FROM onboarding_census_responses
+            WHERE user_id = $1
+              AND guild_id IN (SELECT guild_id FROM guilds WHERE network_id = $2)
+            "#,
+        )
+        .bind(uid)
+        .bind(nid)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(res.rows_affected() as i64);
+    }
+    Ok(0)
+}
 
 pub const MIN_ARCHIVE_HASH_SECRET_LEN: usize = 32;
 
@@ -290,16 +357,17 @@ impl PrivacySettingsRow {
 
 pub use consents::{grant_consent, list_active_consents, revoke_consent};
 pub use dsr::{
-    PrivacySettingsUpdate, execute_dsr_erasure_with_audit, get_dsr, get_privacy_settings,
-    list_dsr_archive, list_dsr_archive_for_guild, list_dsrs, resolve_effective_dsr_url, submit_dsr,
-    update_dsr, update_dsr_with_audit, upsert_privacy_settings, verify_dsr_identity,
-    verify_dsr_identity_with_audit,
+    PrivacySettingsUpdate, execute_dsr_erasure_with_audit, execute_dsr_erasure_with_audit_outcome,
+    get_dsr, get_privacy_settings, list_dsr_archive, list_dsr_archive_for_guild, list_dsrs,
+    resolve_effective_dsr_url, submit_dsr, update_dsr, update_dsr_with_audit,
+    upsert_privacy_settings, verify_dsr_identity, verify_dsr_identity_with_audit,
 };
 pub use erasure::{
-    ErasureStepResult, ErasureSummary, PrivacyScope, execute_member_erasure,
-    execute_member_erasure_returning_donor_guilds, execute_member_erasure_scoped,
-    execute_network_member_erasure, preview_member_erasure, preview_member_erasure_scoped,
-    preview_network_member_erasure,
+    ErasureExecutionOptions, ErasureExecutionOutcome, ErasureStepResult, ErasureSummary,
+    PrivacyScope, execute_member_erasure, execute_member_erasure_returning_donor_guilds,
+    execute_member_erasure_scoped, execute_member_erasure_scoped_with_options,
+    execute_network_member_erasure, execute_network_member_erasure_outcome, preview_member_erasure,
+    preview_member_erasure_scoped, preview_network_member_erasure,
 };
 pub use export::{
     MemberDataExport, export_member_data, export_member_data_scoped, render_member_export_csv,

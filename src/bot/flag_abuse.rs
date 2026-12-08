@@ -1,7 +1,9 @@
 use std::collections::{BTreeSet, HashSet};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use dashmap::DashMap;
 use futures_util::stream::{self, StreamExt};
 use poise::serenity_prelude as serenity;
 use serenity::{
@@ -35,6 +37,17 @@ use crate::serde_snowflake::{from_db_id, normalize_reason, truncate_chars};
 use crate::state::AppState;
 
 pub const JOB_FLAG_RESTRICTION_EXPIRY: &str = "flag_restriction_expiry";
+pub const RESTRICTED_RED_ATTEMPT_COOLDOWN: Duration = Duration::from_secs(300);
+const MAX_RESTRICTED_RED_ATTEMPT_ENTRIES: usize = 1_000;
+
+static RESTRICTED_RED_ATTEMPT_COOLDOWNS: OnceLock<DashMap<(u64, u64), Instant>> = OnceLock::new();
+
+/// Purge guild-keyed flag abuse in-memory trackers when the bot leaves a guild.
+pub fn cleanup_guild_state(guild_id: u64) {
+    if let Some(map) = RESTRICTED_RED_ATTEMPT_COOLDOWNS.get() {
+        map.retain(|(g, _), _| *g != guild_id);
+    }
+}
 
 pub const BTN_FLAG_ABUSE_RESTRICT_PREFIX: &str = "flag_abuse_restrict_";
 pub const MODAL_FLAG_ABUSE_RESTRICT_PREFIX: &str = "flag_abuse_restrict_modal_";
@@ -261,16 +274,45 @@ pub fn format_expiry_discord_timestamp(expires_at: &str) -> String {
     }
 }
 
+/// Compute the effective rolling-window lower bound after accounting for the reporter's most recent
+/// restriction (`created_at`, whether served/expired or lifted). Adds 1 second because PostgreSQL
+/// `utc_now_iso()` stores 1-second ISO-8601 precision, ensuring flags submitted at or before a
+/// prior restriction (even within the same second) can never re-trigger another auto-restriction.
+pub fn compute_effective_window_since(
+    window_since: DateTime<Utc>,
+    last_restriction_created_at: Option<DateTime<Utc>>,
+) -> DateTime<Utc> {
+    match last_restriction_created_at {
+        Some(ts) => window_since.max(ts + ChronoDuration::seconds(1)),
+        None => window_since,
+    }
+}
+
 /// Calm member-facing block notice shown when a restricted member runs `/yellow` or `/red`.
-/// Never exposes internal staff `trigger_summary` and always includes `/ask-a-mod open` fallback.
-pub fn format_active_restriction_block_message(restriction: &FlagRestrictionRow) -> String {
+/// Never exposes internal staff `trigger_summary`, and only suggests `/ask-a-mod open` when
+/// Ask a Mod is enabled for the guild.
+pub fn format_active_restriction_block_message_with_ask_mod(
+    restriction: &FlagRestrictionRow,
+    ask_mod_enabled: bool,
+) -> String {
     let until = format_expiry_discord_timestamp(&restriction.expires_at);
     let reason = normalize_reason(&restriction.reason, 300);
+    let help_line = if ask_mod_enabled {
+        "If you need moderator help or want to report an urgent safety concern, please use `/ask-a-mod open` or message a moderator directly."
+    } else {
+        "If you need moderator help or want to report an urgent safety concern, please message a moderator directly."
+    };
     format!(
         "⛔ [RESTRICTED] Your access to `/yellow` and `/red` channel flags is temporarily paused until {until}.\n\
          Reason: {reason}\n\
-         If you need moderator help or want to report an urgent safety concern, please use `/ask-a-mod open` or message a moderator directly."
+         {help_line}"
     )
+}
+
+/// Calm member-facing block notice shown when a restricted member runs `/yellow` or `/red`
+/// (assumes Ask a Mod is enabled; prefer `format_active_restriction_block_message_with_ask_mod`).
+pub fn format_active_restriction_block_message(restriction: &FlagRestrictionRow) -> String {
+    format_active_restriction_block_message_with_ask_mod(restriction, true)
 }
 
 pub fn build_restriction_imposed_dm_components(
@@ -391,7 +433,16 @@ pub async fn check_active_restriction_for_member(
     user_id: u64,
 ) -> Result<(), String> {
     match flag_abuse::get_active_restriction(&state.pool, guild_id, user_id).await {
-        Ok(Some(row)) => Err(format_active_restriction_block_message(&row)),
+        Ok(Some(row)) => {
+            let ask_mod_enabled = db::ask_mod::settings::get_settings(&state.pool, guild_id)
+                .await
+                .map(|s| s.enabled)
+                .unwrap_or(false);
+            Err(format_active_restriction_block_message_with_ask_mod(
+                &row,
+                ask_mod_enabled,
+            ))
+        }
         Ok(None) => Ok(()),
         Err(err) => {
             error!(
@@ -400,9 +451,89 @@ pub async fn check_active_restriction_for_member(
                 error = %err,
                 "Failed to verify safety flag restriction status; failing closed"
             );
-            Err("Could not verify safety flag eligibility right now. Please try again in a moment, or use `/ask-a-mod open` to reach moderators.".to_string())
+            Err("Could not verify safety flag eligibility right now. Please try again in a moment, or message a moderator directly.".to_string())
         }
     }
+}
+
+/// Record a rate-limited staff visibility note when an actively restricted member attempts `/red`
+/// so staff can check in if a genuine crisis occurs (without posting any public channel banner or
+/// pinging staff roles). Returns `true` when recorded, or `false` if rate-limited.
+pub async fn record_restricted_red_attempt(
+    state: &AppState,
+    guild_id: u64,
+    user_id: u64,
+    channel_id: u64,
+    now: Instant,
+) -> bool {
+    let map = RESTRICTED_RED_ATTEMPT_COOLDOWNS.get_or_init(DashMap::new);
+    if map.len() > MAX_RESTRICTED_RED_ATTEMPT_ENTRIES {
+        map.retain(|_, ts| now.saturating_duration_since(*ts) < RESTRICTED_RED_ATTEMPT_COOLDOWN);
+        if map.len() > MAX_RESTRICTED_RED_ATTEMPT_ENTRIES {
+            map.clear();
+        }
+    }
+    let key = (guild_id, user_id);
+    match map.entry(key) {
+        dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+            if now.saturating_duration_since(*occ.get()) < RESTRICTED_RED_ATTEMPT_COOLDOWN {
+                return false;
+            }
+            *occ.get_mut() = now;
+        }
+        dashmap::mapref::entry::Entry::Vacant(vac) => {
+            vac.insert(now);
+        }
+    }
+
+    let summary = format!(
+        "Restricted member attempted /red in <#{channel_id}> (blocked by active safety flag restriction; quiet staff notice for crisis visibility)."
+    );
+    if let Err(err) = db::moderation::record_case(
+        &state.pool,
+        guild_id,
+        "restricted_red_attempt",
+        Some(user_id),
+        Some(channel_id),
+        0,
+        &summary,
+        "conduct",
+        0,
+        None,
+    )
+    .await
+    {
+        warn!(
+            guild_id,
+            user_id,
+            channel_id,
+            error = %err,
+            "Failed to record restricted_red_attempt moderation log entry"
+        );
+    }
+
+    if let Some(handle) = state.discord_handle().await {
+        let card = ModLogCard::new(
+            "ℹ️ [NOTICE] Restricted Member Attempted /red",
+            Color::GOLD,
+        )
+        .field("Member", format!("<@{user_id}> (`{user_id}`)"))
+        .field("Channel", format!("<#{channel_id}>"))
+        .block(
+            "Details",
+            "This member has an active safety flag restriction, so their `/red` command was blocked and no public notice was posted. Staff are notified quietly in case a genuine safety concern needs attention.",
+        );
+        post_flag_abuse_staff_card(
+            &handle.http,
+            Some(&handle.cache),
+            state,
+            GuildId::new(guild_id),
+            card,
+        )
+        .await;
+    }
+
+    true
 }
 
 // ── Staff Channel Delivery Helpers ──────────────────────────────────────────
@@ -983,9 +1114,30 @@ pub async fn on_channel_flag_persisted(
         .ok()
         .flatten()
         .is_some();
+    let last_restriction_at = match flag_abuse::get_latest_restriction_created_at(
+        &state.pool,
+        gid,
+        reporter_id,
+    )
+    .await
+    {
+        Ok(ts) => ts,
+        Err(err) => {
+            warn!(
+                guild_id = gid,
+                reporter_id,
+                error = %err,
+                "Failed to query latest flag restriction watermark; skipping repeat-pattern evaluation"
+            );
+            return;
+        }
+    };
 
-    // 1. Burst detection
-    let burst_since = now_utc - ChronoDuration::minutes(settings.burst_window_minutes);
+    // 1. Burst detection (excludes flags predating a served or staff-lifted restriction)
+    let burst_since = compute_effective_window_since(
+        now_utc - ChronoDuration::minutes(settings.burst_window_minutes),
+        last_restriction_at,
+    );
     if let Ok(raw_burst) =
         flag_abuse::list_reporter_recent_channel_flags(&state.pool, gid, reporter_id, burst_since)
             .await
@@ -1123,8 +1275,11 @@ pub async fn on_channel_flag_persisted(
         }
     }
 
-    // 2. Cross-channel spread detection
-    let cross_since = now_utc - ChronoDuration::minutes(settings.cross_channel_window_minutes);
+    // 2. Cross-channel spread detection (excludes flags predating a served or staff-lifted restriction)
+    let cross_since = compute_effective_window_since(
+        now_utc - ChronoDuration::minutes(settings.cross_channel_window_minutes),
+        last_restriction_at,
+    );
     if let Ok(raw_cross) =
         flag_abuse::list_reporter_recent_channel_flags(&state.pool, gid, reporter_id, cross_since)
             .await
@@ -1312,12 +1467,31 @@ pub async fn on_channel_flag_resolved(
     let now_utc = Utc::now();
     let window_since = now_utc - ChronoDuration::days(settings.false_alarm_window_days);
     let cooldown_since = now_utc - ChronoDuration::minutes(settings.pattern_alert_cooldown_minutes);
+    let last_restriction_at = match flag_abuse::get_latest_restriction_created_at(
+        &state.pool,
+        guild_id,
+        reporter_id,
+    )
+    .await
+    {
+        Ok(ts) => ts,
+        Err(err) => {
+            warn!(
+                guild_id,
+                reporter_id,
+                error = %err,
+                "Failed to query latest flag restriction watermark; skipping false-alarm evaluation"
+            );
+            return;
+        }
+    };
+    let effective_since = compute_effective_window_since(window_since, last_restriction_at);
 
     let false_alarms = match flag_abuse::list_reporter_recent_false_alarms(
         &state.pool,
         guild_id,
         reporter_id,
-        window_since,
+        effective_since,
     )
     .await
     {
@@ -1889,7 +2063,9 @@ pub async fn sweep_expired_restrictions_for_guild(
 /// Background worker ticking every 60 seconds to automatically mark expired safety flag
 /// restrictions as lifted, post `#mod-log` restoration cards, and notify members.
 pub fn spawn_flag_restriction_expiry_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

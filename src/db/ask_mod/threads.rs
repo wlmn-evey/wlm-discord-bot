@@ -617,6 +617,12 @@ pub async fn reopen_inquiry(
             "This Ask a Mod inquiry is already active.".to_string(),
         ));
     }
+    if existing.author_id <= 0 {
+        return Err(AskModError::Conflict(
+            "This Ask a Mod inquiry was closed due to GDPR data erasure and cannot be reopened."
+                .to_string(),
+        ));
+    }
 
     let next_status = if existing.claimed_by.is_some() {
         "claimed"
@@ -751,6 +757,21 @@ pub async fn record_message(
 
     let mut tx = pool.begin().await?;
 
+    // Guard against post-erasure PII re-ingestion on closed or GDPR-erased (`author_id == 0`) threads (`CHAOS-06`).
+    let parent: Option<(i64, String)> = sqlx::query_as(
+        "SELECT author_id, status FROM ask_mod_threads WHERE guild_id = $1 AND id = $2 FOR SHARE",
+    )
+    .bind(msg.guild_id as i64)
+    .bind(msg.inquiry_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((parent_author_id, parent_status)) = parent else {
+        return Ok(None);
+    };
+    if parent_author_id <= 0 || parent_status == "closed" {
+        return Ok(None);
+    }
+
     let inserted: Option<AskModMessageRow> = sqlx::query_as(
         r#"
         INSERT INTO ask_mod_messages (
@@ -817,6 +838,13 @@ pub async fn update_recorded_message(
         WHERE guild_id = $2
           AND discord_message_id = $3
           AND deleted_at IS NULL
+          AND EXISTS (
+              SELECT 1 FROM ask_mod_threads t
+              WHERE t.id = ask_mod_messages.inquiry_id
+                AND t.guild_id = ask_mod_messages.guild_id
+                AND t.author_id > 0
+                AND t.status <> 'closed'
+          )
         "#,
     )
     .bind(&clean)

@@ -443,6 +443,7 @@ pub async fn update_goose_settings_api(
     let saved = db::goose::upsert_settings(&state.pool, gid, &patch)
         .await
         .map_err(|e| map_goose_error("upsert_goose_settings", e))?;
+    state.invalidate_goose_settings(gid);
 
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let detail = format!(
@@ -551,6 +552,7 @@ pub async fn force_spawn_goose_api(
     let rampage = force_spawn_rampage(&state, gid, staff_uid, channel_override)
         .await
         .map_err(|e| map_goose_error("force_spawn_rampage", e))?;
+    state.invalidate_goose_active_rampage(gid);
 
     let detail = format!(
         "Force-spawned Goose '{}' (rampage #{})",
@@ -629,6 +631,7 @@ pub async fn force_end_goose_api(
     let gazette = force_end_rampage(&state, gid, post_gazette)
         .await
         .map_err(|e| map_goose_error("force_end_rampage", e))?;
+    state.invalidate_goose_active_rampage(gid);
 
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let detail = format!(

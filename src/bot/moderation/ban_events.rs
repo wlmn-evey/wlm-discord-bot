@@ -16,14 +16,7 @@ const BOT_BAN_DEDUP_TTL: Duration = Duration::from_secs(30);
 /// Record a bot-initiated ban or unban so the native gateway listener skips double-logging it.
 pub fn mark_bot_ban_event(state: &AppState, guild_id: u64, user_id: u64, is_ban: bool) {
     let now = Instant::now();
-    if state.recent_bot_ban_events.len() > 256 {
-        state
-            .recent_bot_ban_events
-            .retain(|_, ts| now.duration_since(*ts) < BOT_BAN_DEDUP_TTL);
-    }
-    state
-        .recent_bot_ban_events
-        .insert((guild_id, user_id, is_ban), now);
+    state.record_recent_bot_ban_event(guild_id, user_id, is_ban, now, BOT_BAN_DEDUP_TTL);
 }
 
 /// Remove a pre-marked bot ban/unban dedup key if the Discord API call failed.
@@ -66,7 +59,9 @@ pub fn spawn_native_ban_audit_log(
         return;
     }
 
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         // Brief pause so Discord finishes persisting the Audit Log entry before we query it.
         tokio::select! {
             _ = state.shutdown.cancelled() => return,

@@ -37,10 +37,24 @@ const MAX_FORUM_HISTORY_PAGES: usize = 10;
 const FORUM_VOTE_SYNC_DEBOUNCE_SECS: u64 = 10;
 
 static FORUM_VOTE_SYNC_DEBOUNCE: OnceLock<DashMap<(u64, i64), Instant>> = OnceLock::new();
+static FORUM_VOTE_SYNC_DEBOUNCE_LAST_PRUNE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Module-private per-channel async mutex serializing `PATCH /channels/{id}` (`available_tags`)
 /// inside `ensure_forum_tags_for_question` so concurrent question approvals never clobber tags.
 static FORUM_TAG_PATCH_LOCKS: LazyLock<DashMap<u64, Arc<Mutex<()>>>> = LazyLock::new(DashMap::new);
+
+/// Purge Q&A forum static debounce entries and idle tag-patch locks belonging to a departed guild.
+pub fn cleanup_guild_state(guild_id: u64, channel_ids: &[u64]) {
+    if let Some(map) = FORUM_VOTE_SYNC_DEBOUNCE.get() {
+        map.retain(|(g, _), _| *g != guild_id);
+    }
+    if !channel_ids.is_empty() {
+        let departing: HashSet<u64> = channel_ids.iter().copied().collect();
+        FORUM_TAG_PATCH_LOCKS
+            .retain(|cid, lock| !departing.contains(cid) || Arc::strong_count(lock) > 1);
+    }
+}
 
 pub fn forum_tag_patch_lock(forum_channel_id: u64) -> Arc<Mutex<()>> {
     if FORUM_TAG_PATCH_LOCKS.len() > 500 {
@@ -65,10 +79,17 @@ fn should_run_debounced_forum_vote_sync(guild_id: u64, question_id: i64) -> bool
     let map = FORUM_VOTE_SYNC_DEBOUNCE.get_or_init(DashMap::new);
     let now = Instant::now();
     let window = Duration::from_secs(FORUM_VOTE_SYNC_DEBOUNCE_SECS);
-    if map.len() > 2_000 {
-        map.retain(|_, ts| now.saturating_duration_since(*ts) < window);
-    }
     let key = (guild_id, question_id);
+    crate::state::ensure_bounded_throttled_capacity(
+        map,
+        &key,
+        &FORUM_VOTE_SYNC_DEBOUNCE_LAST_PRUNE,
+        crate::state::DEFAULT_MAP_PRUNE_INTERVAL_SECS,
+        2_000,
+        4_096,
+        |ts| now.saturating_duration_since(*ts) < window,
+        |ts| *ts,
+    );
     if let Some(prev) = map.get(&key)
         && now.saturating_duration_since(*prev) < window
     {
@@ -1466,7 +1487,9 @@ pub fn trigger_qa_forum_reply_reconciliation(
     trigger: &'static str,
     include_closed: bool,
 ) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         if state.shutdown.is_cancelled() {
             return;
         }
@@ -1485,7 +1508,9 @@ pub fn trigger_qa_forum_reply_reconciliation(
 /// Ongoing periodic safety-net worker that reconciles all open Q&A Forum threads across every
 /// active guild every 15 minutes so even silently dropped gateway events are always caught up.
 pub fn spawn_qa_forum_reply_reconcile_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let mut ticker = tokio::time::interval(PERIODIC_FORUM_RECONCILE_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Immediate catch-up is already triggered by `Ready`; first periodic tick runs 15m later.

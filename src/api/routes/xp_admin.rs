@@ -326,6 +326,7 @@ pub async fn update_xp_settings_api(
     let settings = db::xp_ledger::upsert_xp_settings(&state.pool, gid, &input)
         .await
         .map_err(|err| map_xp_error("upsert_xp_settings", err))?;
+    state.invalidate_xp_settings(gid);
 
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let _ = db::moderation::record_action(
@@ -405,6 +406,7 @@ pub async fn upsert_xp_multiplier_api(
         db::xp_ledger::upsert_role_multiplier(&state.pool, gid, role_nz.get(), payload.multiplier)
             .await
             .map_err(|err| map_xp_error("upsert_role_multiplier", err))?;
+    state.invalidate_xp_role_multipliers(gid);
 
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let _ = db::moderation::record_action(
@@ -483,6 +485,7 @@ pub async fn delete_xp_multiplier_api(
         .map_err(|err| map_xp_error("delete_role_multiplier", err))?;
 
     if deleted {
+        state.invalidate_xp_role_multipliers(gid);
         let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
         let _ = db::moderation::record_action(
             &state.pool,

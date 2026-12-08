@@ -109,6 +109,24 @@ pub async fn view(ctx: BotContext<'_>) -> Result<(), BotError> {
     let state = ctx.data();
     let uid = ctx.author().id.get();
 
+    if state
+        .is_privacy_restricted(guild_id.get(), uid, "profile_data")
+        .await
+    {
+        send_v2_deferred(
+            ctx,
+            vec![container(
+                Color::GOLD,
+                vec![text(
+                    "## 🛡️ Community Profile Paused\nYou have paused or revoked `profile_data` consent for this server. Your profile is hidden from views and birthday announcements, and edits are blocked.\n\nRe-enable `profile_data` in **Member Privacy Settings** or via `/privacy grant-consent` to view or edit your profile again (you can still permanently delete it anytime with `/profile clear`).",
+                )],
+            )],
+            CreateAllowedMentions::new(),
+        )
+        .await?;
+        return Ok(());
+    }
+
     let existing = db::profiles::get_profile(&state.pool, guild_id.get(), uid).await?;
     let bday_opted_out = state
         .is_privacy_restricted(guild_id.get(), uid, "birthday_announcements")
@@ -223,6 +241,21 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
     };
     let state = ctx.data();
     let uid = ctx.author().id.get();
+
+    if state
+        .is_privacy_restricted(guild_id.get(), uid, "profile_data")
+        .await
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(
+                    "🛡️ Profile editing is disabled while your `profile_data` consent is revoked or paused. Re-enable `profile_data` via `/privacy grant-consent` or **Member Privacy Settings** first.",
+                )
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
 
     let existing = match db::profiles::get_profile(&state.pool, guild_id.get(), uid).await {
         Ok(prof) => prof,
@@ -390,6 +423,17 @@ pub async fn timezone(
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
     let uid = ctx.author().id.get();
+
+    if state
+        .is_privacy_restricted(guild_id.get(), uid, "profile_data")
+        .await
+    {
+        ctx.say(
+            "🛡️ Profile timezone updates are disabled while your `profile_data` consent is revoked or paused. Re-enable `profile_data` via `/privacy grant-consent` or **Member Privacy Settings** first.",
+        )
+        .await?;
+        return Ok(());
+    }
 
     let validated = match validate_optional_timezone_db(&state.pool, timezone.as_deref()).await {
         Ok(tz) => tz,

@@ -968,19 +968,40 @@ async fn gdpr_export_exclusion_erasure_and_retention_invariants() {
     .await
     .unwrap();
 
-    // Member GDPR export must NEVER include admin_audit_logs.
+    // Member GDPR export (Art. 15 / PRIV-04) exports ONLY non-exempt `admin_audit_logs` rows
+    // where `target_user_id = TARGET_UID`, excluding actor-only rows, exempt safety categories
+    // (`moderation`, `automod`, `privacy`), and staff actor identity (`actor_id` / `actor_name`).
     let scope = PrivacyScope::for_guild(&pool, GUILD_A).await.unwrap();
     let export_json = db::privacy::export_member_data_scoped(&pool, TARGET_UID, &scope)
         .await
         .unwrap();
     let export_str = serde_json::to_string(&export_json).unwrap();
+    let exported_audit = export_json.sections["admin_audit_logs"]
+        .as_array()
+        .expect("admin_audit_logs section must be an array");
+    assert_eq!(
+        exported_audit.len(),
+        1,
+        "member GDPR export must include only non-exempt target admin_audit_logs rows"
+    );
+    assert_eq!(exported_audit[0]["id"].as_i64(), Some(xp_target_id));
+    assert_eq!(exported_audit[0]["category"].as_str(), Some("xp"));
     assert!(
-        !export_str.contains("admin_audit_logs"),
-        "admin_audit_logs must never appear in member GDPR export"
+        exported_audit[0].get("actor_id").is_none()
+            && exported_audit[0].get("actor_name").is_none(),
+        "member GDPR export must not expose staff actor fields on admin_audit_logs"
     );
     assert!(
         !export_str.contains("Changed prefix"),
-        "Admin audit summary must not leak into member GDPR export"
+        "Actor-only admin audit summary must not leak into member GDPR export"
+    );
+    assert!(
+        !export_str.contains("Safety warning") && !export_str.contains("Safety automod action"),
+        "Exempt moderation/automod audit rows must never leak into member GDPR export"
+    );
+    assert!(
+        !export_str.contains("AdminAlice"),
+        "Staff actor name must never leak into member GDPR export"
     );
 
     // Preview erasure accurately reports actor, non-exempt target, and exempt target counts.

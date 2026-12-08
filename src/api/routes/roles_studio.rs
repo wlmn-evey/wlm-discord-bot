@@ -206,6 +206,7 @@ pub struct CloneRoleResponse {
     pub role: RoleSummaryDto,
     pub overwrites_copied: usize,
     pub overwrites_skipped: usize,
+    pub skipped_unviewable_count: usize,
     pub overwrite_failures: Vec<CloneOverwriteFailureDto>,
     pub position_warning: Option<String>,
 }
@@ -293,6 +294,103 @@ pub fn extract_dangerous_perms(perms: Permissions) -> Vec<String> {
         .filter(|(flag, _)| perms.contains(*flag))
         .map(|(_, key)| (*key).to_string())
         .collect()
+}
+
+/// Elevated Discord permissions that must never be added via Role Studio to bot-managed cosmetic,
+/// reward, self-role, or Waiting Room isolation roles (matches `splatted.rs` and `donations/roles.rs`
+/// safety guards so automated grant/revoke/expiry sweeps can never be stranded).
+pub fn bot_managed_cosmetic_blocked_permissions() -> Permissions {
+    Permissions::ADMINISTRATOR
+        | Permissions::MANAGE_GUILD
+        | Permissions::MANAGE_ROLES
+        | Permissions::MANAGE_CHANNELS
+        | Permissions::KICK_MEMBERS
+        | Permissions::BAN_MEMBERS
+        | Permissions::MODERATE_MEMBERS
+        | Permissions::MANAGE_MESSAGES
+        | Permissions::MENTION_EVERYONE
+        | Permissions::MANAGE_WEBHOOKS
+        | Permissions::VIEW_AUDIT_LOG
+        | Permissions::MANAGE_THREADS
+        | Permissions::MANAGE_NICKNAMES
+        | Permissions::MUTE_MEMBERS
+        | Permissions::DEAFEN_MEMBERS
+        | Permissions::MOVE_MEMBERS
+        | Permissions::MANAGE_EVENTS
+        | Permissions::MANAGE_GUILD_EXPRESSIONS
+}
+
+fn is_protected_cosmetic_or_reward_usage(usage: &RoleBotUsageDto) -> bool {
+    usage.key == "tomato_splatted_role"
+        || usage.key == "supporter_role"
+        || usage.key == "approval_unapproved_role"
+        || usage.key.starts_with("level_reward_")
+        || usage.key.starts_with("self_role_group_")
+        || usage.key.starts_with("census_category_")
+}
+
+/// Reject adding elevated/dangerous permissions to bot-bound cosmetic, reward, self-role, or
+/// Waiting Room roles with `409 Conflict` (`[CHAOS-04 / GAME-04]`). Removing elevated permissions
+/// or editing non-privileged attributes remains allowed so staff can recover misconfigured roles.
+pub fn validate_bot_bound_role_permission_additions(
+    role_name: &str,
+    added_permissions: Permissions,
+    role_usages: &[RoleBotUsageDto],
+) -> Result<(), (StatusCode, &'static str, String)> {
+    let blocked_added = added_permissions & bot_managed_cosmetic_blocked_permissions();
+    if blocked_added.is_empty() {
+        return Ok(());
+    }
+    let protected_usages: Vec<&RoleBotUsageDto> = role_usages
+        .iter()
+        .filter(|u| is_protected_cosmetic_or_reward_usage(u))
+        .collect();
+    if protected_usages.is_empty() {
+        return Ok(());
+    }
+    let usage_labels = protected_usages
+        .iter()
+        .map(|u| format!("{} ({})", u.label, u.module))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let perm_names = blocked_added.get_permission_names().join(", ");
+    Err((
+        StatusCode::CONFLICT,
+        "protected_bot_role_permissions",
+        format!(
+            "Cannot add elevated permission(s) ({perm_names}) to @{role_name} because it is bound to automated bot role configuration: {usage_labels}. Unlink the role from those bot features first."
+        ),
+    ))
+}
+
+/// Resolve the effective overwrite to copy for a role during `clone_role` when the channel has an
+/// active `/lock` snapshot for the source role (`[MOD-03 / CHAOS-03]`).
+/// Restores pre-lock `SEND_MESSAGES | SEND_MESSAGES_IN_THREADS` bits and returns `None` if the
+/// overwrite only existed because of the temporary lock so the cloned role is never permanently muted.
+fn prepare_clone_overwrite_for_locked_channel(
+    live_allow: Permissions,
+    live_deny: Permissions,
+    lock_snap: Option<&db::channel_locks::ChannelLockSnapshot>,
+) -> Option<(Permissions, Permissions)> {
+    let (eff_allow, eff_deny) = match lock_snap {
+        Some(snap) => {
+            let lock_mask = Permissions::SEND_MESSAGES | Permissions::SEND_MESSAGES_IN_THREADS;
+            let prev_allow = Permissions::from_bits_truncate(snap.prev_allow as u64);
+            let prev_deny = Permissions::from_bits_truncate(snap.prev_deny as u64);
+            let merged_allow = (live_allow & !lock_mask) | (prev_allow & lock_mask);
+            let merged_deny = (live_deny & !lock_mask) | (prev_deny & lock_mask);
+            if !snap.had_overwrite && merged_allow.is_empty() && merged_deny.is_empty() {
+                return None;
+            }
+            (merged_allow, merged_deny)
+        }
+        None => (live_allow, live_deny),
+    };
+    if eff_allow.is_empty() && eff_deny.is_empty() {
+        None
+    } else {
+        Some((eff_allow, eff_deny))
+    }
 }
 
 pub fn summarize_permission_groups(perms: Permissions) -> Vec<RolePermGroupSummaryDto> {
@@ -1268,7 +1366,7 @@ async fn load_live_guild_role_context(
                 return None;
             }
             match actor_uid {
-                Some(uid) => guild_id.member(&handle.http, UserId::new(uid)).await.ok(),
+                Some(uid) => Some(guild_id.member(&handle.http, UserId::new(uid)).await),
                 None => None,
             }
         }
@@ -1309,8 +1407,13 @@ async fn load_live_guild_role_context(
         None => cached_bot_roles,
     };
     let actor_role_ids: Option<Vec<RoleId>> = match live_actor_member_res {
-        Some(am) => Some(am.roles.iter().copied().collect()),
-        None => cached_actor_roles,
+        Some(Ok(am)) => Some(am.roles.iter().copied().collect()),
+        Some(Err(serenity::Error::Http(ref err)))
+            if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+        {
+            None
+        }
+        Some(Err(_)) | None => cached_actor_roles,
     };
 
     let everyone_role_id = RoleId::new(gid);
@@ -1636,6 +1739,27 @@ pub async fn update_role(
         }));
     }
 
+    // [CHAOS-04 / GAME-04] Reject adding elevated/dangerous permissions to bot-bound cosmetic,
+    // reward, self-role, or Waiting Room isolation roles so automated grant/expiry/revocation
+    // guards cannot be broken and leave roles permanently stranded on members.
+    if validated
+        .added_permissions
+        .intersects(bot_managed_cosmetic_blocked_permissions())
+    {
+        let gcfg = state.guild_config(gid).await;
+        let usages_map = collect_guild_role_usages(&state.pool, &gcfg, &state.config, gid).await;
+        let role_usages = usages_map
+            .get(&role_id.get())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        validate_bot_bound_role_permission_additions(
+            &target_snap.name,
+            validated.added_permissions,
+            role_usages,
+        )
+        .map_err(|(status, code, msg)| ApiError::with_code(status, code, msg))?;
+    }
+
     let audit_reason = format!("Role updated from Staff Dashboard by {}.", actor.username);
     let mut builder = EditRole::new().audit_log_reason(&audit_reason);
     if let Some(ref name) = validated.name {
@@ -1879,6 +2003,7 @@ pub async fn clone_role(
 
     let mut overwrites_copied = 0usize;
     let mut overwrites_skipped = 0usize;
+    let mut skipped_unviewable_count = 0usize;
     let mut overwrites_failed = 0usize;
     let mut overwrite_failures: Vec<CloneOverwriteFailureDto> = Vec::new();
 
@@ -1891,14 +2016,33 @@ pub async fn clone_role(
             overwrites: Vec<PermissionOverwrite>,
         }
 
-        // Snapshot matching viewable channels and drop the cache guard before any `.await`.
-        let matching_channels: Vec<ChannelOverwriteCopyTask> = ctx
-            .handle
-            .cache
-            .guild(ctx.guild_id)
-            .map(|g| {
+        // [MOD-03 / CHAOS-03] Load active /lock snapshots for `src_role_id` so cloning a role
+        // while a channel is locked copies its pre-lock overwrite (or skips temporary lock-only
+        // overwrites) instead of permanently baking a temporary mute into the cloned role.
+        let locked_rows = db::channel_locks::list_locked_channels(&state.pool, gid)
+            .await
+            .unwrap_or_default();
+        let mut src_role_lock_snaps: HashMap<ChannelId, db::channel_locks::ChannelLockSnapshot> =
+            HashMap::new();
+        for row in locked_rows {
+            if !row.is_thread
+                && let Some(cid_nz) = from_db_id(row.channel_id)
+                && let Ok(snaps) =
+                    db::channel_locks::get_lock_snapshots(&state.pool, gid, cid_nz.get()).await
+                && let Some(snap) = snaps
+                    .into_iter()
+                    .find(|s| from_db_id(s.role_id).is_some_and(|r| r.get() == src_role_id.get()))
+            {
+                src_role_lock_snaps.insert(ChannelId::new(cid_nz.get()), snap);
+            }
+        }
+
+        // Prefer live guild channels from Discord REST, falling back to cached viewable channels.
+        let live_channels_opt = ctx.guild_id.channels(&ctx.handle.http).await.ok();
+        let matching_channels: Vec<ChannelOverwriteCopyTask> = match live_channels_opt {
+            Some(live_channels) => {
                 let mut list = Vec::new();
-                for ch in g.viewable_channels.iter() {
+                for ch in live_channels.into_iter() {
                     if let Some(ow) = ch.permission_overwrites.iter().find(|ow| {
                         ow.kind == PermissionOverwriteType::Role(src_role_id)
                             && !(ow.allow.is_empty() && ow.deny.is_empty())
@@ -1914,14 +2058,84 @@ pub async fn clone_role(
                 }
                 list.sort_by_key(|t| t.channel_id.get());
                 list
-            })
-            .unwrap_or_default();
+            }
+            None => ctx
+                .handle
+                .cache
+                .guild(ctx.guild_id)
+                .map(|g| {
+                    let mut list = Vec::new();
+                    for ch in g.viewable_channels.iter() {
+                        if let Some(ow) = ch.permission_overwrites.iter().find(|ow| {
+                            ow.kind == PermissionOverwriteType::Role(src_role_id)
+                                && !(ow.allow.is_empty() && ow.deny.is_empty())
+                        }) {
+                            list.push(ChannelOverwriteCopyTask {
+                                channel_id: ch.id,
+                                channel_name: ch.base.name.to_string(),
+                                allow: ow.allow,
+                                deny: ow.deny,
+                                overwrites: ch.permission_overwrites.to_vec(),
+                            });
+                        }
+                    }
+                    list.sort_by_key(|t| t.channel_id.get());
+                    list
+                })
+                .unwrap_or_default(),
+        };
 
         let everyone_role_id = RoleId::new(gid);
         let mut eligible_tasks = Vec::new();
+        let mut viewable_seen = 0usize;
 
-        for (idx, task) in matching_channels.into_iter().enumerate() {
-            if idx >= MAX_CLONE_OVERWRITE_CHANNELS {
+        for mut task in matching_channels {
+            // [STUDIO-03] Check actor VIEW_CHANNEL FIRST before cap or bot checks so private
+            // channel IDs and names are NEVER disclosed in `overwrite_failures`.
+            let actor_ch_perms_opt =
+                if ctx.actor_access.actor_unrestricted || ctx.actor_access.actor_is_discord_admin {
+                    Some(Permissions::all())
+                } else if let (Some(uid), Some(a_roles)) =
+                    (ctx.actor_uid, ctx.actor_role_ids.as_deref())
+                {
+                    let perms = compute_live_member_channel_permissions(
+                        ctx.guild_owner_id,
+                        everyone_role_id,
+                        ctx.everyone_perms,
+                        &ctx.live_roles,
+                        UserId::new(uid),
+                        a_roles,
+                        &task.overwrites,
+                    );
+                    if perms.administrator() || perms.contains(Permissions::VIEW_CHANNEL) {
+                        Some(perms)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+            let Some(actor_ch_perms) = actor_ch_perms_opt else {
+                overwrites_skipped += 1;
+                skipped_unviewable_count += 1;
+                continue;
+            };
+
+            // [MOD-03 / CHAOS-03] Strip temporary /lock bits back to pre-lock snapshot; if the
+            // overwrite only existed because of the active lock, skip copying it cleanly.
+            let Some((eff_allow, eff_deny)) = prepare_clone_overwrite_for_locked_channel(
+                task.allow,
+                task.deny,
+                src_role_lock_snaps.get(&task.channel_id),
+            ) else {
+                overwrites_skipped += 1;
+                continue;
+            };
+            task.allow = eff_allow;
+            task.deny = eff_deny;
+
+            if viewable_seen >= MAX_CLONE_OVERWRITE_CHANNELS {
                 overwrites_skipped += 1;
                 if overwrite_failures.len() < 50 {
                     overwrite_failures.push(CloneOverwriteFailureDto {
@@ -1934,6 +2148,10 @@ pub async fn clone_role(
                 }
                 continue;
             }
+            viewable_seen += 1;
+
+            // [STUDIO-02] Enforce BOTH allow and deny permission bits against bot & actor ceilings.
+            let required_bits = task.allow | task.deny;
 
             let bot_ch_perms = compute_live_member_channel_permissions(
                 ctx.guild_owner_id,
@@ -1946,49 +2164,29 @@ pub async fn clone_role(
             );
             let bot_ok = bot_ch_perms.administrator()
                 || (bot_ch_perms.contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_ROLES)
-                    && bot_ch_perms.contains(task.allow));
+                    && bot_ch_perms.contains(required_bits));
             if !bot_ok {
                 overwrites_skipped += 1;
                 if overwrite_failures.len() < 50 {
                     overwrite_failures.push(CloneOverwriteFailureDto {
                         channel_id: task.channel_id.get().to_string(),
                         channel_name: task.channel_name,
-                        reason: "Bot lacks View Channel, Manage Permissions, or an allowed permission in this channel.".to_string(),
+                        reason: "Bot lacks View Channel, Manage Permissions, or a permission referenced by this overwrite in this channel.".to_string(),
                     });
                 }
                 continue;
             }
 
-            let actor_ok =
-                if ctx.actor_access.actor_unrestricted || ctx.actor_access.actor_is_discord_admin {
-                    true
-                } else if let (Some(uid), Some(a_roles)) =
-                    (ctx.actor_uid, ctx.actor_role_ids.as_deref())
-                {
-                    let actor_ch_perms = compute_live_member_channel_permissions(
-                        ctx.guild_owner_id,
-                        everyone_role_id,
-                        ctx.everyone_perms,
-                        &ctx.live_roles,
-                        UserId::new(uid),
-                        a_roles,
-                        &task.overwrites,
-                    );
-                    actor_ch_perms.administrator()
-                        || (actor_ch_perms
-                            .contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_ROLES)
-                            && actor_ch_perms.contains(task.allow))
-                } else {
-                    false
-                };
-
+            let actor_ok = actor_ch_perms.administrator()
+                || (actor_ch_perms.contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_ROLES)
+                    && actor_ch_perms.contains(required_bits));
             if !actor_ok {
                 overwrites_skipped += 1;
                 if overwrite_failures.len() < 50 {
                     overwrite_failures.push(CloneOverwriteFailureDto {
                         channel_id: task.channel_id.get().to_string(),
                         channel_name: task.channel_name,
-                        reason: "Your Discord account lacks Manage Permissions or an allowed permission in this channel.".to_string(),
+                        reason: "Your Discord account lacks Manage Permissions or a permission referenced by this overwrite in this channel.".to_string(),
                     });
                 }
                 continue;
@@ -2093,6 +2291,7 @@ pub async fn clone_role(
             "copy_overwrites": payload.copy_overwrites,
             "overwrites_copied": overwrites_copied,
             "overwrites_skipped": overwrites_skipped,
+            "skipped_unviewable_count": skipped_unviewable_count,
             "overwrites_failed": overwrites_failed,
             "color_hex": summary_dto.color_hex,
             "hoist": created.hoist(),
@@ -2121,6 +2320,7 @@ pub async fn clone_role(
             role: summary_dto,
             overwrites_copied,
             overwrites_skipped,
+            skipped_unviewable_count,
             overwrite_failures,
             position_warning,
         }),
@@ -2781,5 +2981,151 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(clone_err.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn bot_bound_cosmetic_role_guard_blocks_elevated_additions_with_409() {
+        let protected_cases = [
+            RoleBotUsageDto {
+                key: "tomato_splatted_role".to_string(),
+                label: "Splatted".to_string(),
+                module: "Tomato Game".to_string(),
+            },
+            RoleBotUsageDto {
+                key: "supporter_role".to_string(),
+                label: "Supporter".to_string(),
+                module: "Donations".to_string(),
+            },
+            RoleBotUsageDto {
+                key: "approval_unapproved_role".to_string(),
+                label: "Waiting Room".to_string(),
+                module: "Onboarding & Approval".to_string(),
+            },
+            RoleBotUsageDto {
+                key: "level_reward_10".to_string(),
+                label: "Level 10 Reward".to_string(),
+                module: "XP & Levels".to_string(),
+            },
+            RoleBotUsageDto {
+                key: "self_role_group_1".to_string(),
+                label: "Self-Role: Hobbies".to_string(),
+                module: "Self-Roles".to_string(),
+            },
+        ];
+
+        for usage in &protected_cases {
+            for perm in [
+                Permissions::MANAGE_NICKNAMES,
+                Permissions::MANAGE_THREADS,
+                Permissions::MODERATE_MEMBERS,
+                Permissions::MANAGE_MESSAGES,
+                Permissions::BAN_MEMBERS,
+                Permissions::ADMINISTRATOR,
+            ] {
+                let err = validate_bot_bound_role_permission_additions(
+                    "Cosmetic",
+                    perm,
+                    std::slice::from_ref(usage),
+                )
+                .unwrap_err();
+                assert_eq!(
+                    err.0,
+                    StatusCode::CONFLICT,
+                    "usage={:?} perm={:?}",
+                    usage,
+                    perm
+                );
+                assert_eq!(err.1, "protected_bot_role_permissions");
+            }
+
+            // Benign additions or empty additions (e.g. removing dangerous perms) remain allowed.
+            assert!(
+                validate_bot_bound_role_permission_additions(
+                    "Cosmetic",
+                    Permissions::SEND_MESSAGES | Permissions::ADD_REACTIONS,
+                    std::slice::from_ref(usage),
+                )
+                .is_ok()
+            );
+            assert!(
+                validate_bot_bound_role_permission_additions(
+                    "Cosmetic",
+                    Permissions::empty(),
+                    std::slice::from_ref(usage),
+                )
+                .is_ok()
+            );
+        }
+
+        // Staff roles (e.g., Flag Mod) are NOT blocked by cosmetic role guard.
+        let staff_usage = vec![RoleBotUsageDto {
+            key: "flag_moderator_role".to_string(),
+            label: "Flag Mod".to_string(),
+            module: "Moderation & Flags".to_string(),
+        }];
+        assert!(
+            validate_bot_bound_role_permission_additions(
+                "Moderator",
+                Permissions::MODERATE_MEMBERS | Permissions::MANAGE_MESSAGES,
+                &staff_usage,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn clone_overwrite_helper_strips_temporary_channel_locks() {
+        let lock_bits = Permissions::SEND_MESSAGES | Permissions::SEND_MESSAGES_IN_THREADS;
+
+        // 1. Role had no overwrite before /lock -> skip copying temporary lock mute entirely.
+        let snap_no_ow = db::channel_locks::ChannelLockSnapshot {
+            guild_id: 1,
+            channel_id: 2,
+            role_id: 3,
+            had_overwrite: false,
+            prev_allow: 0,
+            prev_deny: 0,
+            locked_by: 4,
+            locked_at: "2026-12-07T00:00:00Z".to_string(),
+            unlock_at: None,
+            is_thread: false,
+            log_channel_id: None,
+            log_message_id: None,
+            lock_token: None,
+        };
+        assert_eq!(
+            prepare_clone_overwrite_for_locked_channel(
+                Permissions::empty(),
+                lock_bits,
+                Some(&snap_no_ow),
+            ),
+            None
+        );
+
+        // 2. Role had pre-lock Allow: SEND_MESSAGES + Deny: ATTACH_FILES -> restores pre-lock overwrite.
+        let snap_had_ow = db::channel_locks::ChannelLockSnapshot {
+            had_overwrite: true,
+            prev_allow: Permissions::SEND_MESSAGES.bits() as i64,
+            prev_deny: Permissions::ATTACH_FILES.bits() as i64,
+            ..snap_no_ow
+        };
+        assert_eq!(
+            prepare_clone_overwrite_for_locked_channel(
+                Permissions::empty(),
+                Permissions::ATTACH_FILES | lock_bits,
+                Some(&snap_had_ow),
+            ),
+            Some((Permissions::SEND_MESSAGES, Permissions::ATTACH_FILES))
+        );
+
+        // 3. Unlocked channel copies live allow & deny unchanged.
+        assert_eq!(
+            prepare_clone_overwrite_for_locked_channel(
+                Permissions::VIEW_CHANNEL,
+                Permissions::EMBED_LINKS,
+                None,
+            ),
+            Some((Permissions::VIEW_CHANNEL, Permissions::EMBED_LINKS))
+        );
     }
 }

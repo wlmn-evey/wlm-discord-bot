@@ -168,11 +168,11 @@ pub async fn export_member_data_scoped_with_options(
         (
             "levels_and_approval",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT guild_id::text AS guild_id, xp, level, is_approved, last_xp_at, created_at, updated_at
+                SELECT guild_id::text AS guild_id, xp, level, is_approved, notes, last_xp_at, created_at, updated_at
                 FROM users WHERE user_id = $1 ORDER BY created_at DESC
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT guild_id::text AS guild_id, xp, level, is_approved, last_xp_at, created_at, updated_at
+                SELECT guild_id::text AS guild_id, xp, level, is_approved, notes, last_xp_at, created_at, updated_at
                 FROM users WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
@@ -216,6 +216,39 @@ pub async fn export_member_data_scoped_with_options(
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, warning_type, reason, is_active, resolved_at, created_at
                 FROM warnings WHERE user_id = $1 AND guild_id = ANY($2) AND deleted_at IS NULL ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "channel_flag_reports",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, channel_id::text AS channel_id,
+                       warning_type, reason, is_active, resolved_at, created_at
+                FROM warnings WHERE user_id IS NULL AND moderator_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, channel_id::text AS channel_id,
+                       warning_type, reason, is_active, resolved_at, created_at
+                FROM warnings WHERE user_id IS NULL AND moderator_id = $1 AND guild_id = ANY($2) AND deleted_at IS NULL ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "admin_audit_logs",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, category, action, target_type,
+                       target_id, target_label, summary, details, source, created_at
+                FROM admin_audit_logs
+                WHERE target_user_id = $1
+                  AND category NOT IN ('moderation', 'automod', 'privacy')
+                ORDER BY created_at DESC, id DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, category, action, target_type,
+                       target_id, target_label, summary, details, source, created_at
+                FROM admin_audit_logs
+                WHERE target_user_id = $1
+                  AND category NOT IN ('moderation', 'automod', 'privacy')
+                  AND guild_id = ANY($2)
+                ORDER BY created_at DESC, id DESC
             ) t",
         ),
         (
@@ -582,7 +615,7 @@ pub async fn export_member_data_scoped_with_options(
         None => (
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT public_id, session_scope, username, display_name, avatar_url, user_agent,
-                       created_at, last_seen_at, expires_at, revoked_at
+                       manageable_guilds_json, created_at, last_seen_at, expires_at, revoked_at
                 FROM sessions WHERE user_id = $1 ORDER BY created_at DESC
             ) t",
             ExportBind::None,
@@ -590,7 +623,7 @@ pub async fn export_member_data_scoped_with_options(
         Some(gids) if scope.includes_primary_guild() => (
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT s.public_id, s.session_scope, s.username, s.display_name, s.avatar_url, s.user_agent,
-                       s.created_at, s.last_seen_at, s.expires_at, s.revoked_at
+                       s.manageable_guilds_json, s.created_at, s.last_seen_at, s.expires_at, s.revoked_at
                 FROM sessions s
                 WHERE s.user_id = $1
                   AND (
@@ -610,7 +643,7 @@ pub async fn export_member_data_scoped_with_options(
         Some(gids) => (
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT s.public_id, s.session_scope, s.username, s.display_name, s.avatar_url, s.user_agent,
-                       s.created_at, s.last_seen_at, s.expires_at, s.revoked_at
+                       s.manageable_guilds_json, s.created_at, s.last_seen_at, s.expires_at, s.revoked_at
                 FROM sessions s
                 WHERE s.user_id = $1
                   AND EXISTS (
@@ -622,7 +655,7 @@ pub async fn export_member_data_scoped_with_options(
             ExportBind::GuildIds(gids),
         ),
     };
-    let sessions_val = query_json_array_with_bind(
+    let mut sessions_val = query_json_array_with_bind(
         &mut tx,
         sessions_sql,
         uid,
@@ -631,6 +664,46 @@ pub async fn export_member_data_scoped_with_options(
         &mut warnings,
     )
     .await?;
+    // Under scoped exports, filter `manageable_guilds_json` to the exported guild(s) so
+    // secondary guild admin DSR exports never leak unrelated guilds the member manages.
+    if let (Some(gids), Some(arr)) = (guild_filter, sessions_val.as_array_mut()) {
+        let allowed_gids: Vec<String> = gids.iter().map(|g| g.to_string()).collect();
+        for item in arr.iter_mut() {
+            if let Some(obj) = item.as_object_mut()
+                && let Some(raw_mg) = obj
+                    .get("manageable_guilds_json")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            {
+                let filtered = serde_json::from_str::<Vec<serde_json::Value>>(&raw_mg)
+                    .ok()
+                    .map(|entries| {
+                        entries
+                            .into_iter()
+                            .filter(|entry| {
+                                let eid = entry
+                                    .get("id")
+                                    .and_then(|v| {
+                                        v.as_str()
+                                            .map(|s| s.trim().to_string())
+                                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                                    })
+                                    .unwrap_or_default();
+                                !eid.is_empty() && allowed_gids.iter().any(|g| g == &eid)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|kept| !kept.is_empty())
+                    .and_then(|kept| serde_json::to_string(&kept).ok());
+                obj.insert(
+                    "manageable_guilds_json".to_string(),
+                    filtered
+                        .map(serde_json::Value::String)
+                        .unwrap_or(serde_json::Value::Null),
+                );
+            }
+        }
+    }
     sections.insert("sessions".to_string(), sessions_val);
 
     // Determine genuine local presence in `guild_id`:
@@ -690,7 +763,7 @@ pub async fn export_member_data_scoped_with_options(
                           WHERE l.member_id = $1
                             AND l.guild_id = d.guild_id
                             AND l.donor_email_hash = d.donor_email_hash
-                            AND l.status = 'verified'
+                            AND (l.status = 'verified' OR l.verified_at IS NOT NULL)
                       )
                     ORDER BY d.donated_at DESC, d.id DESC
                 ) t",
@@ -707,7 +780,7 @@ pub async fn export_member_data_scoped_with_options(
                           WHERE l.member_id = $1
                             AND l.guild_id = d.guild_id
                             AND l.donor_email_hash = d.donor_email_hash
-                            AND l.status = 'verified'
+                            AND (l.status = 'verified' OR l.verified_at IS NOT NULL)
                       )
                     ORDER BY d.donated_at DESC, d.id DESC
                 ) t",

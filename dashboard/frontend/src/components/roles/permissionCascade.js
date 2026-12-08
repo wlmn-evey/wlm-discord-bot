@@ -116,6 +116,10 @@ export function evaluateChannelCascade({
   const evOw = everyoneRole
     ? getOverwrite(everyoneRole.id)
     : { allow: 0n, deny: 0n, hasOverwrite: false };
+  const isPrivateChannel =
+    (evOw.deny & DISCORD_PERMS.VIEW_CHANNEL) !== 0n ||
+    ((everyoneBase & DISCORD_PERMS.VIEW_CHANNEL) === 0n &&
+      (evOw.allow & DISCORD_PERMS.VIEW_CHANNEL) === 0n);
   const afterEveryoneBits = adminBypass ? baseBits : (baseBits & ~evOw.deny) | evOw.allow;
 
   // Stage 3 & 4: Combined selected-role channel denies, then combined selected-role channel allows
@@ -405,26 +409,104 @@ export function evaluateChannelCascade({
   for (const item of perPermTrace) {
     if (!item.prereqBlock) continue;
     if (item.allowRoles.length === 0 && !item.evAllow && !item.memPermAllow) continue;
-    const targetRole = item.allowRoles[0] || everyoneRole;
-    if (!targetRole) continue;
-    const ow = getOverwrite(targetRole.id);
-    const missingBit = DISCORD_PERMS[item.prereqBlock.missingKey];
+
+    const missingKey = item.prereqBlock.missingKey;
+    const missingLabel = item.prereqBlock.missingLabel;
+    const missingBit = DISCORD_PERMS[missingKey];
+
+    // Prefer a specific non-@everyone role that explicitly allowed this permission.
+    if (item.allowRoles.length > 0) {
+      const targetRole = item.allowRoles[0];
+      const ow = getOverwrite(targetRole.id);
+      const fixAllow = ow.allow | missingBit;
+      const fixDeny = ow.deny & ~missingBit;
+      const roleLabel = `@${targetRole.name}`;
+      mixIssues.push({
+        id: `mix:prereq:${item.key}:${targetRole.id}`,
+        severity: 'warning',
+        title: `${item.label} is explicitly allowed, but blocked by missing ${missingLabel}`,
+        summary: `${roleLabel} explicitly allows ${item.label} in #${channel?.name}, but ${missingLabel} is OFF — so ${item.label} cannot take effect.`,
+        permKey: item.key,
+        fixes: [
+          {
+            label: `Allow ${missingLabel} on ${roleLabel}`,
+            detail: `Turn ${missingLabel} to Allow on ${roleLabel} so ${item.label} works as expected.`,
+            action_kind: 'open_overwrite',
+            channel_id: channel?.id,
+            role_id: targetRole.id,
+            suggested_allow: fixAllow.toString(),
+            suggested_deny: fixDeny.toString(),
+          },
+        ],
+      });
+      continue;
+    }
+
+    // Never fall back to @everyone when a direct per-member overwrite is the source!
+    if (item.memPermAllow) {
+      const privateNote =
+        missingKey === 'VIEW_CHANNEL' && isPrivateChannel
+          ? ` #${channel?.name} is a private channel, so do not allow View Channel on @everyone.`
+          : '';
+      mixIssues.push({
+        id: `mix:prereq:${item.key}:member`,
+        severity: 'warning',
+        privateChannelWarning: missingKey === 'VIEW_CHANNEL' && isPrivateChannel,
+        title: `${item.label} is allowed on a direct member overwrite, but blocked by missing ${missingLabel}`,
+        summary: `A direct per-member overwrite explicitly allows ${item.label} in #${channel?.name}, but ${missingLabel} is OFF — so ${item.label} cannot take effect.${privateNote}`,
+        permKey: item.key,
+        fixes: [
+          {
+            label: 'Edit direct per-member overwrite in Discord',
+            detail: `In Discord Channel Settings → Permissions, edit this member's direct overwrite (or grant ${missingLabel} to a dedicated role) instead of changing @everyone.`,
+            action_kind: 'discord_manual',
+            private_channel_guard: missingKey === 'VIEW_CHANNEL' && isPrivateChannel,
+          },
+        ],
+      });
+      continue;
+    }
+
+    // Only consider @everyone when @everyone itself explicitly allowed this permission.
+    if (!item.evAllow || !everyoneRole) continue;
+
+    // Private-channel guard: NEVER offer a 1-click @everyone Allow VIEW_CHANNEL fix on a private channel!
+    if (missingKey === 'VIEW_CHANNEL' && isPrivateChannel) {
+      mixIssues.push({
+        id: `mix:prereq:${item.key}:everyone_private_guard`,
+        severity: 'warning',
+        privateChannelWarning: true,
+        title: `Private channel guard: ${item.label} on @everyone is blocked because View Channel is OFF`,
+        summary: `#${channel?.name} is a private channel where @everyone does not have View Channel. Allowing View Channel on @everyone would expose this private channel to the entire server, so 1-click @everyone fixes are disabled.`,
+        permKey: item.key,
+        fixes: [
+          {
+            label: 'Grant View Channel to a specific role (do not expose @everyone)',
+            detail: `To keep #${channel?.name} private, grant View Channel to a dedicated role or remove the unused ${item.label} Allow from @everyone in Discord.`,
+            action_kind: 'discord_manual',
+            private_channel_guard: true,
+          },
+        ],
+      });
+      continue;
+    }
+
+    const ow = getOverwrite(everyoneRole.id);
     const fixAllow = ow.allow | missingBit;
     const fixDeny = ow.deny & ~missingBit;
-    const roleLabel = targetRole.is_everyone ? '@everyone' : `@${targetRole.name}`;
     mixIssues.push({
-      id: `mix:prereq:${item.key}:${targetRole.id}`,
+      id: `mix:prereq:${item.key}:${everyoneRole.id}`,
       severity: 'warning',
-      title: `${item.label} is explicitly allowed, but blocked by missing ${item.prereqBlock.missingLabel}`,
-      summary: `${roleLabel} explicitly allows ${item.label} in #${channel?.name}, but ${item.prereqBlock.missingLabel} is OFF — so ${item.label} cannot take effect.`,
+      title: `${item.label} is explicitly allowed, but blocked by missing ${missingLabel}`,
+      summary: `@everyone explicitly allows ${item.label} in #${channel?.name}, but ${missingLabel} is OFF — so ${item.label} cannot take effect.`,
       permKey: item.key,
       fixes: [
         {
-          label: `Allow ${item.prereqBlock.missingLabel} on ${roleLabel}`,
-          detail: `Turn ${item.prereqBlock.missingLabel} to Allow on ${roleLabel} so ${item.label} works as expected.`,
+          label: `Allow ${missingLabel} on @everyone`,
+          detail: `Turn ${missingLabel} to Allow on @everyone so ${item.label} works as expected.`,
           action_kind: 'open_overwrite',
           channel_id: channel?.id,
-          role_id: targetRole.id,
+          role_id: everyoneRole.id,
           suggested_allow: fixAllow.toString(),
           suggested_deny: fixDeny.toString(),
         },
@@ -458,6 +540,7 @@ export function evaluateChannelCascade({
     everyoneRole,
     selectedRoles,
     isVoiceLike,
+    isPrivateChannel,
     isGuildOwner,
     isTimedOut,
     timeoutApplied,
@@ -620,6 +703,14 @@ export function evaluateDesiredOutcome(cascade, desiredGoal) {
   const sendKey = isVoiceLike ? 'SPEAK' : 'SEND_MESSAGES';
   const sendTrace = perPermTrace.find((t) => t.key === sendKey);
   const connectTrace = isVoiceLike ? perPermTrace.find((t) => t.key === 'CONNECT') : null;
+  const evOwForGuard = everyoneRole ? getOw(everyoneRole.id) : { allow: 0n, deny: 0n };
+  const everyoneBaseForGuard = parseBitfield(everyoneRole?.permissions);
+  const isPrivateChannel =
+    typeof cascade.isPrivateChannel === 'boolean'
+      ? cascade.isPrivateChannel
+      : (evOwForGuard.deny & DISCORD_PERMS.VIEW_CHANNEL) !== 0n ||
+        ((everyoneBaseForGuard & DISCORD_PERMS.VIEW_CHANNEL) === 0n &&
+          (evOwForGuard.allow & DISCORD_PERMS.VIEW_CHANNEL) === 0n);
 
   const fixes = [];
 
@@ -672,19 +763,37 @@ export function evaluateDesiredOutcome(cascade, desiredGoal) {
 
   if (desiredGoal === 'read_only') {
     if (!summary.canView) {
-      const targetRole = selectedRoles[0] || everyoneRole;
-      if (targetRole) {
-        const ow = getOw(targetRole.id);
-        const roleName = targetRole.is_everyone ? '@everyone' : `@${targetRole.name}`;
+      if (viewTrace?.memPermDeny) {
         fixes.push({
-          label: `Allow View Channel on ${roleName}`,
-          detail: `Set View Channel to Allow (✓) on ${roleName} while keeping ${isVoiceLike ? 'Speak' : 'Send Messages'} denied.`,
-          action_kind: 'open_overwrite',
-          channel_id: channel.id,
-          role_id: targetRole.id,
-          suggested_allow: (ow.allow | DISCORD_PERMS.VIEW_CHANNEL).toString(),
-          suggested_deny: (ow.deny & ~DISCORD_PERMS.VIEW_CHANNEL).toString(),
+          label: `Remove direct per-member Deny on #${channel.name} in Discord`,
+          detail:
+            'A direct per-member Deny overwrite on this channel is blocking View Channel even if roles allow it.',
+          action_kind: 'discord_manual',
         });
+      } else {
+        const targetRole = selectedRoles[0] || everyoneRole;
+        if (targetRole) {
+          if (targetRole.is_everyone && isPrivateChannel) {
+            fixes.push({
+              label: 'Private channel guard: select a specific role instead of @everyone',
+              detail: `#${channel.name} is a private channel where @everyone cannot view it. Allowing View Channel on @everyone would expose the channel to the entire server — select or assign a dedicated role and grant View Channel to that role instead.`,
+              action_kind: 'discord_manual',
+              private_channel_guard: true,
+            });
+          } else {
+            const ow = getOw(targetRole.id);
+            const roleName = targetRole.is_everyone ? '@everyone' : `@${targetRole.name}`;
+            fixes.push({
+              label: `Allow View Channel on ${roleName}`,
+              detail: `Set View Channel to Allow (✓) on ${roleName} while keeping ${isVoiceLike ? 'Speak' : 'Send Messages'} denied.`,
+              action_kind: 'open_overwrite',
+              channel_id: channel.id,
+              role_id: targetRole.id,
+              suggested_allow: (ow.allow | DISCORD_PERMS.VIEW_CHANNEL).toString(),
+              suggested_deny: (ow.deny & ~DISCORD_PERMS.VIEW_CHANNEL).toString(),
+            });
+          }
+        }
       }
       return {
         matches: false,
@@ -770,24 +879,38 @@ export function evaluateDesiredOutcome(cascade, desiredGoal) {
   }
 
   const targetRole = selectedRoles[0] || everyoneRole;
+  const wouldGrantEveryoneViewOnPrivate =
+    Boolean(targetRole?.is_everyone) &&
+    isPrivateChannel &&
+    missingBits.some((m) => m.bit === DISCORD_PERMS.VIEW_CHANNEL);
+
   if (targetRole && missingBits.length > 0 && !hasDirectMemDeny) {
-    const ow = getOw(targetRole.id);
-    let nextAllow = ow.allow;
-    let nextDeny = ow.deny;
-    for (const m of missingBits) {
-      nextAllow |= m.bit;
-      nextDeny &= ~m.bit;
+    if (wouldGrantEveryoneViewOnPrivate) {
+      fixes.push({
+        label: 'Private channel guard: select a specific role instead of @everyone',
+        detail: `#${channel.name} is a private channel where @everyone cannot view it. Allowing View Channel on @everyone would expose the channel to the entire server — select or assign a dedicated role and grant ${missingBits.map((m) => m.label).join(' + ')} to that role instead.`,
+        action_kind: 'discord_manual',
+        private_channel_guard: true,
+      });
+    } else {
+      const ow = getOw(targetRole.id);
+      let nextAllow = ow.allow;
+      let nextDeny = ow.deny;
+      for (const m of missingBits) {
+        nextAllow |= m.bit;
+        nextDeny &= ~m.bit;
+      }
+      const roleName = targetRole.is_everyone ? '@everyone' : `@${targetRole.name}`;
+      fixes.push({
+        label: `Allow ${missingBits.map((m) => m.label).join(' + ')} on ${roleName}`,
+        detail: `Grant ${missingBits.map((m) => m.label).join(' and ')} on ${roleName} in #${channel.name}.`,
+        action_kind: 'open_overwrite',
+        channel_id: channel.id,
+        role_id: targetRole.id,
+        suggested_allow: nextAllow.toString(),
+        suggested_deny: nextDeny.toString(),
+      });
     }
-    const roleName = targetRole.is_everyone ? '@everyone' : `@${targetRole.name}`;
-    fixes.push({
-      label: `Allow ${missingBits.map((m) => m.label).join(' + ')} on ${roleName}`,
-      detail: `Grant ${missingBits.map((m) => m.label).join(' and ')} on ${roleName} in #${channel.name}.`,
-      action_kind: 'open_overwrite',
-      channel_id: channel.id,
-      role_id: targetRole.id,
-      suggested_allow: nextAllow.toString(),
-      suggested_deny: nextDeny.toString(),
-    });
   }
 
   const reasons = missingBits

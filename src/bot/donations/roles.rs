@@ -12,6 +12,29 @@ use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::from_db_id;
 use crate::state::{AppState, DiscordHandle};
 
+/// Returns `true` when the server's Pronoun Approval / Waiting Room workflow is active
+/// (`gcfg.approval_ready()`) and the member has not yet completed approval — either because
+/// they still hold `approval_unapproved_role_id` or because they do not yet hold
+/// `approval_member_role_id`.
+///
+/// Verified donors in this state must have their Supporter role deferred until approval so
+/// `@Supporter` channel `Allow` overwrites can never bypass `#waiting-room` isolation.
+pub fn is_supporter_grant_deferred_by_waiting_room(
+    gcfg: &ResolvedGuildConfig,
+    member_roles: &[RoleId],
+) -> bool {
+    if !gcfg.approval_ready() {
+        return false;
+    }
+    let has_unapproved = gcfg
+        .approval_unapproved_role_id
+        .is_some_and(|id| member_roles.contains(&RoleId::new(id)));
+    let has_member = gcfg
+        .approval_member_role_id
+        .is_some_and(|id| member_roles.contains(&RoleId::new(id)));
+    has_unapproved || !has_member
+}
+
 /// Check whether `role_id` is `@everyone`, a configured staff/onboarding role, or the
 /// configured Tomato Splatted cosmetic role — none of which may be assigned as the Supporter role.
 pub fn is_reserved_supporter_role(
@@ -226,6 +249,37 @@ pub async fn grant_supporter_role_with_options(
     let uid = UserId::new(user_id);
     let rid = RoleId::new(role_nz.get());
     let gcfg = state.guild_config(guild_id).await;
+    if gcfg.approval_ready() {
+        match gid.member(&handle.http, uid).await {
+            Ok(member) => {
+                if member.user.bot()
+                    || member.pending()
+                    || member.flags.contains(GuildMemberFlags::IS_GUEST)
+                    || is_supporter_grant_deferred_by_waiting_room(&gcfg, &member.roles)
+                {
+                    info!(
+                        guild_id,
+                        user_id,
+                        role_id = role_nz.get(),
+                        link_id,
+                        "Deferring Discord Supporter role grant until member completes Waiting Room approval"
+                    );
+                    return false;
+                }
+            }
+            Err(err) => {
+                warn!(
+                    guild_id,
+                    user_id,
+                    role_id = role_nz.get(),
+                    link_id,
+                    error = %err,
+                    "Deferring Discord Supporter role grant: could not verify member Waiting Room approval status"
+                );
+                return false;
+            }
+        }
+    }
     let splatted_role_id = load_splatted_role_id(state, guild_id).await;
 
     if let Err(reason) = supporter_role_manageable(&handle, gid, rid, &gcfg, splatted_role_id) {
@@ -462,9 +516,46 @@ pub async fn grant_supporter_role_across_participating_guilds(
         let guild_id_obj = GuildId::new(gid);
         let rid = RoleId::new(role_nz.get());
 
-        match member_in_guild_has_role(&handle, guild_id_obj, uid, rid).await {
-            Some(false) => {}
-            _ => continue,
+        if gcfg.approval_ready() {
+            match guild_id_obj.member(&handle.http, uid).await {
+                Ok(member) => {
+                    if member.roles.contains(&rid) {
+                        continue;
+                    }
+                    if member.user.bot()
+                        || member.pending()
+                        || member.flags.contains(GuildMemberFlags::IS_GUEST)
+                        || is_supporter_grant_deferred_by_waiting_room(&gcfg, &member.roles)
+                    {
+                        info!(
+                            guild_id = gid,
+                            user_id = member_id,
+                            role_id = role_nz.get(),
+                            "Deferring cross-guild Supporter role grant until member completes Waiting Room approval"
+                        );
+                        continue;
+                    }
+                }
+                Err(serenity::Error::Http(ref http_err)) if matches!(http_err.status_code(), Some(s) if s.as_u16() == 404) =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    warn!(
+                        guild_id = gid,
+                        user_id = member_id,
+                        role_id = role_nz.get(),
+                        error = %err,
+                        "Deferring cross-guild Supporter role grant: could not verify member Waiting Room approval status"
+                    );
+                    continue;
+                }
+            }
+        } else {
+            match member_in_guild_has_role(&handle, guild_id_obj, uid, rid).await {
+                Some(false) => {}
+                _ => continue,
+            }
         }
 
         let splatted_role_id = load_splatted_role_id(state, gid).await;
@@ -612,11 +703,9 @@ pub async fn revoke_supporter_role_across_participating_guilds_checked(
                 user_id = member_id,
                 role_id = role_nz.get(),
                 reason = err_reason,
-                "Skipping cross-guild Supporter role revocation: role is unsafe or unmanageable"
+                "Skipping cross-guild Supporter role revocation: role is unsafe or unmanageable; will retry on next reconciliation once fixed"
             );
-            if handle.cache.guild(guild_id_obj).is_none() {
-                all_guilds_confirmed = false;
-            }
+            all_guilds_confirmed = false;
             continue;
         }
 
@@ -692,7 +781,8 @@ pub(super) async fn send_refund_revocation_dm(state: &AppState, user_id: u64) {
 
 /// Silently re-apply the configured Discord Supporter role when a verified donor joins or rejoins
 /// a participating server (or completes Membership Screening). Skips bots, guests, pending members,
-/// isolated servers, unsafe/unmanageable roles, and members who already hold the role.
+/// unapproved Waiting Room members, isolated servers, unsafe/unmanageable roles, and members who
+/// already hold the role.
 pub async fn resync_supporter_role_on_join(
     ctx: &serenity::Context,
     member: &Member,
@@ -701,15 +791,68 @@ pub async fn resync_supporter_role_on_join(
     if member.user.bot() || member.pending() || member.flags.contains(GuildMemberFlags::IS_GUEST) {
         return;
     }
-    let guild_id = member.guild_id.get();
+    let _ = resync_supporter_role_with_handle(
+        &ctx.http,
+        &ctx.cache,
+        member.guild_id,
+        member.user.id,
+        &member.roles,
+        state,
+        "Re-applied verified Supporter role on server rejoin",
+    )
+    .await;
+}
+
+/// Best-effort Supporter role re-sync invoked immediately after a member completes Waiting Room
+/// approval so verified Givebutter donors receive their Supporter role automatically upon approval.
+///
+/// Returns `true` if the Supporter role was granted during this call.
+pub async fn resync_supporter_role_for_approved_member(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    user_id: UserId,
+    member_roles: &[RoleId],
+    state: &AppState,
+) -> bool {
+    resync_supporter_role_with_handle(
+        http,
+        cache,
+        guild_id,
+        user_id,
+        member_roles,
+        state,
+        "Applied verified Supporter role upon member approval",
+    )
+    .await
+}
+
+async fn resync_supporter_role_with_handle(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    guild_id_obj: GuildId,
+    user_id_obj: UserId,
+    member_roles: &[RoleId],
+    state: &AppState,
+    audit_reason: &str,
+) -> bool {
+    let guild_id = guild_id_obj.get();
     if !state.is_guild_allowed(guild_id) {
-        return;
+        return false;
     }
     let gcfg = state.guild_config(guild_id).await;
     if !gcfg.share_givebutter_supporters {
-        return;
+        return false;
     }
-    let uid = member.user.id.get();
+    let uid = user_id_obj.get();
+    if is_supporter_grant_deferred_by_waiting_room(&gcfg, member_roles) {
+        info!(
+            guild_id,
+            user_id = uid,
+            "Deferring Supporter role sync until member completes Waiting Room approval"
+        );
+        return false;
+    }
 
     let mut verified_link =
         match db::donations::list_links_for_member(&state.pool, guild_id, uid).await {
@@ -719,9 +862,9 @@ pub async fn resync_supporter_role_on_join(
                     guild_id,
                     user_id = uid,
                     error = %err,
-                    "Failed to check verified donor links on member join"
+                    "Failed to check verified donor links during Supporter role sync"
                 );
-                return;
+                return false;
             }
         };
     if verified_link.is_none()
@@ -738,14 +881,14 @@ pub async fn resync_supporter_role_on_join(
                     primary_guild_id = primary_gid,
                     user_id = uid,
                     error = %err,
-                    "Failed to check primary-guild verified donor links on member join"
+                    "Failed to check primary-guild verified donor links during Supporter role sync"
                 );
-                return;
+                return false;
             }
         }
     }
     let Some(verified_link) = verified_link else {
-        return;
+        return false;
     };
 
     let fallback_role = if gcfg.is_primary {
@@ -767,45 +910,35 @@ pub async fn resync_supporter_role_on_join(
                 guild_id,
                 user_id = uid,
                 error = %err,
-                "Failed to load donation settings during join Supporter role re-sync"
+                "Failed to load donation settings during Supporter role re-sync"
             );
-            return;
+            return false;
         }
     };
     let Some(role_nz) = settings.supporter_role_id.and_then(from_db_id) else {
-        return;
+        return false;
     };
     let rid = RoleId::new(role_nz.get());
-    if member.roles.contains(&rid) {
-        return;
+    if member_roles.contains(&rid) {
+        return false;
     }
 
     let splatted_role_id = load_splatted_role_id(state, guild_id).await;
-    if let Err(reason) = supporter_role_manageable_in_cache(
-        &ctx.cache,
-        member.guild_id,
-        rid,
-        &gcfg,
-        splatted_role_id,
-    ) {
+    if let Err(reason) =
+        supporter_role_manageable_in_cache(cache, guild_id_obj, rid, &gcfg, splatted_role_id)
+    {
         warn!(
             guild_id,
             user_id = uid,
             role_id = role_nz.get(),
             reason,
-            "Skipping Supporter role re-sync on rejoin: role is unsafe or unmanageable"
+            "Skipping Supporter role re-sync: role is unsafe or unmanageable"
         );
-        return;
+        return false;
     }
 
-    match ctx
-        .http
-        .add_member_role(
-            member.guild_id,
-            member.user.id,
-            rid,
-            Some("Re-applied verified Supporter role on server rejoin"),
-        )
+    match http
+        .add_member_role(guild_id_obj, user_id_obj, rid, Some(audit_reason))
         .await
     {
         Ok(()) => {
@@ -815,8 +948,10 @@ pub async fn resync_supporter_role_on_join(
                 user_id = uid,
                 role_id = role_nz.get(),
                 link_id = verified_link.id,
-                "Re-applied Discord Supporter role for returning verified donor"
+                audit_reason,
+                "Applied Discord Supporter role for verified donor"
             );
+            true
         }
         Err(serenity::Error::Http(ref http_err))
             if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
@@ -824,8 +959,9 @@ pub async fn resync_supporter_role_on_join(
             info!(
                 guild_id,
                 user_id = uid,
-                "Returning verified donor left server before Supporter role re-sync completed"
+                "Verified donor left server before Supporter role sync completed"
             );
+            false
         }
         Err(err) => {
             warn!(
@@ -833,8 +969,9 @@ pub async fn resync_supporter_role_on_join(
                 user_id = uid,
                 role_id = role_nz.get(),
                 error = %err,
-                "Failed to re-apply Discord Supporter role on rejoin"
+                "Failed to apply Discord Supporter role during sync"
             );
+            false
         }
     }
 }
@@ -1059,5 +1196,42 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn waiting_room_gate_defers_unapproved_or_roleless_members_when_approval_ready() {
+        let mut cfg = sample_guild_config();
+        // Approval disabled: never defers.
+        assert!(!is_supporter_grant_deferred_by_waiting_room(&cfg, &[]));
+
+        // Approval enabled & fully configured (`approval_ready() == true`):
+        cfg.approval_enabled = true;
+        cfg.approval_waiting_room_channel_id = Some(500);
+        cfg.approval_unapproved_role_id = Some(202);
+        cfg.approval_member_role_id = Some(201);
+        assert!(cfg.approval_ready());
+
+        // Empty roles (e.g. fresh join before Unapproved arrives in snapshot) -> deferred.
+        assert!(is_supporter_grant_deferred_by_waiting_room(&cfg, &[]));
+        // Holding Unapproved only -> deferred.
+        assert!(is_supporter_grant_deferred_by_waiting_room(
+            &cfg,
+            &[RoleId::new(202)]
+        ));
+        // Holding both Unapproved and Member -> still deferred until Unapproved is cleared.
+        assert!(is_supporter_grant_deferred_by_waiting_room(
+            &cfg,
+            &[RoleId::new(201), RoleId::new(202)]
+        ));
+        // Holding unrelated cosmetic role without Member -> deferred.
+        assert!(is_supporter_grant_deferred_by_waiting_room(
+            &cfg,
+            &[RoleId::new(999)]
+        ));
+        // Cleanly approved (has Member, lacks Unapproved) -> allowed!
+        assert!(!is_supporter_grant_deferred_by_waiting_room(
+            &cfg,
+            &[RoleId::new(201)]
+        ));
     }
 }

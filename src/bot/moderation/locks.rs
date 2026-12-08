@@ -729,7 +729,9 @@ pub(crate) fn compute_auto_unlock_backoff(consecutive_failures: u32) -> Duration
 /// 60-second background sweeper that automatically unlocks any timed `/lock` channels or threads
 /// once their `unlock_at` timestamp has elapsed.
 pub fn spawn_auto_unlock_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(20)) => {}

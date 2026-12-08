@@ -221,6 +221,11 @@ pub async fn run_bot(state: AppState) {
         }
 
         if state.shutdown.is_cancelled() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                levels::voice::flush_all_sessions_on_shutdown(&state),
+            )
+            .await;
             state.mark_bot_offline().await;
             break;
         }
@@ -462,6 +467,67 @@ async fn register_commands_with_retry(
     }
 }
 
+/// Coordinate graceful runtime shutdown: cancel `state.shutdown`, flush any remaining in-flight
+/// `voice_xp_sessions` & `PENDING_DEPARTED_VOICE_SETTLEMENTS`, close `state.tasks`, and drain all
+/// tracked background workers up to `drain_timeout`. Returns `true` if all tasks finished cleanly.
+pub async fn shutdown_runtime_gracefully(state: &AppState, drain_timeout: Duration) -> bool {
+    state.shutdown.cancel();
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        levels::voice::flush_all_sessions_on_shutdown(state),
+    )
+    .await
+    {
+        Ok(flushed) if flushed > 0 => {
+            info!(
+                flushed,
+                "Flushed in-flight voice XP sessions during graceful shutdown"
+            );
+        }
+        Ok(_) => {}
+        Err(_) => {
+            warn!("Timed out flushing voice XP sessions during graceful shutdown");
+        }
+    }
+    state.tasks.close();
+    match tokio::time::timeout(drain_timeout, state.tasks.wait()).await {
+        Ok(()) => true,
+        Err(_) => {
+            warn!(
+                remaining_tasks = state.tasks.len(),
+                timeout_secs = drain_timeout.as_secs(),
+                "Timed out waiting for tracked background tasks to drain on shutdown"
+            );
+            false
+        }
+    }
+}
+
+/// Purge all guild-keyed and channel-keyed in-memory runtime caches, locks, sessions, cooldowns,
+/// and module-level static maps when the bot leaves a guild (`GuildDelete`) or deactivates one.
+pub fn cleanup_departed_guild_state(state: &AppState, guild_id: u64, channel_ids: &[u64]) {
+    state.cleanup_guild_runtime_state(guild_id);
+    if !channel_ids.is_empty() {
+        state.cleanup_guild_channel_runtime_state(channel_ids);
+    }
+    automod::cleanup_guild_state(guild_id);
+    flag::cleanup_guild_state(guild_id);
+    flag_abuse::cleanup_guild_state(guild_id);
+    levels::cleanup_guild_state(guild_id, channel_ids);
+    qa::forum::cleanup_guild_state(guild_id, channel_ids);
+    suggestions::cleanup_guild_state(guild_id);
+}
+
+/// Pure guard deciding whether `FullEvent::GuildMemberUpdate` must hit PostgreSQL to synchronize
+/// dashboard staff sessions: skips DB writes when a cached pre-update snapshot shows identical
+/// staff capabilities (nickname changes, boosts, timeouts, or cosmetic/non-staff role changes).
+pub fn should_sync_member_staff_session(
+    old_caps: Option<crate::api::auth::StaffCapabilities>,
+    new_caps: crate::api::auth::StaffCapabilities,
+) -> bool {
+    old_caps.is_none_or(|prev| prev != new_caps)
+}
+
 async fn handle_event(
     ctx: &serenity::Context,
     event: &FullEvent,
@@ -503,8 +569,7 @@ async fn handle_event(
                             guild_id = gid,
                             "Guild absent from Ready payload; marked inactive and cleared runtime state"
                         );
-                        state.cleanup_guild_runtime_state(gid);
-                        automod::cleanup_guild_state(gid);
+                        cleanup_departed_guild_state(state, gid, &[]);
                     }
                 }
                 Err(err) => {
@@ -557,7 +622,7 @@ async fn handle_event(
                 let http = ctx.http.clone();
                 let st = state.clone();
                 let flag = Arc::clone(commands_registered);
-                tokio::spawn(async move {
+                state.spawn_tracked(async move {
                     register_commands_with_retry(http, st, connected_gids, flag).await;
                 });
             }
@@ -641,13 +706,24 @@ async fn handle_event(
                 state.invalidate_guild_config(gid);
             }
         }
-        FullEvent::GuildDelete { incomplete, .. } => {
+        FullEvent::GuildDelete {
+            incomplete, full, ..
+        } => {
             if !incomplete.unavailable {
                 let gid = incomplete.id.get();
                 info!(guild_id = gid, "Bot removed from guild; marking inactive");
                 let _ = crate::db::guilds::mark_guild_inactive(&state.pool, gid).await;
-                state.cleanup_guild_runtime_state(gid);
-                automod::cleanup_guild_state(gid);
+                let channel_ids: Vec<u64> = full
+                    .as_ref()
+                    .map(|g| {
+                        g.viewable_channels
+                            .iter()
+                            .map(|c| c.id.get())
+                            .chain(g.threads.iter().map(|t| t.id.get()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                cleanup_departed_guild_state(state, gid, &channel_ids);
             }
         }
         FullEvent::GuildMembersChunk { chunk, .. } => {
@@ -815,15 +891,24 @@ async fn handle_event(
                     }
                 }
             }
-            let updated_caps = ctx.cache.guild(after.guild_id).map(|guild| {
-                crate::api::auth::capabilities_from_member_with_guild_config(
+            let sync_caps = ctx.cache.guild(after.guild_id).and_then(|guild| {
+                let new_caps = crate::api::auth::capabilities_from_member_with_guild_config(
                     &guild,
                     after,
                     &state.config,
                     &gcfg,
-                )
+                );
+                let old_caps = old_if_available.as_ref().map(|before| {
+                    crate::api::auth::capabilities_from_member_with_guild_config(
+                        &guild,
+                        before,
+                        &state.config,
+                        &gcfg,
+                    )
+                });
+                should_sync_member_staff_session(old_caps, new_caps).then_some(new_caps)
             });
-            if let Some(caps) = updated_caps {
+            if let Some(caps) = sync_caps {
                 let uid = after.user.id.get();
                 if !caps.has_any_staff_access() {
                     let _ =
@@ -919,13 +1004,12 @@ async fn handle_event(
             if let Some(gid) = new_message.guild_id {
                 let gcfg = state.guild_config(gid.get()).await;
                 busy::record_human_message(state, new_message, &gcfg);
+                welcome_wagon::on_message(new_message, state).await;
+                levels::on_message_with_config(ctx, new_message, state, &gcfg, true).await;
+                tomato_game::on_message_with_config(ctx, new_message, state, &gcfg, true).await;
+                goose::on_message_with_config(ctx, new_message, state, &gcfg, true).await;
+                qa::on_forum_message(ctx, new_message, state).await;
             }
-            welcome_wagon::on_message(new_message, state).await;
-            levels::on_message(ctx, new_message, state).await;
-            tomato_game::on_message(ctx, new_message, state).await;
-            goose::on_message(ctx, new_message, state).await;
-            qa::on_forum_message(ctx, new_message, state).await;
-            ask_mod::on_thread_message(ctx, new_message, state).await;
         }
         FullEvent::MessageUpdate { event, .. } => {
             if let Some(gid) = event.message.guild_id
@@ -941,7 +1025,6 @@ async fn handle_event(
                 return Ok(());
             }
             qa::on_forum_message_update(ctx, &event.message, state).await;
-            ask_mod::on_thread_message_update(ctx, &event.message, state).await;
         }
         FullEvent::MessageDelete {
             channel_id,

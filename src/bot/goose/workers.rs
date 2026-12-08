@@ -31,7 +31,9 @@ const GOOSE_TICK_GUILD_CONCURRENCY: usize = 4;
 /// Background worker ticking every 60 seconds to execute scheduled Goose chaos actions and
 /// finalize expired rampages (with 5-attempt self-healing recovery).
 pub fn spawn_goose_rampage_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let mut ticker = tokio::time::interval(RAMPAGE_TICK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
@@ -79,7 +81,9 @@ pub async fn sweep_orphaned_goose_webhooks(state: &AppState) -> usize {
 /// Background worker running every 30 minutes to purge expired 72-hour Goose Ammo rows and
 /// sweep any orphaned temporary webhooks from ended rampages.
 pub fn spawn_goose_arsenal_cleanup_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let mut ticker = tokio::time::interval(ARSENAL_CLEANUP_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
@@ -182,6 +186,7 @@ async fn handle_expired_rampage(
     let now = Utc::now();
     match db::goose::finalize_rampage(&state.pool, guild_id, "expired", now).await {
         Ok((gazette, webhook)) => {
+            state.invalidate_goose_active_rampage(guild_id);
             award_crew_ammo_drops(
                 state,
                 guild_id,
@@ -239,6 +244,7 @@ async fn handle_expired_rampage(
                 .await
                 .ok()
                 .flatten();
+                state.invalidate_goose_active_rampage(guild_id);
 
                 cleanup_and_delete_rampage_webhook(&discord.http, &state.pool, webhook).await;
                 let ch_u64 = settings
