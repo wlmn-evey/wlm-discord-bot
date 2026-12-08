@@ -306,7 +306,8 @@ async fn test_state_with_env(extra: HashMap<String, String>) -> AppState {
     env.insert("GIVEBUTTER_WEBHOOK_SECRET".into(), WEBHOOK_SECRET.into());
     env.extend(extra);
     let config = AppConfig::from_map(&env);
-    let state = AppState::new(pool, config, vec![], CancellationToken::new());
+    let mut state = AppState::new(pool, config, vec![], CancellationToken::new());
+    state.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
     let _ = db::guilds::upsert_guild(&state.pool, GUILD_ID, "Wave B Chaos Guild", None, true).await;
     let _ = db::guilds::set_primary_guild(&state.pool, GUILD_ID).await;
     state
@@ -924,12 +925,13 @@ async fn perf_07_batched_givebutter_page_upsert_streaming_and_shutdown_cancellat
         "GIVEBUTTER_API_BASE_URL".into(),
         format!("http://{cancel_addr}"),
     );
-    let cancel_state = AppState::new(
+    let mut cancel_state = AppState::new(
         cancel_pool,
         AppConfig::from_map(&cancel_env),
         vec![],
         shutdown_token,
     );
+    cancel_state.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
     let _ = db::guilds::upsert_guild(
         &cancel_state.pool,
         GUILD_ID,

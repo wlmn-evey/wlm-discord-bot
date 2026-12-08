@@ -665,7 +665,9 @@ pub async fn lock_and_archive_erased_ask_mod_threads(state: &AppState, threads: 
 /// anonymizes aged privacy metadata, and prunes stale sessions across all registered guilds
 /// (both active and inactive).
 pub fn spawn_privacy_retention_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(120)) => {}

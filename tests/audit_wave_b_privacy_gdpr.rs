@@ -167,16 +167,17 @@ async fn priv02_decision_4a_decoupled_retention_and_abandoned_dsr_scrub() {
     .unwrap();
 
     let (run_id,): (i64,) = sqlx::query_as(
-        "INSERT INTO sam_appraisal_runs (guild_id, summary_json, created_at) VALUES ($1, '{}', '2020-01-01T00:00:00Z') RETURNING id",
+        "INSERT INTO sam_appraisal_runs (guild_id, channel_count, avg_score, underutilized_count, triggered_by, created_at) VALUES ($1, 1, 42.0, 0, 'test', '2020-01-01T00:00:00Z') RETURNING id",
     )
     .bind(GUILD_A as i64)
     .fetch_one(&pool)
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO sam_channel_history (run_id, channel_id, channel_name, health_score) VALUES ($1, 777, 'old-chan', 42)",
+        "INSERT INTO sam_report_history (run_id, guild_id, channel_id, channel_name, category_name, health_score, message_count_14d, moderation_actions_14d, is_underutilized, recorded_at) VALUES ($1, $2, 777, 'old-chan', 'cat', 42, 5, 0, FALSE, '2020-01-01T00:00:00Z')",
     )
     .bind(run_id)
+    .bind(GUILD_A as i64)
     .execute(&pool)
     .await
     .unwrap();
@@ -639,7 +640,7 @@ async fn priv04_erasure_and_export_completeness() {
             linked_by, verified_by, verified_at, revoked_by, revoked_at
         )
         VALUES
-            ($1, $2, $3, 'd***r@example.com', 'revoked', 'email_code', $4, $4, '2026-05-02T00:00:00Z', $4, '2026-05-03T00:00:00Z'),
+            ($1, $2, $3, 'd***r@example.com', 'revoked', 'self_service_email', $4, $4, '2026-05-02T00:00:00Z', $4, '2026-05-03T00:00:00Z'),
             ($1, $5, $3, 'd***r@example.com', 'verified', 'admin', $4, $4, '2026-05-02T00:00:00Z', NULL, NULL)
         "#,
     )
@@ -708,7 +709,7 @@ async fn priv04_erasure_and_export_completeness() {
             guild_id: GUILD_A,
             author_id: TARGET_UID,
             author_name: "TargetUser",
-            topic: "general",
+            topic: "question",
             subject: "Private PII inquiry",
             initial_message: "Initial PII message",
             parent_channel_id: 1001,
@@ -796,13 +797,13 @@ async fn priv04_erasure_and_export_completeness() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO automod_rules (guild_id, name, rule_type, config_json, action, created_by) VALUES ($1, 'rule1', 'blocked_words', '{}', 'warn_yellow', $2)")
+    sqlx::query("INSERT INTO automod_rules (guild_id, name, rule_type, config_json, action, created_by) VALUES ($1, 'rule1', 'keyword', '{}', 'warn', $2)")
         .bind(GUILD_A as i64)
         .bind(STAFF_ERASED_UID as i64)
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO raid_mode_state (guild_id, enabled, activated_by) VALUES ($1, TRUE, $2) ON CONFLICT (guild_id) DO UPDATE SET activated_by = $2")
+    sqlx::query("INSERT INTO raid_mode_state (guild_id, active, activated_by) VALUES ($1, TRUE, $2) ON CONFLICT (guild_id) DO UPDATE SET activated_by = $2")
         .bind(GUILD_A as i64)
         .bind(STAFF_ERASED_UID as i64)
         .execute(&pool)
@@ -1450,7 +1451,7 @@ async fn chaos06_ask_mod_closed_on_erasure_and_blocks_post_erasure_ingestion() {
             guild_id: GUILD_A,
             author_id: TARGET_UID,
             author_name: "MemberOne",
-            topic: "general",
+            topic: "question",
             subject: "Open thread before erasure",
             initial_message: "Initial private details",
             parent_channel_id: 555_111,

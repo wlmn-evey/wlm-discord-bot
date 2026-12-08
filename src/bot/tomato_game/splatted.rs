@@ -1068,7 +1068,9 @@ pub async fn clear_splatted_across_tomato_network(
 /// Best-effort background cleanup when an admin disables or changes the configured `🍅 Splatted`
 /// role in the dashboard, removing the previous cosmetic role from any currently tracked wearers.
 pub fn spawn_old_splatted_role_cleanup(state: AppState, guild_id: GuildId, old_role_id: RoleId) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let Some(handle) = state.discord_handle().await else {
             return;
         };
@@ -1112,7 +1114,9 @@ pub fn spawn_old_splatted_role_cleanup(state: AppState, guild_id: GuildId, old_r
 
 /// Background sweeper that removes expired `🍅 Splatted` roles every 60 seconds (survives restarts).
 pub fn spawn_splatted_cleanup_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let start = tokio::time::Instant::now() + Duration::from_secs(15);
         let mut interval = tokio::time::interval_at(start, Duration::from_secs(60));
         loop {

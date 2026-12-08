@@ -511,6 +511,8 @@ pub fn cleanup_departed_guild_state(state: &AppState, guild_id: u64, channel_ids
         state.cleanup_guild_channel_runtime_state(channel_ids);
     }
     automod::cleanup_guild_state(guild_id);
+    flag::cleanup_guild_state(guild_id);
+    flag_abuse::cleanup_guild_state(guild_id);
     levels::cleanup_guild_state(guild_id, channel_ids);
     qa::forum::cleanup_guild_state(guild_id, channel_ids);
     suggestions::cleanup_guild_state(guild_id);

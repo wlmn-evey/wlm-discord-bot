@@ -1554,8 +1554,11 @@ pub async fn on_member_join_raid_check(ctx: &serenity::Context, member: &Member,
         let http = ctx.http.clone();
         let state_clone = state.clone();
         let guild_id = member.guild_id;
-        tokio::spawn(async move {
-            tokio::time::sleep(RAID_ALERT_WINDOW).await;
+        state.spawn_tracked(async move {
+            tokio::select! {
+                _ = state_clone.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(RAID_ALERT_WINDOW) => {}
+            }
             let (joins, exp_lbl) = {
                 let tracker = RAID_ALERT_TRACKER.get_or_init(DashMap::new);
                 if let Some(mut entry) = tracker.get_mut(&gid) {
@@ -1818,7 +1821,9 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
 
 /// Background worker running every 30 seconds to auto-deactivate expired Raid Mode sessions.
 pub fn spawn_raid_mode_expiry_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

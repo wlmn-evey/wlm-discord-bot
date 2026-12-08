@@ -2063,7 +2063,9 @@ pub async fn sweep_expired_restrictions_for_guild(
 /// Background worker ticking every 60 seconds to automatically mark expired safety flag
 /// restrictions as lifted, post `#mod-log` restoration cards, and notify members.
 pub fn spawn_flag_restriction_expiry_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

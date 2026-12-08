@@ -220,7 +220,9 @@ pub fn classify_member_for_reconciliation(
 /// (as a safety net if `GuildMembersChunk` was delayed) and every 2 minutes thereafter, completely
 /// independent of the hourly `enforce_pronouns` schedule.
 pub fn spawn_onboarding_reconcile_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         let mut interval =
             tokio::time::interval(Duration::from_secs(PERIODIC_RECONCILE_INTERVAL_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -275,7 +277,9 @@ pub fn trigger_missed_join_reconciliation(
     guild_id: GuildId,
     trigger: &'static str,
 ) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         if state.shutdown.is_cancelled() || !state.is_guild_allowed(guild_id.get()) {
             return;
         }

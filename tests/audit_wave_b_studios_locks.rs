@@ -484,6 +484,9 @@ async fn build_fixture(bot_has_admin: bool) -> Fixture {
     db::guilds::upsert_guild(&pool, GUILD_ID, "Wave B Test Guild", None, true)
         .await
         .unwrap();
+    db::guilds::set_primary_guild(&pool, GUILD_ID)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO guild_settings (guild_id, tomato_splatted_role_id, tomato_splatted_role_enabled, approval_unapproved_role_id, approval_member_role_id, welcome_wagon_role_id)
          VALUES ($1, $2, TRUE, $3, $4, $5)
@@ -980,7 +983,9 @@ async fn test_studio02_channels_studio_symmetric_diff_and_clone_role_deny_ceilin
     .await;
     assert!(
         status == StatusCode::FORBIDDEN
-            || (status == StatusCode::OK && body["updated_count"].as_u64() == Some(0)),
+            || (status == StatusCode::OK
+                && body["updated"].as_array().is_some_and(|a| a.is_empty())
+                && body["failed"].as_array().is_some_and(|a| a.len() == 1)),
         "bulk sync must not apply out-of-ceiling DENY bits: status={status} body={body}"
     );
     assert!(
@@ -1006,7 +1011,7 @@ async fn test_studio02_channels_studio_symmetric_diff_and_clone_role_deny_ceilin
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "clone response: {body}");
+    assert_eq!(status, StatusCode::CREATED, "clone response: {body}");
     let put_paths: Vec<String> = fx
         .mock
         .lock()
@@ -1156,7 +1161,7 @@ async fn test_studio03_private_channel_disclosure_blocked() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "clone_body: {clone_body}");
+    assert_eq!(status, StatusCode::CREATED, "clone_body: {clone_body}");
     assert_eq!(clone_body["skipped_unviewable_count"].as_u64(), Some(1));
     let clone_raw = clone_body.to_string();
     assert!(
@@ -1420,7 +1425,7 @@ async fn test_mod03_chaos03_lock_guards_clone_skip_and_surgical_unlock() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "clone body: {body}");
+    assert_eq!(status, StatusCode::CREATED, "clone body: {body}");
     {
         let mock = fx.mock.lock().await;
         let ch_public_put = mock
@@ -1470,7 +1475,7 @@ async fn test_mod03_chaos03_lock_guards_clone_skip_and_surgical_unlock() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "clone member body: {body}");
+    assert_eq!(status, StatusCode::CREATED, "clone member body: {body}");
     assert!(
         !fx.mock
             .lock()

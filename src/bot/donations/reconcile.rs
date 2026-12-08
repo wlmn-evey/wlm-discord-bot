@@ -1115,7 +1115,9 @@ async fn notify_reconciliation_alert(
 /// Spawn the hourly Givebutter donation reconciliation background task (runs against the primary
 /// guild ledger and fans out refund revocations across all participating networked guilds).
 pub fn spawn_donation_reconciliation_task(state: AppState) {
-    tokio::spawn(async move {
+    let worker_state = state.clone();
+    state.spawn_tracked(async move {
+        let state = worker_state;
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(RECONCILE_STARTUP_DELAY_SECS)) => {}

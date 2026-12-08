@@ -1472,7 +1472,7 @@ async fn execute_flag_with_safeguards(
                     let state_bg = state.clone();
                     let gid = guild_id.get();
                     let cid = target_channel.get();
-                    tokio::spawn(async move {
+                    state.spawn_tracked(async move {
                         let _ = crate::bot::flag_abuse::record_restricted_red_attempt(
                             &state_bg,
                             gid,
@@ -1491,7 +1491,7 @@ async fn execute_flag_with_safeguards(
                     let http = ctx.serenity_context().http.clone();
                     let cache = ctx.serenity_context().cache.clone();
                     let state_bg = state.clone();
-                    tokio::spawn(async move {
+                    state.spawn_tracked(async move {
                         crate::bot::flag_abuse::on_dedup_blocked_yellow_attempt(
                             &http,
                             &cache,
@@ -1628,7 +1628,7 @@ async fn run_flag_command(
                 let gid = guild_id.get();
                 let uid = member.user.id.get();
                 let cid = target_channel.get();
-                tokio::spawn(async move {
+                state.spawn_tracked(async move {
                     let _ = crate::bot::flag_abuse::record_restricted_red_attempt(
                         &state_bg,
                         gid,
@@ -1684,7 +1684,7 @@ async fn run_flag_command(
                     let cache = ctx.serenity_context().cache.clone();
                     let state_bg = state.clone();
                     let reporter_id = member.user.id.get();
-                    tokio::spawn(async move {
+                    state.spawn_tracked(async move {
                         crate::bot::flag_abuse::on_dedup_blocked_yellow_attempt(
                             &http,
                             &cache,

@@ -112,10 +112,27 @@ async fn public_policy_and_dsr_form_are_idempotent_sanitized_and_rate_limited() 
         !t["label"].as_str().unwrap().is_empty() && !t["description"].as_str().unwrap().is_empty()
     }));
 
-    // First submission creates DSR with control characters stripped
-    let payload = serde_json::json!({
+    // Embedded NUL bytes are rejected upfront with 400 Bad Request by the API NUL-byte middleware
+    let nul_payload = serde_json::json!({
         "discord_user_id": MEMBER_ID.to_string(),
         "discord_username": "member\u{0000}name",
+        "request_type": "access",
+        "notes": "Please send my data"
+    });
+    let (s_nul, _, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/public/privacy/request",
+        None,
+        Some(nul_payload),
+    )
+    .await;
+    assert_eq!(s_nul, StatusCode::BAD_REQUEST);
+
+    // First valid submission creates DSR with non-NUL control characters stripped
+    let payload = serde_json::json!({
+        "discord_user_id": MEMBER_ID.to_string(),
+        "discord_username": "member\u{0007}name",
         "request_type": "access",
         "notes": "Please send my data\u{0007}\u{001b} thanks"
     });
@@ -1012,16 +1029,17 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
 
     // Seed an old SAM history row to prove operational cleanup Steps 2-12 still run without secret!
     let (old_run_id_2,): (i64,) = sqlx::query_as(
-        "INSERT INTO sam_appraisal_runs (guild_id, summary_json, created_at) VALUES ($1, '{}', '2020-01-01T00:00:00Z') RETURNING id",
+        "INSERT INTO sam_appraisal_runs (guild_id, channel_count, avg_score, underutilized_count, triggered_by, created_at) VALUES ($1, 1, 55.0, 0, 'test', '2020-01-01T00:00:00Z') RETURNING id",
     )
     .bind(GUILD_ID as i64)
     .fetch_one(&state.pool)
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO sam_channel_history (run_id, channel_id, channel_name, health_score) VALUES ($1, 102, 'old-channel-4a', 55)",
+        "INSERT INTO sam_report_history (run_id, guild_id, channel_id, channel_name, category_name, health_score, message_count_14d, moderation_actions_14d, is_underutilized, recorded_at) VALUES ($1, $2, 102, 'old-channel-4a', 'cat', 55, 5, 0, FALSE, '2020-01-01T00:00:00Z')",
     )
     .bind(old_run_id_2)
+    .bind(GUILD_ID as i64)
     .execute(&state.pool)
     .await
     .unwrap();
