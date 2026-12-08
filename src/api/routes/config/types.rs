@@ -1,10 +1,18 @@
 use serde::{Deserialize, Serialize};
 
-use super::super::default_true;
-
 #[derive(Debug, Serialize)]
 pub struct ConfigResponse {
     pub guild_id: Option<String>,
+    pub setup_completed: bool,
+    pub setup_completed_at: Option<String>,
+    pub onboarding_mode: String,
+    pub approval_existing_member_policy: String,
+    pub approval_grandfathered_before: Option<String>,
+    pub restricted_role_ids: Vec<String>,
+    pub tomato_enabled: bool,
+    pub sam_enabled: bool,
+    pub organization_name: Option<String>,
+    pub warnings: Vec<String>,
     pub bot_nickname: Option<String>,
     pub bot_display_name: String,
     pub bot_global_name: String,
@@ -89,12 +97,14 @@ pub struct ConfigUpdateRequest {
     pub flag_moderator_role_ids: Option<Vec<String>>,
     #[serde(default)]
     pub flag_notify_user_ids: Option<Vec<String>>,
-    pub welcome_graduation_threshold: i64,
+    #[serde(default)]
+    pub welcome_graduation_threshold: Option<i64>,
     #[serde(default)]
     pub welcome_wagon_report_channel_id: PatchField<String>,
     #[serde(default)]
     pub welcome_celebration_channel_id: PatchField<String>,
-    pub pronoun_regex: String,
+    #[serde(default)]
+    pub pronoun_regex: Option<String>,
     #[serde(default)]
     pub pronoun_format_hint: PatchField<String>,
     #[serde(default)]
@@ -103,8 +113,8 @@ pub struct ConfigUpdateRequest {
     pub flag_alert_channel_id: PatchField<String>,
     #[serde(default)]
     pub level_up_channel_id: PatchField<String>,
-    #[serde(default = "default_true")]
-    pub level_up_announcements: bool,
+    #[serde(default)]
+    pub level_up_announcements: Option<bool>,
     #[serde(default)]
     pub level_up_overflow_only: Option<bool>,
     #[serde(default)]
@@ -131,4 +141,20 @@ pub struct ConfigUpdateRequest {
     pub busy_exempt_channel_ids: Option<Vec<String>>,
     #[serde(default)]
     pub busy_exempt_category_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub onboarding_mode: Option<String>,
+    #[serde(default)]
+    pub approval_existing_member_policy: Option<String>,
+    #[serde(default)]
+    pub approval_grandfathered_before: PatchField<String>,
+    #[serde(default)]
+    pub restricted_role_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub tomato_enabled: Option<bool>,
+    #[serde(default)]
+    pub sam_enabled: Option<bool>,
+    #[serde(default)]
+    pub organization_name: PatchField<String>,
+    #[serde(default)]
+    pub complete_setup: Option<bool>,
 }

@@ -106,6 +106,7 @@ fn self_assignable_role_guard_blocks_unsafe_roles() {
         busy_mode: "off".to_string(),
         busy_exempt_channel_ids: HashSet::new(),
         busy_exempt_category_ids: HashSet::new(),
+        ..Default::default()
     };
 
     let safe = SelfAssignableRoleCheckInput {

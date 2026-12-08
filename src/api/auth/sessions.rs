@@ -7,6 +7,7 @@ use axum_extra::extract::{CookieJar, SignedCookieJar};
 use futures_util::stream::{self, StreamExt};
 use serde::Serialize;
 use serenity::model::id::GuildId;
+use serenity::model::permissions::Permissions;
 use tracing::{error, warn};
 
 use super::discord::lookup_live_member_status_for_listing;
@@ -19,10 +20,34 @@ use crate::db::sessions::PublicSessionDto;
 use crate::serde_snowflake::parse_snowflake;
 use crate::state::AppState;
 
-/// Recommended Discord bot permission integer for one-click server invite links
-/// (Manage Roles, Manage Channels, Kick, Ban, Moderate Members, Manage Nicknames,
-/// Manage Messages, Manage Threads, Manage Webhooks, Read/Send/Embed/Reactions).
-const RECOMMENDED_BOT_PERMISSIONS: u64 = 1_513_962_695_894;
+/// Recommended Discord bot permissions for one-click server invite links.
+/// Includes core text/moderation/role/channel/thread/webhook/nickname/audit/embed/file permissions
+/// and excludes unused voice/expression bits (`CONNECT`, `SPEAK`, `MOVE_MEMBERS`, `USE_VAD`,
+/// `MANAGE_GUILD_EXPRESSIONS`) and `ADMINISTRATOR`.
+pub const RECOMMENDED_BOT_PERMISSIONS_FLAGS: Permissions = Permissions::KICK_MEMBERS
+    .union(Permissions::BAN_MEMBERS)
+    .union(Permissions::MANAGE_CHANNELS)
+    .union(Permissions::ADD_REACTIONS)
+    .union(Permissions::VIEW_AUDIT_LOG)
+    .union(Permissions::VIEW_CHANNEL)
+    .union(Permissions::SEND_MESSAGES)
+    .union(Permissions::MANAGE_MESSAGES)
+    .union(Permissions::EMBED_LINKS)
+    .union(Permissions::ATTACH_FILES)
+    .union(Permissions::READ_MESSAGE_HISTORY)
+    .union(Permissions::USE_EXTERNAL_EMOJIS)
+    .union(Permissions::CHANGE_NICKNAME)
+    .union(Permissions::MANAGE_NICKNAMES)
+    .union(Permissions::MANAGE_ROLES)
+    .union(Permissions::MANAGE_WEBHOOKS)
+    .union(Permissions::MANAGE_THREADS)
+    .union(Permissions::CREATE_PUBLIC_THREADS)
+    .union(Permissions::CREATE_PRIVATE_THREADS)
+    .union(Permissions::USE_EXTERNAL_STICKERS)
+    .union(Permissions::SEND_MESSAGES_IN_THREADS)
+    .union(Permissions::MODERATE_MEMBERS);
+
+pub const RECOMMENDED_BOT_PERMISSIONS: u64 = RECOMMENDED_BOT_PERMISSIONS_FLAGS.bits();
 
 #[derive(Debug, Serialize)]
 pub struct SessionsListResponse {
@@ -118,7 +143,7 @@ fn guild_icon_url(guild_id: u64, icon_hash: Option<&str>) -> Option<String> {
     ))
 }
 
-fn build_bot_invite_url(client_id: Option<&str>, guild_id: u64) -> Option<String> {
+pub(crate) fn build_bot_invite_url(client_id: Option<&str>, guild_id: u64) -> Option<String> {
     let cid = client_id.map(str::trim).filter(|s| !s.is_empty())?;
     Some(format!(
         "https://discord.com/oauth2/authorize?client_id={cid}&permissions={RECOMMENDED_BOT_PERMISSIONS}&scope=bot%20applications.commands&guild_id={guild_id}&disable_guild_select=true"
@@ -241,10 +266,7 @@ async fn resolve_accessible_guilds_for_staff(
                 icon_url,
                 is_primary: gcfg.is_primary || primary_gid == Some(gid),
                 is_active: gcfg.is_active,
-                setup_completed: gcfg.setup_completed_at.is_some()
-                    || gcfg.approval_ready()
-                    || gcfg.welcome_wagon_ready()
-                    || gcfg.mod_log_channel_id.is_some(),
+                setup_completed: gcfg.is_setup_completed(),
                 approval_enabled: gcfg.approval_enabled,
                 welcome_wagon_enabled: gcfg.welcome_wagon_enabled,
                 network_id: gcfg.network_id,

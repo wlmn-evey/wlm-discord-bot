@@ -636,6 +636,31 @@ async fn gdpr_erasure_supporter_expansion_staff_scrub_session_revocation_export_
     .await
     .unwrap();
 
+    db::qa::upsert_settings(
+        &pool,
+        GUILD_B,
+        &db::qa::settings::QaSettingsUpdate {
+            enabled: true,
+            public_web_enabled: false,
+            mod_alert_channel_id: None,
+            helper_channel_id: None,
+            helper_role_id: None,
+            default_forum_channel_id: None,
+            forum_sync_enabled: false,
+            forum_auto_archive_on_close: true,
+            escalation_enabled: false,
+            xp_awards_enabled: false,
+            xp_accepted_answer: 25,
+            xp_highly_voted_question: 10,
+            xp_highly_voted_answer: 15,
+            highly_voted_question_threshold: 5,
+            highly_voted_answer_threshold: 3,
+            questions_per_day: 5,
+            answers_per_day: 20,
+        },
+    )
+    .await
+    .unwrap();
     let cat = db::qa::create_category(&pool, GUILD_B, "General", None, 1, None, OWNER_UID)
         .await
         .unwrap();

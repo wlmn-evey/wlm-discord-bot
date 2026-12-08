@@ -1790,6 +1790,13 @@ impl AppState {
                     busy_mode: "balanced".to_string(),
                     busy_exempt_channel_ids: std::collections::HashSet::new(),
                     busy_exempt_category_ids: std::collections::HashSet::new(),
+                    onboarding_mode: "existing_server".to_string(),
+                    approval_existing_member_policy: "new_joins_only".to_string(),
+                    approval_grandfathered_before: None,
+                    restricted_role_ids: std::collections::HashSet::new(),
+                    tomato_enabled: is_env_primary,
+                    sam_enabled: is_env_primary,
+                    organization_name: None,
                 })
             }
         }
@@ -2085,6 +2092,7 @@ mod tests {
                 busy_mode: "balanced".to_string(),
                 busy_exempt_channel_ids: std::collections::HashSet::new(),
                 busy_exempt_category_ids: std::collections::HashSet::new(),
+                ..ResolvedGuildConfig::default()
             })
         };
 

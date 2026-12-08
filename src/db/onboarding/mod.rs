@@ -1,3 +1,4 @@
+pub mod backfill;
 pub mod census;
 pub mod checkins;
 pub mod self_roles;

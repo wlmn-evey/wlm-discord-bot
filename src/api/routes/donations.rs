@@ -391,7 +391,7 @@ fn webhook_endpoint_display_url(state: &AppState) -> String {
         };
         return format!("{}://{authority}/api/webhooks/givebutter", parsed.scheme());
     }
-    "https://bot.wlmn.org/api/webhooks/givebutter".to_string()
+    "/api/webhooks/givebutter".to_string()
 }
 
 async fn enrich_donor_links(
@@ -1280,8 +1280,11 @@ pub async fn verify_member_donation_claim(
     )
     .await;
 
+    let org_name = gcfg.effective_organization_name(&state.config);
     let message = if role_granted {
-        "Donation verified! Your Discord Supporter role is now active — thank you for supporting WLMN!".to_string()
+        format!(
+            "Donation verified! Your Discord Supporter role is now active. Thank you for supporting {org_name}!"
+        )
     } else {
         "Donation verified and linked to your account! An admin will finish syncing the Supporter role shortly.".to_string()
     };

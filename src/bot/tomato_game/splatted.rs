@@ -1471,6 +1471,7 @@ mod tests {
             busy_mode: "off".into(),
             busy_exempt_channel_ids: HashSet::new(),
             busy_exempt_category_ids: HashSet::new(),
+            ..Default::default()
         }
     }
 

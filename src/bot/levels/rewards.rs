@@ -795,6 +795,7 @@ mod tests {
             busy_mode: "balanced".to_string(),
             busy_exempt_channel_ids: HashSet::new(),
             busy_exempt_category_ids: HashSet::new(),
+            ..Default::default()
         }
     }
 
