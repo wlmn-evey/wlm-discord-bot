@@ -1200,6 +1200,18 @@ async fn channels_studio_online_mutations_enforce_rbac_ceilings_conflicts_and_em
     )
     .await
     .unwrap();
+    let mod_hashed = db::sessions::hash_session_token("mod-online-ch");
+    db::sessions::upsert_session_guild_access(
+        &pool,
+        &mod_hashed,
+        guild_a,
+        false,
+        true,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
 
     let router = api::build_router(state);
 

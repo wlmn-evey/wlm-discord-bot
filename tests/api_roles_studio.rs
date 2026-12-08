@@ -874,6 +874,18 @@ async fn role_studio_online_mutations_enforce_rbac_ceilings_conflicts_and_emit_r
     )
     .await
     .unwrap();
+    let mod_hashed = db::sessions::hash_session_token("mod-online-roles");
+    db::sessions::upsert_session_guild_access(
+        &pool,
+        &mod_hashed,
+        GUILD_A,
+        false,
+        true,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
 
     let router = api::build_router(state);
 
