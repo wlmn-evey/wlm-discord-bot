@@ -483,7 +483,7 @@ async fn graduate_member_inner(
                     guild_id_raw,
                     db::admin_audit::AuditCategory::Onboarding,
                     "onboarding.member_graduated",
-                    format!("Graduated {display_name} from New In Town"),
+                    "Graduated member from New In Town",
                 )
                 .target_member(user_id, &display_name)
                 .details(serde_json::json!({ "announced": payload.announce })),
@@ -531,7 +531,7 @@ async fn graduate_member_inner(
                 guild_id_raw,
                 db::admin_audit::AuditCategory::Onboarding,
                 "onboarding.member_graduated",
-                format!("Queued graduation for user {user_id}"),
+                "Queued member graduation",
             )
             .target_member(user_id, format!("User {user_id}"))
             .details(serde_json::json!({ "queued": true })),
@@ -806,7 +806,7 @@ pub async fn ungraduate_member(
             guild_id_raw,
             db::admin_audit::AuditCategory::Onboarding,
             "onboarding.member_ungraduated",
-            format!("Returned {} to New In Town", member.display_name()),
+            "Returned member to New In Town",
         )
         .target_member(user_id, member.display_name()),
     )

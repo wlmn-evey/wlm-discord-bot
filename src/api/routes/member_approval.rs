@@ -206,7 +206,7 @@ pub async fn approve_member_api(
                 gid,
                 crate::db::admin_audit::AuditCategory::Onboarding,
                 "onboarding.member_approved",
-                format!("Approved member {final_display}"),
+                "Approved member",
             )
             .target_member(uid_nz.get(), &final_display)
             .details(serde_json::json!({ "granted_new_in_town": granted_new_in_town })),

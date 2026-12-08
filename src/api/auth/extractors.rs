@@ -241,9 +241,12 @@ async fn load_cookie_session(
 
 /// Resolve live (or persisted) capabilities and membership for `(session, guild_id)` with strict
 /// tenant isolation:
-/// - Durably checks `session_guild_revocations` FIRST so per-guild force-revocation cannot be
-///   bypassed by live Discord role re-hydration (fails closed with `503` on DB error).
-/// - Bot Owners always receive full capabilities on any allowed, non-revoked guild.
+/// - Bot Owners always receive full capabilities on any allowed guild (global session revocation
+///   is already enforced in `load_cookie_session`, so per-guild revocations by secondary guild
+///   admins cannot lock Bot Owners out of a server).
+/// - For non-Bot-Owners, durably checks `session_guild_revocations` FIRST so per-guild
+///   force-revocation cannot be bypassed by live Discord role re-hydration (fails closed with
+///   `503` on DB error).
 /// - When Discord is connected, live cache/REST is authoritative and syncs `session_guild_access`.
 /// - When Discord is offline, uses `session_guild_access` for `(session_id, guild_id)`.
 /// - Only falls back to legacy `sessions` booleans when the session has ZERO `session_guild_access`
@@ -253,6 +256,17 @@ async fn resolve_capabilities_for_guild(
     loaded: &LoadedSession,
     guild_id: Option<u64>,
 ) -> Result<(StaffCapabilities, bool), ApiError> {
+    if state.config.is_bot_owner(loaded.uid) {
+        return Ok((
+            StaffCapabilities {
+                is_admin: true,
+                is_moderator: true,
+                is_welcome_wagon: true,
+            },
+            true,
+        ));
+    }
+
     if let Some(gid) = guild_id {
         match db::sessions::is_session_revoked_for_guild(&state.pool, &loaded.session_id, gid).await
         {
@@ -278,17 +292,6 @@ async fn resolve_capabilities_for_guild(
                 ));
             }
         }
-    }
-
-    if state.config.is_bot_owner(loaded.uid) {
-        return Ok((
-            StaffCapabilities {
-                is_admin: true,
-                is_moderator: true,
-                is_welcome_wagon: true,
-            },
-            true,
-        ));
     }
 
     let Some(gid) = guild_id else {

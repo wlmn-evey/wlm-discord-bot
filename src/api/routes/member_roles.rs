@@ -381,7 +381,7 @@ pub async fn update_member_roles(
             gid,
             db::admin_audit::AuditCategory::Roles,
             "roles.member_roles_updated",
-            format!("{summary_str} for {}", target_member.display_name()),
+            format!("{summary_str} for member"),
         )
         .target_member(target_id.get(), target_member.display_name())
         .details(serde_json::json!({
@@ -771,9 +771,8 @@ pub async fn promote_member(
             db::admin_audit::AuditCategory::Roles,
             "roles.member_promoted",
             format!(
-                "{} {} {} @{role_name}",
+                "{} member {} @{role_name}",
                 if is_promote { "Promoted" } else { "Demoted" },
-                target_member.display_name(),
                 if is_promote { "to" } else { "from" },
             ),
         )

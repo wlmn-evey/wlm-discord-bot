@@ -14,6 +14,34 @@ pub struct MemberDataExport {
     pub warnings: Vec<String>,
 }
 
+/// Authorization and multi-guild tenant-isolation options for GDPR member data exports.
+#[derive(Debug, Clone, Copy)]
+pub struct ExportOptions {
+    /// Whether to include the shared Primary Server Givebutter donation ledger
+    /// (`donor_links`, `donation_records`, `donation_claim_challenges`,
+    /// `donation_claim_audit_events`).
+    ///
+    /// Set `true` for member self-service exports, Primary Server admin DSR exports, and
+    /// Bot Owner exports. Set `false` for Secondary Guild admin DSR exports.
+    pub include_shared_givebutter_ledger: bool,
+    /// When `true` and exporting under `PrivacyScope::Guild`, omit shared Community Network
+    /// (`net:<id>`) Tomato and privacy preference rows unless the subject has verified local
+    /// Discord membership or local guild records in `guild_id`.
+    pub restrict_shared_network_to_local_presence: bool,
+    /// Whether the caller verified live Discord guild membership for the subject in `guild_id`.
+    pub subject_is_live_guild_member: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            include_shared_givebutter_ledger: true,
+            restrict_shared_network_to_local_presence: false,
+            subject_is_live_guild_member: false,
+        }
+    }
+}
+
 enum ExportBind<'a> {
     None,
     GuildIds(&'a [i64]),
@@ -107,6 +135,18 @@ pub async fn export_member_data_scoped(
     user_id: u64,
     scope: &PrivacyScope,
 ) -> PrivacyResult<MemberDataExport> {
+    export_member_data_scoped_with_options(pool, user_id, scope, ExportOptions::default()).await
+}
+
+/// Export personal data held about a Discord member under an explicit `PrivacyScope` with
+/// fine-grained tenant-isolation options (used by admin DSR exports to enforce Primary Server
+/// Givebutter ledger and secondary-guild shared-network boundaries).
+pub async fn export_member_data_scoped_with_options(
+    pool: &PgPool,
+    user_id: u64,
+    scope: &PrivacyScope,
+    options: ExportOptions,
+) -> PrivacyResult<MemberDataExport> {
     let uid = user_id as i64;
     let mut sections = serde_json::Map::new();
     let mut warnings = Vec::new();
@@ -121,9 +161,7 @@ pub async fn export_member_data_scoped(
     let donation_filter_vec = scope.donation_guild_filter_i64();
     let donation_filter = donation_filter_vec.as_deref();
     let tomato_scopes_vec = scope.tomato_scope_keys();
-    let tomato_scopes = tomato_scopes_vec.as_deref();
     let privacy_scopes_vec = scope.privacy_scope_keys();
-    let privacy_scopes = privacy_scopes_vec.as_deref();
 
     // Per-guild tables: `(section_name, platform_sql, guilds_sql)`
     let guild_queries: &[(&str, &str, &str)] = &[
@@ -525,14 +563,31 @@ pub async fn export_member_data_scoped(
                 FROM xp_guild_reset_tokens WHERE requested_by = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
-        // Safe session metadata only — never exports hashed session tokens (`sessions.id`).
-        (
-            "sessions",
+    ];
+
+    for &(name, sql_all, sql_guilds) in guild_queries {
+        let (sql, bind) = match guild_filter {
+            Some(gids) => (sql_guilds, ExportBind::GuildIds(gids)),
+            None => (sql_all, ExportBind::None),
+        };
+        let value =
+            query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await?;
+        sections.insert(name.to_string(), value);
+    }
+
+    // Safe session metadata only — never exports hashed session tokens (`sessions.id`).
+    // Secondary guilds strictly see only sessions with explicit `session_guild_access` for that
+    // guild (never leaking unrelated member-portal or invitable-guild sessions).
+    let (sessions_sql, sessions_bind) = match guild_filter {
+        None => (
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT public_id, session_scope, username, display_name, avatar_url, user_agent,
                        created_at, last_seen_at, expires_at, revoked_at
                 FROM sessions WHERE user_id = $1 ORDER BY created_at DESC
             ) t",
+            ExportBind::None,
+        ),
+        Some(gids) if scope.includes_primary_guild() => (
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT s.public_id, s.session_scope, s.username, s.display_name, s.avatar_url, s.user_agent,
                        s.created_at, s.last_seen_at, s.expires_at, s.revoked_at
@@ -550,106 +605,186 @@ pub async fn export_member_data_scoped(
                   )
                 ORDER BY s.created_at DESC
             ) t",
+            ExportBind::GuildIds(gids),
         ),
-    ];
+        Some(gids) => (
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT s.public_id, s.session_scope, s.username, s.display_name, s.avatar_url, s.user_agent,
+                       s.created_at, s.last_seen_at, s.expires_at, s.revoked_at
+                FROM sessions s
+                WHERE s.user_id = $1
+                  AND EXISTS (
+                      SELECT 1 FROM session_guild_access g
+                      WHERE g.session_id = s.id AND g.guild_id = ANY($2)
+                  )
+                ORDER BY s.created_at DESC
+            ) t",
+            ExportBind::GuildIds(gids),
+        ),
+    };
+    let sessions_val = query_json_array_with_bind(
+        &mut tx,
+        sessions_sql,
+        uid,
+        sessions_bind,
+        "sessions",
+        &mut warnings,
+    )
+    .await?;
+    sections.insert("sessions".to_string(), sessions_val);
 
-    for &(name, sql_all, sql_guilds) in guild_queries {
-        let (sql, bind) = match guild_filter {
-            Some(gids) => (sql_guilds, ExportBind::GuildIds(gids)),
-            None => (sql_all, ExportBind::None),
-        };
-        let value =
-            query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await?;
-        sections.insert(name.to_string(), value);
+    // Determine genuine local presence in `guild_id`:
+    // - Exclude `data_subject_requests` (unauthenticated public DSR form can insert rows for any UID).
+    // - Exclude `privacy_*` and `sessions_revoked` entries from `moderation_history` (written by
+    //   admin DSR verification/export/update and session-revoke calls even for non-members).
+    let has_local_guild_presence = options.subject_is_live_guild_member
+        || sections.iter().any(|(section_name, val)| {
+            let Some(arr) = val.as_array() else {
+                return false;
+            };
+            if arr.is_empty() {
+                return false;
+            }
+            match section_name.as_str() {
+                "data_subject_requests" => false,
+                "moderation_history" => arr.iter().any(|item| {
+                    item.get("action")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|act| {
+                            !act.starts_with("privacy_") && act != "sessions_revoked"
+                        })
+                }),
+                _ => true,
+            }
+        });
+
+    // Givebutter donor tables: resolved via `donation_ledger_guild_id` for member self-service,
+    // Primary Server admin DSR exports, and Bot Owner exports. Secondary guild admin DSR exports
+    // must omit the shared Primary Server donation ledger and emit an explicit disclosure note.
+    if options.include_shared_givebutter_ledger {
+        let donation_queries: &[(&str, &str, &str)] = &[
+            (
+                "donor_links",
+                "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                    SELECT id, guild_id::text AS guild_id, masked_email, status, verification_method,
+                           linked_at, verified_at, revoked_at, revocation_reason, updated_at
+                    FROM donor_member_links WHERE member_id = $1 ORDER BY updated_at DESC
+                ) t",
+                "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                    SELECT id, guild_id::text AS guild_id, masked_email, status, verification_method,
+                           linked_at, verified_at, revoked_at, revocation_reason, updated_at
+                    FROM donor_member_links WHERE member_id = $1 AND guild_id = ANY($2) ORDER BY updated_at DESC
+                ) t",
+            ),
+            (
+                "donation_records",
+                "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                    SELECT d.id, d.guild_id::text AS guild_id, d.provider, d.external_transaction_id,
+                           d.masked_email, d.amount_cents, d.refunded_cents, d.currency, d.status,
+                           d.is_recurring, d.campaign_code, d.donated_at, d.refunded_at, d.source,
+                           d.created_at, d.updated_at
+                    FROM donation_records d
+                    WHERE d.donor_email_hash IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1 FROM donor_member_links l
+                          WHERE l.member_id = $1
+                            AND l.guild_id = d.guild_id
+                            AND l.donor_email_hash = d.donor_email_hash
+                            AND l.status = 'verified'
+                      )
+                    ORDER BY d.donated_at DESC, d.id DESC
+                ) t",
+                "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                    SELECT d.id, d.guild_id::text AS guild_id, d.provider, d.external_transaction_id,
+                           d.masked_email, d.amount_cents, d.refunded_cents, d.currency, d.status,
+                           d.is_recurring, d.campaign_code, d.donated_at, d.refunded_at, d.source,
+                           d.created_at, d.updated_at
+                    FROM donation_records d
+                    WHERE d.guild_id = ANY($2)
+                      AND d.donor_email_hash IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1 FROM donor_member_links l
+                          WHERE l.member_id = $1
+                            AND l.guild_id = d.guild_id
+                            AND l.donor_email_hash = d.donor_email_hash
+                            AND l.status = 'verified'
+                      )
+                    ORDER BY d.donated_at DESC, d.id DESC
+                ) t",
+            ),
+            (
+                "donation_claim_challenges",
+                "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                    SELECT id, guild_id::text AS guild_id, masked_email, attempts_used, max_attempts,
+                           expires_at, consumed_at, last_attempt_at, created_at
+                    FROM donation_claim_challenges WHERE member_id = $1 ORDER BY created_at DESC
+                ) t",
+                "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                    SELECT id, guild_id::text AS guild_id, masked_email, attempts_used, max_attempts,
+                           expires_at, consumed_at, last_attempt_at, created_at
+                    FROM donation_claim_challenges WHERE member_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
+                ) t",
+            ),
+            (
+                "donation_claim_audit_events",
+                "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                    SELECT id, guild_id::text AS guild_id, event_type, created_at
+                    FROM donation_claim_audit_events WHERE member_id = $1 ORDER BY created_at DESC
+                ) t",
+                "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                    SELECT id, guild_id::text AS guild_id, event_type, created_at
+                    FROM donation_claim_audit_events WHERE member_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
+                ) t",
+            ),
+        ];
+
+        for &(name, sql_all, sql_guilds) in donation_queries {
+            let (sql, bind) = match donation_filter {
+                Some(gids) => (sql_guilds, ExportBind::GuildIds(gids)),
+                None => (sql_all, ExportBind::None),
+            };
+            let value =
+                query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await?;
+            sections.insert(name.to_string(), value);
+        }
+    } else {
+        warnings.push(
+            "Shared Primary Server Givebutter donation records (donor_links, donation_records, donation_claim_challenges, donation_claim_audit_events) were omitted from this secondary-server admin export. The member can export their own donation records via Member Self-Service Privacy Settings, or a Primary Server admin or Bot Owner can export them."
+                .to_string(),
+        );
     }
 
-    // Givebutter donor tables: resolved via `donation_ledger_guild_id` so secondary networked
-    // guilds export shared supporter records accurately (safe metadata only — never hashes/codes).
-    let donation_queries: &[(&str, &str, &str)] = &[
-        (
-            "donor_links",
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT id, guild_id::text AS guild_id, masked_email, status, verification_method,
-                       linked_at, verified_at, revoked_at, revocation_reason, updated_at
-                FROM donor_member_links WHERE member_id = $1 ORDER BY updated_at DESC
-            ) t",
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT id, guild_id::text AS guild_id, masked_email, status, verification_method,
-                       linked_at, verified_at, revoked_at, revocation_reason, updated_at
-                FROM donor_member_links WHERE member_id = $1 AND guild_id = ANY($2) ORDER BY updated_at DESC
-            ) t",
-        ),
-        (
-            "donation_records",
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT d.id, d.guild_id::text AS guild_id, d.provider, d.external_transaction_id,
-                       d.masked_email, d.amount_cents, d.refunded_cents, d.currency, d.status,
-                       d.is_recurring, d.campaign_code, d.donated_at, d.refunded_at, d.source,
-                       d.created_at, d.updated_at
-                FROM donation_records d
-                WHERE d.donor_email_hash IS NOT NULL
-                  AND EXISTS (
-                      SELECT 1 FROM donor_member_links l
-                      WHERE l.member_id = $1
-                        AND l.guild_id = d.guild_id
-                        AND l.donor_email_hash = d.donor_email_hash
-                        AND l.status = 'verified'
-                  )
-                ORDER BY d.donated_at DESC, d.id DESC
-            ) t",
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT d.id, d.guild_id::text AS guild_id, d.provider, d.external_transaction_id,
-                       d.masked_email, d.amount_cents, d.refunded_cents, d.currency, d.status,
-                       d.is_recurring, d.campaign_code, d.donated_at, d.refunded_at, d.source,
-                       d.created_at, d.updated_at
-                FROM donation_records d
-                WHERE d.guild_id = ANY($2)
-                  AND d.donor_email_hash IS NOT NULL
-                  AND EXISTS (
-                      SELECT 1 FROM donor_member_links l
-                      WHERE l.member_id = $1
-                        AND l.guild_id = d.guild_id
-                        AND l.donor_email_hash = d.donor_email_hash
-                        AND l.status = 'verified'
-                  )
-                ORDER BY d.donated_at DESC, d.id DESC
-            ) t",
-        ),
-        (
-            "donation_claim_challenges",
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT id, guild_id::text AS guild_id, masked_email, attempts_used, max_attempts,
-                       expires_at, consumed_at, last_attempt_at, created_at
-                FROM donation_claim_challenges WHERE member_id = $1 ORDER BY created_at DESC
-            ) t",
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT id, guild_id::text AS guild_id, masked_email, attempts_used, max_attempts,
-                       expires_at, consumed_at, last_attempt_at, created_at
-                FROM donation_claim_challenges WHERE member_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
-            ) t",
-        ),
-        (
-            "donation_claim_audit_events",
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT id, guild_id::text AS guild_id, event_type, created_at
-                FROM donation_claim_audit_events WHERE member_id = $1 ORDER BY created_at DESC
-            ) t",
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT id, guild_id::text AS guild_id, event_type, created_at
-                FROM donation_claim_audit_events WHERE member_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
-            ) t",
-        ),
-    ];
-
-    for &(name, sql_all, sql_guilds) in donation_queries {
-        let (sql, bind) = match donation_filter {
-            Some(gids) => (sql_guilds, ExportBind::GuildIds(gids)),
-            None => (sql_all, ExportBind::None),
-        };
-        let value =
-            query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await?;
-        sections.insert(name.to_string(), value);
+    let mut omitted_shared_network_data = false;
+    let effective_tomato_scopes_vec: Option<Vec<String>> = match (scope, tomato_scopes_vec) {
+        (PrivacyScope::Guild { guild_id, .. }, Some(keys))
+            if options.restrict_shared_network_to_local_presence && !has_local_guild_presence =>
+        {
+            if keys.iter().any(|k| k.starts_with("net:")) {
+                omitted_shared_network_data = true;
+            }
+            Some(vec![crate::db::networks::guild_scope_key(*guild_id)])
+        }
+        (_, other) => other,
+    };
+    let effective_privacy_scopes_vec: Option<Vec<String>> = match (scope, privacy_scopes_vec) {
+        (PrivacyScope::Guild { guild_id, .. }, Some(keys))
+            if options.restrict_shared_network_to_local_presence && !has_local_guild_presence =>
+        {
+            if keys.iter().any(|k| k.starts_with("net:")) {
+                omitted_shared_network_data = true;
+            }
+            Some(vec![crate::db::networks::guild_scope_key(*guild_id)])
+        }
+        (_, other) => other,
+    };
+    if omitted_shared_network_data {
+        warnings.push(
+            "Shared Community Network Tomato and privacy preference records were omitted from this secondary-server admin export because the subject has no local membership or records in this server. The member can export shared network records via Member Self-Service Privacy Settings, or a Primary Server admin or Bot Owner can export them."
+                .to_string(),
+        );
     }
+    let tomato_scopes = effective_tomato_scopes_vec.as_deref();
+    let privacy_scopes = effective_privacy_scopes_vec.as_deref();
 
     // Scope-keyed tables (`tomato_stats`, `tomato_inventory`, `processing_restrictions`, `privacy_consents`)
     let scope_queries: &[(&str, &str, &str, Option<&[String]>)] = &[
