@@ -36,6 +36,15 @@ pub const JOB_RAID_MODE_EXPIRY: &str = "raid_mode_expiry";
 const RAID_ALERT_WINDOW: Duration = Duration::from_secs(10);
 const MAX_RAID_ALERT_BATCH: usize = 50;
 
+/// TTL and capacity cap for the per-guild enabled Automod rules cache (`PERF-04`).
+pub const AUTOMOD_RULES_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_AUTOMOD_RULES_CACHE_ENTRIES: usize = 512;
+
+/// Short per-user enforcement dedup windows preventing concurrent burst races (`MOD-09`).
+pub const AUTOMOD_SPAM_TRIGGER_COOLDOWN: Duration = Duration::from_secs(5);
+pub const AUTOMOD_REMOVAL_DEDUP_WINDOW: Duration = Duration::from_secs(15);
+const MAX_AUTOMOD_USER_TRACKERS: usize = 2_048;
+
 struct RaidAlertBatch {
     last_sent_at: Instant,
     flush_scheduled: bool,
@@ -43,12 +52,256 @@ struct RaidAlertBatch {
     expires_label: String,
 }
 
+struct CachedAutomodRules {
+    fetched_at: Instant,
+    rules: Arc<Vec<automod::AutomodRuleRow>>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RecentAutomodEnforcement {
+    last_spam_trigger: Option<Instant>,
+    last_removal_at: Option<Instant>,
+}
+
+type UserEnforceLockMap = DashMap<(u64, u64), Arc<tokio::sync::Mutex<()>>>;
+
 static RAID_ALERT_TRACKER: OnceLock<DashMap<u64, RaidAlertBatch>> = OnceLock::new();
+static AUTOMOD_RULES_CACHE: OnceLock<DashMap<u64, CachedAutomodRules>> = OnceLock::new();
+static AUTOMOD_ENFORCE_LOCKS: OnceLock<UserEnforceLockMap> = OnceLock::new();
+static AUTOMOD_RECENT_ENFORCEMENTS: OnceLock<DashMap<(u64, u64), RecentAutomodEnforcement>> =
+    OnceLock::new();
+
+/// Invalidate the cached enabled Automod rules for `guild_id` after any rule mutation
+/// (create, update, delete, promote, or proposal approval).
+pub fn invalidate_automod_rules_cache(guild_id: u64) {
+    if let Some(cache) = AUTOMOD_RULES_CACHE.get() {
+        cache.remove(&guild_id);
+    }
+}
+
+/// Fetch enabled Automod rules for `guild_id` via a bounded 30-second TTL cache.
+pub async fn get_cached_enabled_rules(
+    state: &AppState,
+    guild_id: u64,
+) -> Result<Arc<Vec<automod::AutomodRuleRow>>, AutomodError> {
+    let cache = AUTOMOD_RULES_CACHE.get_or_init(DashMap::new);
+    let now = Instant::now();
+    if let Some(entry) = cache.get(&guild_id) {
+        if now.saturating_duration_since(entry.fetched_at) < AUTOMOD_RULES_CACHE_TTL {
+            return Ok(Arc::clone(&entry.rules));
+        }
+        drop(entry);
+        cache.remove_if(&guild_id, |_, v| {
+            now.saturating_duration_since(v.fetched_at) >= AUTOMOD_RULES_CACHE_TTL
+        });
+    }
+
+    let rules = Arc::new(automod::list_enabled_rules(&state.pool, guild_id).await?);
+    let inserted_at = Instant::now();
+
+    if cache.len() >= MAX_AUTOMOD_RULES_CACHE_ENTRIES && !cache.contains_key(&guild_id) {
+        cache.retain(|_, v| {
+            inserted_at.saturating_duration_since(v.fetched_at) < AUTOMOD_RULES_CACHE_TTL
+        });
+        if cache.len() >= MAX_AUTOMOD_RULES_CACHE_ENTRIES
+            && let Some(oldest_gid) = cache
+                .iter()
+                .min_by_key(|e| e.value().fetched_at)
+                .map(|e| *e.key())
+        {
+            cache.remove(&oldest_gid);
+        }
+    }
+    cache.insert(
+        guild_id,
+        CachedAutomodRules {
+            fetched_at: inserted_at,
+            rules: Arc::clone(&rules),
+        },
+    );
+    Ok(rules)
+}
+
+/// Return the bounded per-`(guild_id, user_id)` async enforcement mutex serializing concurrent
+/// Automod enforcement actions so burst messages cannot race into duplicate cases or 404 kicks/bans.
+pub fn automod_enforce_lock_for(guild_id: u64, user_id: u64) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = AUTOMOD_ENFORCE_LOCKS.get_or_init(DashMap::new);
+    if locks.len() > MAX_AUTOMOD_USER_TRACKERS {
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    Arc::clone(
+        locks
+            .entry((guild_id, user_id))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .value(),
+    )
+}
+
+fn prune_recent_automod_enforcements(
+    map: &DashMap<(u64, u64), RecentAutomodEnforcement>,
+    now: Instant,
+) {
+    if map.len() > MAX_AUTOMOD_USER_TRACKERS {
+        map.retain(|_, rec| {
+            rec.last_spam_trigger
+                .is_some_and(|ts| now.saturating_duration_since(ts) < AUTOMOD_SPAM_TRIGGER_COOLDOWN)
+                || rec.last_removal_at.is_some_and(|ts| {
+                    now.saturating_duration_since(ts) < AUTOMOD_REMOVAL_DEDUP_WINDOW
+                })
+        });
+        if map.len() > MAX_AUTOMOD_USER_TRACKERS {
+            map.clear();
+        }
+    }
+}
+
+/// Returns `true` if `(guild_id, user_id)` was already kicked or banned by Automod within the
+/// short dedup window so concurrent burst tasks don't fire 404 kick/ban failure panic cards.
+pub fn is_recently_removed_by_automod(guild_id: u64, user_id: u64, now: Instant) -> bool {
+    AUTOMOD_RECENT_ENFORCEMENTS
+        .get()
+        .and_then(|map| map.get(&(guild_id, user_id)).map(|e| *e.value()))
+        .and_then(|rec| rec.last_removal_at)
+        .is_some_and(|ts| now.saturating_duration_since(ts) < AUTOMOD_REMOVAL_DEDUP_WINDOW)
+}
+
+/// Record that `(guild_id, user_id)` was just removed (`kick` / `ban`) by Automod.
+pub fn mark_recently_removed_by_automod(guild_id: u64, user_id: u64, now: Instant) {
+    let map = AUTOMOD_RECENT_ENFORCEMENTS.get_or_init(DashMap::new);
+    prune_recent_automod_enforcements(map, now);
+    map.entry((guild_id, user_id))
+        .and_modify(|rec| rec.last_removal_at = Some(now))
+        .or_insert(RecentAutomodEnforcement {
+            last_spam_trigger: None,
+            last_removal_at: Some(now),
+        });
+}
+
+/// Returns `true` if `(guild_id, user_id)` already triggered a `spam_rate` rule within the
+/// short post-trigger cooldown window so trailing burst messages don't refill the cleared bucket.
+pub fn has_recent_spam_trigger(guild_id: u64, user_id: u64, now: Instant) -> bool {
+    AUTOMOD_RECENT_ENFORCEMENTS
+        .get()
+        .and_then(|map| map.get(&(guild_id, user_id)).map(|e| *e.value()))
+        .and_then(|rec| rec.last_spam_trigger)
+        .is_some_and(|ts| now.saturating_duration_since(ts) < AUTOMOD_SPAM_TRIGGER_COOLDOWN)
+}
+
+/// Atomically claim a `spam_rate` trigger while holding `automod_enforce_lock_for(guild_id, user_id)`
+/// and immediately clear the user's `automod_spam_windows` deque. Returns `false` if a concurrent
+/// task in the same burst already claimed and cleared the window.
+pub fn claim_spam_rate_trigger(
+    state: &AppState,
+    guild_id: u64,
+    user_id: u64,
+    max_messages: usize,
+    window_secs: u64,
+    now: Instant,
+) -> bool {
+    let map = AUTOMOD_RECENT_ENFORCEMENTS.get_or_init(DashMap::new);
+    prune_recent_automod_enforcements(map, now);
+    if map
+        .get(&(guild_id, user_id))
+        .and_then(|e| e.value().last_spam_trigger)
+        .is_some_and(|ts| now.saturating_duration_since(ts) < AUTOMOD_SPAM_TRIGGER_COOLDOWN)
+    {
+        return false;
+    }
+
+    let window = Duration::from_secs(window_secs.clamp(1, 300));
+    let current_count = state
+        .automod_spam_windows
+        .get(&(guild_id, user_id))
+        .map(|entry| {
+            entry
+                .iter()
+                .filter(|t| now.saturating_duration_since(**t) <= window)
+                .count()
+        })
+        .unwrap_or(0);
+    if current_count <= max_messages {
+        return false;
+    }
+
+    // Mark cooldown FIRST, then clear the user's spam window so concurrent burst tasks checking
+    // `has_recent_spam_trigger` do not immediately refill the cleared bucket.
+    map.entry((guild_id, user_id))
+        .and_modify(|rec| rec.last_spam_trigger = Some(now))
+        .or_insert(RecentAutomodEnforcement {
+            last_spam_trigger: Some(now),
+            last_removal_at: None,
+        });
+    state.automod_spam_windows.remove(&(guild_id, user_id));
+    true
+}
+
+/// Build a newline-joined composite inspection string covering all user-authored text surfaces
+/// on a Discord message: `msg.content`, forwarded messages (`msg.message_snapshots` text &
+/// attachment filenames/titles/descriptions), Discord polls (`msg.poll` question + answer labels),
+/// and message attachments (`filename`, `title`, and `description`/alt-text).
+pub fn build_automod_inspection_content(msg: &Message) -> String {
+    fn push_non_empty<'a>(parts: &mut Vec<&'a str>, raw: &'a str) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    let mut parts: Vec<&str> = Vec::new();
+
+    push_non_empty(&mut parts, &msg.content);
+
+    for att in msg.attachments.iter() {
+        push_non_empty(&mut parts, &att.filename);
+        if let Some(ref title) = att.title
+            && title.trim() != att.filename.trim()
+        {
+            push_non_empty(&mut parts, title);
+        }
+        if let Some(ref desc) = att.description {
+            push_non_empty(&mut parts, desc);
+        }
+    }
+
+    if let Some(ref poll) = msg.poll {
+        if let Some(ref q_text) = poll.question.text {
+            push_non_empty(&mut parts, q_text);
+        }
+        for ans in poll.answers.iter() {
+            if let Some(ref ans_text) = ans.poll_media.text {
+                push_non_empty(&mut parts, ans_text);
+            }
+        }
+    }
+
+    for snap in msg.message_snapshots.iter() {
+        push_non_empty(&mut parts, &snap.content);
+        for att in snap.attachments.iter() {
+            push_non_empty(&mut parts, &att.filename);
+            if let Some(ref title) = att.title
+                && title.trim() != att.filename.trim()
+            {
+                push_non_empty(&mut parts, title);
+            }
+            if let Some(ref desc) = att.description {
+                push_non_empty(&mut parts, desc);
+            }
+        }
+    }
+
+    parts.join("\n")
+}
 
 /// Purge guild-keyed automod in-memory trackers when the bot leaves a guild or reconciles offline removals.
 pub fn cleanup_guild_state(guild_id: u64) {
     if let Some(tracker) = RAID_ALERT_TRACKER.get() {
         tracker.remove(&guild_id);
+    }
+    invalidate_automod_rules_cache(guild_id);
+    if let Some(locks) = AUTOMOD_ENFORCE_LOCKS.get() {
+        locks.retain(|(g, _), lock| *g != guild_id || Arc::strong_count(lock) > 1);
+    }
+    if let Some(recent) = AUTOMOD_RECENT_ENFORCEMENTS.get() {
+        recent.retain(|(g, _), _| *g != guild_id);
     }
 }
 
@@ -259,15 +512,15 @@ struct MemberEvalSnapshot {
 }
 
 fn inspect_guild_member_snapshot(
-    ctx: &serenity::Context,
+    cache: &serenity::Cache,
     guild_id: GuildId,
     msg: &Message,
     state: &AppState,
     gcfg: &ResolvedGuildConfig,
 ) -> MemberEvalSnapshot {
-    let bot_uid = ctx.cache.current_user().id;
+    let bot_uid = cache.current_user().id;
     let author_id = msg.author.id;
-    ctx.cache
+    cache
         .guild(guild_id)
         .map(|g| {
             let (parent_channel_id, category_id) = if let Some(thread) = g
@@ -373,13 +626,13 @@ fn inspect_guild_member_snapshot(
 /// Evaluate an incoming Discord guild message against enabled automod rules.
 /// Returns `true` if a `soft` or `enforce` rule matched so downstream handlers (XP, activity) skip it.
 pub async fn on_message(ctx: &serenity::Context, msg: &Message, state: &AppState) -> bool {
-    evaluate_and_enforce_message(ctx, msg, state, false).await
+    evaluate_and_enforce_message_with_handles(&ctx.http, &ctx.cache, msg, state, false).await
 }
 
 /// Evaluate an edited Discord guild message against content-based automod rules
 /// (`keyword`, `regex`, `link_filter`, `mention_limit`).
 pub async fn on_message_update(ctx: &serenity::Context, msg: &Message, state: &AppState) -> bool {
-    evaluate_and_enforce_message(ctx, msg, state, true).await
+    evaluate_and_enforce_message_with_handles(&ctx.http, &ctx.cache, msg, state, true).await
 }
 
 /// Pure guild-resolution guard ensuring private DMs (`msg_guild_id == None`) are never
@@ -402,16 +655,16 @@ fn resolve_automod_guild_id_from_parts(
 }
 
 fn resolve_automod_guild_id(
-    ctx: &serenity::Context,
+    cache: &serenity::Cache,
     msg: &Message,
     state: &AppState,
     is_edit: bool,
 ) -> Option<GuildId> {
     let cached_channel_guild_id = if is_edit && msg.guild_id.is_none() {
         let cid = serenity::ChannelId::new(msg.channel_id.get());
-        ctx.cache.guilds().into_iter().find(|&gid| {
+        cache.guilds().into_iter().find(|&gid| {
             state.is_guild_allowed(gid.get())
-                && ctx.cache.guild(gid).is_some_and(|g| {
+                && cache.guild(gid).is_some_and(|g| {
                     g.viewable_channels.contains_key(&cid)
                         || g.threads.iter().any(|t| t.id.get() == msg.channel_id.get())
                 })
@@ -424,8 +677,11 @@ fn resolve_automod_guild_id(
     })
 }
 
-async fn evaluate_and_enforce_message(
-    ctx: &serenity::Context,
+/// Evaluate and enforce Automod rules using explicit Serenity HTTP/Cache handles (called by
+/// `on_message` / `on_message_update` and directly testable against mock Discord servers).
+pub async fn evaluate_and_enforce_message_with_handles(
+    http: &Arc<serenity::Http>,
+    cache: &Arc<serenity::Cache>,
     msg: &Message,
     state: &AppState,
     is_edit: bool,
@@ -433,7 +689,7 @@ async fn evaluate_and_enforce_message(
     if msg.author.bot() {
         return false;
     }
-    let Some(guild_id) = resolve_automod_guild_id(ctx, msg, state, is_edit) else {
+    let Some(guild_id) = resolve_automod_guild_id(cache, msg, state, is_edit) else {
         return false;
     };
 
@@ -446,31 +702,51 @@ async fn evaluate_and_enforce_message(
     }
 
     let gcfg = state.guild_config(gid).await;
-    let mut snap = inspect_guild_member_snapshot(ctx, guild_id, msg, state, &gcfg);
+    let mut snap = inspect_guild_member_snapshot(cache, guild_id, msg, state, &gcfg);
     if snap.is_staff {
         return false;
     }
 
-    let mut rules = match automod::list_enabled_rules(&state.pool, gid).await {
+    let cached_rules = match get_cached_enabled_rules(state, gid).await {
         Ok(r) if !r.is_empty() => r,
         _ => return false,
     };
-    if is_edit {
+    let filtered_edit_rules: Vec<automod::AutomodRuleRow>;
+    let rules: &[automod::AutomodRuleRow] = if is_edit {
         // Message edits evaluate content rules only (never spam_rate).
-        rules.retain(|r| {
-            matches!(
-                r.rule_type.as_str(),
-                "keyword" | "regex" | "link_filter" | "mention_limit"
-            )
-        });
-        if rules.is_empty() {
+        filtered_edit_rules = cached_rules
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.rule_type.as_str(),
+                    "keyword" | "regex" | "link_filter" | "mention_limit"
+                )
+            })
+            .cloned()
+            .collect();
+        if filtered_edit_rules.is_empty() {
             return false;
         }
-    }
+        &filtered_edit_rules
+    } else {
+        &cached_rules
+    };
 
-    // Record at most ONE spam sample per incoming message before rule evaluation so multiple
-    // `spam_rate` rules never multi-count the same message.
-    let has_spam_rule = !is_edit && rules.iter().any(|r| r.rule_type == "spam_rate");
+    // Only record a spam_rate sample when at least one enabled, non-exempt `spam_rate` rule
+    // applies to `(channel_id, parent_channel_id, category_id, role_ids)` AND the user is not
+    // already in the immediate post-trigger cooldown or recently removed, so exempt channels and
+    // trailing burst messages never bleed into or refill a cleared bucket (`MOD-09`).
+    let eval_now = Instant::now();
+    let has_spam_rule = !has_recent_spam_trigger(gid, uid, eval_now)
+        && !is_recently_removed_by_automod(gid, uid, eval_now)
+        && engine::should_record_spam_sample(
+            rules,
+            is_edit,
+            Some(msg.channel_id.get()),
+            snap.parent_channel_id,
+            snap.category_id,
+            &snap.role_ids,
+        );
     let spam_timestamps: Vec<Instant> = if has_spam_rule {
         let _ = state.record_automod_spam_sample(gid, uid, 300);
         state
@@ -481,10 +757,9 @@ async fn evaluate_and_enforce_message(
     } else {
         Vec::new()
     };
-    let eval_now = Instant::now();
     let spam_counter = |window_secs: u64| -> usize {
         if !has_spam_rule {
-            return 1;
+            return 0;
         }
         let window = Duration::from_secs(window_secs.clamp(1, 300));
         spam_timestamps
@@ -493,12 +768,13 @@ async fn evaluate_and_enforce_message(
             .count()
     };
 
+    let inspection_content = build_automod_inspection_content(msg);
     let mention_count = (msg.mentions.len() as usize)
         + (msg.mention_roles.len() as usize)
         + usize::from(msg.mention_everyone());
     let initial_hits = {
         let eval_ctx = MessageEvalContext {
-            raw_content: &msg.content,
+            raw_content: &inspection_content,
             mention_count,
             channel_id: Some(msg.channel_id.get()),
             parent_channel_id: snap.parent_channel_id,
@@ -506,7 +782,7 @@ async fn evaluate_and_enforce_message(
             role_ids: &snap.role_ids,
             spam_window_counts: &spam_counter,
         };
-        let (_norm, hits) = evaluate_rules(&rules, &eval_ctx);
+        let (_norm, hits) = evaluate_rules(rules, &eval_ctx);
         hits
     };
     if initial_hits.is_empty() {
@@ -517,7 +793,7 @@ async fn evaluate_and_enforce_message(
     // staff / exempt-role members are never hit by mistake and higher-severity non-exempt hits
     // still enforce. Fail closed on transient REST errors or missing guild cache.
     let final_hits = if !snap.member_cached {
-        let live_member = match guild_id.member(&ctx.http, msg.author.id).await {
+        let live_member = match guild_id.member(http, msg.author.id).await {
             Ok(member) => member,
             Err(err) => {
                 warn!(
@@ -529,8 +805,8 @@ async fn evaluate_and_enforce_message(
                 return false;
             }
         };
-        let bot_uid = ctx.cache.current_user().id;
-        let Some((live_staff, live_roles, live_bot_above)) = ctx.cache.guild(guild_id).map(|g| {
+        let bot_uid = cache.current_user().id;
+        let Some((live_staff, live_roles, live_bot_above)) = cache.guild(guild_id).map(|g| {
             let is_staff = guild_member_is_staff_moderator(&g, &live_member, &state.config, &gcfg);
             let roles: Vec<u64> = live_member.roles.iter().map(|r| r.get()).collect();
             let bot_top = g
@@ -561,7 +837,7 @@ async fn evaluate_and_enforce_message(
         snap.member_cached = true;
 
         let eval_ctx = MessageEvalContext {
-            raw_content: &msg.content,
+            raw_content: &inspection_content,
             mention_count,
             channel_id: Some(msg.channel_id.get()),
             parent_channel_id: snap.parent_channel_id,
@@ -569,7 +845,7 @@ async fn evaluate_and_enforce_message(
             role_ids: &snap.role_ids,
             spam_window_counts: &spam_counter,
         };
-        let (_norm, reeval_hits) = evaluate_rules(&rules, &eval_ctx);
+        let (_norm, reeval_hits) = evaluate_rules(rules, &eval_ctx);
         reeval_hits
     } else {
         initial_hits
@@ -579,8 +855,43 @@ async fn evaluate_and_enforce_message(
         return false;
     };
 
+    // Serialize enforcement per `(guild_id, user_id)` so concurrent burst messages cannot log
+    // duplicate cases, multiply escalation scores, or race into 404 kick/ban panic cards (`MOD-09`).
+    let enforce_lock = automod_enforce_lock_for(gid, uid);
+    let _enforce_guard = enforce_lock.lock().await;
+    let enforce_now = Instant::now();
+
+    if hit.tier == "enforce" && is_recently_removed_by_automod(gid, uid, enforce_now) {
+        let delete_reason = clamp_discord_audit_reason(
+            &format!("Automod (enforce): {}", hit.rule_name),
+            DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES,
+        );
+        let _ = msg.delete(http, Some(&delete_reason)).await;
+        return true;
+    }
+
+    if hit.rule_type == "spam_rate" {
+        let (max_messages, window_secs) = rules
+            .iter()
+            .find(|r| r.id == hit.rule_id)
+            .map(engine::spam_rate_rule_params)
+            .unwrap_or((5, 10));
+        if !claim_spam_rate_trigger(state, gid, uid, max_messages, window_secs, enforce_now) {
+            state.automod_spam_windows.remove(&(gid, uid));
+            if hit.tier != "shadow" {
+                let delete_reason = clamp_discord_audit_reason(
+                    &format!("Automod ({}): {}", hit.tier, hit.rule_name),
+                    DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES,
+                );
+                let _ = msg.delete(http, Some(&delete_reason)).await;
+                return true;
+            }
+            return false;
+        }
+    }
+
     let _ = automod::record_rule_hit(&state.pool, hit.rule_id).await;
-    let snippet = truncate_chars(msg.content.trim(), 300);
+    let snippet = truncate_chars(inspection_content.trim(), 300);
     let source_tag = if is_edit { " (edited message)" } else { "" };
 
     match hit.tier.as_str() {
@@ -604,7 +915,7 @@ async fn evaluate_and_enforce_message(
                     &snippet
                 },
             );
-            send_mod_log_v2(&ctx.http, state, guild_id, card).await;
+            send_mod_log_v2(http, state, guild_id, card).await;
             false
         }
         "soft" => {
@@ -612,14 +923,14 @@ async fn evaluate_and_enforce_message(
                 &format!("Automod (soft): {}", hit.rule_name),
                 DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES,
             );
-            let deleted = msg.delete(&ctx.http, Some(&delete_reason)).await.is_ok();
+            let deleted = msg.delete(http, Some(&delete_reason)).await.is_ok();
             let dm_action_text = if deleted {
                 "Message deleted (soft reminder — no formal moderation strike recorded)"
             } else {
                 "Flagged by automated filter (soft reminder — no formal moderation strike recorded)"
             };
             let dm_ok = send_automod_dm(
-                &ctx.http,
+                http,
                 msg.author.id,
                 &snap.guild_name,
                 &hit,
@@ -653,7 +964,7 @@ async fn evaluate_and_enforce_message(
                     &snippet
                 },
             );
-            send_mod_log_v2(&ctx.http, state, guild_id, card).await;
+            send_mod_log_v2(http, state, guild_id, card).await;
             true
         }
         _ => {
@@ -664,7 +975,7 @@ async fn evaluate_and_enforce_message(
                 &format!("Automod (enforce): {}", hit.rule_name),
                 DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES,
             );
-            let deleted = msg.delete(&ctx.http, Some(&delete_reason)).await.is_ok();
+            let deleted = msg.delete(http, Some(&delete_reason)).await.is_ok();
             let del_prefix = if deleted {
                 "Message deleted"
             } else {
@@ -720,7 +1031,7 @@ async fn evaluate_and_enforce_message(
                         .await
                         .ok();
                 let dm_ok = send_automod_dm(
-                    &ctx.http,
+                    http,
                     msg.author.id,
                     &snap.guild_name,
                     &hit,
@@ -742,7 +1053,7 @@ async fn evaluate_and_enforce_message(
                         {
                             match guild_id
                                 .edit_member(
-                                    &ctx.http,
+                                    http,
                                     msg.author.id,
                                     EditMember::new()
                                         .disable_communication_until(ts)
@@ -798,7 +1109,7 @@ async fn evaluate_and_enforce_message(
                                 .await
                                 .ok();
                         let dm_ok = send_automod_dm(
-                            &ctx.http,
+                            http,
                             msg.author.id,
                             &snap.guild_name,
                             &hit,
@@ -827,7 +1138,7 @@ async fn evaluate_and_enforce_message(
                         let dm_summary = format!("{del_prefix} & kicked from the server");
                         // Send DM BEFORE kicking so Discord shares a guild and delivers the notice.
                         let dm_ok = send_automod_dm(
-                            &ctx.http,
+                            http,
                             msg.author.id,
                             &snap.guild_name,
                             &hit,
@@ -839,10 +1150,14 @@ async fn evaluate_and_enforce_message(
                         )
                         .await;
                         let kicked = match guild_id
-                            .kick(&ctx.http, msg.author.id, Some(&audit_reason))
+                            .kick(http, msg.author.id, Some(&audit_reason))
                             .await
                         {
-                            Ok(()) => true,
+                            Ok(()) => {
+                                mark_recently_removed_by_automod(gid, uid, Instant::now());
+                                state.automod_spam_windows.remove(&(gid, uid));
+                                true
+                            }
                             Err(err) => {
                                 warn!(user_id = uid, error = %err, "Automod kick failed");
                                 false
@@ -936,7 +1251,7 @@ async fn evaluate_and_enforce_message(
                         let dm_summary = format!("{del_prefix} & banned from the server");
                         // Send DM BEFORE banning so Discord shares a guild and delivers the notice.
                         let dm_ok = send_automod_dm(
-                            &ctx.http,
+                            http,
                             msg.author.id,
                             &snap.guild_name,
                             &hit,
@@ -949,10 +1264,12 @@ async fn evaluate_and_enforce_message(
                         .await;
                         mark_bot_ban_event(state, gid, uid, true);
                         let banned = match guild_id
-                            .ban(&ctx.http, msg.author.id, 0, Some(&audit_reason))
+                            .ban(http, msg.author.id, 0, Some(&audit_reason))
                             .await
                         {
                             Ok(()) => {
+                                mark_recently_removed_by_automod(gid, uid, Instant::now());
+                                state.automod_spam_windows.remove(&(gid, uid));
                                 let _ = db::sessions::revoke_user_guild_membership(
                                     &state.pool,
                                     uid,
@@ -1074,7 +1391,7 @@ async fn evaluate_and_enforce_message(
                                 .await
                                 .ok();
                         let dm_ok = send_automod_dm(
-                            &ctx.http,
+                            http,
                             msg.author.id,
                             &snap.guild_name,
                             &hit,
@@ -1132,7 +1449,7 @@ async fn evaluate_and_enforce_message(
                     &snippet
                 },
             );
-            send_mod_log_v2(&ctx.http, state, guild_id, card).await;
+            send_mod_log_v2(http, state, guild_id, card).await;
             true
         }
     }

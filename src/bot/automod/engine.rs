@@ -53,11 +53,10 @@ fn is_invisible_evasion_char(c: char) -> bool {
 }
 
 /// Fold common Unicode confusables, fullwidth forms, mathematical alphanumeric styles,
-/// accented Latin letters, and Cyrillic/Greek homoglyphs down to lowercase ASCII.
-fn fold_confusable_char(c: char) -> Option<char> {
-    if is_invisible_evasion_char(c) {
-        return None;
-    }
+/// circled/squared/regional-indicator letters, accented Latin letters, and Cyrillic/Greek
+/// homoglyphs down to lowercase ASCII. Returns `None` when `c` is not in the confusable
+/// tables so callers can apply full Unicode `.to_lowercase()` case folding.
+fn fold_confusable_to_ascii(c: char) -> Option<char> {
     let code = c as u32;
 
     // Fullwidth ASCII (`！`..`～`)
@@ -68,6 +67,29 @@ fn fold_confusable_char(c: char) -> Option<char> {
     }
     if code == 0x3000 {
         return Some(' ');
+    }
+
+    // Enclosed Alphanumerics & Enclosed Alphanumeric Supplement:
+    // - Parenthesized Latin small letters (`⒜`..`⒵`: U+249C..=U+24B5)
+    // - Circled Latin capital letters (`Ⓐ`..`Ⓩ`: U+24B6..=U+24CF)
+    // - Circled Latin small letters (`ⓐ`..`ⓩ`: U+24D0..=U+24E9)
+    // - Squared Latin capital letters (`🄰`..`🅉`: U+1F130..=U+1F149)
+    // - Negative Circled Latin capital letters (`🅐`..`🅩`: U+1F150..=U+1F169)
+    // - Negative Squared Latin capital letters (`🅰`..`🆉`: U+1F170..=U+1F189)
+    // - Regional Indicator Symbol emoji letters (`🇦`..`🇿`: U+1F1E6..=U+1F1FF)
+    for &start in &[
+        0x249C_u32, 0x24B6, 0x24D0, 0x1F130, 0x1F150, 0x1F170, 0x1F1E6,
+    ] {
+        if (start..start + 26).contains(&code) {
+            return Some((b'a' + (code - start) as u8) as char);
+        }
+    }
+    // Circled digits (`①`..`⑨`: U+2460..=U+2468, `⓪`: U+24EA)
+    if (0x2460..=0x2468).contains(&code) {
+        return Some((b'1' + (code - 0x2460) as u8) as char);
+    }
+    if code == 0x24EA {
+        return Some('0');
     }
 
     // Mathematical Alphanumeric Symbols (bold, italic, sans-serif, monospace, fraktur, script)
@@ -110,7 +132,7 @@ fn fold_confusable_char(c: char) -> Option<char> {
         }
     }
 
-    // Common Latin accents, Cyrillic homoglyphs, Greek homoglyphs & circled/small-cap forms
+    // Common Latin accents, Cyrillic homoglyphs, Greek homoglyphs & small-cap forms
     let mapped = match c {
         'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å'
         | 'а' | 'А' | 'α' | 'Α' | 'ᴀ' | '@' => 'a',
@@ -120,13 +142,13 @@ fn fold_confusable_char(c: char) -> Option<char> {
         'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'È' | 'É' | 'Ê' | 'Ë' | 'е' | 'Е'
         | 'ё' | 'Ё' | 'ε' | 'Ε' | 'ᴇ' => 'e',
         'ғ' | 'ꜰ' => 'f',
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'ɢ' => 'g',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'ɡ' | 'ɢ' => 'g',
         'ĥ' | 'ħ' | 'н' | 'Н' | 'һ' | 'Η' | 'ʜ' => 'h',
         'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'Ì' | 'Í' | 'Î' | 'Ï' | 'і' | 'І'
         | 'ї' | 'Ї' | 'ι' | 'Ι' | 'ɪ' | '¡' => 'i',
         'ĵ' | 'ј' | 'Ј' | 'ᴊ' => 'j',
         'ķ' | 'к' | 'К' | 'κ' | 'Κ' | 'ᴋ' => 'k',
-        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'ʟ' | 'ℓ' => 'l',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'Ł' | 'ʟ' | 'ℓ' | 'ӏ' | 'Ӏ' => 'l',
         'м' | 'М' | 'Μ' | 'ᴍ' => 'm',
         'ñ' | 'ń' | 'ņ' | 'ň' | 'Ñ' | 'Ń' | 'η' | 'Ν' | 'ɴ' => 'n',
         'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø'
@@ -143,35 +165,56 @@ fn fold_confusable_char(c: char) -> Option<char> {
         'х' | 'Х' | 'χ' | 'Χ' => 'x',
         'ý' | 'ÿ' | 'ŷ' | 'Ý' | 'у' | 'У' | 'γ' | 'Υ' | 'ʏ' => 'y',
         'ź' | 'ż' | 'ž' | 'Ź' | 'Ż' | 'Ž' | 'Ζ' | 'ᴢ' => 'z',
-        other => other.to_ascii_lowercase(),
+        _ => return None,
     };
     Some(mapped)
 }
 
-/// Normalize text to defeat zero-width injection, Unicode homoglyphs, fullwidth/math fonts,
-/// diacritics, and spaced-out characters (`b a d` / `b.a.d`).
+fn push_folded_char(c: char, normalized: &mut String, prev_space: &mut bool) {
+    if is_invisible_evasion_char(c) {
+        return;
+    }
+    if let Some(mapped) = fold_confusable_to_ascii(c) {
+        if mapped.is_whitespace() {
+            if !*prev_space {
+                normalized.push(' ');
+                *prev_space = true;
+            }
+        } else {
+            normalized.push(mapped);
+            *prev_space = false;
+        }
+        return;
+    }
+    // Full Unicode case folding (handles non-Latin scripts such as Cyrillic/Greek/accented
+    // uppercase forms that aren't in the manual ASCII homoglyph table).
+    for lc in c.to_lowercase() {
+        if is_invisible_evasion_char(lc) {
+            continue;
+        }
+        let folded = fold_confusable_to_ascii(lc).unwrap_or(lc);
+        if folded.is_whitespace() {
+            if !*prev_space {
+                normalized.push(' ');
+                *prev_space = true;
+            }
+        } else {
+            normalized.push(folded);
+            *prev_space = false;
+        }
+    }
+}
+
+/// Normalize text to defeat zero-width injection, Unicode homoglyphs, fullwidth/math/circled/
+/// squared/regional-indicator fonts, diacritics, and spaced-out characters (`b a d` / `b.a.d`).
 pub fn normalize_content(raw: &str) -> NormalizedMessage {
     let mut normalized = String::with_capacity(raw.len());
     let mut prev_space = true;
     for ch in raw.chars() {
-        let Some(folded) = fold_confusable_char(ch) else {
-            continue;
-        };
-        if folded.is_whitespace() {
-            if !prev_space {
-                normalized.push(' ');
-                prev_space = true;
-            }
-        } else {
-            normalized.push(folded);
-            prev_space = false;
-        }
+        push_folded_char(ch, &mut normalized, &mut prev_space);
     }
     let normalized = normalized.trim().to_string();
-    let collapsed: String = normalized
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
+    let collapsed: String = normalized.chars().filter(|c| c.is_alphanumeric()).collect();
     NormalizedMessage {
         normalized,
         collapsed,
@@ -290,14 +333,19 @@ fn contains_word_or_phrase(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
-    let bytes = haystack.as_bytes();
     let nlen = needle.len();
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(needle) {
         let abs = start + pos;
-        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let before_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
         let after_idx = abs + nlen;
-        let after_ok = after_idx >= bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+        let after_ok = haystack[after_idx..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
         if before_ok && after_ok {
             return true;
         }
@@ -309,18 +357,46 @@ fn contains_word_or_phrase(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// Strong punctuation boundaries that separate distinct words/segments while leaving
+/// intra-word dot/hyphen obfuscation (`s.c.a.m`, `f-r-e-e`) intact inside each segment.
+fn is_strong_token_boundary(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            ',' | '/'
+                | '\\'
+                | ';'
+                | ':'
+                | '|'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '"'
+                | '\''
+                | '`'
+                | '<'
+                | '>'
+                | '!'
+                | '?'
+        )
+}
+
 /// Token-aligned collapsed keyword matcher: catches spaced-out (`s c a m m e r`, `scam m e r`)
-/// and punctuated (`s.c.a.m`, `f-r-e-e n.i.t.r.o`) evasions while preventing Scunthorpe false
-/// positives (`"hell"` inside `"hello"`/`"shell"`, or `"scam"` across `"this camera"`).
+/// and punctuated (`s.c.a.m`, `hi,s.c.a.m`, `free/s-c-a-m`) evasions while preventing Scunthorpe
+/// false positives (`"hell"` inside `"hello"`/`"shell"`, `"cunt"` inside `"Scunthorpe"`, or
+/// `"scam"` across `"this camera"`).
 fn contains_token_aligned_collapsed(normalized: &str, target_collapsed: &str) -> bool {
     if target_collapsed.is_empty() {
         return false;
     }
     let tokens: Vec<String> = normalized
-        .split_whitespace()
+        .split(is_strong_token_boundary)
         .map(|tok| {
             tok.chars()
-                .filter(|c| c.is_ascii_alphanumeric())
+                .filter(|c| c.is_alphanumeric())
                 .collect::<String>()
         })
         .filter(|tok| !tok.is_empty())
@@ -366,6 +442,65 @@ pub struct RuleMatch {
     pub matched_detail: String,
 }
 
+/// Returns `true` if `rule` is exempt for the given channel, parent channel, category, or member roles.
+pub fn is_rule_exempt_for_context(
+    rule: &AutomodRuleRow,
+    channel_id: Option<u64>,
+    parent_channel_id: Option<u64>,
+    category_id: Option<u64>,
+    role_ids: &[u64],
+) -> bool {
+    let exempt_channels = rule.parsed_exempt_channels();
+    if !exempt_channels.is_empty()
+        && [channel_id, parent_channel_id, category_id]
+            .into_iter()
+            .flatten()
+            .any(|cid| exempt_channels.contains(&cid))
+    {
+        return true;
+    }
+    let exempt_roles = rule.parsed_exempt_roles();
+    if !exempt_roles.is_empty() && role_ids.iter().any(|r| exempt_roles.contains(r)) {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` only when at least one enabled, non-exempt `spam_rate` rule applies to this
+/// message context, preventing messages sent in exempt channels/categories/roles from bleeding
+/// into a user's `spam_rate` bucket in non-exempt channels.
+pub fn should_record_spam_sample(
+    rules: &[AutomodRuleRow],
+    is_edit: bool,
+    channel_id: Option<u64>,
+    parent_channel_id: Option<u64>,
+    category_id: Option<u64>,
+    role_ids: &[u64],
+) -> bool {
+    if is_edit {
+        return false;
+    }
+    rules.iter().any(|r| {
+        r.enabled
+            && r.rule_type == "spam_rate"
+            && !is_rule_exempt_for_context(r, channel_id, parent_channel_id, category_id, role_ids)
+    })
+}
+
+/// Parse `(max_messages, window_seconds)` parameters from a `spam_rate` rule's config JSON.
+pub fn spam_rate_rule_params(rule: &AutomodRuleRow) -> (usize, u64) {
+    let cfg = rule.parsed_config();
+    let max_messages = cfg
+        .get("max_messages")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5) as usize;
+    let window_secs = cfg
+        .get("window_seconds")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10);
+    (max_messages, window_secs)
+}
+
 /// Evaluate a single automod rule against a message (skipping exempt channels/parents/categories/roles).
 pub fn evaluate_rule(
     rule: &AutomodRuleRow,
@@ -375,17 +510,13 @@ pub fn evaluate_rule(
     if !rule.enabled {
         return None;
     }
-    let exempt_channels = rule.parsed_exempt_channels();
-    if !exempt_channels.is_empty()
-        && [ctx.channel_id, ctx.parent_channel_id, ctx.category_id]
-            .into_iter()
-            .flatten()
-            .any(|cid| exempt_channels.contains(&cid))
-    {
-        return None;
-    }
-    let exempt_roles = rule.parsed_exempt_roles();
-    if !exempt_roles.is_empty() && ctx.role_ids.iter().any(|r| exempt_roles.contains(r)) {
+    if is_rule_exempt_for_context(
+        rule,
+        ctx.channel_id,
+        ctx.parent_channel_id,
+        ctx.category_id,
+        ctx.role_ids,
+    ) {
         return None;
     }
 
@@ -431,16 +562,9 @@ pub fn evaluate_rule(
             }
         }
         "spam_rate" => {
-            let max_messages = cfg
-                .get("max_messages")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5) as usize;
-            let window_secs = cfg
-                .get("window_seconds")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(10);
+            let (max_messages, window_secs) = spam_rate_rule_params(rule);
             let count = (ctx.spam_window_counts)(window_secs);
-            if count >= max_messages {
+            if count > max_messages {
                 Some(format!(
                     "Sent {count} messages within {window_secs}s (limit {max_messages})"
                 ))

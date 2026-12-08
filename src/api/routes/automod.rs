@@ -367,6 +367,7 @@ pub async fn create_automod_rule(
     let row = automod::create_rule(&state.pool, gid, staff_uid, &input)
         .await
         .map_err(map_automod_error)?;
+    crate::bot::automod::invalidate_automod_rules_cache(gid);
 
     let summary = format!(
         "Created automod rule #{} `{}` (type `{}`, tier `{}`, action `{}`, enabled `{}`)",
@@ -453,6 +454,7 @@ pub async fn update_automod_rule(
     )
     .await
     .map_err(map_automod_error)?;
+    crate::bot::automod::invalidate_automod_rules_cache(gid);
 
     let summary = format!(
         "Updated automod rule #{} `{}` (type `{}`, tier `{}`, action `{}`, enabled `{}`)",
@@ -535,6 +537,7 @@ pub async fn delete_automod_rule(
             format!("Automod rule #{rule_id} was not found."),
         ));
     }
+    crate::bot::automod::invalidate_automod_rules_cache(gid);
 
     let summary = format!(
         "Deleted automod rule #{rule_id} `{}` (tier `{}`, action `{}`)",
@@ -601,6 +604,7 @@ pub async fn promote_automod_rule(
     let row = automod::promote_rule_from_tier(&state.pool, gid, rule_id, &existing.tier)
         .await
         .map_err(map_automod_error)?;
+    crate::bot::automod::invalidate_automod_rules_cache(gid);
 
     let summary = format!(
         "Promoted automod rule `{}` (#{rule_id}) from `{}` to `{}` (action `{}`)",
@@ -1570,6 +1574,7 @@ pub async fn approve_automod_proposal(
             ));
         }
     };
+    crate::bot::automod::invalidate_automod_rules_cache(gid);
 
     let summary = format!(
         "Approved automod proposal #{} and enacted rule #{} `{}` (tier `{}`, action `{}`)",
