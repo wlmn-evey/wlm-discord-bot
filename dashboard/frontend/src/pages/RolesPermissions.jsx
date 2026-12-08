@@ -94,7 +94,19 @@ export default function RolesPermissions({ user, onDirtyChange }) {
   const [cloneRoleTarget, setCloneRoleTarget] = useState(null);
   const [pendingHiddenReset, setPendingHiddenReset] = useState(null);
   const [resettingHidden, setResettingHidden] = useState(false);
+  const [activeLocks, setActiveLocks] = useState([]);
   const userVisualizerContainerRef = useRef(null);
+  const mountedRef = useRef(true);
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      onDirtyChangeRef.current?.(false);
+    };
+  }, []);
 
   const handleDirtyChange = useCallback(
     (dirty) => {
@@ -196,12 +208,29 @@ export default function RolesPermissions({ user, onDirtyChange }) {
   }, [urlTab, urlUserId, urlChannelId]);
 
   const matrixGuard = useAbortableRequest();
+  const locksGuard = useAbortableRequest();
   const tabPrefix = useId();
   const tabRefs = useRef([]);
   const roleTabIds = useMemo(
     () => ['studio', 'matrix', 'conflicts', 'cascade', 'user'],
     []
   );
+
+  const loadLocks = useCallback(async () => {
+    if (!canOpenDossier) {
+      setActiveLocks([]);
+      return;
+    }
+    const { signal, isCurrent } = locksGuard.begin();
+    try {
+      const res = await apiFetch('/api/moderation/locks', { signal });
+      if (!isCurrent()) return;
+      setActiveLocks(Array.isArray(res?.locks) ? res.locks : []);
+    } catch (e) {
+      if (isAbortError(e) || !isCurrent()) return;
+      // Non-blocking: matrix remains usable if locks endpoint is unavailable.
+    }
+  }, [canOpenDossier, locksGuard]);
 
   const loadMatrix = useCallback(
     async ({ silent = false } = {}) => {
@@ -238,7 +267,13 @@ export default function RolesPermissions({ user, onDirtyChange }) {
 
   useEffect(() => {
     loadMatrix();
-  }, [loadMatrix]);
+    loadLocks();
+  }, [loadMatrix, loadLocks]);
+
+  const activeLocksByChannelId = useMemo(
+    () => new Map((activeLocks || []).map((lock) => [String(lock.channel_id), lock])),
+    [activeLocks]
+  );
 
   const roles = useMemo(() => data?.roles || [], [data]);
   const channels = useMemo(() => data?.channels || [], [data]);
@@ -281,6 +316,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
   }, [roles, channels, conflicts]);
 
   const triggerUserVisualizerReload = useCallback(() => {
+    if (!mountedRef.current) return;
     const reloadBtn = userVisualizerContainerRef.current?.querySelector(
       'button[title="Reload live member roles and overwrites"]'
     );
@@ -290,9 +326,9 @@ export default function RolesPermissions({ user, onDirtyChange }) {
   }, []);
 
   const refreshAfterMutation = useCallback(async () => {
-    await Promise.all([loadMatrix({ silent: true }), refreshMetadata()]);
+    await Promise.all([loadMatrix({ silent: true }), loadLocks(), refreshMetadata()]);
     triggerUserVisualizerReload();
-  }, [loadMatrix, refreshMetadata, triggerUserVisualizerReload]);
+  }, [loadMatrix, loadLocks, refreshMetadata, triggerUserVisualizerReload]);
 
   const handleSavePositions = async (positions) => {
     try {
@@ -669,7 +705,10 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               )}
               <button
                 type="button"
-                onClick={() => loadMatrix({ silent: true })}
+                onClick={() => {
+                  loadMatrix({ silent: true });
+                  loadLocks();
+                }}
                 disabled={loading || refreshing}
                 className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
               >
@@ -722,13 +761,10 @@ export default function RolesPermissions({ user, onDirtyChange }) {
             >
               <div className="xl:col-span-4 p-5 sm:p-6 flex flex-col justify-between gap-2">
                 <div>
-                  <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                    STAFF OPERATIONS / ROLE STUDIO
-                  </p>
-                  <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                  <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                     Roles &amp; Permissions
                   </h1>
-                  <p className="text-sm text-ink-secondary mt-1 leading-relaxed">
+                  <p className="text-sm text-ink-secondary mt-1.5 leading-relaxed">
                     Create, edit, clone, reorder, and audit Discord roles, channel access matrices,
                     and member permission cascades from one studio.
                   </p>
@@ -895,16 +931,16 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               <Squares2X2Icon className="h-4 w-4" aria-hidden="true" />
               Role Studio
               {data.bot_ceiling_compressed ? (
-                <span className="font-mono px-1.5 py-0.5 rounded text-[10px] bg-clay-bg text-clay-ink border border-clay-border font-bold">
+                <span className="font-mono px-1.5 py-0.5 rounded text-[11px] bg-clay-bg text-clay-ink border border-clay-border font-bold">
                   FIX
                 </span>
               ) : data.has_tied_positions ? (
-                <span className="font-mono px-1.5 py-0.5 rounded text-[10px] bg-ochre-bg text-ochre-ink border border-ochre-border font-bold">
+                <span className="font-mono px-1.5 py-0.5 rounded text-[11px] bg-ochre-bg text-ochre-ink border border-ochre-border font-bold">
                   TIES
                 </span>
               ) : (
                 data.recommended_splatted_position != null && (
-                  <span className="font-mono px-1.5 py-0.5 rounded text-[10px] bg-clay-bg text-clay-ink border border-clay-border font-bold">
+                  <span className="font-mono px-1.5 py-0.5 rounded text-[11px] bg-clay-bg text-clay-ink border border-clay-border font-bold">
                     TIP
                   </span>
                 )
@@ -1153,6 +1189,13 @@ export default function RolesPermissions({ user, onDirtyChange }) {
         roles={roles}
         access={selectedCell?.access}
         suggestedFix={selectedCell?.suggestedFix || null}
+        lockStatus={
+          selectedCell?.channel
+            ? activeLocksByChannelId.get(String(selectedCell.channel.id)) ||
+              selectedCell.channel.lock_status ||
+              null
+            : null
+        }
         canEdit={canEditSelectedOverwrite}
         onClose={() => setSelectedCell(null)}
         onSave={handleSaveOverwrite}

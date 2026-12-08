@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ExclamationTriangleIcon, GlobeAltIcon, ServerStackIcon } from '@heroicons/react/24/outline';
 import { apiFetch, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
@@ -6,12 +6,13 @@ import { useAbortableRequest } from '../hooks/useAbortableRequest';
 const SNOWFLAKE_RE = /^\d{15,22}$/;
 
 /**
- * Compact server selector for authenticated member portals (/privacy, /appeals, /donate, /profile).
+ * Compact server selector for authenticated member portals (/portal, /privacy, /appeals, /donate, /profile).
  */
 export default function MemberServerPicker({
   enabled,
   selectedGuildId,
   onSelectGuild,
+  onActiveGuildChange,
   filterGivebutter = false,
   allowExternalSelection = false,
 }) {
@@ -23,11 +24,13 @@ export default function MemberServerPicker({
   const loadGuard = useAbortableRequest();
 
   const onSelectGuildRef = useRef(onSelectGuild);
+  const onActiveGuildChangeRef = useRef(onActiveGuildChange);
   const selectedGuildIdRef = useRef(selectedGuildId);
   const allowExternalRef = useRef(allowExternalSelection);
 
   useEffect(() => {
     onSelectGuildRef.current = onSelectGuild;
+    onActiveGuildChangeRef.current = onActiveGuildChange;
     selectedGuildIdRef.current = selectedGuildId;
     allowExternalRef.current = allowExternalSelection;
   });
@@ -56,14 +59,20 @@ export default function MemberServerPicker({
 
       const fallback = list.find((g) => g.guild_id === primary) || list[0];
       if (!currentGid && fallback) {
-        notify(fallback.guild_id, fallback, { replace: true });
+        notify(fallback.guild_id, fallback, {
+          replace: true,
+          isPrimaryFallback: Boolean(primary && fallback.guild_id === primary),
+        });
       } else if (
         currentGid &&
         !allowExternalRef.current &&
         !list.some((g) => g.guild_id === currentGid) &&
         fallback
       ) {
-        notify(fallback.guild_id, fallback, { replace: true });
+        notify(fallback.guild_id, fallback, {
+          replace: true,
+          isPrimaryFallback: false,
+        });
       }
     } catch (err) {
       if (isAbortError(err) || !isCurrent()) return;
@@ -94,13 +103,42 @@ export default function MemberServerPicker({
     };
   }, [enabled, loadGuilds, loadGuard]);
 
+  const validSelectedId =
+    selectedGuildId && SNOWFLAKE_RE.test(String(selectedGuildId).trim())
+      ? String(selectedGuildId).trim()
+      : null;
+
+  const matchedGuild = useMemo(
+    () => (validSelectedId ? guilds.find((g) => g.guild_id === validSelectedId) || null : null),
+    [guilds, validSelectedId]
+  );
+
+  const isExternalSelection = Boolean(
+    allowExternalSelection && validSelectedId && loaded && !matchedGuild
+  );
+
+  const active = useMemo(() => {
+    if (matchedGuild) return matchedGuild;
+    if (isExternalSelection) return null;
+    return guilds.find((g) => g.guild_id === primaryGuildId) || guilds[0] || null;
+  }, [matchedGuild, isExternalSelection, guilds, primaryGuildId]);
+
+  useEffect(() => {
+    if (!enabled) {
+      onActiveGuildChangeRef.current?.(null);
+      return;
+    }
+    if (!loaded) return;
+    onActiveGuildChangeRef.current?.(active);
+  }, [enabled, loaded, active]);
+
   if (!enabled) return null;
 
   if (error) {
     return (
       <div
         role="alert"
-        className="flex flex-wrap items-center justify-between gap-3 text-xs bg-clay-bg border border-clay-border text-clay-ink rounded-xl px-4 py-2.5"
+        className="flex flex-wrap items-center justify-between gap-3 text-xs bg-clay-bg border border-clay-border text-clay-ink rounded-2xl px-4 py-2.5"
       >
         <div className="flex items-center gap-2 min-w-0">
           <ExclamationTriangleIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -118,28 +156,11 @@ export default function MemberServerPicker({
     );
   }
 
-  const validSelectedId =
-    selectedGuildId && SNOWFLAKE_RE.test(String(selectedGuildId).trim())
-      ? String(selectedGuildId).trim()
-      : null;
-  const matchedGuild = validSelectedId
-    ? guilds.find((g) => g.guild_id === validSelectedId) || null
-    : null;
-  const isExternalSelection = Boolean(
-    allowExternalSelection && validSelectedId && loaded && !matchedGuild
-  );
-
   if (guilds.length === 0 && !isExternalSelection) return null;
-
-  const active =
-    matchedGuild ||
-    (isExternalSelection
-      ? null
-      : guilds.find((g) => g.guild_id === primaryGuildId) || guilds[0]);
 
   if (!isExternalSelection && guilds.length === 1 && active) {
     return (
-      <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary bg-card border border-line rounded-xl px-3.5 py-2.5">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary bg-card border border-line rounded-2xl px-4 py-2.5">
         {active.icon_url ? (
           <img src={active.icon_url} alt="" className="h-5 w-5 rounded-full object-cover" />
         ) : (
@@ -158,7 +179,7 @@ export default function MemberServerPicker({
 
   if (isExternalSelection && guilds.length === 0) {
     return (
-      <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary bg-card border border-line rounded-xl px-3.5 py-2.5">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary bg-card border border-line rounded-2xl px-4 py-2.5">
         <ServerStackIcon className="h-4 w-4 text-accent-ink shrink-0" aria-hidden="true" />
         <span className="font-semibold text-ink">Selected server ({validSelectedId})</span>
       </div>
@@ -166,7 +187,7 @@ export default function MemberServerPicker({
   }
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 bg-card border border-line rounded-xl px-4 py-2.5">
+    <div className="flex flex-wrap items-center justify-between gap-3 bg-card border border-line rounded-2xl px-4 py-2.5">
       <div className="flex items-center gap-2 text-xs text-ink-secondary min-w-0">
         {active?.icon_url ? (
           <img
@@ -193,7 +214,7 @@ export default function MemberServerPicker({
           const nextGuild = guilds.find((g) => g.guild_id === nextId) || null;
           onSelectGuild?.(nextId, nextGuild, { replace: false });
         }}
-        className="rounded-xl bg-inset border border-line px-3 py-1.5 text-xs font-medium text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent max-w-xs"
+        className="rounded-lg bg-inset border border-line px-3 py-1.5 text-xs font-medium text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent max-w-xs"
       >
         {isExternalSelection && (
           <option value={validSelectedId}>Selected server ({validSelectedId})</option>

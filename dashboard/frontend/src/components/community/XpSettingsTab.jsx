@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BoltIcon,
   ChatBubbleLeftIcon,
@@ -13,7 +13,8 @@ import {
   SpeakerXMarkIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../../api';
+import { apiFetch, isAbortError } from '../../api';
+import { useAbortableRequest } from '../../hooks/useAbortableRequest';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
@@ -48,6 +49,32 @@ function arraysEqual(a, b) {
     if (a[i] !== b[i]) return false;
   }
   return true;
+}
+
+function serializeEditableXpState(settings, excludedRoleIds, excludedChannelIds, excludedCategoryIds) {
+  if (!settings) return '';
+  return JSON.stringify({
+    message_xp_enabled: Boolean(settings.message_xp_enabled),
+    message_xp_min: String(settings.message_xp_min ?? ''),
+    message_xp_max: String(settings.message_xp_max ?? ''),
+    message_cooldown_seconds: String(settings.message_cooldown_seconds ?? ''),
+    message_min_length: String(settings.message_min_length ?? ''),
+    message_daily_cap: String(settings.message_daily_cap ?? ''),
+    voice_xp_enabled: Boolean(settings.voice_xp_enabled),
+    voice_xp_per_interval: String(settings.voice_xp_per_interval ?? ''),
+    voice_interval_minutes: String(settings.voice_interval_minutes ?? ''),
+    voice_daily_cap: String(settings.voice_daily_cap ?? ''),
+    voice_min_channel_members: String(settings.voice_min_channel_members ?? ''),
+    reaction_xp_enabled: Boolean(settings.reaction_xp_enabled),
+    reaction_xp_min: String(settings.reaction_xp_min ?? ''),
+    reaction_xp_max: String(settings.reaction_xp_max ?? ''),
+    reaction_cooldown_seconds: String(settings.reaction_cooldown_seconds ?? ''),
+    reaction_daily_cap: String(settings.reaction_daily_cap ?? ''),
+    admin_daily_award_cap: String(settings.admin_daily_award_cap ?? ''),
+    excluded_role_ids: excludedRoleIds || [],
+    xp_excluded_channel_ids: excludedChannelIds || [],
+    xp_excluded_category_ids: excludedCategoryIds || [],
+  });
 }
 
 const INPUT_CLASS =
@@ -86,26 +113,81 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
   const [confirmGuildReset, setConfirmGuildReset] = useState(false);
   const [resetExecBusy, setResetExecBusy] = useState(false);
 
-  const loadSettings = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [res, cfg] = await Promise.all([
-        apiFetch('/api/xp/settings'),
-        apiFetch('/api/config'),
-      ]);
-      setForm(res.settings);
-      setExcludedRoles(res.excluded_role_ids || []);
-      setMultipliers(res.multipliers || []);
-      setConfigSnapshot(cfg);
-      setXpExcludedChannels(cfg.xp_excluded_channel_ids || []);
-      setXpExcludedCategories(cfg.xp_excluded_category_ids || []);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  // Abortable loader & dirty-form protection across background refreshTick (FE-08)
+  const loadGuard = useAbortableRequest();
+  const hasHydratedRef = useRef(false);
+  const savedBaselineRef = useRef('');
+  const savedExcludedChannelsRef = useRef([]);
+  const savedExcludedCategoriesRef = useRef([]);
+  const isDirtyRef = useRef(false);
+
+  const currentEditableJson = useMemo(
+    () =>
+      serializeEditableXpState(form, excludedRoles, xpExcludedChannels, xpExcludedCategories),
+    [form, excludedRoles, xpExcludedChannels, xpExcludedCategories]
+  );
+
+  useEffect(() => {
+    isDirtyRef.current = Boolean(
+      hasHydratedRef.current &&
+        savedBaselineRef.current &&
+        currentEditableJson &&
+        currentEditableJson !== savedBaselineRef.current
+    );
+  }, [currentEditableJson]);
+
+  const loadSettings = useCallback(
+    async ({ forceHydrate = false } = {}) => {
+      const { signal, isCurrent } = loadGuard.begin();
+      const isInitial = !hasHydratedRef.current;
+      if (isInitial || forceHydrate) {
+        setLoading(true);
+      }
+      setError(null);
+      try {
+        const [res, cfg] = await Promise.all([
+          apiFetch('/api/xp/settings', { signal }),
+          apiFetch('/api/config', { signal }),
+        ]);
+        if (!isCurrent()) return;
+        setMultipliers(res.multipliers || []);
+        setConfigSnapshot(cfg);
+
+        const preserveDirty = !forceHydrate && hasHydratedRef.current && isDirtyRef.current;
+        if (!preserveDirty) {
+          const nextRoles = res.excluded_role_ids || [];
+          const nextChannels = cfg.xp_excluded_channel_ids || [];
+          const nextCategories = cfg.xp_excluded_category_ids || [];
+          setForm(res.settings);
+          setExcludedRoles(nextRoles);
+          setXpExcludedChannels(nextChannels);
+          setXpExcludedCategories(nextCategories);
+          savedExcludedChannelsRef.current = nextChannels;
+          savedExcludedCategoriesRef.current = nextCategories;
+          savedBaselineRef.current = serializeEditableXpState(
+            res.settings,
+            nextRoles,
+            nextChannels,
+            nextCategories
+          );
+          hasHydratedRef.current = true;
+          isDirtyRef.current = false;
+        }
+      } catch (err) {
+        if (isAbortError(err) || !isCurrent()) return;
+        if (isInitial || forceHydrate) {
+          setError(err.message);
+        } else {
+          toast.error(err.message);
+        }
+      } finally {
+        if (isCurrent()) {
+          setLoading(false);
+        }
+      }
+    },
+    [loadGuard, toast]
+  );
 
   useEffect(() => {
     loadSettings();
@@ -189,31 +271,50 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
         method: 'PUT',
         body: JSON.stringify(payload),
       });
+      const savedRoles = res.excluded_role_ids || [];
       setForm(res.settings);
-      setExcludedRoles(res.excluded_role_ids || []);
+      setExcludedRoles(savedRoles);
       setMultipliers(res.multipliers || []);
 
-      const prevCh = configSnapshot?.xp_excluded_channel_ids || [];
-      const prevCat = configSnapshot?.xp_excluded_category_ids || [];
+      const prevCh = savedExcludedChannelsRef.current || configSnapshot?.xp_excluded_channel_ids || [];
+      const prevCat = savedExcludedCategoriesRef.current || configSnapshot?.xp_excluded_category_ids || [];
       const exclusionsChanged =
         !arraysEqual(xpExcludedChannels, prevCh) ||
         !arraysEqual(xpExcludedCategories, prevCat);
 
-      if (exclusionsChanged && configSnapshot) {
+      let nextCh = xpExcludedChannels;
+      let nextCat = xpExcludedCategories;
+
+      if (exclusionsChanged) {
+        // Fetch fresh guild config immediately before PUT /api/config so we never echo stale
+        // unrelated config fields (HYG-12 / COMM-21) while updating XP exclusion lists.
+        const freshCfg = await apiFetch('/api/config');
         const updatedCfg = await apiFetch('/api/config', {
           method: 'PUT',
           body: JSON.stringify({
-            welcome_graduation_threshold: Number(configSnapshot.welcome_graduation_threshold ?? 50),
-            pronoun_regex: configSnapshot.pronoun_regex ?? '',
-            level_up_announcements: Boolean(configSnapshot.level_up_announcements),
+            welcome_graduation_threshold: Number(freshCfg.welcome_graduation_threshold ?? 50),
+            pronoun_regex: freshCfg.pronoun_regex ?? '',
+            level_up_announcements: Boolean(freshCfg.level_up_announcements),
             xp_excluded_channel_ids: xpExcludedChannels,
             xp_excluded_category_ids: xpExcludedCategories,
           }),
         });
         setConfigSnapshot(updatedCfg);
-        setXpExcludedChannels(updatedCfg.xp_excluded_channel_ids || []);
-        setXpExcludedCategories(updatedCfg.xp_excluded_category_ids || []);
+        nextCh = updatedCfg.xp_excluded_channel_ids || [];
+        nextCat = updatedCfg.xp_excluded_category_ids || [];
+        setXpExcludedChannels(nextCh);
+        setXpExcludedCategories(nextCat);
       }
+
+      savedExcludedChannelsRef.current = nextCh;
+      savedExcludedCategoriesRef.current = nextCat;
+      savedBaselineRef.current = serializeEditableXpState(
+        res.settings,
+        savedRoles,
+        nextCh,
+        nextCat
+      );
+      isDirtyRef.current = false;
 
       toast.success('XP engine settings saved.');
     } catch (err) {
@@ -353,7 +454,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
         <span>Couldn&apos;t load XP settings: {error}</span>
         <button
           type="button"
-          onClick={loadSettings}
+          onClick={() => loadSettings({ forceHydrate: true })}
           className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
         >
           Retry
@@ -964,7 +1065,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
               Danger Zone: Reset All Server XP
             </h2>
             <p className="text-xs text-ink-secondary mt-0.5">
-              Resets every member back to 0 XP (Level 1) for a new season. Compensating negative entries are recorded in the immutable XP ledger and moderation log.
+              Resets every member back to 0 XP (Level 1) for a new season. The reset is recorded in the XP history and moderation log.
             </p>
           </div>
         </div>

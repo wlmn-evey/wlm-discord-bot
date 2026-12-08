@@ -1,17 +1,44 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ChevronDownIcon } from '@heroicons/react/24/outline';
 import RadialHealthGauge from '../RadialHealthGauge';
 
+function useIsDesktopLg() {
+  const [isDesktop, setIsDesktop] = useState(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return true;
+    }
+    const mq = window.matchMedia('(max-width: 1023px)');
+    return mq ? !mq.matches : true;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const mq = window.matchMedia('(max-width: 1023px)');
+    if (!mq) return undefined;
+    const sync = () => setIsDesktop(!mq.matches);
+    sync();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', sync);
+      return () => mq.removeEventListener('change', sync);
+    }
+    mq.addListener?.(sync);
+    return () => mq.removeListener?.(sync);
+  }, []);
+
+  return isDesktop;
+}
+
 /**
- * Field-Guide Observatory Sticky Stage:
- * Full-bleed drenched Deep Lagoon Slate diagnostic panel paired with a scrolling
- * hairline ledger on the left. Dynamically narrates the category currently in view
- * or locks onto a clicked channel with its per-channel trajectory and fix checklist.
- * Collapses cleanly into a pinned compact strip on viewports below `lg`.
+ * Channel Health sticky detail panel:
+ * Deep Lagoon Slate diagnostic panel paired with the scrolling channel list on the left.
+ * Displays the category currently in view or pins a clicked channel with its trajectory and
+ * checklist. Renders a single responsive branch so gauges and animations never double-mount.
  */
 export function ObservatoryStage({
-  eyebrow = 'COMMUNITY OBSERVATORY',
-  modeLabel = 'Scroll-Synced Category',
+  eyebrow = 'CHANNEL HEALTH',
+  modeLabel = 'Category Summary',
   isLocked = false,
   onUnlock,
   title,
@@ -31,6 +58,9 @@ export function ObservatoryStage({
   className = '',
 }) {
   const [mobileExpanded, setMobileExpanded] = useState(false);
+  const isDesktopLg = useIsDesktopLg();
+  const displayEyebrow =
+    isLocked && eyebrow === 'LOCKED CHANNEL INSPECTOR' ? 'SELECTED CHANNEL' : eyebrow;
 
   const renderSparkline = () => {
     if (trajectoryLoading) {
@@ -137,11 +167,11 @@ export function ObservatoryStage({
 
   const stageBody = (
     <div className="space-y-6">
-      {/* Header & Lock State */}
+      {/* Header & Pinned State */}
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-band-lagoon-muted">
-            {eyebrow}
+            {displayEyebrow}
           </span>
           {isLocked && onUnlock ? (
             <button
@@ -149,7 +179,7 @@ export function ObservatoryStage({
               onClick={onUnlock}
               className="text-xs font-semibold text-band-lagoon-accent hover:underline"
             >
-              Return to scroll-sync
+              Back to category view
             </button>
           ) : (
             <span className="text-[11px] font-medium text-band-lagoon-accent">{modeLabel}</span>
@@ -240,55 +270,61 @@ export function ObservatoryStage({
 
   return (
     <div className={`w-full h-full ${className}`}>
-      {/* Compact Pinned Mobile Strip (< lg) */}
-      <div className="lg:hidden sticky top-0 z-20 wlm-band-lagoon border-b border-band-lagoon-line">
-        <button
-          type="button"
-          aria-expanded={mobileExpanded}
-          onClick={() => setMobileExpanded((v) => !v)}
-          className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left"
+      {isDesktopLg ? (
+        /* Desktop Full-Bleed Sticky Channel Health Column (lg+) */
+        <aside
+          aria-label="Channel Health details"
+          className="h-full wlm-band-lagoon border-l border-band-lagoon-line"
         >
-          <div className="min-w-0">
-            <span className="font-mono text-[11px] uppercase tracking-[0.1em] text-band-lagoon-muted block">
-              {isLocked ? 'Locked Channel' : 'In View'}
-            </span>
-            <span className="font-display text-sm font-bold text-band-lagoon-ink truncate block">
-              {title}
-            </span>
+          <div className="sticky top-0 p-6 xl:p-7 max-h-[calc(100vh-56px)] overflow-y-auto wlm-no-scrollbar">
+            {stageBody}
           </div>
-          <div className="flex items-center gap-2.5 shrink-0">
-            <span className="font-mono text-sm font-bold text-band-lagoon-accent tabular-nums">
-              {score !== null && score !== undefined ? `${score}/100` : 'N/A'}
-            </span>
-            <ChevronDownIcon
-              className={`h-4 w-4 text-band-lagoon-muted transition-transform duration-200 ${
-                mobileExpanded ? 'rotate-180' : ''
-              }`}
-              aria-hidden="true"
-            />
-          </div>
-        </button>
-        <div
-          className="wlm-accordion"
-          data-open={mobileExpanded ? 'true' : 'false'}
-          aria-hidden={!mobileExpanded}
-          inert={!mobileExpanded}
-        >
-          <div>
-            <div className="px-4 pb-5 pt-2 border-t border-band-lagoon-line/70">{stageBody}</div>
+        </aside>
+      ) : (
+        /* Compact Pinned Mobile Strip (< lg) */
+        <div className="sticky top-0 z-20 wlm-band-lagoon border-b border-band-lagoon-line">
+          <button
+            type="button"
+            aria-expanded={mobileExpanded}
+            onClick={() => setMobileExpanded((v) => !v)}
+            className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left"
+          >
+            <div className="min-w-0">
+              <span className="font-mono text-[11px] uppercase tracking-[0.1em] text-band-lagoon-muted block">
+                {isLocked ? 'Pinned Channel' : 'Category Summary'}
+              </span>
+              <span className="font-display text-sm font-bold text-band-lagoon-ink truncate block">
+                {title}
+              </span>
+            </div>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <span className="font-mono text-sm font-bold text-band-lagoon-accent tabular-nums">
+                {score !== null && score !== undefined ? `${score}/100` : 'N/A'}
+              </span>
+              <ChevronDownIcon
+                className={`h-4 w-4 text-band-lagoon-muted transition-transform duration-200 ${
+                  mobileExpanded ? 'rotate-180' : ''
+                }`}
+                aria-hidden="true"
+              />
+            </div>
+          </button>
+          <div
+            className="wlm-accordion"
+            data-open={mobileExpanded ? 'true' : 'false'}
+            aria-hidden={!mobileExpanded}
+            inert={!mobileExpanded}
+          >
+            <div>
+              {mobileExpanded && (
+                <div className="px-4 pb-5 pt-2 border-t border-band-lagoon-line/70">
+                  {stageBody}
+                </div>
+              )}
+            </div>
           </div>
         </div>
-      </div>
-
-      {/* Desktop Full-Bleed Sticky Observatory Column (lg+) */}
-      <aside
-        aria-label="Community Observatory"
-        className="hidden lg:block h-full wlm-band-lagoon border-l border-band-lagoon-line"
-      >
-        <div className="sticky top-0 p-6 xl:p-7 max-h-[calc(100vh-56px)] overflow-y-auto wlm-no-scrollbar">
-          {stageBody}
-        </div>
-      </aside>
+      )}
     </div>
   );
 }

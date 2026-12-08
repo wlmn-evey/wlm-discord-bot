@@ -9,15 +9,25 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-use common::{create_signed_member_session_cookie, create_signed_session_cookie, test_pool};
+use common::{
+    MockDiscordGuildSpec, MockDiscordServer, create_signed_member_session_cookie,
+    create_signed_session_cookie, mock_discord_channel, mock_discord_member, mock_discord_role,
+    raw_test_pool, test_pool,
+};
+use serenity::model::channel::ChannelType;
+use serenity::model::id::{ChannelId, GuildId};
+use serenity::model::permissions::Permissions;
 use wlm_discord_bot::api::build_router;
 use wlm_discord_bot::bot::flag_abuse::{
-    check_active_restriction_for_member, sweep_expired_restrictions_for_guild,
+    check_active_restriction_for_member, on_channel_flag_persisted,
+    on_dedup_blocked_yellow_attempt, sweep_expired_restrictions_for_guild,
 };
 use wlm_discord_bot::config::AppConfig;
+use wlm_discord_bot::db;
 use wlm_discord_bot::db::flag_abuse::{
-    self, EVENT_CHANNEL_VELOCITY, EVENT_MEMBER_BURST, EVENT_MEMBER_FALSE_ALARM, NewFlagAbuseEvent,
-    NewFlagRestriction, SOURCE_AUTO_FALSE_ALARM, SOURCE_MANUAL,
+    self, EVENT_CHANNEL_VELOCITY, EVENT_MEMBER_BURST, EVENT_MEMBER_CROSS_CHANNEL,
+    EVENT_MEMBER_FALSE_ALARM, NewFlagAbuseEvent, NewFlagRestriction, SOURCE_AUTO_BURST,
+    SOURCE_AUTO_FALSE_ALARM, SOURCE_MANUAL,
 };
 use wlm_discord_bot::db::moderation::{self, ModerationLogFilter};
 use wlm_discord_bot::db::privacy::erasure::{
@@ -62,18 +72,21 @@ fn build_test_state(pool: sqlx::PgPool, guild_id: u64, with_bot_token: bool) -> 
     )
 }
 
-async fn send_json(
+async fn send_req(
     app: &axum::Router,
     method: Method,
     uri: &str,
-    cookie: &str,
+    cookie: Option<&str>,
+    with_csrf: bool,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let req_builder = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header(header::COOKIE, cookie)
-        .header("x-requested-with", "fetch");
+    let mut req_builder = Request::builder().method(method).uri(uri);
+    if let Some(c) = cookie {
+        req_builder = req_builder.header(header::COOKIE, c);
+    }
+    if with_csrf {
+        req_builder = req_builder.header("x-requested-with", "fetch");
+    }
     let req = match body {
         Some(payload) => req_builder
             .header(header::CONTENT_TYPE, "application/json")
@@ -88,85 +101,87 @@ async fn send_json(
     (status, parsed)
 }
 
+async fn send_json(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    cookie: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    send_req(app, method, uri, Some(cookie), true, body).await
+}
+
 #[tokio::test]
 async fn migration_0022_backfills_legacy_resolution_outcomes_and_enforces_velocity_check() {
-    let pool = test_pool().await;
+    let pool = raw_test_pool().await;
 
-    // Seed legacy resolved warnings with NULL resolution_outcome and run the migration backfill query.
-    let id_false = warnings::add_channel_warning(
-        &pool,
-        GUILD_A,
-        CHANNEL_1,
-        MEMBER_ID,
-        "legacy false alarm",
-        FlagType::Yellow,
-    )
-    .await
-    .unwrap();
-    let id_escalated = warnings::add_channel_warning(
-        &pool,
-        GUILD_A,
-        CHANNEL_1,
-        MEMBER_ID,
-        "legacy escalated",
-        FlagType::Red,
-    )
-    .await
-    .unwrap();
-    let id_addressed = warnings::add_channel_warning(
-        &pool,
-        GUILD_A,
-        CHANNEL_1,
-        MEMBER_ID,
-        "legacy addressed",
-        FlagType::Yellow,
-    )
-    .await
-    .unwrap();
-    let id_plain = warnings::add_channel_warning(
-        &pool,
-        GUILD_A,
-        CHANNEL_1,
-        MEMBER_ID,
-        "legacy plain",
-        FlagType::Yellow,
-    )
-    .await
-    .unwrap();
-
-    for (id, note) in [
-        (id_false, "[False Alarm] No issue found"),
-        (id_escalated, "[Escalated] Handed to admins"),
-        (id_addressed, "[Addressed] Calmed chat down"),
-        (id_plain, "Resolved without tag"),
-    ] {
-        sqlx::query(
-            "UPDATE warnings SET is_active = FALSE, resolution_note = $1, resolution_outcome = NULL WHERE id = $2",
-        )
-        .bind(note)
-        .bind(id)
-        .execute(&pool)
+    // 1. Apply migrations 0001..=0021 to simulate a real pre-0022 production PostgreSQL schema.
+    let mut pre_0022 = sqlx::migrate!("./migrations");
+    let pre_0022_list: Vec<_> = pre_0022
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 21)
+        .cloned()
+        .collect();
+    assert_eq!(
+        pre_0022_list.len(),
+        21,
+        "expected 21 migrations prior to 0022"
+    );
+    pre_0022.migrations = std::borrow::Cow::Owned(pre_0022_list);
+    pre_0022.set_ignore_missing(true);
+    pre_0022
+        .run(&pool)
         .await
-        .unwrap();
-    }
+        .expect("run migrations 0001..=0021");
 
-    // Apply the exact backfill logic from migrations/0022_safety_flag_abuse_controls.sql.
-    sqlx::query(
-        r#"
-        UPDATE warnings
-        SET resolution_outcome = CASE
-            WHEN resolution_note LIKE '[False Alarm]%' THEN 'false_alarm'
-            WHEN resolution_note LIKE '[Escalated]%' THEN 'escalated'
-            WHEN resolution_note LIKE '[Addressed]%' THEN 'addressed'
-            ELSE NULL
-        END
-        WHERE resolution_outcome IS NULL
-          AND resolution_note IS NOT NULL
-        "#,
+    // 2. Seed pre-0022 warnings directly (both resolved and active rows) before 0022 runs.
+    let insert_pre_0022_warning = |is_active: bool, note: &str, reason: &str| {
+        let pool = pool.clone();
+        let note = note.to_string();
+        let reason = reason.to_string();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                r#"
+                INSERT INTO warnings (
+                    guild_id, channel_id, user_id, moderator_id, reason, warning_type,
+                    is_active, resolution_note
+                )
+                VALUES ($1, $2, NULL, $3, $4, 'yellow', $5, $6)
+                RETURNING id
+                "#,
+            )
+            .bind(GUILD_A as i64)
+            .bind(CHANNEL_1 as i64)
+            .bind(MEMBER_ID as i64)
+            .bind(reason)
+            .bind(is_active)
+            .bind(note)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    let id_false =
+        insert_pre_0022_warning(false, "[False Alarm] No issue found", "legacy false alarm").await;
+    let id_escalated =
+        insert_pre_0022_warning(false, "[Escalated] Handed to admins", "legacy escalated").await;
+    let id_addressed =
+        insert_pre_0022_warning(false, "[Addressed] Calmed chat down", "legacy addressed").await;
+    let id_plain = insert_pre_0022_warning(false, "Resolved without tag", "legacy plain").await;
+    let id_active_with_note = insert_pre_0022_warning(
+        true,
+        "[False Alarm] Reopened flag must stay NULL",
+        "legacy active with residual note",
     )
-    .execute(&pool)
-    .await
-    .unwrap();
+    .await;
+
+    // 3. Execute the REAL migration 0022 (and remaining migrations) via sqlx::migrate!().
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("real migration 0022 upgrade should succeed");
 
     assert_eq!(
         warnings::get_warning_by_id(&pool, GUILD_A, id_false)
@@ -202,6 +217,15 @@ async fn migration_0022_backfills_legacy_resolution_outcomes_and_enforces_veloci
             .unwrap()
             .resolution_outcome,
         None
+    );
+    assert_eq!(
+        warnings::get_warning_by_id(&pool, GUILD_A, id_active_with_note)
+            .await
+            .unwrap()
+            .unwrap()
+            .resolution_outcome,
+        None,
+        "real migration 0022 must leave active warnings with NULL resolution_outcome"
     );
 
     // DB CHECK constraint must reject velocity escalation events that include a reporter user_id.
@@ -1344,4 +1368,529 @@ async fn flag_abuse_endpoints_and_workers_emit_unified_admin_audit_logs_and_back
     assert_eq!(expired_entry["target_user_id"], MEMBER_TWO.to_string());
     assert_eq!(expired_entry["details"]["restriction_id"], auto_row.id);
     assert_eq!(expired_entry["details"]["automatic"], true);
+}
+
+#[tokio::test]
+async fn flag_abuse_endpoints_enforce_unauthenticated_401_csrf_403_and_shared_router_cross_guild_403()
+ {
+    let pool = test_pool().await;
+    db::guilds::upsert_guild(&pool, GUILD_A, "Flag Guild A", None, true)
+        .await
+        .unwrap();
+    db::guilds::set_primary_guild(&pool, GUILD_A).await.unwrap();
+    db::guilds::upsert_guild(&pool, GUILD_B, "Flag Guild B", None, true)
+        .await
+        .unwrap();
+
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), GUILD_A.to_string());
+    env.insert("ALLOWED_GUILD_IDS".into(), format!("{GUILD_A},{GUILD_B}"));
+    env.insert(
+        "SESSION_SECRET".into(),
+        "flag-abuse-shared-router-session-secret-0123456789abcdef".into(),
+    );
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    let admin_a =
+        create_signed_session_cookie(&state, "sess-shared-admin-a", ADMIN_ID, true, true, false)
+            .await;
+    let hashed = db::sessions::hash_session_token("sess-shared-admin-a");
+    db::sessions::upsert_session_guild_access(&pool, &hashed, GUILD_A, true, true, false, true)
+        .await
+        .unwrap();
+    let app = build_router(state);
+
+    let sample_settings = json!({
+        "daily_flag_cap": 6,
+        "velocity_escalation_enabled": true,
+        "velocity_window_minutes": 10,
+        "velocity_threshold": 3,
+        "velocity_distinct_reporters_min": 2,
+        "velocity_cooldown_minutes": 15,
+        "repeat_pattern_enabled": true,
+        "burst_window_minutes": 30,
+        "burst_threshold": 3,
+        "cross_channel_window_minutes": 60,
+        "cross_channel_threshold": 3,
+        "false_alarm_window_days": 14,
+        "false_alarm_threshold": 3,
+        "pattern_alert_cooldown_minutes": 60,
+        "auto_restrict_enabled": true,
+        "auto_restrict_false_alarm_threshold": 5,
+        "auto_restrict_burst_threshold": 5,
+        "auto_restrict_duration_hours": 24,
+        "default_manual_restriction_hours": 24,
+        "dm_on_restriction_change": false
+    });
+    let sample_restriction = json!({
+        "user_id": MEMBER_ID.to_string(),
+        "duration_hours": 12,
+        "reason": "Testing auth & CSRF rejection",
+        "dm_user": false
+    });
+
+    // 1. Unauthenticated requests -> 401 on every flag abuse endpoint.
+    for (method, uri, body) in [
+        (Method::GET, "/api/flags/abuse/settings".to_string(), None),
+        (
+            Method::PUT,
+            "/api/flags/abuse/settings".to_string(),
+            Some(sample_settings.clone()),
+        ),
+        (
+            Method::GET,
+            "/api/flags/abuse/restrictions".to_string(),
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/flags/abuse/restrictions".to_string(),
+            Some(sample_restriction.clone()),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/flags/abuse/restrictions/{MEMBER_ID}"),
+            None,
+        ),
+        (Method::GET, "/api/flags/abuse/events".to_string(), None),
+    ] {
+        let (st, _) = send_req(&app, method, &uri, None, true, body).await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "expected 401 unauthenticated for {uri}"
+        );
+    }
+
+    // 2. Missing CSRF header -> 403 on all mutating flag abuse endpoints.
+    for (method, uri, body) in [
+        (
+            Method::PUT,
+            "/api/flags/abuse/settings".to_string(),
+            Some(sample_settings.clone()),
+        ),
+        (
+            Method::POST,
+            "/api/flags/abuse/restrictions".to_string(),
+            Some(sample_restriction.clone()),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/flags/abuse/restrictions/{MEMBER_ID}"),
+            None,
+        ),
+    ] {
+        let (st, _) = send_req(&app, method, &uri, Some(&admin_a), false, body).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "expected 403 missing-CSRF for {uri}"
+        );
+    }
+
+    // 3. Shared multi-guild router: Guild-A-only admin receives 403 on /api/guilds/{GUILD_B}/flags/abuse/*.
+    for (method, uri, body) in [
+        (
+            Method::GET,
+            format!("/api/guilds/{GUILD_B}/flags/abuse/settings"),
+            None,
+        ),
+        (
+            Method::PUT,
+            format!("/api/guilds/{GUILD_B}/flags/abuse/settings"),
+            Some(sample_settings),
+        ),
+        (
+            Method::GET,
+            format!("/api/guilds/{GUILD_B}/flags/abuse/restrictions"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/guilds/{GUILD_B}/flags/abuse/restrictions"),
+            Some(sample_restriction),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/guilds/{GUILD_B}/flags/abuse/restrictions/{MEMBER_ID}"),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/guilds/{GUILD_B}/flags/abuse/events"),
+            None,
+        ),
+    ] {
+        let (st, _) = send_req(&app, method, &uri, Some(&admin_a), true, body).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "Guild-A admin must get 403 on shared-router cross-guild {uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn flag_abuse_db_backed_velocity_burst_and_cross_channel_pipelines_end_to_end() {
+    let pool = test_pool().await;
+    db::guilds::upsert_guild(&pool, GUILD_A, "Pipeline Guild A", None, true)
+        .await
+        .unwrap();
+
+    let bot_uid: u64 = 777_000_000_000_000_900;
+    let owner_uid: u64 = 777_000_000_000_000_901;
+    let role_bot_top: u64 = 777_000_000_000_050_001;
+    let alert_ch: u64 = 777_000_000_000_100_099;
+    let ch_2: u64 = 777_000_000_000_100_002;
+    let ch_3: u64 = 777_000_000_000_100_003;
+    let ch_4: u64 = 777_000_000_000_100_004;
+    let ch_5: u64 = 777_000_000_000_100_005;
+    let member_three: u64 = 777_000_000_000_200_003;
+    let member_burst: u64 = 777_000_000_000_200_004;
+    let member_cross: u64 = 777_000_000_000_200_005;
+
+    let mock = MockDiscordServer::spawn(
+        bot_uid,
+        vec![MockDiscordGuildSpec {
+            guild_id: GUILD_A,
+            name: "Pipeline Guild A".to_string(),
+            owner_id: owner_uid,
+            features: vec![],
+            rules_channel_id: None,
+            roles: vec![
+                mock_discord_role(
+                    GUILD_A,
+                    GUILD_A,
+                    "@everyone",
+                    0,
+                    Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+                    false,
+                ),
+                mock_discord_role(
+                    GUILD_A,
+                    role_bot_top,
+                    "WLM Bot",
+                    50,
+                    Permissions::ADMINISTRATOR,
+                    false,
+                ),
+            ],
+            members: vec![
+                mock_discord_member(GUILD_A, bot_uid, "wlm-test-bot", &[role_bot_top]),
+                mock_discord_member(GUILD_A, MEMBER_ID, "reporter-1", &[]),
+                mock_discord_member(GUILD_A, MEMBER_TWO, "reporter-2", &[]),
+                mock_discord_member(GUILD_A, member_three, "reporter-3", &[]),
+                mock_discord_member(GUILD_A, member_burst, "burst-user", &[]),
+                mock_discord_member(GUILD_A, member_cross, "cross-user", &[]),
+            ],
+            channels: vec![
+                mock_discord_channel(
+                    GUILD_A,
+                    CHANNEL_1,
+                    ChannelType::Text,
+                    "general",
+                    None,
+                    0,
+                    vec![],
+                ),
+                mock_discord_channel(
+                    GUILD_A,
+                    ch_2,
+                    ChannelType::Text,
+                    "chat-two",
+                    None,
+                    1,
+                    vec![],
+                ),
+                mock_discord_channel(
+                    GUILD_A,
+                    ch_3,
+                    ChannelType::Text,
+                    "chat-three",
+                    None,
+                    2,
+                    vec![],
+                ),
+                mock_discord_channel(
+                    GUILD_A,
+                    ch_4,
+                    ChannelType::Text,
+                    "chat-four",
+                    None,
+                    3,
+                    vec![],
+                ),
+                mock_discord_channel(
+                    GUILD_A,
+                    ch_5,
+                    ChannelType::Text,
+                    "chat-five",
+                    None,
+                    4,
+                    vec![],
+                ),
+                mock_discord_channel(
+                    GUILD_A,
+                    alert_ch,
+                    ChannelType::Text,
+                    "flag-alerts",
+                    None,
+                    5,
+                    vec![],
+                ),
+            ],
+        }],
+    )
+    .await;
+
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), GUILD_A.to_string());
+    env.insert("FLAG_ALERT_CHANNEL_ID".into(), alert_ch.to_string());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "flag-abuse-pipeline-session-secret-0123456789abcdef".into(),
+    );
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    mock.attach_to(&state).await;
+    let handle = mock.handle();
+    let gid = GuildId::new(GUILD_A);
+
+    // 1. Velocity auto-escalation pipeline: 1 persisted Yellow flag + 2 dedup-blocked attempts
+    //    from distinct reporters crosses default threshold (3 flags, >=2 distinct reporters).
+    mock.clear_requests();
+    let f1 = warnings::add_channel_warning(
+        &pool,
+        GUILD_A,
+        CHANNEL_1,
+        MEMBER_ID,
+        "First yellow flag",
+        FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+    on_channel_flag_persisted(
+        &handle.http,
+        &handle.cache,
+        &state,
+        gid,
+        ChannelId::new(CHANNEL_1).widen(),
+        MEMBER_ID,
+        FlagType::Yellow,
+        Some(f1),
+        false,
+    )
+    .await;
+    let (vel_before, _) =
+        flag_abuse::list_abuse_events(&pool, GUILD_A, Some(EVENT_CHANNEL_VELOCITY), 10, 0)
+            .await
+            .unwrap();
+    assert!(vel_before.is_empty());
+
+    on_dedup_blocked_yellow_attempt(
+        &handle.http,
+        &handle.cache,
+        &state,
+        gid,
+        ChannelId::new(CHANNEL_1).widen(),
+        MEMBER_TWO,
+    )
+    .await;
+    let (vel_at_2, _) =
+        flag_abuse::list_abuse_events(&pool, GUILD_A, Some(EVENT_CHANNEL_VELOCITY), 10, 0)
+            .await
+            .unwrap();
+    assert!(vel_at_2.is_empty());
+
+    on_dedup_blocked_yellow_attempt(
+        &handle.http,
+        &handle.cache,
+        &state,
+        gid,
+        ChannelId::new(CHANNEL_1).widen(),
+        member_three,
+    )
+    .await;
+    let (vel_after, _) =
+        flag_abuse::list_abuse_events(&pool, GUILD_A, Some(EVENT_CHANNEL_VELOCITY), 10, 0)
+            .await
+            .unwrap();
+    assert_eq!(vel_after.len(), 1);
+    assert_eq!(
+        vel_after[0].user_id, None,
+        "velocity event must remain anonymous"
+    );
+    assert_eq!(vel_after[0].window_count, 3);
+    assert_eq!(vel_after[0].distinct_count, 3);
+    assert_eq!(vel_after[0].alert_channel_id, Some(alert_ch as i64));
+    assert!(vel_after[0].alert_message_id.is_some());
+
+    let vel_reqs = mock.recorded_requests();
+    assert!(
+        vel_reqs
+            .iter()
+            .any(|r| r.method == "POST"
+                && r.path == format!("/api/v10/channels/{CHANNEL_1}/messages")),
+        "velocity escalation must post anonymous Red pause card in flagged channel"
+    );
+    assert!(
+        vel_reqs
+            .iter()
+            .any(|r| r.method == "POST"
+                && r.path == format!("/api/v10/channels/{alert_ch}/messages")),
+        "velocity escalation must post staff alert card in flag alert channel"
+    );
+
+    // Additional dedup attempt inside velocity cooldown must not duplicate escalation.
+    on_dedup_blocked_yellow_attempt(
+        &handle.http,
+        &handle.cache,
+        &state,
+        gid,
+        ChannelId::new(CHANNEL_1).widen(),
+        member_burst,
+    )
+    .await;
+    let (vel_cooldown, _) =
+        flag_abuse::list_abuse_events(&pool, GUILD_A, Some(EVENT_CHANNEL_VELOCITY), 10, 0)
+            .await
+            .unwrap();
+    assert_eq!(vel_cooldown.len(), 1);
+
+    // 2. Burst detection + burst auto-restriction pipeline (3 -> alert, 5 -> auto-restrict).
+    mock.clear_requests();
+    for i in 1..=3 {
+        let fid = warnings::add_channel_warning(
+            &pool,
+            GUILD_A,
+            ch_2,
+            member_burst,
+            &format!("Burst flag #{i}"),
+            FlagType::Yellow,
+        )
+        .await
+        .unwrap();
+        on_channel_flag_persisted(
+            &handle.http,
+            &handle.cache,
+            &state,
+            gid,
+            ChannelId::new(ch_2).widen(),
+            member_burst,
+            FlagType::Yellow,
+            Some(fid),
+            false,
+        )
+        .await;
+    }
+    let (burst_at_3, _) =
+        flag_abuse::list_abuse_events(&pool, GUILD_A, Some(EVENT_MEMBER_BURST), 10, 0)
+            .await
+            .unwrap();
+    assert_eq!(burst_at_3.len(), 1);
+    assert_eq!(burst_at_3[0].user_id, Some(member_burst as i64));
+    assert!(!burst_at_3[0].auto_restricted);
+    assert_eq!(burst_at_3[0].window_count, 3);
+    assert!(
+        flag_abuse::get_active_restriction(&pool, GUILD_A, member_burst)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    for i in 4..=5 {
+        let fid = warnings::add_channel_warning(
+            &pool,
+            GUILD_A,
+            ch_2,
+            member_burst,
+            &format!("Burst flag #{i}"),
+            FlagType::Yellow,
+        )
+        .await
+        .unwrap();
+        on_channel_flag_persisted(
+            &handle.http,
+            &handle.cache,
+            &state,
+            gid,
+            ChannelId::new(ch_2).widen(),
+            member_burst,
+            FlagType::Yellow,
+            Some(fid),
+            false,
+        )
+        .await;
+    }
+    let burst_restriction = flag_abuse::get_active_restriction(&pool, GUILD_A, member_burst)
+        .await
+        .unwrap()
+        .expect("5 burst flags must automatically restrict member");
+    assert_eq!(burst_restriction.source, SOURCE_AUTO_BURST);
+    assert!(
+        check_active_restriction_for_member(&state, GUILD_A, member_burst)
+            .await
+            .is_err()
+    );
+    let burst_audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM admin_audit_logs WHERE guild_id = $1 AND action = 'moderation.flag_restriction_imposed' AND target_user_id = $2",
+    )
+    .bind(GUILD_A as i64)
+    .bind(member_burst as i64)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(burst_audit_count, 1);
+
+    // 3. Cross-channel spread detection pipeline (3 distinct channels in window).
+    mock.clear_requests();
+    for (idx, cid) in [ch_3, ch_4, ch_5].into_iter().enumerate() {
+        let fid = warnings::add_channel_warning(
+            &pool,
+            GUILD_A,
+            cid,
+            member_cross,
+            &format!("Cross-channel flag #{}", idx + 1),
+            FlagType::Yellow,
+        )
+        .await
+        .unwrap();
+        on_channel_flag_persisted(
+            &handle.http,
+            &handle.cache,
+            &state,
+            gid,
+            ChannelId::new(cid).widen(),
+            member_cross,
+            FlagType::Yellow,
+            Some(fid),
+            false,
+        )
+        .await;
+    }
+    let (cross_events, _) =
+        flag_abuse::list_abuse_events(&pool, GUILD_A, Some(EVENT_MEMBER_CROSS_CHANNEL), 10, 0)
+            .await
+            .unwrap();
+    assert_eq!(cross_events.len(), 1);
+    assert_eq!(cross_events[0].user_id, Some(member_cross as i64));
+    assert_eq!(cross_events[0].distinct_count, 3);
+    assert_eq!(cross_events[0].window_count, 3);
+    assert!(!cross_events[0].auto_restricted);
+    assert!(cross_events[0].alert_message_id.is_some());
+    assert!(
+        mock.recorded_requests()
+            .iter()
+            .any(|r| r.method == "POST"
+                && r.path == format!("/api/v10/channels/{alert_ch}/messages")),
+        "cross-channel pattern alert must post staff card"
+    );
 }

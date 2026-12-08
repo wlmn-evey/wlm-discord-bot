@@ -619,6 +619,56 @@ async fn rbac_and_multi_guild_tenant_isolation() {
 
     let router = api::build_router(state);
 
+    // Unauthenticated callers must receive 401 across every audit log endpoint.
+    for anon_uri in [
+        "/api/audit-log".to_string(),
+        format!("/api/audit-log/{id_a}"),
+        "/api/audit-log/export.csv".to_string(),
+        "/api/owner/audit-log".to_string(),
+        format!("/api/guilds/{GUILD_B}/audit-log"),
+        format!("/api/guilds/{GUILD_B}/audit-log/export.csv"),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&anon_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated caller must get 401 on {anon_uri}"
+        );
+    }
+
+    // Shared-router cross-guild tenant isolation: Guild A admin must get 403 on Guild B routes.
+    for cross_guild_uri in [
+        format!("/api/guilds/{GUILD_B}/audit-log"),
+        format!("/api/guilds/{GUILD_B}/audit-log/{id_b}"),
+        format!("/api/guilds/{GUILD_B}/audit-log/export.csv"),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&cross_guild_uri)
+                    .header(header::COOKIE, &admin_a_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "Guild A admin must get 403 on cross-guild route {cross_guild_uri}"
+        );
+    }
+
     // Member, Welcome Wagon, and Moderator are ALL forbidden on audit endpoints.
     for (role_label, cookie) in [
         ("member", &member_cookie),
@@ -896,6 +946,87 @@ async fn csv_export_formula_escaping_headers_and_self_audit() {
     .await
     .unwrap();
     assert_eq!(export_count, 1);
+}
+
+#[tokio::test]
+async fn csv_export_truncates_at_5000_rows_and_sets_truncated_header_true() {
+    let pool = common::test_pool().await;
+    seed_guilds(&pool).await;
+    let state = test_state(pool.clone());
+    let admin_cookie = grant_guild_session(
+        &state,
+        "sess-csv-trunc-admin",
+        ADMIN_A_UID,
+        GUILD_A,
+        true,
+        true,
+        false,
+    )
+    .await;
+
+    // Seed 5,001 rows in one set-based SQL statement to cross AUDIT_CSV_MAX_ROWS (5,000).
+    sqlx::query(
+        r#"
+        INSERT INTO admin_audit_logs (
+            guild_id, actor_id, actor_name, category, action,
+            target_type, target_id, target_user_id, target_label,
+            summary, details, source, created_at
+        )
+        SELECT
+            $1, $2, 'BulkAdmin', 'config', 'config.bulk_seed',
+            'settings', 'guild', NULL, 'Guild Settings',
+            'Bulk row #' || g::text, '{}'::jsonb, 'dashboard', utc_now_iso()
+        FROM generate_series(1, 5001) AS g
+        "#,
+    )
+    .bind(GUILD_A as i64)
+    .bind(ADMIN_A_UID as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let router = api::build_router(state);
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/audit-log/export.csv")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-wlm-truncated")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "true",
+        "5,001-row export must set X-WLM-Truncated: true"
+    );
+
+    let csv_body = body_text(resp).await;
+    let line_count = csv_body.lines().count();
+    assert_eq!(
+        line_count,
+        1 + db::admin_audit::AUDIT_CSV_MAX_ROWS,
+        "CSV must contain header plus exactly AUDIT_CSV_MAX_ROWS (5,000) data rows"
+    );
+
+    let (exported_details,): (String,) = sqlx::query_as(
+        "SELECT details::text FROM admin_audit_logs WHERE guild_id = $1 AND action = 'security.audit_log_exported' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(GUILD_A as i64)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&exported_details).unwrap();
+    assert_eq!(parsed["exported_rows"], db::admin_audit::AUDIT_CSV_MAX_ROWS);
+    assert_eq!(parsed["truncated"], true);
 }
 
 #[tokio::test]

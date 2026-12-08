@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +17,53 @@ use crate::state::AppState;
 pub const JOB_PRIVACY_RETENTION: &str = "privacy_retention_cleanup";
 pub const JOB_GLOBAL_ADMIN_AUDIT_RETENTION: &str = "global_admin_audit_retention";
 pub const JOB_GLOBAL_SESSION_PRUNE: &str = "global_session_prune";
+
+fn title_case_snake(raw: &str) -> String {
+    let mut out = String::new();
+    for word in raw.split(['_', '-']).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    if out.is_empty() {
+        "Unknown".to_string()
+    } else {
+        out
+    }
+}
+
+/// Convert a raw database consent source key (e.g. `"bot_command"`, `"web_dashboard"`)
+/// into a plain-English label safe for member-facing responses.
+pub fn humanize_consent_source(source: &str) -> Cow<'static, str> {
+    let normalized = source.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" => Cow::Borrowed("Unknown"),
+        "bot_command" | "discord" => Cow::Borrowed("Discord"),
+        "web_dashboard" | "web_portal" | "member_portal" => Cow::Borrowed("Privacy Portal"),
+        "onboarding" => Cow::Borrowed("Onboarding"),
+        "api" => Cow::Borrowed("Web API"),
+        "admin" | "staff_action" | "admin_dashboard" => Cow::Borrowed("Staff Console"),
+        other => Cow::Owned(title_case_snake(other)),
+    }
+}
+
+/// Convert a raw database restriction key (e.g. `"game_participation"`, `"profile_data"`)
+/// into a plain-English label safe for member-facing commands and notices.
+pub fn humanize_restriction_type(key: &str) -> Cow<'static, str> {
+    let normalized = key.trim().to_ascii_lowercase();
+    if let Some(label) = restriction_label(&normalized) {
+        return Cow::Borrowed(label);
+    }
+    if normalized.is_empty() {
+        return Cow::Borrowed("Privacy Preference");
+    }
+    Cow::Owned(title_case_snake(&normalized))
+}
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum RestrictionChoice {
@@ -233,7 +281,7 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
             Ok(rows) => rows
                 .into_iter()
                 .map(|r| {
-                    let label = restriction_label(&r.restriction_type).unwrap_or("Unknown");
+                    let label = humanize_restriction_type(&r.restriction_type);
                     format!(
                         "• **{label}** (since {})",
                         format_discord_rel_time(&r.created_at)
@@ -249,7 +297,9 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
         Ok(rows) => rows
             .into_iter()
             .map(|c| {
-                let label = consent_label(&c.consent_type).unwrap_or("Unknown");
+                let label = consent_label(&c.consent_type)
+                    .map(Cow::Borrowed)
+                    .unwrap_or_else(|| humanize_restriction_type(&c.consent_type));
                 format!(
                     "• **{label}** (granted {})",
                     format_discord_rel_time(&c.granted_at)
@@ -293,10 +343,10 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
                 text("### ⚡ Quick Privacy Actions"),
                 divider(),
                 text(
-                    "• `/privacy opt-out` — Pause XP tracking, Tomato & Goose games, Q&A, birthday announcements, or onboarding check-in DMs\n\
-                     • `/privacy opt-in` — Resume a feature you previously opted out of\n\
-                     • `/privacy consent` / `/privacy revoke-consent` — Manage your consents\n\
-                     • `/privacy view-consent` — Review active consents and timestamps",
+                    "• `/privacy opt-out`: Pause XP tracking, Tomato & Goose games, Q&A, birthday announcements, or onboarding check-in DMs\n\
+                     • `/privacy opt-in`: Resume a feature you previously opted out of\n\
+                     • `/privacy consent` / `/privacy revoke-consent`: Manage your consents\n\
+                     • `/privacy view-consent`: Review active consents and timestamps",
                 ),
             ],
         ),
@@ -397,7 +447,7 @@ pub async fn opt_out(
     };
     let scope_key = gcfg.privacy_scope_key.as_str();
     let key = category.as_key();
-    let label = restriction_label(key).unwrap_or(key);
+    let label = humanize_restriction_type(key);
 
     let (_, created) =
         privacy::add_restriction(&state.pool, scope_key, uid, key, reason.as_deref()).await?;
@@ -441,14 +491,14 @@ pub async fn opt_in(
     };
     let scope_key = gcfg.privacy_scope_key.as_str();
     let key = category.as_key();
-    let label = restriction_label(key).unwrap_or(key);
+    let label = humanize_restriction_type(key);
 
     let lifted = privacy::lift_restriction(&state.pool, scope_key, uid, key, uid).await?;
 
     let (color, title, body) = if lifted {
         (
             Color::DARK_GREEN,
-            format!("### ✅ Opted Back In — {label}"),
+            format!("### ✅ Opted Back In: {label}"),
             format!(
                 "Your opt-out for **{label}** has been lifted. You can participate normally again."
             ),
@@ -456,7 +506,7 @@ pub async fn opt_in(
     } else {
         (
             Color::BLURPLE,
-            format!("### ℹ️ No Active Opt-Out — {label}"),
+            format!("### ℹ️ No Active Opt-Out: {label}"),
             format!("You didn't have an active opt-out for **{label}**."),
         )
     };
@@ -490,9 +540,9 @@ pub async fn consent(
         privacy::grant_consent(&state.pool, scope_key, uid, key, "bot_command").await?;
 
     let title = if created {
-        format!("### ✅ Consent Recorded — {label}")
+        format!("### ✅ Consent Recorded: {label}")
     } else {
-        format!("### ℹ️ Consent Already Active — {label}")
+        format!("### ℹ️ Consent Already Active: {label}")
     };
     let mut children = vec![
         text(title),
@@ -543,7 +593,7 @@ pub async fn revoke_consent(
         };
         (
             Color::ORANGE,
-            format!("### ✅ Consent Revoked — {label}"),
+            format!("### ✅ Consent Revoked: {label}"),
             format!(
                 "Your consent for **{label}** has been revoked.\n\n{effect}\n\n\
                  -# Re-enable anytime with `/privacy consent` or `/privacy opt-in`."
@@ -552,7 +602,7 @@ pub async fn revoke_consent(
     } else {
         (
             Color::BLURPLE,
-            format!("### ℹ️ Already Revoked — {label}"),
+            format!("### ℹ️ Already Revoked: {label}"),
             format!("You did not have an active consent grant for **{label}**."),
         )
     };
@@ -584,11 +634,13 @@ pub async fn view_consent(ctx: BotContext<'_>) -> Result<(), BotError> {
     } else {
         rows.into_iter()
             .map(|r| {
-                let label = consent_label(&r.consent_type).unwrap_or("Unknown");
+                let label = consent_label(&r.consent_type)
+                    .map(Cow::Borrowed)
+                    .unwrap_or_else(|| humanize_restriction_type(&r.consent_type));
+                let source_label = humanize_consent_source(&r.source);
                 format!(
-                    "• **{label}** — granted {} via `{}`",
+                    "• **{label}**: granted {} via {source_label}",
                     format_discord_rel_time(&r.granted_at),
-                    r.source
                 )
             })
             .collect::<Vec<_>>()
@@ -833,4 +885,43 @@ pub fn spawn_privacy_retention_task(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn humanize_consent_source_maps_db_keys_to_plain_labels() {
+        assert_eq!(humanize_consent_source("bot_command"), "Discord");
+        assert_eq!(humanize_consent_source("web_dashboard"), "Privacy Portal");
+        assert_eq!(humanize_consent_source("web_portal"), "Privacy Portal");
+        assert_eq!(humanize_consent_source("onboarding"), "Onboarding");
+        assert_eq!(humanize_consent_source("api"), "Web API");
+        assert_eq!(humanize_consent_source("admin"), "Staff Console");
+        assert_eq!(humanize_consent_source("custom_import"), "Custom Import");
+        assert_eq!(humanize_consent_source(""), "Unknown");
+    }
+
+    #[test]
+    fn humanize_restriction_type_maps_known_keys_and_falls_back_cleanly() {
+        assert_eq!(humanize_restriction_type("xp_tracking"), "XP tracking");
+        assert_eq!(
+            humanize_restriction_type("game_participation"),
+            "Game participation (Tomato & Goose)"
+        );
+        assert_eq!(
+            humanize_restriction_type("profile_data"),
+            "Community profile & details"
+        );
+        assert_eq!(
+            humanize_restriction_type("census_data"),
+            "Onboarding census responses"
+        );
+        assert_eq!(
+            humanize_restriction_type("future_feature"),
+            "Future Feature"
+        );
+        assert_eq!(humanize_restriction_type(""), "Privacy Preference");
+    }
 }

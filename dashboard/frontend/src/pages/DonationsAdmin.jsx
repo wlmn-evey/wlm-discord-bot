@@ -17,6 +17,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiFetch, isAbortError, withGuildQuery } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useGuilds } from '../context/GuildContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useDossier } from '../context/DossierContext';
@@ -179,7 +180,9 @@ export default function DonationsAdmin() {
   const [createAutoVerify, setCreateAutoVerify] = useState(true);
   const [creatingLink, setCreatingLink] = useState(false);
   const skipNextMemberSearchRef = useRef(false);
+  const createModalRef = useRef(null);
 
+  useFocusTrap(createModalRef, createOpen);
   useModalEscape(createOpen, () => setCreateOpen(false), creatingLink);
 
   // Verify / Revoke confirm dialog state
@@ -707,12 +710,7 @@ export default function DonationsAdmin() {
           >
             <div className="xl:col-span-4 p-5 sm:p-6 flex flex-col justify-between gap-2">
               <div>
-                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                  {ledgerRestricted
-                    ? 'STAFF OPERATIONS / LOCAL SUPPORTER PERKS'
-                    : 'STAFF OPERATIONS / SUPPORTER LEDGER'}
-                </p>
-                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                   Supporters &amp; Donations
                 </h1>
                 <p className="text-sm text-ink-secondary mt-1 leading-relaxed">
@@ -1304,7 +1302,7 @@ export default function DonationsAdmin() {
                     Recorded Givebutter Ledger (Privacy-Masked)
                   </h2>
                   <p className="text-xs text-ink-muted mt-0.5">
-                    Every donor email is stored strictly as an HMAC-SHA256 hash plus the masked preview shown below.
+                    Donor emails are never saved in plain text. Only a one-way verification fingerprint and masked preview are kept.
                   </p>
                 </div>
                 <div className="bg-card overflow-x-auto">
@@ -1332,7 +1330,7 @@ export default function DonationsAdmin() {
                             <td className="px-4 py-2.5 font-mono text-ink">
                               {rec.external_transaction_id}
                               {rec.is_recurring && (
-                                <span className="ml-2 rounded-md bg-accent-soft text-accent-ink border border-accent-border px-1.5 py-0.5 text-[10px] font-semibold">
+                                <span className="ml-2 rounded-md bg-accent-soft text-accent-ink border border-accent-border px-1.5 py-0.5 text-[11px] font-semibold">
                                   Recurring
                                 </span>
                               )}
@@ -1397,7 +1395,7 @@ export default function DonationsAdmin() {
                     Recent Givebutter Webhook Deliveries
                   </h2>
                   <p className="text-xs text-ink-muted mt-0.5">
-                    Idempotent audit log of incoming signed webhook events (zero raw PII stored).
+                    Deduplicated log of incoming signed Givebutter webhooks (no raw personal details stored).
                   </p>
                 </div>
                 <div className="bg-card overflow-x-auto">
@@ -1951,8 +1949,10 @@ export default function DonationsAdmin() {
             aria-hidden="true"
           />
           <form
+            ref={createModalRef}
+            tabIndex={-1}
             onSubmit={handleCreateLink}
-            className="wlm-popover relative z-10 w-full max-w-lg rounded-2xl p-6 space-y-4"
+            className="wlm-popover relative z-10 w-full max-w-lg rounded-2xl p-6 space-y-4 focus:outline-none"
           >
             <div className="flex items-center justify-between">
               <h3 className="font-display text-lg font-bold text-ink">
@@ -1969,7 +1969,7 @@ export default function DonationsAdmin() {
               </button>
             </div>
             <p className="text-xs text-ink-muted">
-              The donor email is immediately normalized, HMAC-SHA256 hashed, and masked; plaintext is never persisted.
+              Donor emails are never saved in plain text; only a one-way verification fingerprint and masked preview are kept.
             </p>
 
             <div>

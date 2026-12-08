@@ -627,13 +627,10 @@ export default function AutomodShield({ user = null }) {
           >
             <div className="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-2">
               <div>
-                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                  STAFF OPERATIONS / SAFETY &amp; AUTOMOD
-                </p>
-                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                   Automod &amp; Raid Shield
                 </h1>
-                <p className="text-sm text-ink-secondary mt-1 max-w-md leading-relaxed">
+                <p className="text-sm text-ink-secondary mt-1.5 max-w-md leading-relaxed">
                   {canModerate
                     ? 'Configure anti-evasion automod rules with shadow, soft, and enforce rollout, review staff rule suggestions, tune escalation ladders, and activate timed Raid Mode.'
                     : 'Suggest new Automod rules or tier promotions for Administrators to review and enact.'}
@@ -968,7 +965,7 @@ export default function AutomodShield({ user = null }) {
                     className="w-full rounded-lg bg-canvas border border-line px-2.5 py-2 text-xs text-ink"
                   >
                     <option value="keyword">Keyword / Phrase</option>
-                    <option value="regex">Regex (linear-time)</option>
+                    <option value="regex">Regex Pattern</option>
                     <option value="spam_rate">Spam Rate</option>
                     <option value="mention_limit">Mention Limit</option>
                     <option value="link_filter">Link Domain Filter</option>

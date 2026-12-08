@@ -163,13 +163,13 @@ function SamReports({ user }) {
     };
   }, [lockedChannel, channelHistoryGuard]);
 
-  // Escape unlocks a selected channel back to scroll-sync mode
+  // Escape unpins a selected channel back to category view (unless a modal dialog is open)
   useEffect(() => {
     if (!lockedChannel) return undefined;
     const onKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        setLockedChannel(null);
-      }
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      setLockedChannel(null);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -319,8 +319,8 @@ function SamReports({ user }) {
 
       const delta = activeLocked.score_delta;
       return {
-        eyebrow: 'LOCKED CHANNEL INSPECTOR',
-        modeLabel: 'Locked',
+        eyebrow: 'SELECTED CHANNEL',
+        modeLabel: 'Pinned Channel',
         isLocked: true,
         onUnlock: () => setLockedChannel(null),
         title: `#${activeLocked.channel_name}`,
@@ -351,8 +351,8 @@ function SamReports({ user }) {
         trajectoryLoading: channelHistoryLoading,
         trajectoryError: channelHistoryError,
         checklist: rubric,
-        checklistTitle: '5-Point SAM Rubric',
-        footerText: 'Press Escape or click "Return to scroll-sync" to resume category narration.',
+        checklistTitle: '5-Point Health Rubric',
+        footerText: 'Press Escape or click "Back to category view" to return to the category summary.',
       };
     }
 
@@ -385,7 +385,7 @@ function SamReports({ user }) {
       if (tuningItems.length === 0) {
         tuningItems.push({
           ok: true,
-          text: `All ${pluralize(activeCategory.items.length, 'channel')} in ${activeCategory.name} passed SAM checks.`,
+          text: `All ${pluralize(activeCategory.items.length, 'channel')} in ${activeCategory.name} passed health checks.`,
         });
       }
 
@@ -395,11 +395,11 @@ function SamReports({ user }) {
           : null;
 
       return {
-        eyebrow: 'COMMUNITY OBSERVATORY',
-        modeLabel: 'Scroll-Synced Category',
+        eyebrow: 'CHANNEL HEALTH',
+        modeLabel: 'Category Summary',
         isLocked: false,
         title: activeCategory.name,
-        subtitle: `${pluralize(activeCategory.items.length, 'channel')} in view · Click any channel row to lock its full rubric`,
+        subtitle: `${pluralize(activeCategory.items.length, 'channel')} in view · Click any channel row to pin its full rubric`,
         score: activeCategory.avgScore,
         deltaText:
           serverDiff !== null && serverDiff !== 0
@@ -437,10 +437,10 @@ function SamReports({ user }) {
     }
 
     return {
-      eyebrow: 'COMMUNITY OBSERVATORY',
+      eyebrow: 'CHANNEL HEALTH',
       modeLabel: 'Awaiting Data',
       isLocked: false,
-      title: 'Channel Health (SAM)',
+      title: 'Channel Health',
       subtitle: 'Run your first channel appraisal to populate scores and trends.',
       score: data?.avg_score ?? null,
       stats: [],
@@ -476,7 +476,7 @@ function SamReports({ user }) {
         <header className="bg-card border-b border-line px-5 lg:px-7 py-4 flex flex-wrap items-center justify-between gap-4">
           <div className="min-w-0 space-y-1">
             <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-ink tracking-tight">
-              Channel Health (SAM)
+              Channel Health
             </h1>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-ink-muted tabular-nums">
               <span>{pluralize(reports.length, 'channel')}</span>

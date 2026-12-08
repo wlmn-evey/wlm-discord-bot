@@ -4,14 +4,25 @@ import {
   ChatBubbleLeftEllipsisIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../../api';
+import { apiFetch, isAbortError } from '../../api';
 import { useToast } from '../../context/ToastContext';
+import { useAbortableRequest } from '../../hooks/useAbortableRequest';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { actionBadgeClasses, humanizeAction } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
 import ConfirmDialog from '../ConfirmDialog';
 import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
+
+const VOIDABLE_ACTIONS = new Set([
+  'warn_yellow',
+  'warn_red',
+  'timeout',
+  'kick',
+  'ban',
+  'tempban',
+  'softban',
+]);
 
 export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
   const toast = useToast();
@@ -23,6 +34,7 @@ export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
   const [confirmVoid, setConfirmVoid] = useState(false);
   const [busy, setBusy] = useState(false);
   const dialogRef = useRef(null);
+  const detailGuard = useAbortableRequest();
 
   const onCloseRef = useRef(onClose);
   useEffect(() => {
@@ -32,18 +44,21 @@ export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
   const loadDetail = useCallback(
     async (targetId, { silent = false } = {}) => {
       if (!targetId) return;
+      const { signal, isCurrent } = detailGuard.begin();
       if (!silent) setLoading(true);
       try {
-        const res = await apiFetch(`/api/moderation/cases/${targetId}`);
+        const res = await apiFetch(`/api/moderation/cases/${targetId}`, { signal });
+        if (!isCurrent()) return;
         setDetail(res);
       } catch (err) {
+        if (isAbortError(err) || !isCurrent()) return;
         toast.error(err.message || 'Could not load case details.');
         if (!silent) onCloseRef.current?.();
       } finally {
-        if (!silent) setLoading(false);
+        if (!silent && isCurrent()) setLoading(false);
       }
     },
-    [toast]
+    [toast, detailGuard]
   );
 
   // Key form reset and initial fetch strictly on [caseId] so parent re-renders
@@ -56,9 +71,11 @@ export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
       setConfirmVoid(false);
       loadDetail(caseId);
     } else {
+      detailGuard.abort();
       setDetail(null);
+      setLoading(false);
     }
-  }, [caseId, loadDetail]);
+  }, [caseId, loadDetail, detailGuard]);
 
   useFocusTrap(dialogRef, Boolean(caseId));
   useModalEscape(Boolean(caseId), () => onCloseRef.current?.(), busy);
@@ -112,6 +129,7 @@ export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
   };
 
   const c = detail?.case;
+  const isVoidable = Boolean(c && VOIDABLE_ACTIONS.has(c.action));
 
   return (
     <>
@@ -268,7 +286,7 @@ export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
               </div>
 
               {/* Void Case */}
-              {!c.voided_at && (
+              {!c.voided_at && isVoidable && (
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -308,6 +326,11 @@ export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
                     {busy ? 'Voiding...' : `Void Case #${caseId}`}
                   </button>
                 </form>
+              )}
+              {!c.voided_at && !isVoidable && (
+                <p className="rounded-xl bg-inset/50 border border-line px-4 py-3 text-xs text-ink-muted">
+                  This log entry records an operational action and cannot be voided via /modundo.
+                </p>
               )}
             </>
           )}

@@ -60,11 +60,15 @@ export function GuildProvider({ user, enabled, children }) {
       setError(null);
       const data = await apiFetch('/api/auth/guilds', { signal });
       if (!isCurrent()) return null;
-      setConnectedGuilds(data.connected_guilds || []);
+      const nextConnected = data.connected_guilds || [];
+      setConnectedGuilds(nextConnected);
       setInvitableGuilds(data.invitable_guilds || []);
       setPrimaryGuildId(data.primary_guild_id || null);
       setBotClientId(data.bot_client_id || null);
       setAllowlistEnabled(Boolean(data.allowlist_enabled));
+      setSelectedGuildIdState((prev) =>
+        prev && nextConnected.some((g) => g.guild_id === prev) ? prev : null
+      );
       setLoadedOnce(true);
       setError(null);
       return data;
@@ -138,6 +142,7 @@ export function GuildProvider({ user, enabled, children }) {
       activeGuild,
       loading,
       loadedOnce,
+      guildsLoaded: loadedOnce,
       error,
       selectGuild,
       resolveDefaultGuildId,

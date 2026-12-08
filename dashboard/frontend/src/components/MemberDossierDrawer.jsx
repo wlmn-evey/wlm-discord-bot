@@ -54,6 +54,12 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
   const tabRefs = useRef([]);
   const tabPrefix = useId();
   const dossierGuard = useAbortableRequest();
+  const activeUserIdRef = useRef(target?.userId || null);
+  const inFlightNoteRef = useRef(false);
+  const inFlightDeleteRef = useRef(false);
+  const inFlightResolveRef = useRef(false);
+
+  activeUserIdRef.current = target?.userId || null;
 
   const canModerate = Boolean(
     user?.capabilities && (user.capabilities.is_admin || user.capabilities.is_moderator)
@@ -91,6 +97,8 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
   useEffect(() => {
     setActiveTab('overview');
     setNoteText('');
+    setDeleteNoteTarget(null);
+    setResolvingWarnId(null);
     setDossier(null);
     setError(null);
     if (target?.userId && canModerate) {
@@ -113,51 +121,65 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
   const isBanned = Boolean(dossier?.ban_info?.banned);
   const isSplatted = Boolean(dossier?.tomato?.splatted_until);
 
-  const refreshAfterAction = () => {
-    if (!target?.userId) return;
-    loadDossier(target.userId, { silent: true });
+  const refreshAfterAction = (expectedUserId = target?.userId) => {
     notifyMutation();
+    if (!expectedUserId || activeUserIdRef.current !== expectedUserId) return;
+    loadDossier(expectedUserId, { silent: true });
   };
 
   const handleAddNote = async (e) => {
     e.preventDefault();
-    if (!noteText.trim()) return;
+    const submittedUserId = target?.userId;
+    const trimmed = noteText.trim();
+    if (inFlightNoteRef.current || savingNote || !trimmed || !submittedUserId) return;
+    inFlightNoteRef.current = true;
     try {
       setSavingNote(true);
-      await apiFetch(`/api/members/${encodeURIComponent(target.userId)}/notes`, {
+      await apiFetch(`/api/members/${encodeURIComponent(submittedUserId)}/notes`, {
         method: 'POST',
-        body: JSON.stringify({ content: noteText.trim() }),
+        body: JSON.stringify({ content: trimmed }),
       });
-      setNoteText('');
+      if (activeUserIdRef.current === submittedUserId) {
+        setNoteText('');
+      }
       toast.success('Added private staff note.');
-      refreshAfterAction();
+      refreshAfterAction(submittedUserId);
     } catch (err) {
       toast.error(err.message);
     } finally {
+      inFlightNoteRef.current = false;
       setSavingNote(false);
     }
   };
 
   const handleDeleteNote = async () => {
-    if (!deleteNoteTarget) return;
+    const submittedUserId = target?.userId;
+    const targetNote = deleteNoteTarget;
+    if (inFlightDeleteRef.current || deletingNote || !targetNote || !submittedUserId) return;
+    inFlightDeleteRef.current = true;
     try {
       setDeletingNote(true);
       await apiFetch(
-        `/api/members/${encodeURIComponent(target.userId)}/notes/${deleteNoteTarget.id}`,
+        `/api/members/${encodeURIComponent(submittedUserId)}/notes/${targetNote.id}`,
         { method: 'DELETE' }
       );
-      toast.success(`Deleted staff note #${deleteNoteTarget.id} and recorded it in the moderation log.`);
-      setDeleteNoteTarget(null);
-      refreshAfterAction();
+      toast.success(`Deleted staff note #${targetNote.id} and recorded it in the moderation log.`);
+      if (activeUserIdRef.current === submittedUserId) {
+        setDeleteNoteTarget(null);
+      }
+      refreshAfterAction(submittedUserId);
     } catch (err) {
       toast.error(err.message);
     } finally {
+      inFlightDeleteRef.current = false;
       setDeletingNote(false);
     }
   };
 
   const handleQuickResolveWarn = async (warnId) => {
-    if (resolvingWarnId !== null) return;
+    const submittedUserId = target?.userId;
+    if (inFlightResolveRef.current || resolvingWarnId !== null || !submittedUserId) return;
+    inFlightResolveRef.current = true;
     try {
       setResolvingWarnId(warnId);
       await apiFetch(`/api/flags/${warnId}/resolve`, {
@@ -165,10 +187,11 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
         body: JSON.stringify({}),
       });
       toast.success(`Resolved warning #${warnId}.`);
-      refreshAfterAction();
+      refreshAfterAction(submittedUserId);
     } catch (err) {
       toast.error(err.message);
     } finally {
+      inFlightResolveRef.current = false;
       setResolvingWarnId(null);
     }
   };
@@ -351,7 +374,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                   <>
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                       <div className="wlm-inset p-3">
-                        <p className="text-[10px] uppercase tracking-wider text-ink-muted">Level &amp; XP</p>
+                        <p className="text-[11px] uppercase tracking-wider text-ink-muted">Level &amp; XP</p>
                         <p className="text-base font-bold text-ink mt-0.5 tabular-nums">
                           Lv {dossier.level}
                         </p>
@@ -360,14 +383,14 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                         </p>
                       </div>
                       <div className="wlm-inset p-3">
-                        <p className="text-[10px] uppercase tracking-wider text-ink-muted">Activity</p>
+                        <p className="text-[11px] uppercase tracking-wider text-ink-muted">Activity</p>
                         <p className="text-base font-bold text-ink mt-0.5 tabular-nums">
                           {formatNumber(dossier.message_count)}
                         </p>
                         <p className="text-[11px] text-ink-muted">messages</p>
                       </div>
                       <div className="wlm-inset p-3">
-                        <p className="text-[10px] uppercase tracking-wider text-ink-muted">Warnings</p>
+                        <p className="text-[11px] uppercase tracking-wider text-ink-muted">Warnings</p>
                         <p className="text-base font-bold text-ink mt-0.5 tabular-nums">
                           {dossier.warnings.filter((w) => w.is_active).length} active
                         </p>
@@ -376,7 +399,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                         </p>
                       </div>
                       <div className="wlm-inset p-3">
-                        <p className="text-[10px] uppercase tracking-wider text-ink-muted">Tomato Coins</p>
+                        <p className="text-[11px] uppercase tracking-wider text-ink-muted">Tomato Coins</p>
                         <p className="text-base font-bold text-ochre-ink mt-0.5 tabular-nums">
                           {formatNumber(dossier.tomato?.coins ?? 0)}c
                         </p>

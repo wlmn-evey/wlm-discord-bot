@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#f8f7f2" />
-    <meta name="description" content="Wanna Learn More Network Discord Bot Staff Dashboard and Member Portals" />
-    <meta property="og:title" content="WLM Staff Dashboard" />
-    <meta property="og:description" content="Wanna Learn More Network community dashboard and member portals." />
+    <meta name="theme-color" content="#fafaf7" />
+    <meta name="description" content="Wanna Learn More Network Discord Bot Staff Console and Member Hub" />
+    <meta property="og:title" content="WLM Staff Console" />
+    <meta property="og:description" content="Wanna Learn More Network staff console and member portals." />
     <meta property="og:image" content="/wlmn-og.png" />
     <meta property="og:type" content="website" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
@@ -19,12 +19,12 @@
       href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Mono:wght@400..700&family=Atkinson+Hyperlegible+Next:ital,wght@0,300..700;1,400..700&family=Recursive:wght,CASL@500..900,0..1&display=swap"
       rel="stylesheet"
     />
-    <title>WLM Staff Dashboard</title>
+    <title>WLM Staff Console</title>
     <script>
       (function () {
         try {
           var root = document.documentElement;
-          // Sunlit Light Mode is the default for first-time visitors (overridable to Dark or Auto).
+          // Light mode is the default for first-time visitors (overridable to Dark or Auto).
           var storedTheme = localStorage.getItem('wlm_theme') || 'light';
           var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
           var resolvedTheme =
@@ -38,7 +38,7 @@
 
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) {
-            meta.setAttribute('content', resolvedTheme === 'light' ? '#f8f7f2' : '#11171a');
+            meta.setAttribute('content', resolvedTheme === 'light' ? '#fafaf7' : '#12181b');
           }
 
           var storedMotion = localStorage.getItem('wlm_motion') || 'system';

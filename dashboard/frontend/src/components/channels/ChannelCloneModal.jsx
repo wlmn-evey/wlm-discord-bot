@@ -28,7 +28,8 @@ function ChannelCloneModal({
 
   useEffect(() => {
     if (!open || !sourceChannel) return;
-    const defaultName = `${sourceChannel.name}-copy`.slice(0, 100);
+    const baseName = Array.from(sourceChannel.name || '').slice(0, 95).join('');
+    const defaultName = `${baseName}-copy`;
     setName(defaultName);
     setParentId(sourceChannel.parent_id || '');
     setCopyPermissions(false);
@@ -44,6 +45,10 @@ function ChannelCloneModal({
     const trimmed = name.trim();
     if (!trimmed) {
       setError('Enter a name for the cloned channel.');
+      return;
+    }
+    if (Array.from(trimmed).length > 100) {
+      setError('Channel name cannot exceed 100 characters.');
       return;
     }
     setError('');
@@ -112,7 +117,7 @@ function ChannelCloneModal({
                   id="clone-channel-name"
                   type="text"
                   required
-                  maxLength={100}
+                  maxLength={200}
                   disabled={busy}
                   value={name}
                   onChange={(e) => setName(e.target.value)}

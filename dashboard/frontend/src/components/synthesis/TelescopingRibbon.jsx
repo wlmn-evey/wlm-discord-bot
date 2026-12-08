@@ -1,11 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { usePreferences } from '../../context/PreferencesContext';
 
 /**
- * Kinetic Departure Board Telescoping Telemetry Ribbon.
+ * Sticky Staff Summary Ribbon.
  * Tracks the active scroll container (`#main-content` inside the staff shell, or `window`)
- * and reveals compact live telemetry counters + a 2px Lagoon Teal scroll-progress hairline
- * as the opening Dispatch Header scrolls past `thresholdPx`.
+ * and reveals compact live counters + a 2px scroll-progress hairline driven via rAF/CSS custom
+ * property without per-scroll React re-renders.
  */
 export function TelescopingRibbon({
   title,
@@ -19,7 +19,8 @@ export function TelescopingRibbon({
 }) {
   const { isCalmMotion } = usePreferences();
   const [compact, setCompact] = useState(false);
-  const [progress, setProgress] = useState(0);
+  const ribbonRef = useRef(null);
+  const progressBarRef = useRef(null);
 
   useEffect(() => {
     const container = scrollContainerId ? document.getElementById(scrollContainerId) : null;
@@ -29,12 +30,20 @@ export function TelescopingRibbon({
     const sync = () => {
       rafId = null;
       const scrollTop = container ? container.scrollTop : window.scrollY;
-      const maxScroll = container
-        ? Math.max(1, container.scrollHeight - container.clientHeight)
-        : Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      const rawMax = container
+        ? container.scrollHeight - container.clientHeight
+        : document.documentElement.scrollHeight - window.innerHeight;
+      const ratio = rawMax > 0 ? Math.max(0, Math.min(1, scrollTop / rawMax)) : 0;
 
-      setCompact(scrollTop >= thresholdPx);
-      setProgress(Math.max(0, Math.min(100, Math.round((scrollTop / maxScroll) * 100))));
+      const nextCompact = scrollTop >= thresholdPx;
+      setCompact((prev) => (prev === nextCompact ? prev : nextCompact));
+
+      if (ribbonRef.current) {
+        ribbonRef.current.style.setProperty('--wlm-scroll-progress', String(ratio));
+      }
+      if (progressBarRef.current) {
+        progressBarRef.current.style.transform = `scaleX(${ratio})`;
+      }
     };
 
     const onScroll = () => {
@@ -46,9 +55,23 @@ export function TelescopingRibbon({
     sync();
     target.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('resize', onScroll, { passive: true });
+
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onScroll) : null;
+    if (ro) {
+      if (container) {
+        ro.observe(container);
+        if (container.firstElementChild) {
+          ro.observe(container.firstElementChild);
+        }
+      } else if (document.documentElement) {
+        ro.observe(document.documentElement);
+      }
+    }
+
     return () => {
       target.removeEventListener('scroll', onScroll);
       window.removeEventListener('resize', onScroll);
+      ro?.disconnect();
       if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
   }, [scrollContainerId, thresholdPx]);
@@ -63,6 +86,7 @@ export function TelescopingRibbon({
 
   return (
     <div
+      ref={ribbonRef}
       data-compact={compact ? 'true' : 'false'}
       className="sticky top-0 z-20 bg-card/96 backdrop-blur-xs border-b border-line"
     >
@@ -139,9 +163,10 @@ export function TelescopingRibbon({
       {/* 2px Lagoon Teal Scroll-Progress Hairline */}
       <div aria-hidden="true" className="h-[2px] w-full bg-line/70 overflow-hidden">
         <div
+          ref={progressBarRef}
           className="h-full bg-accent origin-left"
           style={{
-            transform: `scaleX(${progress / 100})`,
+            transform: 'scaleX(0)',
             transition: isCalmMotion ? 'none' : 'transform 110ms linear',
           }}
         />

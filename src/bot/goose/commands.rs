@@ -5,6 +5,7 @@ use tracing::warn;
 
 use crate::bot::busy::send_ephemeral_with_share;
 use crate::bot::moderation::invoker_display_name;
+use crate::bot::privacy::humanize_restriction_type;
 use crate::bot::tomato_game::{apply_splatted_status, refund_user_cooldown};
 use crate::bot::ui::{
     container, divider, safe_v2_text, send_v2_deferred, text, v2_channel_message,
@@ -144,7 +145,7 @@ async fn autocomplete_goose_ammo<'a>(
     serenity::CreateAutocompleteResponse::new().set_choices(choices)
 }
 
-/// Wild Goose Chaos Events — check status, feed the goose, fire 72h special ammo, and view stats
+/// Wild Goose Chaos Events: check status, feed the goose, fire 72h special ammo, and view stats
 #[poise::command(
     slash_command,
     guild_only,
@@ -167,6 +168,7 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
         None => (DEFAULT_FEED_COOLDOWN_SECONDS, DEFAULT_AMMO_EXPIRY_HOURS),
     };
     let feed_cd_label = format_cooldown_short(feed_cd_secs);
+    let game_opt_out_label = humanize_restriction_type("game_participation");
 
     let body = format!(
         "A mischievous royal goose occasionally waddles into the server during Tomato Game play (**`/tomato`**, **`/basil`**, or **`/caprese`**) and unleashes 2–6 hours of collaborative chaos!\n\n\
@@ -188,7 +190,7 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
          • 🎺 **The Honkinator** · Unleashes a loud cosmetic HONK at someone\n\n\
          **Cozy & Privacy Protections**\n\
          • **🌿 Basil-Only** players are shielded from Goose splats and offensive ammo while staying eligible for Gifts, Blessings, and Honks.\n\
-         • Members opted out via `/privacy opt-out` (`game_participation`) are fully excluded."
+         • Members who opted out of **{game_opt_out_label}** in `/privacy opt-out` are fully excluded."
     );
 
     let card = vec![container(
@@ -237,7 +239,7 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
                     text(format!("## 🪿 {} Is Wrapping Up!", rampage.goose_name)),
                     divider(),
                     text(
-                        "The rampage has just finished and **The Goose Gazette** is going to press — check the Goose channel in a moment for the final recap and Goose Crew ammo drops!",
+                        "The rampage has just finished and **The Goose Gazette** is going to press. Check the Goose channel in a moment for the final recap and Goose Crew ammo drops!",
                     ),
                 ],
             )];
@@ -271,7 +273,7 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
             let card = vec![container(
                 Color::from_rgb(139, 92, 246),
                 vec![
-                    text("## 🪿 All Clear — No Goose Active"),
+                    text("## 🪿 All Clear: No Goose Active"),
                     divider(),
                     text(format!(
                         "No goose is prowling the server right now.\n\n\
@@ -643,7 +645,7 @@ pub async fn use_ammo(
             return reject_use_ammo(
                 ctx,
                 format!(
-                    "Only **💣 Splat Grenade** can hit multiple targets — **{} {}** takes 1 target.",
+                    "Only **💣 Splat Grenade** can hit multiple targets. **{} {}** takes 1 target.",
                     ammo_type.emoji(),
                     ammo_type.display_name()
                 ),
@@ -657,7 +659,7 @@ pub async fn use_ammo(
             return reject_use_ammo(
                 ctx,
                 format!(
-                    "Only **💣 Splat Grenade** can hit multiple targets — **{} {}** takes 1 target.",
+                    "Only **💣 Splat Grenade** can hit multiple targets. **{} {}** takes 1 target.",
                     ammo_type.emoji(),
                     ammo_type.display_name()
                 ),
@@ -679,7 +681,7 @@ pub async fn use_ammo(
         if !seen_ids.insert(t.user.id) {
             return reject_use_ammo(
                 ctx,
-                "Pick distinct targets — you listed the same member twice!",
+                "Pick distinct targets. You listed the same member twice!",
             )
             .await;
         }
@@ -845,7 +847,7 @@ pub async fn use_ammo(
                         text("## 🥷 SPLAT from the Shadows!"),
                         divider(),
                         text(format!(
-                            "A **Stealth Tomato** flew out of nowhere and nailed <@{}> — whoever threw it vanished without a trace!{splat_line}",
+                            "A **Stealth Tomato** flew out of nowhere and nailed <@{}>, and whoever threw it vanished without a trace!{splat_line}",
                             t.user.id.get()
                         )),
                         text(
@@ -961,7 +963,7 @@ pub async fn use_ammo(
                         .ok()
                         .flatten();
                 let tag = until
-                    .map(|u| format!(" — **🍅 SPLATTED** *(fades <t:{u}:R>)*"))
+                    .map(|u| format!(" · **🍅 SPLATTED** *(fades <t:{u}:R>)*"))
                     .unwrap_or_default();
                 hit_lines.push(format!("• <@{}>{tag}", t.user.id.get()));
             }
@@ -1075,7 +1077,7 @@ pub async fn use_ammo(
                     text("## 🎺 THE HONKINATOR HAS SPOKEN"),
                     divider(),
                     text(format!("{line}\n\n{remaining_note}")),
-                    text("-# Pure acoustic goose chaos — zero splats, maximum volume."),
+                    text("-# Pure acoustic goose chaos: zero splats, maximum volume."),
                 ],
             )];
             send_v2_deferred(
@@ -1137,7 +1139,7 @@ pub async fn arsenal(ctx: BotContext<'_>) -> Result<(), BotError> {
                 None => (item.expires_at.clone(), ""),
             };
             lines.push(format!(
-                "• **{} {}** — **×{}**{uses_str} · expires {exp_str}{soon_badge}\n  *{}*",
+                "• **{} {}** · **×{}**{uses_str} · expires {exp_str}{soon_badge}\n  *{}*",
                 ammo.emoji(),
                 ammo.display_name(),
                 item.quantity,
@@ -1259,7 +1261,7 @@ pub async fn history(ctx: BotContext<'_>) -> Result<(), BotError> {
                 format!(" · {}", crowns.join(" · "))
             };
             lines.push(format!(
-                "{} **{}** — {when} *({} actions, {} feeds)*{crown_suffix}",
+                "{} **{}** · {when} *({} actions, {} feeds)*{crown_suffix}",
                 chaos.emoji(),
                 r.goose_name,
                 r.total_actions,

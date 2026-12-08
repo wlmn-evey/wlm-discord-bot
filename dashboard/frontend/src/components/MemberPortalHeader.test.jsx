@@ -21,16 +21,32 @@ describe('MemberPortalHeader & ComfortControls popover', () => {
     );
   }
 
-  it('does not apply overflow-hidden to <header> so ComfortControls popover is never clipped', () => {
-    renderHeader();
+  it('uses flat Synthesis hairline framing with font-atlas wordmark, zero MolecularField canvas, and no overflow-hidden', () => {
+    const { container } = renderHeader({
+      activePortal: 'profile',
+      selectedGuildId: '123456789012345678',
+    });
 
     const header = screen.getByRole('banner');
+    expect(header.className).toContain('bg-card');
+    expect(header.className).toContain('border-line');
+    expect(header.className).toContain('rounded-2xl');
+    expect(header.className).not.toMatch(/\bwlm-surface\b/);
     expect(header.className).not.toMatch(/\boverflow-hidden\b/);
+    expect(header.querySelector('canvas')).toBeNull();
 
-    // Decorative ambient backdrop isolates its own overflow-hidden clip layer
-    const backdrop = header.querySelector('[aria-hidden="true"]');
-    expect(backdrop).not.toBeNull();
-    expect(backdrop.className).toMatch(/\boverflow-hidden\b/);
+    const wordmark = screen.getByText('Wanna Learn More Network');
+    expect(wordmark.className).toContain('font-atlas');
+    expect(wordmark.className).not.toContain('font-display');
+
+    const profileLink = screen.getByRole('link', { name: /profile/i });
+    expect(profileLink).toHaveAttribute('aria-current', 'page');
+    expect(profileLink).toHaveAttribute('href', '/profile?guild_id=123456789012345678');
+
+    const policyLink = screen.getByRole('link', { name: /privacy policy/i });
+    expect(policyLink).toHaveAttribute('href', '/legal/privacy?guild_id=123456789012345678');
+
+    expect(container.textContent).not.toMatch(/—/);
   });
 
   it('opens and closes the ComfortControls popover cleanly and supports keyboard radiogroup navigation', async () => {

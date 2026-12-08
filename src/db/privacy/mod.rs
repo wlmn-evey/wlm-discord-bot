@@ -210,7 +210,7 @@ pub fn dsr_type_label(key: &str) -> Option<&'static str> {
 pub fn erasure_action_label(action: &str) -> &'static str {
     match action {
         "hard_delete" => "Deleted",
-        "anonymize" | "sentinel" => "Anonymised",
+        "anonymize" | "sentinel" => "Anonymized",
         "exempt" => "Kept for legal reasons",
         "retained_shared_network" => "Retained (shared network)",
         _ => "Processed",
@@ -415,5 +415,12 @@ mod tests {
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
         assert_eq!(h1.len(), 64);
+    }
+
+    #[test]
+    fn erasure_action_label_uses_consistent_us_spelling() {
+        assert_eq!(erasure_action_label("anonymize"), "Anonymized");
+        assert_eq!(erasure_action_label("sentinel"), "Anonymized");
+        assert_eq!(erasure_action_label("hard_delete"), "Deleted");
     }
 }

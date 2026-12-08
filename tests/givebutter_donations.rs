@@ -1356,3 +1356,250 @@ async fn givebutter_reconciliation_handles_over_25_pages_and_deduplicates_trunca
         recent_after_expiry
     ));
 }
+
+#[tokio::test]
+async fn givebutter_reconciliation_recovers_from_429_and_marks_mid_pagination_failures_as_failed() {
+    use axum::response::IntoResponse;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wlm_discord_bot::bot::donations::reconcile::run_donation_reconciliation;
+
+    // 1. Transient HTTP 429 with Retry-After: 0 on page 2 recovers cleanly during full reconciliation.
+    let retry_hits = Arc::new(AtomicUsize::new(0));
+    let retry_hits_bg = Arc::clone(&retry_hits);
+    let mock_429_ok = Router::new().route(
+        "/transactions",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let retry_hits = Arc::clone(&retry_hits_bg);
+            async move {
+                let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                if page == 2 && retry_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(header::RETRY_AFTER, "0")],
+                        Json(json!({ "message": "Slow down" })),
+                    )
+                        .into_response();
+                }
+                let next = if page < 2 {
+                    json!("http://mock/transactions?page=2")
+                } else {
+                    Value::Null
+                };
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "data": [{
+                            "id": format!("gb_reconcile_429_p{page}"),
+                            "amount": 25.0,
+                            "currency": "USD",
+                            "status": "succeeded",
+                            "created_at": "2026-12-01T12:00:00Z",
+                            "contact": { "email": format!("retry-rec-{page}@example.org") }
+                        }],
+                        "links": { "next": next },
+                        "meta": { "current_page": page, "last_page": 2, "total": 2 }
+                    })),
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let l_ok = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_ok = l_ok.local_addr().unwrap();
+    let _s_ok = AbortOnDrop(tokio::spawn(async move {
+        let _ = axum::serve(l_ok, mock_429_ok).await;
+    }));
+
+    let mut extra = HashMap::new();
+    extra.insert("GIVEBUTTER_API_KEY".into(), "gb_test_api_key".into());
+    extra.insert(
+        "GIVEBUTTER_API_BASE_URL".into(),
+        format!("http://{addr_ok}"),
+    );
+    let mut state = test_state_with_overrides(extra).await;
+    state.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let run_ok = run_donation_reconciliation(&state, GUILD_ID, "scheduler")
+        .await
+        .unwrap();
+    assert_eq!(retry_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(run_ok.provider_count, 2);
+    assert_eq!(run_ok.records_upserted, 2);
+    assert!(run_ok.error_message.is_none());
+
+    // 2. Persistent HTTP 429 on page 2 exhausts retries and records status == "failed".
+    let exhaust_hits = Arc::new(AtomicUsize::new(0));
+    let exhaust_hits_bg = Arc::clone(&exhaust_hits);
+    let mock_429_fail = Router::new().route(
+        "/transactions",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let exhaust_hits = Arc::clone(&exhaust_hits_bg);
+            async move {
+                let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                if page == 2 {
+                    exhaust_hits.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(header::RETRY_AFTER, "0")],
+                        Json(json!({ "message": "Persistent 429" })),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "data": [{
+                            "id": "gb_reconcile_429_fail_p1",
+                            "amount": 10.0,
+                            "currency": "USD",
+                            "status": "succeeded",
+                            "created_at": "2026-12-01T12:00:00Z",
+                            "contact": { "email": "fail429@example.org" }
+                        }],
+                        "links": { "next": "http://mock/transactions?page=2" },
+                        "meta": { "current_page": 1, "last_page": 2, "total": 2 }
+                    })),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let l_429 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_429 = l_429.local_addr().unwrap();
+    let _s_429 = AbortOnDrop(tokio::spawn(async move {
+        let _ = axum::serve(l_429, mock_429_fail).await;
+    }));
+    let mut cfg_429 = state.config.clone();
+    cfg_429.givebutter_api_base_url = format!("http://{addr_429}");
+    let mut state_429 = AppState::new(
+        state.pool.clone(),
+        cfg_429,
+        vec![],
+        CancellationToken::new(),
+    );
+    state_429.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let run_429 = run_donation_reconciliation(&state_429, GUILD_ID, "scheduler")
+        .await
+        .unwrap();
+    assert_eq!(run_429.status, "failed");
+    assert_eq!(exhaust_hits.load(Ordering::SeqCst), 5);
+    assert!(
+        run_429
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("HTTP 429 on page 2")
+    );
+
+    // 3. Mid-pagination HTTP 500 and invalid JSON both finalize the run as "failed".
+    let mock_500 = Router::new().route(
+        "/transactions",
+        get(|Query(params): Query<HashMap<String, String>>| async move {
+            let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+            if page == 2 {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "server error" })),
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "data": [{
+                        "id": "gb_reconcile_500_p1",
+                        "amount": 10.0,
+                        "currency": "USD",
+                        "status": "succeeded",
+                        "created_at": "2026-12-01T12:00:00Z",
+                        "contact": { "email": "fail500@example.org" }
+                    }],
+                    "links": { "next": "http://mock/transactions?page=2" },
+                    "meta": { "current_page": 1, "last_page": 2, "total": 2 }
+                })),
+            )
+                .into_response()
+        }),
+    );
+    let l_500 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_500 = l_500.local_addr().unwrap();
+    let _s_500 = AbortOnDrop(tokio::spawn(async move {
+        let _ = axum::serve(l_500, mock_500).await;
+    }));
+    let mut cfg_500 = state.config.clone();
+    cfg_500.givebutter_api_base_url = format!("http://{addr_500}");
+    let mut state_500 = AppState::new(
+        state.pool.clone(),
+        cfg_500,
+        vec![],
+        CancellationToken::new(),
+    );
+    state_500.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let run_500 = run_donation_reconciliation(&state_500, GUILD_ID, "scheduler")
+        .await
+        .unwrap();
+    assert_eq!(run_500.status, "failed");
+    assert!(
+        run_500
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("HTTP 500 on page 2")
+    );
+
+    let mock_bad_json = Router::new().route(
+        "/transactions",
+        get(|Query(params): Query<HashMap<String, String>>| async move {
+            let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+            if page == 2 {
+                return (StatusCode::OK, "{broken-json").into_response();
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "data": [{
+                        "id": "gb_reconcile_badjson_p1",
+                        "amount": 10.0,
+                        "currency": "USD",
+                        "status": "succeeded",
+                        "created_at": "2026-12-01T12:00:00Z",
+                        "contact": { "email": "badjson@example.org" }
+                    }],
+                    "links": { "next": "http://mock/transactions?page=2" },
+                    "meta": { "current_page": 1, "last_page": 2, "total": 2 }
+                })),
+            )
+                .into_response()
+        }),
+    );
+    let l_bad = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_bad = l_bad.local_addr().unwrap();
+    let _s_bad = AbortOnDrop(tokio::spawn(async move {
+        let _ = axum::serve(l_bad, mock_bad_json).await;
+    }));
+    let mut cfg_bad = state.config.clone();
+    cfg_bad.givebutter_api_base_url = format!("http://{addr_bad}");
+    let mut state_bad = AppState::new(
+        state.pool.clone(),
+        cfg_bad,
+        vec![],
+        CancellationToken::new(),
+    );
+    state_bad.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let run_bad = run_donation_reconciliation(&state_bad, GUILD_ID, "scheduler")
+        .await
+        .unwrap();
+    assert_eq!(run_bad.status, "failed");
+    assert!(
+        run_bad
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Failed to parse Givebutter API response JSON")
+    );
+}

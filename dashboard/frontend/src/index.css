@@ -84,14 +84,10 @@
 
 :root {
   --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
-  --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
 
   --dur-instant: 110ms;
   --dur-fast: 170ms;
-  --dur-normal: 240ms;
-  --dur-slow: 340ms;
 
   /* Comfortable spacing scale (default) */
   --wlm-page-pad: 1.75rem;
@@ -118,9 +114,9 @@
 }
 
 /* ============================================================================
- * SUNLIT ATELIER LIGHT MODE (Default & [data-theme="light"])
- * Bright, airy alabaster daylight with crisp pearl cards, diffused ambient
- * shadows, Botanical Lagoon Teal primary, and delicate Morning Sunbeam warmth
+ * WLMN SYNTHESIS LIGHT MODE (Default & [data-theme="light"])
+ * Warm rag-paper daylight with crisp 1px hairlines, Lagoon Teal primary,
+ * and calibrated art-directed bands
  * ============================================================================ */
 :root,
 [data-theme="light"] {
@@ -199,9 +195,6 @@
   --shadow-card:
     0 1px 2px oklch(0.24 0.02 200 / 0.04),
     0 8px 24px -12px oklch(0.24 0.02 200 / 0.08);
-  --shadow-card-hover:
-    0 2px 6px oklch(0.24 0.02 200 / 0.06),
-    0 14px 32px -12px oklch(0.35 0.06 192 / 0.15);
   --shadow-popover:
     0 16px 40px -8px oklch(0.22 0.02 200 / 0.14),
     0 4px 12px -2px oklch(0.22 0.02 200 / 0.06);
@@ -210,178 +203,14 @@
     0 8px 20px -4px oklch(0.20 0.02 200 / 0.08);
   --scrim: oklch(0.18 0.018 205 / 0.34);
   --surface-rim: inset 0 1px 0 oklch(1 0 0 / 0.9);
-  --spotlight-glow: oklch(0.74 0.085 192 / 0.16);
   --atelier-aura:
     radial-gradient(62% 52% at 14% 0%, oklch(0.945 0.036 192 / 0.65) 0%, transparent 72%),
     radial-gradient(50% 44% at 88% 8%, oklch(0.962 0.040 82 / 0.55) 0%, transparent 70%);
-
-  /* Calibrated Light Mode compatibility mapping for all existing pages */
-  --color-gray-950: oklch(0.940 0.007 190);
-  --color-gray-900: oklch(0.966 0.005 188);
-  --color-gray-800: oklch(0.997 0.002 105);
-  --color-gray-700: oklch(0.935 0.008 190);
-  --color-gray-600: oklch(0.885 0.010 190);
-  --color-gray-500: oklch(0.50 0.012 205);
-  --color-gray-400: oklch(0.435 0.012 205);
-  --color-gray-300: oklch(0.32 0.014 205);
-  --color-gray-200: oklch(0.235 0.015 205);
-  --color-gray-100: oklch(0.195 0.016 205);
-  --color-gray-50: oklch(0.17 0.016 205);
-
-  --color-slate-950: oklch(0.940 0.007 190);
-  --color-slate-900: oklch(0.966 0.005 188);
-  --color-slate-800: oklch(0.997 0.002 105);
-  --color-slate-700: oklch(0.935 0.008 190);
-  --color-slate-600: oklch(0.885 0.010 190);
-  --color-slate-400: oklch(0.435 0.012 205);
-  --color-slate-300: oklch(0.32 0.014 205);
-  --color-slate-200: oklch(0.235 0.015 205);
-
-  --color-indigo-950: oklch(0.950 0.026 192);
-  --color-indigo-900: oklch(0.932 0.032 192);
-  --color-indigo-800: oklch(0.892 0.044 192);
-  --color-indigo-700: oklch(0.56 0.080 192);
-  --color-indigo-600: oklch(0.485 0.112 192);
-  --color-indigo-500: oklch(0.425 0.115 192);
-  --color-indigo-400: oklch(0.43 0.105 192);
-  --color-indigo-300: oklch(0.38 0.102 192);
-  --color-indigo-200: oklch(0.33 0.092 192);
-  --color-indigo-100: oklch(0.28 0.082 192);
-
-  --color-emerald-950: oklch(0.952 0.026 156);
-  --color-emerald-900: oklch(0.935 0.032 156);
-  --color-emerald-800: oklch(0.89 0.045 156);
-  --color-emerald-700: oklch(0.70 0.075 156);
-  --color-emerald-600: oklch(0.46 0.105 156);
-  --color-emerald-500: oklch(0.40 0.108 156);
-  --color-emerald-400: oklch(0.42 0.098 156);
-  --color-emerald-300: oklch(0.37 0.094 156);
-  --color-emerald-200: oklch(0.33 0.086 156);
-  --color-emerald-100: oklch(0.28 0.076 156);
-
-  --color-green-950: oklch(0.952 0.026 156);
-  --color-green-900: oklch(0.935 0.032 156);
-  --color-green-700: oklch(0.70 0.075 156);
-  --color-green-600: oklch(0.46 0.105 156);
-  --color-green-500: oklch(0.40 0.108 156);
-  --color-green-400: oklch(0.42 0.098 156);
-  --color-green-300: oklch(0.37 0.094 156);
-  --color-green-200: oklch(0.33 0.086 156);
-
-  --color-amber-950: oklch(0.960 0.036 82);
-  --color-amber-900: oklch(0.945 0.044 80);
-  --color-amber-800: oklch(0.90 0.058 78);
-  --color-amber-700: oklch(0.74 0.092 74);
-  --color-amber-600: oklch(0.53 0.122 66);
-  --color-amber-500: oklch(0.47 0.125 64);
-  --color-amber-400: oklch(0.48 0.118 66);
-  --color-amber-300: oklch(0.43 0.110 64);
-  --color-amber-200: oklch(0.38 0.102 62);
-  --color-amber-100: oklch(0.33 0.092 60);
-
-  --color-yellow-950: oklch(0.962 0.036 88);
-  --color-yellow-900: oklch(0.948 0.046 86);
-  --color-yellow-700: oklch(0.74 0.092 78);
-  --color-yellow-600: oklch(0.52 0.120 70);
-  --color-yellow-500: oklch(0.47 0.122 68);
-  --color-yellow-400: oklch(0.47 0.112 68);
-  --color-yellow-300: oklch(0.42 0.104 66);
-  --color-yellow-200: oklch(0.38 0.096 64);
-
-  --color-red-950: oklch(0.954 0.026 22);
-  --color-red-900: oklch(0.938 0.034 22);
-  --color-red-800: oklch(0.895 0.048 22);
-  --color-red-700: oklch(0.52 0.148 24);
-  --color-red-600: oklch(0.49 0.152 24);
-  --color-red-500: oklch(0.44 0.152 24);
-  --color-red-400: oklch(0.47 0.140 24);
-  --color-red-300: oklch(0.43 0.134 24);
-  --color-red-200: oklch(0.38 0.122 24);
-  --color-red-100: oklch(0.34 0.108 24);
-
-  --color-rose-950: oklch(0.954 0.026 14);
-  --color-rose-900: oklch(0.938 0.034 14);
-  --color-rose-700: oklch(0.52 0.142 14);
-  --color-rose-600: oklch(0.49 0.148 14);
-  --color-rose-500: oklch(0.44 0.148 14);
-  --color-rose-400: oklch(0.47 0.135 14);
-  --color-rose-300: oklch(0.43 0.128 14);
-  --color-rose-200: oklch(0.38 0.118 14);
-
-  --color-sky-950: oklch(0.952 0.024 232);
-  --color-sky-900: oklch(0.935 0.030 232);
-  --color-sky-700: oklch(0.68 0.075 232);
-  --color-sky-600: oklch(0.46 0.102 232);
-  --color-sky-500: oklch(0.41 0.104 232);
-  --color-sky-400: oklch(0.43 0.096 232);
-  --color-sky-300: oklch(0.38 0.090 232);
-  --color-sky-200: oklch(0.34 0.082 232);
-
-  --color-teal-950: oklch(0.948 0.026 186);
-  --color-teal-900: oklch(0.930 0.032 186);
-  --color-teal-700: oklch(0.68 0.075 186);
-  --color-teal-600: oklch(0.47 0.102 186);
-  --color-teal-500: oklch(0.42 0.104 186);
-  --color-teal-400: oklch(0.42 0.096 186);
-  --color-teal-300: oklch(0.37 0.090 186);
-  --color-teal-200: oklch(0.33 0.082 186);
-
-  --color-cyan-950: oklch(0.950 0.024 205);
-  --color-cyan-900: oklch(0.932 0.030 205);
-  --color-cyan-400: oklch(0.43 0.096 205);
-  --color-cyan-300: oklch(0.38 0.090 205);
-  --color-cyan-200: oklch(0.34 0.082 205);
-
-  --color-blue-950: oklch(0.950 0.024 248);
-  --color-blue-900: oklch(0.932 0.030 248);
-  --color-blue-600: oklch(0.47 0.122 248);
-  --color-blue-500: oklch(0.42 0.124 248);
-  --color-blue-400: oklch(0.44 0.115 248);
-  --color-blue-300: oklch(0.39 0.110 248);
-  --color-blue-200: oklch(0.35 0.102 248);
-
-  --color-purple-950: oklch(0.952 0.024 300);
-  --color-purple-900: oklch(0.936 0.032 300);
-  --color-purple-600: oklch(0.47 0.130 300);
-  --color-purple-500: oklch(0.42 0.132 300);
-  --color-purple-400: oklch(0.45 0.122 300);
-  --color-purple-300: oklch(0.40 0.115 300);
-  --color-purple-200: oklch(0.36 0.105 300);
-
-  --color-violet-950: oklch(0.952 0.024 290);
-  --color-violet-900: oklch(0.936 0.032 290);
-  --color-violet-600: oklch(0.47 0.130 290);
-  --color-violet-400: oklch(0.45 0.122 290);
-  --color-violet-300: oklch(0.40 0.115 290);
-  --color-violet-200: oklch(0.36 0.105 290);
-
-  --color-orange-950: oklch(0.956 0.032 52);
-  --color-orange-900: oklch(0.940 0.040 52);
-  --color-orange-600: oklch(0.52 0.140 46);
-  --color-orange-400: oklch(0.47 0.130 46);
-  --color-orange-300: oklch(0.43 0.122 46);
-  --color-orange-200: oklch(0.38 0.112 46);
-
-  --color-pink-950: oklch(0.956 0.026 352);
-  --color-pink-900: oklch(0.940 0.034 352);
-  --color-pink-600: oklch(0.49 0.140 352);
-  --color-pink-500: oklch(0.45 0.140 352);
-  --color-pink-400: oklch(0.46 0.130 352);
-  --color-pink-300: oklch(0.42 0.122 352);
-  --color-pink-200: oklch(0.37 0.112 352);
-
-  --color-fuchsia-950: oklch(0.956 0.026 326);
-  --color-fuchsia-900: oklch(0.940 0.034 326);
-  --color-fuchsia-600: oklch(0.48 0.140 326);
-  --color-fuchsia-500: oklch(0.44 0.140 326);
-  --color-fuchsia-400: oklch(0.45 0.130 326);
-  --color-fuchsia-300: oklch(0.41 0.122 326);
-  --color-fuchsia-200: oklch(0.36 0.112 326);
 }
 
 /* ============================================================================
- * TWILIGHT OBSERVATORY DARK MODE ([data-theme="dark"])
- * Deep luminous obsidian-lagoon surfaces with delicate top-edge rim light
+ * WLMN SYNTHESIS DARK MODE ([data-theme="dark"])
+ * Deep obsidian-lagoon surfaces with Decision 3A AAA-contrast bright CTA fills
  * ============================================================================ */
 [data-theme="dark"] {
   --surface-rail: oklch(0.140 0.012 208);
@@ -422,10 +251,11 @@
   --ink-primary: oklch(0.945 0.006 95);
   --ink-secondary: oklch(0.80 0.008 95);
   --ink-muted: oklch(0.675 0.008 195);
-  --ink-on-accent: oklch(0.99 0.004 95);
+  /* Decision 3A: dark lagoon ink on vibrant dark-mode fills (> 7:1 / > 9.5:1 WCAG AAA) */
+  --ink-on-accent: oklch(0.14 0.014 208);
 
-  --accent: oklch(0.56 0.105 192);
-  --accent-hover: oklch(0.62 0.108 192);
+  --accent: oklch(0.76 0.105 192);
+  --accent-hover: oklch(0.82 0.102 192);
   --accent-soft: oklch(0.260 0.040 192);
   --accent-soft-hover: oklch(0.305 0.046 192);
   --accent-border: oklch(0.48 0.082 192);
@@ -437,112 +267,33 @@
   --success-bg: oklch(0.235 0.038 156);
   --success-border: oklch(0.43 0.072 156);
   --success-ink: oklch(0.83 0.090 156);
-  --success-fill: oklch(0.52 0.105 156);
-  --success-fill-hover: oklch(0.58 0.108 156);
+  --success-fill: oklch(0.76 0.110 156);
+  --success-fill-hover: oklch(0.82 0.108 156);
 
   --warning-bg: oklch(0.255 0.044 78);
   --warning-border: oklch(0.49 0.092 78);
   --warning-ink: oklch(0.86 0.102 80);
-  --warning-fill: oklch(0.60 0.122 72);
-  --warning-fill-hover: oklch(0.66 0.126 72);
+  --warning-fill: oklch(0.78 0.125 76);
+  --warning-fill-hover: oklch(0.83 0.120 76);
 
   --danger-bg: oklch(0.24 0.046 22);
   --danger-border: oklch(0.48 0.102 22);
   --danger-ink: oklch(0.82 0.102 22);
-  --danger-fill: oklch(0.54 0.152 24);
-  --danger-fill-hover: oklch(0.60 0.156 24);
+  --danger-fill: oklch(0.74 0.145 24);
+  --danger-fill-hover: oklch(0.80 0.135 24);
 
   --info-bg: oklch(0.235 0.038 232);
   --info-border: oklch(0.45 0.074 232);
   --info-ink: oklch(0.83 0.086 232);
 
   --shadow-card: 0 2px 10px oklch(0.05 0.01 208 / 0.32);
-  --shadow-card-hover: 0 12px 30px -10px oklch(0.04 0.01 208 / 0.55);
   --shadow-popover: 0 16px 42px oklch(0.04 0.01 208 / 0.62), 0 2px 8px oklch(0.04 0.01 208 / 0.38);
   --shadow-dialog: 0 28px 64px oklch(0.03 0.01 208 / 0.72);
   --scrim: oklch(0.06 0.012 208 / 0.64);
   --surface-rim: inset 0 1px 0 oklch(1 0 0 / 0.055);
-  --spotlight-glow: oklch(0.68 0.105 192 / 0.12);
   --atelier-aura:
     radial-gradient(60% 48% at 18% 0%, oklch(0.32 0.065 192 / 0.28) 0%, transparent 72%),
     radial-gradient(48% 42% at 86% 6%, oklch(0.32 0.055 78 / 0.18) 0%, transparent 70%);
-
-  --color-gray-950: oklch(0.132 0.012 208);
-  --color-gray-900: oklch(0.160 0.013 208);
-  --color-gray-800: oklch(0.205 0.014 206);
-  --color-gray-700: oklch(0.278 0.014 204);
-  --color-gray-600: oklch(0.360 0.015 202);
-  --color-gray-500: oklch(0.62 0.008 195);
-  --color-gray-400: oklch(0.70 0.008 95);
-  --color-gray-300: oklch(0.82 0.008 95);
-  --color-gray-200: oklch(0.90 0.007 95);
-  --color-gray-100: oklch(0.945 0.006 95);
-  --color-gray-50: oklch(0.975 0.005 95);
-
-  --color-slate-950: oklch(0.132 0.012 208);
-  --color-slate-900: oklch(0.160 0.013 208);
-  --color-slate-800: oklch(0.205 0.014 206);
-  --color-slate-700: oklch(0.278 0.014 204);
-  --color-slate-600: oklch(0.360 0.015 202);
-  --color-slate-400: oklch(0.70 0.008 95);
-  --color-slate-300: oklch(0.82 0.008 95);
-
-  --color-indigo-950: oklch(0.230 0.036 192);
-  --color-indigo-900: oklch(0.270 0.044 192);
-  --color-indigo-800: oklch(0.33 0.056 192);
-  --color-indigo-700: oklch(0.47 0.088 192);
-  --color-indigo-600: oklch(0.56 0.105 192);
-  --color-indigo-500: oklch(0.62 0.108 192);
-  --color-indigo-400: oklch(0.76 0.098 192);
-  --color-indigo-300: oklch(0.83 0.088 192);
-  --color-indigo-200: oklch(0.89 0.064 192);
-  --color-indigo-100: oklch(0.94 0.038 192);
-
-  --color-emerald-950: oklch(0.22 0.036 156);
-  --color-emerald-900: oklch(0.26 0.044 156);
-  --color-emerald-700: oklch(0.43 0.075 156);
-  --color-emerald-600: oklch(0.52 0.105 156);
-  --color-emerald-500: oklch(0.59 0.108 156);
-  --color-emerald-400: oklch(0.75 0.096 156);
-  --color-emerald-300: oklch(0.83 0.088 156);
-  --color-emerald-200: oklch(0.89 0.064 156);
-  --color-emerald-100: oklch(0.94 0.038 156);
-
-  --color-amber-950: oklch(0.24 0.040 78);
-  --color-amber-900: oklch(0.28 0.050 78);
-  --color-amber-700: oklch(0.48 0.092 76);
-  --color-amber-600: oklch(0.58 0.118 72);
-  --color-amber-500: oklch(0.66 0.124 74);
-  --color-amber-400: oklch(0.78 0.110 78);
-  --color-amber-300: oklch(0.86 0.098 80);
-  --color-amber-200: oklch(0.90 0.075 82);
-  --color-amber-100: oklch(0.94 0.048 84);
-
-  --color-red-950: oklch(0.23 0.044 22);
-  --color-red-900: oklch(0.27 0.056 22);
-  --color-red-700: oklch(0.48 0.130 22);
-  --color-red-600: oklch(0.54 0.152 24);
-  --color-red-500: oklch(0.62 0.152 24);
-  --color-red-400: oklch(0.75 0.120 22);
-  --color-red-300: oklch(0.82 0.102 22);
-  --color-red-200: oklch(0.88 0.074 22);
-  --color-red-100: oklch(0.93 0.044 22);
-
-  --color-rose-950: oklch(0.23 0.044 12);
-  --color-rose-900: oklch(0.27 0.056 12);
-  --color-rose-600: oklch(0.55 0.146 14);
-  --color-rose-500: oklch(0.63 0.146 14);
-  --color-rose-400: oklch(0.76 0.114 14);
-  --color-rose-300: oklch(0.83 0.096 14);
-  --color-rose-200: oklch(0.89 0.068 14);
-
-  --color-sky-950: oklch(0.23 0.036 232);
-  --color-sky-900: oklch(0.27 0.046 232);
-  --color-sky-600: oklch(0.54 0.102 232);
-  --color-sky-500: oklch(0.62 0.106 232);
-  --color-sky-400: oklch(0.76 0.094 232);
-  --color-sky-300: oklch(0.83 0.082 232);
-  --color-sky-200: oklch(0.89 0.058 232);
 }
 
 /* ============================================================================
@@ -563,98 +314,8 @@
 }
 
 /* ============================================================================
- * LIGHT MODE STRUCTURAL CONTRAST GUARDRAILS FOR LEGACY UTILITY CLASSES
+ * LIGHT MODE INPUT BORDER CONTRAST GUARDRAIL
  * ============================================================================ */
-[data-theme="light"] .text-white {
-  color: var(--ink-primary);
-}
-
-[data-theme="light"] .hover\:text-white:hover {
-  color: var(--ink-primary);
-}
-
-[data-theme="light"] .bg-accent,
-[data-theme="light"] .bg-accent.text-white,
-[data-theme="light"] .bg-clay-fill,
-[data-theme="light"] .bg-clay-fill.text-white,
-[data-theme="light"] .bg-sage-fill,
-[data-theme="light"] .bg-sage-fill.text-white,
-[data-theme="light"] .bg-ochre-fill,
-[data-theme="light"] .bg-ochre-fill.text-white,
-[data-theme="light"] .bg-indigo-600.text-white,
-[data-theme="light"] .bg-indigo-600\/80.text-white,
-[data-theme="light"] .bg-indigo-500.text-white,
-[data-theme="light"] .bg-indigo-500\/80.text-white,
-[data-theme="light"] .bg-indigo-700.text-white,
-[data-theme="light"] .bg-emerald-600.text-white,
-[data-theme="light"] .bg-emerald-600\/80.text-white,
-[data-theme="light"] .bg-emerald-500.text-white,
-[data-theme="light"] .bg-green-600.text-white,
-[data-theme="light"] .bg-green-600\/80.text-white,
-[data-theme="light"] .bg-red-600.text-white,
-[data-theme="light"] .bg-red-600\/80.text-white,
-[data-theme="light"] .bg-red-700.text-white,
-[data-theme="light"] .bg-red-500.text-white,
-[data-theme="light"] .bg-rose-600.text-white,
-[data-theme="light"] .bg-rose-600\/80.text-white,
-[data-theme="light"] .bg-amber-600.text-white,
-[data-theme="light"] .bg-amber-600\/80.text-white,
-[data-theme="light"] .bg-amber-500.text-white,
-[data-theme="light"] .bg-sky-600.text-white,
-[data-theme="light"] .bg-sky-600\/80.text-white,
-[data-theme="light"] .bg-teal-600.text-white,
-[data-theme="light"] .bg-teal-600\/80.text-white,
-[data-theme="light"] .bg-blue-600.text-white,
-[data-theme="light"] .bg-blue-600\/80.text-white,
-[data-theme="light"] .bg-purple-600.text-white,
-[data-theme="light"] .bg-purple-600\/80.text-white,
-[data-theme="light"] .bg-orange-600.text-white,
-[data-theme="light"] .bg-orange-600\/80.text-white,
-[data-theme="light"] .bg-orange-700.text-white,
-[data-theme="light"] .bg-red-800.hover\:bg-red-700:hover,
-[data-theme="light"] .bg-red-800\/80.hover\:bg-red-700:hover,
-[data-theme="light"] .hover\:bg-red-700.hover\:text-white:hover,
-[data-theme="light"] .hover\:bg-red-600.hover\:text-white:hover,
-[data-theme="light"] .hover\:bg-indigo-600.hover\:text-white:hover,
-[data-theme="light"] .hover\:bg-emerald-600.hover\:text-white:hover {
-  color: var(--ink-on-accent);
-}
-
-[data-theme="light"] .bg-clay-fill .text-white,
-[data-theme="light"] .bg-orange-700 .text-white,
-[data-theme="light"] .bg-indigo-600 .text-white,
-[data-theme="light"] .bg-emerald-600 .text-white,
-[data-theme="light"] .bg-red-600 .text-white,
-[data-theme="light"] .bg-red-700 .text-white,
-[data-theme="light"] .bg-amber-600 .text-white {
-  color: var(--ink-on-accent);
-}
-
-[data-theme="light"] .border-gray-800,
-[data-theme="light"] .border-gray-700,
-[data-theme="light"] .border-gray-700\/80,
-[data-theme="light"] .border-gray-700\/70,
-[data-theme="light"] .border-slate-800,
-[data-theme="light"] .border-slate-700 {
-  border-color: var(--border-subtle);
-}
-
-[data-theme="light"] .border-gray-600,
-[data-theme="light"] .hover\:border-gray-600:hover {
-  border-color: var(--border-strong);
-}
-
-[data-theme="light"] .divide-gray-800 > :not(:last-child),
-[data-theme="light"] .divide-gray-700 > :not(:last-child),
-[data-theme="light"] .divide-gray-700\/70 > :not(:last-child) {
-  border-color: var(--border-subtle);
-}
-
-[data-theme="light"] .bg-gray-800.border,
-[data-theme="light"] .wlm-surface {
-  box-shadow: var(--shadow-card);
-}
-
 [data-theme="light"] input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
 [data-theme="light"] select,
 [data-theme="light"] textarea {
@@ -743,7 +404,7 @@
 }
 
 /* ============================================================================
- * SUNLIT ATELIER SURFACES, ATMOSPHERE & MOTION PRIMITIVES
+ * WLMN SYNTHESIS SURFACES, DENSITY & MOTION PRIMITIVES
  * ============================================================================ */
 .font-display {
   font-family: var(--font-display);
@@ -853,28 +514,57 @@
   box-shadow: var(--shadow-popover), var(--surface-rim);
 }
 
-/* Pointer-tracking sunlit sheen on interactive cards & action rows */
-.wlm-spotlight {
-  position: relative;
-  overflow: hidden;
+/* Semantic spacing density utilities wired to all 4 density tokens */
+.wlm-section-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--wlm-section-gap);
 }
 
-.wlm-spotlight::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  opacity: 0;
-  background: radial-gradient(
-    320px circle at var(--mx, 50%) var(--my, 50%),
-    var(--spotlight-glow),
-    transparent 65%
-  );
-  transition: opacity 240ms var(--ease-out-quart);
+.wlm-card-pad {
+  padding: var(--wlm-card-pad);
 }
 
-.wlm-spotlight:hover::before {
-  opacity: 1;
+.wlm-row-pad {
+  padding-top: var(--wlm-row-py);
+  padding-bottom: var(--wlm-row-py);
+}
+
+.wlm-control-pad {
+  padding-top: var(--wlm-control-py);
+  padding-bottom: var(--wlm-control-py);
+}
+
+/* Compact Density mode visibly compacts ledger tables, list rows, cards, section gaps, and controls */
+[data-density="compact"] .wlm-ledger table th,
+[data-density="compact"] .wlm-ledger table td {
+  padding-top: var(--wlm-row-py);
+  padding-bottom: var(--wlm-row-py);
+}
+
+[data-density="compact"] .wlm-ledger .divide-y > li,
+[data-density="compact"] .wlm-ledger > .divide-y > div {
+  padding-top: var(--wlm-row-py);
+  padding-bottom: var(--wlm-row-py);
+}
+
+[data-density="compact"] .wlm-ledger.p-5,
+[data-density="compact"] .wlm-ledger.p-6,
+[data-density="compact"] .wlm-ledger > .p-5,
+[data-density="compact"] .wlm-ledger > .p-6 {
+  padding: var(--wlm-card-pad);
+}
+
+[data-density="compact"] .space-y-5 > :not(:last-child),
+[data-density="compact"] .space-y-6 > :not(:last-child) {
+  margin-block-end: var(--wlm-section-gap);
+}
+
+[data-density="compact"] main input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+[data-density="compact"] main select,
+[data-density="compact"] main textarea {
+  padding-top: var(--wlm-control-py);
+  padding-bottom: var(--wlm-control-py);
 }
 
 @keyframes wlm-fade-lift {
@@ -983,21 +673,6 @@
   transform: scale(0.975);
 }
 
-/* Elevated interactive card hover */
-.wlm-card-interactive {
-  transition:
-    background-color var(--dur-fast) var(--ease-out-quart),
-    border-color var(--dur-fast) var(--ease-out-quart),
-    transform 220ms var(--ease-out-expo),
-    box-shadow 220ms var(--ease-out-expo);
-}
-
-.wlm-card-interactive:hover {
-  border-color: var(--accent-border);
-  transform: translateY(-2px);
-  box-shadow: var(--shadow-card-hover), var(--surface-rim);
-}
-
 /* Luminous skeleton shimmer */
 .wlm-skeleton {
   background: linear-gradient(
@@ -1018,19 +693,24 @@
   animation: wlm-fade-only 90ms ease-out both;
 }
 
-[data-motion="calm"] .wlm-spotlight::before {
-  display: none;
+[data-motion="calm"] .wlm-pressable:active:not(:disabled),
+[data-motion="calm"] [class*="hover:scale-"]:hover,
+[data-motion="calm"] .group:hover [class*="group-hover:translate-"],
+[data-motion="calm"] .group:hover [class*="group-hover:scale-"] {
+  transform: none !important;
 }
 
-[data-motion="calm"] .wlm-card-interactive:hover,
-[data-motion="calm"] .wlm-pressable:active:not(:disabled) {
-  transform: none;
+[data-motion="calm"] [class*="transition-transform"] {
+  transition-duration: 0ms !important;
 }
 
 [data-motion="calm"] .wlm-status-dot,
 [data-motion="calm"] .wlm-skeleton,
-[data-motion="calm"] .wlm-toast-bar {
-  animation: none;
+[data-motion="calm"] .wlm-toast-bar,
+[data-motion="calm"] .animate-spin,
+[data-motion="calm"] .animate-pulse,
+[data-motion="calm"] .animate-bounce {
+  animation: none !important;
 }
 
 [data-motion="calm"] .wlm-skeleton {
@@ -1052,17 +732,37 @@
     animation: wlm-fade-only 90ms ease-out both;
   }
 
-  :root:not([data-motion="full"]) .wlm-spotlight::before {
-    display: none;
+  :root:not([data-motion="full"]) .wlm-pressable:active:not(:disabled),
+  :root:not([data-motion="full"]) [class*="hover:scale-"]:hover,
+  :root:not([data-motion="full"]) .group:hover [class*="group-hover:translate-"],
+  :root:not([data-motion="full"]) .group:hover [class*="group-hover:scale-"] {
+    transform: none !important;
+  }
+
+  :root:not([data-motion="full"]) [class*="transition-transform"] {
+    transition-duration: 0ms !important;
   }
 
   :root:not([data-motion="full"]) .wlm-status-dot,
   :root:not([data-motion="full"]) .wlm-skeleton,
-  :root:not([data-motion="full"]) .wlm-toast-bar {
-    animation: none;
+  :root:not([data-motion="full"]) .wlm-toast-bar,
+  :root:not([data-motion="full"]) .animate-spin,
+  :root:not([data-motion="full"]) .animate-pulse,
+  :root:not([data-motion="full"]) .animate-bounce {
+    animation: none !important;
   }
 
   :root:not([data-motion="full"]) .wlm-skeleton {
     background: var(--surface-inset);
+  }
+
+  :root:not([data-motion="full"]) .wlm-accordion {
+    transition: opacity 90ms ease-out;
+  }
+
+  :root:not([data-motion="full"]) *,
+  :root:not([data-motion="full"]) *::before,
+  :root:not([data-motion="full"]) *::after {
+    scroll-behavior: auto !important;
   }
 }

@@ -64,13 +64,15 @@ Run every check below before opening a Pull Request:
 # 1. Rust formatting
 cargo fmt --all -- --check
 
-# 2. Rust lints (zero warnings allowed)
-cargo clippy --all-targets -- -D warnings
+# 2. Rust lints (zero warnings allowed across dev and production feature sets)
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --no-default-features -- -D warnings
 
 # 3. Rust unit + PostgreSQL integration tests
-cargo test
+cargo test --locked
+cargo test --locked --no-default-features --lib
 
-# 4. Frontend unit/component tests, ESLint, dependency audit, and production build
+# 4. Frontend unit/component tests, ESLint (--max-warnings=0), dependency audit, and production build
 cd dashboard/frontend
 npm test
 npm run lint
@@ -85,7 +87,7 @@ npm run build
 ## Database Migrations
 
 - All schema migrations live in [`migrations/`](migrations/) using sequential 4-digit zero-padded prefixes: `migrations/00XX_descriptive_name.sql`.
-- The current latest migration is `0021_audit_hardening_gdpr_and_indexes.sql`, so the next new migration must start at `0022_...sql`.
+- The current latest migration is `0029_onboarding_emoji_xp_announcements.sql`, so the next new migration must start at `0030_...sql`.
 - Migrations are embedded into the binary via `sqlx::migrate!("./migrations")` (`src/db/mod.rs`) and applied automatically on startup.
 - **Rules for migrations:**
   - **Never modify an already-merged migration file** — `sqlx` verifies migration checksums and will refuse to start against existing databases if a historical migration changes.
@@ -101,8 +103,9 @@ npm run build
 
 Before modifying UI components or styles, read [`DESIGN.md`](DESIGN.md) and [`PRODUCT.md`](PRODUCT.md):
 
-- Preserve the **Sunlit Atelier** token system (Sunlit Daylight light mode + Twilight Observatory dark mode), avoiding pure `#000000` or `#ffffff` glare.
-- Ensure every animated element honors Calm Motion (`[data-motion="calm"]` and `<MotionConfig reducedMotion="always">`).
+- Preserve the **WLMN Synthesis** token system (Warm Paper Light and Twilight Dark modes defined in [`DESIGN.md`](DESIGN.md)), avoiding pure `#000000` or `#ffffff` glare, keeping bright dark-mode CTA fills with dark lagoon ink (`--ink-on-accent`) for WCAG AAA contrast, and using `Recursive`, `Atkinson Hyperlegible Next`, and `Atkinson Hyperlegible Mono`.
+- Keep staff headers eyebrow-free (clean `<h1>` + subtitle matching `ChannelsStudio.jsx`), mount Member/Public pages inside `<MemberAtlasShell>` (`1320px` flat shell), portal all modals/drawers to `document.body` via `ModalPortal`, and avoid em dashes (`—`) in UI copy.
+- Ensure every animated element and loading spinner honors Calm Motion (`[data-motion="calm"]` and `<MotionConfig reducedMotion="always">`).
 - Never rely on color alone for status cues; pair semantic tints with clear icons and literal text labels.
 - Add Vitest + React Testing Library tests (`*.test.js` / `*.test.jsx`) for new shared hooks, API helpers, and interactive components.
 

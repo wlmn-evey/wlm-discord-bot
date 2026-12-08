@@ -12,7 +12,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiFetch, apiUrl, withGuildQuery } from '../api';
 import { useScrollSpy } from '../hooks/useScrollSpy';
-import MemberPortalHeader from '../components/MemberPortalHeader';
+import MemberAtlasShell from '../components/MemberAtlasShell';
 import AnimatedNumber from '../components/AnimatedNumber';
 import ChapterSpine from '../components/synthesis/ChapterSpine';
 import { formatNumber } from '../utils/format';
@@ -105,7 +105,7 @@ export default function PublicLeaderboard() {
   });
 
   useEffect(() => {
-    document.title = 'Community Leaderboards · WLM Community';
+    document.title = 'Community Leaderboards · WLMN';
   }, []);
 
   useEffect(() => {
@@ -302,9 +302,18 @@ export default function PublicLeaderboard() {
   const isPeriodWindow = xpWindow !== 'all_time';
   const isTomato = activeTab === 'tomato';
 
-  const maxTomatoMetric = useMemo(() => {
-    if (!isTomato || entries.length === 0) return 1;
-    return Math.max(1, ...entries.map((r) => Number(r.metric_value) || 0));
+  const { maxTomatoMetric, minTomatoMetric } = useMemo(() => {
+    if (!isTomato || entries.length === 0) {
+      return { maxTomatoMetric: 1, minTomatoMetric: 1 };
+    }
+    const positiveValues = entries.map((r) => Number(r.metric_value) || 0).filter((v) => v > 0);
+    if (positiveValues.length === 0) {
+      return { maxTomatoMetric: 1, minTomatoMetric: 1 };
+    }
+    return {
+      maxTomatoMetric: Math.max(...positiveValues),
+      minTomatoMetric: Math.min(...positiveValues),
+    };
   }, [isTomato, entries]);
 
   const chapters = useMemo(
@@ -337,13 +346,14 @@ export default function PublicLeaderboard() {
   );
 
   return (
-    <div className="min-h-screen bg-canvas text-ink">
-      <div className="max-w-[1320px] mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-5">
-        <MemberPortalHeader activePortal="leaderboard" selectedGuildId={activeGuildId} />
-
-        {/* Server selector strip */}
-        {guildsLoaded && guilds.length > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-3 bg-card border border-line rounded-xl px-4 py-2.5">
+    <MemberAtlasShell
+      activePortal="leaderboard"
+      selectedGuildId={activeGuildId}
+      contentClassName="max-w-none"
+    >
+      {/* Server selector strip */}
+      {guildsLoaded && guilds.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-card border border-line rounded-2xl px-4 py-2.5">
             <div className="flex items-center gap-2.5 min-w-0 text-xs">
               {meta?.icon_url ? (
                 <img
@@ -407,7 +417,7 @@ export default function PublicLeaderboard() {
           <section className="border border-line rounded-2xl overflow-hidden bg-card p-8 text-center space-y-4">
             <TrophyIcon className="h-7 w-7 text-accent-ink mx-auto" aria-hidden="true" />
             <div className="max-w-md mx-auto space-y-1.5">
-              <h1 className="font-atlas text-xl font-bold text-ink">
+              <h1 className="font-atlas text-2xl font-extrabold text-ink">
                 Public Leaderboards Are Not Enabled Yet
               </h1>
               <p className="text-sm text-ink-secondary leading-relaxed">
@@ -462,7 +472,7 @@ export default function PublicLeaderboard() {
           <section className="border border-line rounded-2xl bg-card p-8 text-center space-y-4">
             <LockClosedIcon className="h-7 w-7 text-ochre-ink mx-auto" aria-hidden="true" />
             <div className="max-w-md mx-auto space-y-1.5">
-              <h1 className="font-atlas text-xl font-bold text-ink">
+              <h1 className="font-atlas text-2xl font-extrabold text-ink">
                 Public Leaderboards Are Off for {meta.guild_name}
               </h1>
               <p className="text-sm text-ink-secondary leading-relaxed">
@@ -692,7 +702,9 @@ export default function PublicLeaderboard() {
 
                 {activeTab === 'tomato' && meta.show_tomato && (
                   <div className="space-y-3">
-                    {(tomatoData?.tomato_scope_shared || meta.tomato_scope_shared) && (
+                    {(tomatoData?.tomato_scope_shared ||
+                      meta.tomato_scope_shared ||
+                      meta.share_tomato_economy) && (
                       <div className="flex flex-wrap items-center gap-2 text-xs text-band-apricot-accent font-semibold">
                         <GlobeAltIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
                         <span>
@@ -848,7 +860,7 @@ export default function PublicLeaderboard() {
                  ============================================================ */}
               <section id="lb-ledger" className="bg-card">
                 <div className="px-5 sm:px-7 py-3.5 border-b border-line bg-canvas/70 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-display font-extrabold uppercase tracking-[0.08em] text-ink">
+                  <span className="font-atlas font-extrabold uppercase tracking-[0.08em] text-ink">
                     {activeTab === 'xp'
                       ? `XP Standings · ${XP_WINDOWS.find((w) => w.id === xpWindow)?.label}`
                       : `Tomato Standings · ${activeCategoryMeta.label}`}
@@ -940,7 +952,7 @@ export default function PublicLeaderboard() {
                                         {row.display_name}
                                       </span>
                                       {row.is_self && (
-                                        <span className="px-2 py-0.5 rounded-full font-mono text-[10px] font-bold bg-accent text-on-accent shrink-0">
+                                        <span className="px-2 py-0.5 rounded-full font-mono text-[11px] font-bold bg-accent text-on-accent shrink-0">
                                           YOU
                                         </span>
                                       )}
@@ -991,10 +1003,14 @@ export default function PublicLeaderboard() {
                           </thead>
                           <tbody className="divide-y divide-line">
                             {entries.map((row) => {
-                              const barPct = Math.max(
-                                6,
-                                Math.min(100, Math.round(((Number(row.metric_value) || 0) / maxTomatoMetric) * 100))
-                              );
+                              const val = Number(row.metric_value) || 0;
+                              const rawPct =
+                                tomatoCategory === 'fastest_reflex'
+                                  ? val > 0
+                                    ? Math.round((minTomatoMetric / val) * 100)
+                                    : 0
+                                  : Math.round((val / maxTomatoMetric) * 100);
+                              const barPct = Math.max(6, Math.min(100, rawPct));
                               return (
                                 <tr
                                   key={`tomato-${activeGuildId}-${tomatoCategory}-${row.rank}`}
@@ -1019,7 +1035,7 @@ export default function PublicLeaderboard() {
                                             {row.display_name}
                                           </span>
                                           {row.is_self && (
-                                            <span className="px-2 py-0.5 rounded-full font-mono text-[10px] font-bold bg-accent text-on-accent shrink-0">
+                                            <span className="px-2 py-0.5 rounded-full font-mono text-[11px] font-bold bg-accent text-on-accent shrink-0">
                                               YOU
                                             </span>
                                           )}
@@ -1122,7 +1138,6 @@ export default function PublicLeaderboard() {
             </div>
           </div>
         ) : null}
-      </div>
-    </div>
+    </MemberAtlasShell>
   );
 }

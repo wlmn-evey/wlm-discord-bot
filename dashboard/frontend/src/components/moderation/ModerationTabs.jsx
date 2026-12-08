@@ -223,7 +223,7 @@ export function ModerationLogsTab({
                         {humanizeAction(row.action)}
                       </span>
                       {row.voided_at && (
-                        <span className="px-1.5 py-0.5 rounded font-mono text-[10px] font-bold bg-clay-bg text-clay-ink border border-clay-border">
+                        <span className="px-1.5 py-0.5 rounded font-mono text-[11px] font-bold bg-clay-bg text-clay-ink border border-clay-border">
                           VOIDED
                         </span>
                       )}

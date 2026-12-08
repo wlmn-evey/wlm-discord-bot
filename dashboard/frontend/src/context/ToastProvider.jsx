@@ -44,12 +44,20 @@ function ToastItem({ item, onDismiss }) {
   const remainingRef = useRef(item.durationMs);
   const startedAtRef = useRef(0);
   const timerRef = useRef(null);
+  const isHoveredRef = useRef(false);
+  const isFocusedRef = useRef(false);
 
   const startTimer = useCallback(() => {
     if (!item.durationMs || item.durationMs <= 0) return;
+    if (isHoveredRef.current || isFocusedRef.current) return;
+    if (remainingRef.current <= 0) {
+      onDismiss(item.id);
+      return;
+    }
     startedAtRef.current = Date.now();
     window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => {
+      startedAtRef.current = 0;
       onDismiss(item.id);
     }, Math.max(0, remainingRef.current));
   }, [item.durationMs, item.id, onDismiss]);
@@ -57,14 +65,23 @@ function ToastItem({ item, onDismiss }) {
   const pauseTimer = useCallback(() => {
     if (!item.durationMs || item.durationMs <= 0) return;
     window.clearTimeout(timerRef.current);
+    timerRef.current = null;
     if (startedAtRef.current) {
-      remainingRef.current = Math.max(0, remainingRef.current - (Date.now() - startedAtRef.current));
+      remainingRef.current = Math.max(
+        0,
+        remainingRef.current - (Date.now() - startedAtRef.current)
+      );
+      startedAtRef.current = 0;
     }
   }, [item.durationMs]);
 
   useEffect(() => {
     startTimer();
-    return () => window.clearTimeout(timerRef.current);
+    return () => {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+      startedAtRef.current = 0;
+    };
   }, [startTimer]);
 
   const isError = item.type === 'error';
@@ -79,10 +96,24 @@ function ToastItem({ item, onDismiss }) {
       role={isError ? 'alert' : 'status'}
       aria-live={isError ? 'assertive' : 'polite'}
       aria-atomic="true"
-      onMouseEnter={pauseTimer}
-      onMouseLeave={startTimer}
-      onFocus={pauseTimer}
-      onBlur={startTimer}
+      onMouseEnter={() => {
+        isHoveredRef.current = true;
+        pauseTimer();
+      }}
+      onMouseLeave={(e) => {
+        if (e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget)) return;
+        isHoveredRef.current = false;
+        startTimer();
+      }}
+      onFocus={() => {
+        isFocusedRef.current = true;
+        pauseTimer();
+      }}
+      onBlur={(e) => {
+        if (e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget)) return;
+        isFocusedRef.current = false;
+        startTimer();
+      }}
       className={`wlm-toast-item pointer-events-auto relative overflow-hidden rounded-xl border shadow-lg text-sm ${cfg.box}`}
     >
       <div className="flex items-start gap-2.5 px-3.5 py-3">

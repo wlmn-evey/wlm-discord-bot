@@ -13,18 +13,23 @@ export default function AnimatedNumber({
 }) {
   const { isCalmMotion } = usePreferences();
   const target = Number.isFinite(Number(value)) ? Number(value) : 0;
-  const [display, setDisplay] = useState(isCalmMotion ? target : 0);
-  const prevRef = useRef(isCalmMotion ? target : 0);
+  const safeDuration = Number.isFinite(Number(duration)) ? Number(duration) : 0;
+  const shouldSnap = isCalmMotion || safeDuration <= 0;
+  const [display, setDisplay] = useState(shouldSnap ? target : 0);
+  const prevRef = useRef(shouldSnap ? target : 0);
+  const currentRef = useRef(shouldSnap ? target : 0);
 
   useEffect(() => {
-    if (isCalmMotion) {
+    if (shouldSnap) {
       prevRef.current = target;
+      currentRef.current = target;
       setDisplay(target);
       return undefined;
     }
 
     const from = prevRef.current;
     if (from === target) {
+      currentRef.current = target;
       setDisplay(target);
       return undefined;
     }
@@ -33,25 +38,27 @@ export default function AnimatedNumber({
     const start = performance.now();
 
     const step = (now) => {
-      const elapsed = now - start;
-      const t = Math.min(1, elapsed / duration);
+      const elapsed = Math.max(0, now - start);
+      const t = Math.min(1, elapsed / safeDuration);
       // Ease-out-expo: fast initial glide, ultra-smooth settle
       const eased = t === 1 ? 1 : 1 - Math.pow(2, -10 * t);
       const current = from + (target - from) * eased;
+      currentRef.current = current;
       setDisplay(current);
       if (t < 1) {
         rafId = window.requestAnimationFrame(step);
       } else {
         prevRef.current = target;
+        currentRef.current = target;
       }
     };
 
     rafId = window.requestAnimationFrame(step);
     return () => {
       if (rafId !== null) window.cancelAnimationFrame(rafId);
-      prevRef.current = target;
+      prevRef.current = currentRef.current;
     };
-  }, [target, duration, isCalmMotion]);
+  }, [target, safeDuration, shouldSnap]);
 
   return <span className={`tabular-nums ${className}`.trim()}>{formatter(display)}</span>;
 }

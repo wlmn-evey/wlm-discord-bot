@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   ClockIcon,
   PencilSquareIcon,
@@ -9,6 +9,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiFetch } from '../../api';
 import { useToast } from '../../context/ToastContext';
+import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { actionBadgeClasses, formatNumber, humanizeAction } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
 import ConfirmDialog from '../ConfirmDialog';
@@ -41,7 +42,9 @@ export function AppealsQueueTab({
   const [reverseAction, setReverseAction] = useState(true);
   const [dmUser, setDmUser] = useState(true);
   const [busy, setBusy] = useState(false);
+  const appealDialogRef = useRef(null);
 
+  useFocusTrap(appealDialogRef, Boolean(activeAppeal));
   useModalEscape(Boolean(activeAppeal), () => setActiveAppeal(null), busy);
 
   const openResolve = (appeal) => {
@@ -260,7 +263,11 @@ export function AppealsQueueTab({
             onClick={() => !busy && setActiveAppeal(null)}
             aria-hidden="true"
           />
-          <div className="relative z-10 bg-card border border-line rounded-2xl max-w-lg w-full p-6 space-y-4">
+          <div
+            ref={appealDialogRef}
+            tabIndex={-1}
+            className="wlm-popover relative z-10 rounded-2xl max-w-lg w-full p-6 space-y-4 focus:outline-none"
+          >
             <div className="flex items-start justify-between gap-3">
               <h3 className="font-display text-base font-bold text-ink flex items-center gap-2">
                 <ScaleIcon className="h-5 w-5 text-accent-ink" aria-hidden="true" />
@@ -630,7 +637,7 @@ export function TemplatesTab({ templates, onChanged }) {
               maxLength={450}
               value={form.reason}
               onChange={(e) => setForm((p) => ({ ...p, reason: e.target.value }))}
-              placeholder="Consistent, calm explanation shown in mod-log and member DMs..."
+              placeholder="Clear, consistent explanation shown in mod-log and member DMs..."
               className="w-full rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted"
             />
           </div>

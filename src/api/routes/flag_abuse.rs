@@ -542,24 +542,21 @@ pub async fn create_flag_restriction(
         } else {
             "Could not DM (DMs off)"
         };
-        let mut card = ModLogCard::new(
-            "⛔ [RESTRICTED] Safety Flag Access Paused (Dashboard)",
-            Color::RED,
-        )
-        .field("Member", format!("<@{uid}> (`{uid}`)"))
-        .field("Source", source_display_label(SOURCE_MANUAL))
-        .field(
-            "Issued By",
-            format_staff_actor(&staff.display_name, staff_uid),
-        )
-        .field("Duration", format!("{duration_hours}h"))
-        .field(
-            "Expires",
-            format_expiry_discord_timestamp(&created.expires_at),
-        )
-        .field("DM Notice", dm_status)
-        .block("Reason", &created.reason)
-        .button(lift_restriction_button(gid, uid));
+        let mut card = ModLogCard::new("⏸️ Channel Flag Access Paused (Dashboard)", Color::RED)
+            .field("Member", format!("<@{uid}> (`{uid}`)"))
+            .field("Source", source_display_label(SOURCE_MANUAL))
+            .field(
+                "Issued By",
+                format_staff_actor(&staff.display_name, staff_uid),
+            )
+            .field("Duration", format!("{duration_hours}h"))
+            .field(
+                "Expires",
+                format_expiry_discord_timestamp(&created.expires_at),
+            )
+            .field("DM Notice", dm_status)
+            .block("Reason", &created.reason)
+            .button(lift_restriction_button(gid, uid));
         if let Some(cid) = created.case_id {
             card = card.field("Case", format!("#{cid}"));
         }
@@ -703,7 +700,7 @@ pub async fn lift_flag_restriction(
             "Could not DM (DMs off)"
         };
         let card = ModLogCard::new(
-            "✅ [RESTORED] Safety Flag Access Restored (Dashboard)",
+            "✅ Channel Flag Access Restored (Dashboard)",
             Color::DARK_GREEN,
         )
         .field("Member", format!("<@{uid}> (`{uid}`)"))

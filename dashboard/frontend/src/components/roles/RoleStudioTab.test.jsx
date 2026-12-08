@@ -692,4 +692,87 @@ describe('RoleStudioTab, RoleEditorDrawer, RoleCloneModal, and RolesPermissions 
       'true'
     );
   });
+
+  it('submits minimal PATCH diffs in RoleEditorDrawer edit mode, validates hex, filters dangerous perms, and handles LIFO Escape on nested confirm', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Discord role rate limit'))
+      .mockResolvedValueOnce({ role: { ...SAMPLE_ROLES[2], hoist: true } });
+    const onClose = vi.fn();
+
+    render(
+      <RoleEditorDrawer
+        open={true}
+        mode="edit"
+        role={SAMPLE_ROLES[2]}
+        roles={SAMPLE_ROLES}
+        grantablePermissions={(
+          DISCORD_PERMS.VIEW_CHANNEL |
+          DISCORD_PERMS.SEND_MESSAGES |
+          DISCORD_PERMS.BAN_MEMBERS |
+          DISCORD_PERMS.KICK_MEMBERS
+        ).toString()}
+        botTopPosition={10}
+        actorUnrestricted={true}
+        onClose={onClose}
+        onSubmit={onSubmit}
+      />
+    );
+
+    // Save disabled until dirty
+    const saveBtn = screen.getByRole('button', { name: /Save Role Changes/i });
+    expect(saveBtn).toBeDisabled();
+
+    // Invalid hex color shows validation error without calling onSubmit
+    const hexInput = screen.getByLabelText('Role Color');
+    await user.clear(hexInput);
+    await user.type(hexInput, 'not-a-hex');
+    await user.click(saveBtn);
+    expect(screen.getByRole('alert')).toHaveTextContent(/valid 6-digit hex color/i);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // Pick a curated preset color and toggle Hoist + Mentionable
+    await user.click(screen.getByRole('button', { name: /Color preset Lagoon/i }));
+    await user.click(screen.getByRole('checkbox', { name: /Hoist in member list/i }));
+    await user.click(screen.getByRole('checkbox', { name: /Allow anyone to @mention/i }));
+
+    // Dangerous only filter narrows visible permissions to High-Privilege entries
+    await user.click(screen.getByRole('button', { name: /Dangerous only/i }));
+    expect(screen.getByLabelText('Ban Members')).toBeInTheDocument();
+    expect(screen.queryByLabelText('View Channels')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Dangerous only/i }));
+
+    // LIFO Escape: opening discard confirm dialog and pressing Escape closes ONLY the confirm dialog
+    await user.click(screen.getByRole('button', { name: /Close role editor/i }));
+    expect(screen.getByText(/Discard unsaved role changes\?/i)).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(screen.queryByText(/Discard unsaved role changes\?/i)).not.toBeInTheDocument();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('heading', { name: '@Spare Cosmetic' })).toBeInTheDocument();
+
+    // First submit rejects -> drawer remains open displaying API error
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Discord role rate limit');
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Second submit succeeds with minimal PATCH payload (omitting untouched name & permissions)
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(onSubmit).toHaveBeenLastCalledWith({
+        mode: 'edit',
+        role: SAMPLE_ROLES[2],
+        payload: {
+          color: 0x1f7a82,
+          hoist: true,
+          mentionable: true,
+        },
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+  });
 });

@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { ComputerDesktopIcon, XMarkIcon } from '@heroicons/react/24/outline';
-import { apiFetch } from '../api';
+import { apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useToast } from '../context/ToastContext';
 import TimeDisplay from './TimeDisplay';
 import ConfirmDialog from './ConfirmDialog';
@@ -16,27 +17,43 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
   const toast = useToast();
   const [sessions, setSessions] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState(null);
   const [busyId, setBusyId] = useState(null);
   const [confirmAll, setConfirmAll] = useState(false);
   const panelRef = useRef(null);
+  const sessionsGuard = useAbortableRequest();
 
   const isBusy = Boolean(busyId);
 
   const loadSessions = useCallback(async () => {
+    const { signal, isCurrent } = sessionsGuard.begin();
     try {
       setLoading(true);
-      const data = await apiFetch('/api/auth/sessions');
+      setLoadError(null);
+      const data = await apiFetch('/api/auth/sessions', { signal });
+      if (!isCurrent()) return;
       setSessions(data.sessions || []);
+      setLoadError(null);
     } catch (err) {
-      toast.error(err.message);
+      if (isAbortError(err) || !isCurrent()) return;
+      const msg = err?.message || 'Could not load your active sessions right now.';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
-      setLoading(false);
+      if (isCurrent()) {
+        setLoading(false);
+      }
     }
-  }, [toast]);
+  }, [toast, sessionsGuard]);
 
   useEffect(() => {
-    if (open) loadSessions();
-  }, [open, loadSessions]);
+    if (open) {
+      loadSessions();
+    } else {
+      sessionsGuard.abort();
+      setLoadError(null);
+    }
+  }, [open, loadSessions, sessionsGuard]);
 
   useFocusTrap(panelRef, open);
   useModalEscape(open, onClose, isBusy);
@@ -130,6 +147,20 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
                   <div className="space-y-3 py-2">
                     <SkeletonLine className="h-16 w-full rounded-xl" />
                     <SkeletonLine className="h-16 w-full rounded-xl" />
+                  </div>
+                ) : loadError ? (
+                  <div
+                    role="alert"
+                    className="rounded-xl bg-clay-bg border border-clay-border p-4 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <span>Could not load active sessions: {loadError}</span>
+                    <button
+                      type="button"
+                      onClick={loadSessions}
+                      className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill text-on-accent"
+                    >
+                      Retry
+                    </button>
                   </div>
                 ) : sessions.length === 0 ? (
                   <p className="text-sm text-ink-muted text-center py-6">

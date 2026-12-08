@@ -171,8 +171,8 @@ export default function RoleEditorDrawer({
     onClose?.();
   };
 
-  useFocusTrap(drawerRef, open && !confirmAdminOpen && !confirmDiscardOpen);
-  useModalEscape(open && !confirmAdminOpen && !confirmDiscardOpen, handleRequestClose, saving);
+  useFocusTrap(drawerRef, open);
+  useModalEscape(open, handleRequestClose, saving);
 
   const activeHex = colorInt ? roleColorHex(colorInt) : null;
   const darkPreviewHex = activeHex || DISCORD_DARK_DEFAULT_INK;
@@ -272,7 +272,7 @@ export default function RoleEditorDrawer({
         setFormError('Enter a role name before saving.');
         return null;
       }
-      if (trimmedName.length > 100) {
+      if (Array.from(trimmedName).length > 100) {
         setFormError('Role name must be 100 characters or fewer.');
         return null;
       }
@@ -438,7 +438,7 @@ export default function RoleEditorDrawer({
                       Identity &amp; Appearance
                     </h3>
                     {isEdit && role?.managed && !isEveryone && (
-                      <span className="px-2 py-0.5 rounded-md bg-sky-bg text-sky-ink border border-sky-border font-mono text-[10px] font-semibold">
+                      <span className="px-2 py-0.5 rounded-md bg-sky-bg text-sky-ink border border-sky-border font-mono text-[11px] font-semibold">
                         Managed Role
                       </span>
                     )}
@@ -467,14 +467,14 @@ export default function RoleEditorDrawer({
                             Role Name
                           </label>
                           <span className="font-mono text-[11px] text-ink-muted tabular-nums">
-                            {name.trim().length}/100
+                            {Array.from(name.trim()).length}/100
                           </span>
                         </div>
                         <input
                           id="role-editor-name"
                           type="text"
                           value={name}
-                          maxLength={100}
+                          maxLength={200}
                           onChange={(e) => {
                             setName(e.target.value);
                             if (formError) setFormError(null);
@@ -554,7 +554,7 @@ export default function RoleEditorDrawer({
                           >
                             <div className="min-w-0">
                               <span
-                                className="block font-mono text-[10px] uppercase tracking-[0.08em]"
+                                className="block font-mono text-[11px] uppercase tracking-[0.08em]"
                                 style={{ color: '#b5bac1' }}
                               >
                                 Discord Dark
@@ -580,7 +580,7 @@ export default function RoleEditorDrawer({
                           >
                             <div className="min-w-0">
                               <span
-                                className="block font-mono text-[10px] uppercase tracking-[0.08em]"
+                                className="block font-mono text-[11px] uppercase tracking-[0.08em]"
                                 style={{ color: '#5c5e66' }}
                               >
                                 Discord Light
@@ -810,12 +810,12 @@ export default function RoleEditorDrawer({
                                               {perm.label}
                                             </span>
                                             {perm.dangerous && (
-                                              <span className="px-1.5 py-0.5 rounded bg-clay-bg text-clay-ink border border-clay-border font-mono text-[10px] font-semibold">
+                                              <span className="px-1.5 py-0.5 rounded bg-clay-bg text-clay-ink border border-clay-border font-mono text-[11px] font-semibold">
                                                 High-Privilege
                                               </span>
                                             )}
                                             {!grantable && (
-                                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-inset text-ink-muted border border-line font-mono text-[10px]">
+                                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-inset text-ink-muted border border-line font-mono text-[11px]">
                                                 <LockClosedIcon
                                                   className="h-3 w-3"
                                                   aria-hidden="true"

@@ -18,7 +18,6 @@ import { formatNumber, formatUptime, pluralize } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TimeDisplay from '../components/TimeDisplay';
 import { OverviewSkeleton } from '../components/Skeleton';
-import MolecularField from '../components/MolecularField';
 import AnimatedNumber from '../components/AnimatedNumber';
 import RadialHealthGauge from '../components/RadialHealthGauge';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
@@ -356,14 +355,17 @@ function Dashboard({ user, activeGuild = null }) {
               ASYMMETRIC DISPATCH HEADER (Kinetic Departure Board)
              ================================================================ */}
           <section className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-line">
-            <div className="lg:col-span-8 relative overflow-hidden px-5 py-6 sm:px-7 sm:py-7">
-              <MolecularField density={14} />
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 bg-gradient-to-r from-card/92 via-card/72 to-transparent"
-              />
-              <div className="relative z-10 space-y-2">
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-ink-muted uppercase tracking-[0.08em]">
+            <div className="lg:col-span-8 px-5 py-6 sm:px-7 sm:py-7 bg-card">
+              <div className="space-y-1.5">
+                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
+                  {serverLabel}
+                </h1>
+                <p className="text-sm text-ink-secondary max-w-[60ch] leading-relaxed">
+                  {attentionItems.length > 0
+                    ? `${pluralize(attentionItems.length, 'area')} currently queued for staff action. Review open items below, then scan community health.`
+                    : 'All staff queues are clear. Review server health and scheduled tasks below.'}
+                </p>
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-1 font-mono text-xs text-ink-muted tabular-nums">
                   <span>
                     {greetingForHour()}
                     {firstName ? `, ${firstName}` : ''}
@@ -371,14 +373,6 @@ function Dashboard({ user, activeGuild = null }) {
                   <span aria-hidden="true">·</span>
                   <span>Uptime {formatUptime(overview.uptime_seconds)}</span>
                 </div>
-                <h1 className="font-display text-3xl sm:text-4xl font-extrabold text-ink tracking-tight uppercase leading-[1.08]">
-                  {serverLabel}
-                </h1>
-                <p className="text-sm text-ink-secondary max-w-[60ch] leading-relaxed">
-                  {attentionItems.length > 0
-                    ? `${pluralize(attentionItems.length, 'area')} currently queued for staff action. Review open items below, then scan community health.`
-                    : 'All staff queues are calm. Scan live community health and background automations below.'}
-                </p>
               </div>
             </div>
 
@@ -407,7 +401,7 @@ function Dashboard({ user, activeGuild = null }) {
                 to={guildPath(gid, '/sam-reports')}
                 className="wlm-pressable shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-line-strong bg-card hover:bg-hover text-xs font-semibold text-ink"
               >
-                Observatory
+                Channel Health
                 <ArrowRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
               </Link>
             </div>
@@ -617,7 +611,7 @@ function Dashboard({ user, activeGuild = null }) {
                     to={guildPath(gid, '/sam-reports')}
                     className="group inline-flex items-center gap-1 text-accent-ink hover:underline"
                   >
-                    Open Channel Observatory
+                    Open Channel Health
                     <ArrowRightIcon
                       className="h-3.5 w-3.5 transition-transform duration-150 group-hover:translate-x-0.5"
                       aria-hidden="true"

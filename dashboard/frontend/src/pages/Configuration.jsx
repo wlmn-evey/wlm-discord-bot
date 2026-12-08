@@ -91,6 +91,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
   const [sampleNick, setSampleNick] = useState('Alex (she/her)');
   const [botNamePreview, setBotNamePreview] = useState('');
   const configGuard = useAbortableRequest();
+  const saveInFlightRef = useRef(false);
   const tabPrefix = useId();
   const tabRefs = useRef([]);
   const stepIds = useMemo(() => SETUP_STEPS.map((s) => s.id), []);
@@ -149,16 +150,6 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
     return () => onDirtyChange?.(false);
   }, [isDirty, onDirtyChange]);
 
-  useEffect(() => {
-    if (!isDirty) return undefined;
-    const onBeforeUnload = (e) => {
-      e.preventDefault();
-      e.returnValue = '';
-    };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [isDirty]);
-
   const updateField = (key, value) => {
     setForm((prev) => ({ ...prev, [key]: value }));
   };
@@ -187,13 +178,14 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
   }, [isDirty, guildMeta, loadConfig, toast]);
 
   const handleSave = useCallback(async () => {
-    if (!form) return;
+    if (!form || saveInFlightRef.current) return;
     const thresholdNum = Number(form.welcome_graduation_threshold);
     if (!Number.isInteger(thresholdNum) || thresholdNum < 1 || thresholdNum > 10000) {
       toast.error('Graduation message goal must be a whole number between 1 and 10,000.');
       setActiveStepId('welcome');
       return;
     }
+    saveInFlightRef.current = true;
     try {
       setSaving(true);
       const payload = {
@@ -241,6 +233,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
     } catch (err) {
       toast.error(err.message);
     } finally {
+      saveInFlightRef.current = false;
       setSaving(false);
     }
   }, [form, refreshGuilds, toast]);
@@ -445,7 +438,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
     >
       {loading && !form ? (
         <div className="wlm-ledger rounded-xl p-10 text-center text-sm text-ink-muted">
-          Loading your server setup configurator...
+          Loading your server settings...
         </div>
       ) : error && !form ? (
         <div
@@ -471,11 +464,8 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
             >
               <div className="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-3">
                 <div>
-                  <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                    STAFF OPERATIONS / SERVER CONFIGURATION
-                  </p>
-                  <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
-                    Setup &amp; Settings Configurator
+                  <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
+                    Setup &amp; Settings
                   </h1>
                   <p className="text-sm text-ink-secondary mt-1 max-w-md leading-relaxed">
                     {config?.updated_at

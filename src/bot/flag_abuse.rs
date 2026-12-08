@@ -305,7 +305,8 @@ pub fn format_active_restriction_block_message_with_ask_mod(
         "If you need moderator help or want to report an urgent safety concern, please message a moderator directly."
     };
     format!(
-        "⛔ [RESTRICTED] Your access to `/yellow` and `/red` channel flags is temporarily paused until {until}.\n\
+        "⏸️ **Channel Flag Access Paused** until {until}.\n\
+         Your access to `/yellow` and `/red` channel flags is temporarily paused.\n\
          Reason: {reason}\n\
          {help_line}"
     )
@@ -325,7 +326,7 @@ pub fn build_restriction_imposed_dm_components(
     let reason = normalize_reason(&restriction.reason, 450);
     let children = vec![
         text(format!(
-            "## ⛔ [RESTRICTED] Safety Flag Access Temporarily Paused in {guild_name}\n\
+            "## ⏸️ Channel Flag Access Paused in {guild_name}\n\
              Your access to `/yellow` and `/red` channel flags in **{guild_name}** is temporarily paused until {until}."
         )),
         divider(),
@@ -352,7 +353,7 @@ pub fn build_restriction_restored_dm_components(
         )
     };
     let mut children = vec![text(format!(
-        "## ✅ [RESTORED] Safety Flag Access Restored in {guild_name}\n{intro}"
+        "## ✅ Channel Flag Access Restored in {guild_name}\n{intro}"
     ))];
     if let Some(note) = lifted_reason.map(str::trim).filter(|s| !s.is_empty())
         && !automatic
@@ -515,10 +516,7 @@ pub async fn record_restricted_red_attempt(
     }
 
     if let Some(handle) = state.discord_handle().await {
-        let card = ModLogCard::new(
-            "ℹ️ [NOTICE] Restricted Member Attempted /red",
-            Color::GOLD,
-        )
+        let card = ModLogCard::new("ℹ️ Paused Member Attempted /red", Color::GOLD)
         .field("Member", format!("<@{user_id}> (`{user_id}`)"))
         .field("Channel", format!("<#{channel_id}>"))
         .block(
@@ -848,7 +846,7 @@ async fn evaluate_and_trigger_channel_velocity(
         }
         let mut children = vec![
             text(format!(
-                "### 🚨 [ESCALATED] Channel Velocity Alert\n\
+                "### 🚨 Multiple Flags in Quick Succession\n\
                  <#{cid}> reached **{} flags** from **{} distinct reporters** within **{} minutes** (threshold: {}).",
                 trigger.total_count,
                 trigger.distinct_reporters,
@@ -874,9 +872,8 @@ async fn evaluate_and_trigger_channel_velocity(
                 .map(|r| format!("<@&{}>", r.get()))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let banner = format!(
-                "🚨 [ESCALATED] Rapid channel flags in <#{cid}> need attention: {mentions}"
-            );
+            let banner =
+                format!("🚨 Multiple rapid flags in <#{cid}> need staff attention: {mentions}");
             v2_channel_message(
                 vec![
                     CreateComponent::TextDisplay(CreateTextDisplay::new(banner)),
@@ -1093,24 +1090,21 @@ async fn apply_auto_restriction(
             "Could not DM (DMs off)"
         };
 
-        let mut card = ModLogCard::new(
-            "⛔ [RESTRICTED] Automatic Safety Flag Restriction",
-            Color::RED,
-        )
-        .field("Member", format!("<@{user_id}> (`{user_id}`)"))
-        .field("Source", source_display_label(source))
-        .field(
-            "Duration",
-            format!("{}h", settings.auto_restrict_duration_hours),
-        )
-        .field(
-            "Expires",
-            format_expiry_discord_timestamp(&created.expires_at),
-        )
-        .field("DM Notice", dm_status)
-        .field("Trigger Summary", trigger_summary)
-        .block("Member-Facing Reason", &created.reason)
-        .button(lift_restriction_button(guild_id, user_id));
+        let mut card = ModLogCard::new("⏸️ Channel Flag Access Paused (Automatic)", Color::RED)
+            .field("Member", format!("<@{user_id}> (`{user_id}`)"))
+            .field("Source", source_display_label(source))
+            .field(
+                "Duration",
+                format!("{}h", settings.auto_restrict_duration_hours),
+            )
+            .field(
+                "Expires",
+                format_expiry_discord_timestamp(&created.expires_at),
+            )
+            .field("DM Notice", dm_status)
+            .field("Trigger Summary", trigger_summary)
+            .block("Member-Facing Reason", &created.reason)
+            .button(lift_restriction_button(guild_id, user_id));
         if let Some(cid) = created.case_id {
             card = card.field("Case", format!("#{cid}"));
         }
@@ -1305,25 +1299,24 @@ pub async fn on_channel_flag_persisted(
                 )
                 .await;
 
-                let mut card =
-                    ModLogCard::new("⚠️ [PATTERN] Repeat Flag Activity Detected", Color::ORANGE)
-                        .field("Member", format!("<@{reporter_id}> (`{reporter_id}`)"))
-                        .field("Pattern", "Flagging Burst")
-                        .field(
-                            "Activity",
-                            format!(
-                                "{} flags in {}m (threshold {})",
-                                decision.effective_count,
-                                settings.burst_window_minutes,
-                                settings.burst_threshold
-                            ),
-                        )
-                        .field("Flagged Channels", format_channel_list(&channels));
+                let mut card = ModLogCard::new("⚠️ Repeat Flag Activity Detected", Color::ORANGE)
+                    .field("Member", format!("<@{reporter_id}> (`{reporter_id}`)"))
+                    .field("Pattern", "Flagging Burst")
+                    .field(
+                        "Activity",
+                        format!(
+                            "{} flags in {}m (threshold {})",
+                            decision.effective_count,
+                            settings.burst_window_minutes,
+                            settings.burst_threshold
+                        ),
+                    )
+                    .field("Flagged Channels", format_channel_list(&channels));
                 if did_auto_restrict {
                     card = card.field(
                         "Auto-Action",
                         format!(
-                            "⛔ [RESTRICTED] Automatically paused for {}h",
+                            "⏸️ Automatically paused for {}h",
                             settings.auto_restrict_duration_hours
                         ),
                     );
@@ -1425,24 +1418,23 @@ pub async fn on_channel_flag_persisted(
                     .flatten()
                     .is_some();
 
-            let mut card =
-                ModLogCard::new("⚠️ [PATTERN] Repeat Flag Activity Detected", Color::ORANGE)
-                    .field("Member", format!("<@{reporter_id}> (`{reporter_id}`)"))
-                    .field("Pattern", "Cross-Channel Flagging")
-                    .field(
-                        "Activity",
-                        format!(
-                            "{} distinct channels ({} flags) in {}m (threshold {})",
-                            decision.distinct_channels,
-                            decision.total_flags,
-                            settings.cross_channel_window_minutes,
-                            settings.cross_channel_threshold
-                        ),
-                    )
-                    .field(
-                        "Flagged Channels",
-                        format_channel_list(&decision.channel_ids),
-                    );
+            let mut card = ModLogCard::new("⚠️ Repeat Flag Activity Detected", Color::ORANGE)
+                .field("Member", format!("<@{reporter_id}> (`{reporter_id}`)"))
+                .field("Pattern", "Cross-Channel Flagging")
+                .field(
+                    "Activity",
+                    format!(
+                        "{} distinct channels ({} flags) in {}m (threshold {})",
+                        decision.distinct_channels,
+                        decision.total_flags,
+                        settings.cross_channel_window_minutes,
+                        settings.cross_channel_threshold
+                    ),
+                )
+                .field(
+                    "Flagged Channels",
+                    format_channel_list(&decision.channel_ids),
+                );
             if !is_restricted_now {
                 card = card.button(restrict_member_button(gid, reporter_id));
             }
@@ -1664,25 +1656,24 @@ pub async fn on_channel_flag_resolved(
         .await;
 
         if let Some(ref handle) = handle {
-            let mut card =
-                ModLogCard::new("⚠️ [PATTERN] Repeat Flag Activity Detected", Color::ORANGE)
-                    .field("Member", format!("<@{reporter_id}> (`{reporter_id}`)"))
-                    .field("Pattern", "Repeat False Alarms")
-                    .field(
-                        "Activity",
-                        format!(
-                            "{} false alarms in {}d (threshold {})",
-                            decision.false_alarm_count,
-                            settings.false_alarm_window_days,
-                            settings.false_alarm_threshold
-                        ),
-                    )
-                    .field("Flagged Channels", format_channel_list(&channels));
+            let mut card = ModLogCard::new("⚠️ Repeat Flag Activity Detected", Color::ORANGE)
+                .field("Member", format!("<@{reporter_id}> (`{reporter_id}`)"))
+                .field("Pattern", "Repeat False Alarms")
+                .field(
+                    "Activity",
+                    format!(
+                        "{} false alarms in {}d (threshold {})",
+                        decision.false_alarm_count,
+                        settings.false_alarm_window_days,
+                        settings.false_alarm_threshold
+                    ),
+                )
+                .field("Flagged Channels", format_channel_list(&channels));
             if did_auto_restrict {
                 card = card.field(
                     "Auto-Action",
                     format!(
-                        "⛔ [RESTRICTED] Automatically paused for {}h",
+                        "⏸️ Automatically paused for {}h",
                         settings.auto_restrict_duration_hours
                     ),
                 );
@@ -1875,7 +1866,7 @@ pub async fn impose_manual_restriction(
         "Could not DM (DMs off)"
     };
 
-    let mut card = ModLogCard::new("⛔ [RESTRICTED] Safety Flag Access Paused", Color::RED)
+    let mut card = ModLogCard::new("⏸️ Channel Flag Access Paused", Color::RED)
         .field("Member", format!("<@{tid}> (`{tid}`)"))
         .field("Source", source_display_label(SOURCE_MANUAL))
         .field("Issued By", format!("<@{actor_uid}>"))
@@ -1999,14 +1990,11 @@ pub async fn lift_manual_restriction(
         "Could not DM (DMs off)"
     };
 
-    let card = ModLogCard::new(
-        "✅ [RESTORED] Safety Flag Access Restored",
-        Color::DARK_GREEN,
-    )
-    .field("Member", format!("<@{tid}> (`{tid}`)"))
-    .field("Restored By", format!("<@{actor_uid}>"))
-    .field("DM Notice", dm_status)
-    .block("Note", clean_reason);
+    let card = ModLogCard::new("✅ Channel Flag Access Restored", Color::DARK_GREEN)
+        .field("Member", format!("<@{tid}> (`{tid}`)"))
+        .field("Restored By", format!("<@{actor_uid}>"))
+        .field("DM Notice", dm_status)
+        .block("Note", clean_reason);
     send_mod_log_v2(http, state, guild_id, card).await;
 
     Ok(ManualRestrictionOutcome {
@@ -2113,7 +2101,7 @@ pub async fn sweep_expired_restrictions_for_guild(
                 "Could not DM (DMs off)"
             };
             let card = ModLogCard::new(
-                "✅ [RESTORED] Safety Flag Restriction Expired",
+                "✅ Channel Flag Access Restored (Expired)",
                 Color::DARK_GREEN,
             )
             .field("Member", format!("<@{uid}> (`{uid}`)"))
@@ -2338,7 +2326,7 @@ async fn handle_restrict_button(
         reply_comp_ephemeral(
             &ctx.http,
             comp,
-            format!("⛔ [ACTIVE] <@{target_uid}> is already restricted until {until}."),
+            format!("⏸️ <@{target_uid}> already has channel flag access paused until {until}."),
         )
         .await;
         return;
@@ -2505,7 +2493,7 @@ async fn handle_restrict_modal(
                 .edit_response(
                     &ctx.http,
                     reply(format!(
-                        "⛔ [RESTRICTED] Paused safety flag access for <@{target_uid}> until {until}. {dm_note}"
+                        "⏸️ Channel flag access paused for <@{target_uid}> until {until}. {dm_note}"
                     )),
                 )
                 .await;
@@ -2560,7 +2548,7 @@ async fn handle_lift_button(
             reply_comp_ephemeral(
                 &ctx.http,
                 comp,
-                format!("✅ [CLEAR] <@{target_uid}> has no active safety flag restriction."),
+                format!("✅ <@{target_uid}> has no active safety flag restriction."),
             )
             .await;
             return;
@@ -2709,7 +2697,7 @@ async fn handle_lift_modal(
                 .edit_response(
                     &ctx.http,
                     reply(format!(
-                        "✅ [RESTORED] Restored safety flag access for <@{target_uid}>. {dm_note}"
+                        "✅ Channel flag access restored for <@{target_uid}>. {dm_note}"
                     )),
                 )
                 .await;
@@ -2796,7 +2784,7 @@ pub async fn impose(
             } else {
                 "Could not DM (DMs off)"
             };
-            let card = ModLogCard::new("⛔ [RESTRICTED] Flag Restriction Applied", Color::RED)
+            let card = ModLogCard::new("⏸️ Channel Flag Access Paused", Color::RED)
                 .field(
                     "Member",
                     format!("<@{}> (`{}`)", user.id.get(), user.id.get()),
@@ -2871,24 +2859,21 @@ pub async fn lift(
             } else {
                 "Could not DM (DMs off)"
             };
-            let card = ModLogCard::new(
-                "✅ [RESTORED] Safety Flag Access Restored",
-                Color::DARK_GREEN,
-            )
-            .field(
-                "Member",
-                format!("<@{}> (`{}`)", user.id.get(), user.id.get()),
-            )
-            .field("Restored By", actor_name)
-            .field("DM Notice", dm_note)
-            .block(
-                "Note",
-                outcome
-                    .restriction
-                    .lifted_reason
-                    .as_deref()
-                    .unwrap_or("Lifted early by staff"),
-            );
+            let card = ModLogCard::new("✅ Channel Flag Access Restored", Color::DARK_GREEN)
+                .field(
+                    "Member",
+                    format!("<@{}> (`{}`)", user.id.get(), user.id.get()),
+                )
+                .field("Restored By", actor_name)
+                .field("DM Notice", dm_note)
+                .block(
+                    "Note",
+                    outcome
+                        .restriction
+                        .lifted_reason
+                        .as_deref()
+                        .unwrap_or("Lifted early by staff"),
+                );
             send_v2_deferred(ctx, card.into_components(), CreateAllowedMentions::new()).await?;
         }
         Err(msg) => {
@@ -2935,9 +2920,9 @@ pub async fn status(
     .unwrap_or(0);
 
     let card = if let Some(ref row) = active {
-        let mut c = ModLogCard::new("⛔ [ACTIVE] Safety Flag Restriction Status", Color::RED)
+        let mut c = ModLogCard::new("⏸️ Channel Flag Access Status", Color::RED)
             .field("Member", format!("<@{uid}> (`{uid}`)"))
-            .field("State", "⛔ [ACTIVE] Restricted")
+            .field("State", "⏸️ Paused")
             .field("Source", source_display_label(&row.source))
             .field("Expires", format_expiry_discord_timestamp(&row.expires_at))
             .field("30d Abuse Signals", recent_events.to_string())
@@ -2962,16 +2947,13 @@ pub async fn status(
                 )
             })
             .unwrap_or_else(|| "No prior safety flag restrictions on record.".to_string());
-        ModLogCard::new(
-            "✅ [CLEAR] Safety Flag Restriction Status",
-            Color::DARK_GREEN,
-        )
-        .field("Member", format!("<@{uid}> (`{uid}`)"))
-        .field("State", "✅ [CLEAR] Eligible to flag")
-        .field("30d Abuse Signals", recent_events.to_string())
-        .field("Historical Restrictions", total_restrictions.to_string())
-        .block("History", last_note)
-        .button(restrict_member_button(gid, uid))
+        ModLogCard::new("✅ Channel Flag Access Status", Color::DARK_GREEN)
+            .field("Member", format!("<@{uid}> (`{uid}`)"))
+            .field("State", "✅ Active (eligible to flag)")
+            .field("30d Abuse Signals", recent_events.to_string())
+            .field("Historical Restrictions", total_restrictions.to_string())
+            .block("History", last_note)
+            .button(restrict_member_button(gid, uid))
     };
 
     send_v2_deferred(ctx, card.into_components(), CreateAllowedMentions::new()).await?;
@@ -3008,14 +2990,11 @@ pub async fn list(
     let now = Utc::now();
 
     let (title, color) = if rows.is_empty() {
-        ("✅ [CLEAR] Safety Flag Restrictions", Color::DARK_GREEN)
+        ("✅ Safety Flag Restrictions", Color::DARK_GREEN)
     } else if show_all {
-        (
-            "⛔ [RESTRICTED] Safety Flag Restrictions (All)",
-            Color::ORANGE,
-        )
+        ("⏸️ Safety Flag Restrictions (All)", Color::ORANGE)
     } else {
-        ("⛔ [ACTIVE] Active Safety Flag Restrictions", Color::RED)
+        ("⏸️ Active Safety Flag Restrictions", Color::RED)
     };
 
     let body = if rows.is_empty() {
@@ -3029,9 +3008,9 @@ pub async fn list(
             .map(|r| {
                 let is_active = r.is_currently_active(now);
                 let badge = if is_active {
-                    "⛔ [ACTIVE]"
+                    "⏸️ Paused"
                 } else {
-                    "✅ [RESTORED]"
+                    "✅ Restored"
                 };
                 let time_part = if is_active {
                     format!("expires {}", format_expiry_discord_timestamp(&r.expires_at))
@@ -3253,7 +3232,8 @@ mod tests {
         let row = sample_restriction(Some(secret_summary));
 
         let block_msg = format_active_restriction_block_message(&row);
-        assert!(block_msg.contains("⛔ [RESTRICTED]"));
+        assert!(block_msg.contains("⏸️ **Channel Flag Access Paused**"));
+        assert!(!block_msg.contains("[RESTRICTED]"));
         assert!(block_msg.contains("/ask-a-mod open"));
         assert!(block_msg.contains("<t:"));
         assert!(!block_msg.contains(secret_summary));
@@ -3264,7 +3244,8 @@ mod tests {
             &row,
         ))
         .expect("serialize imposed DM");
-        assert!(imposed_dm_json.contains("⛔ [RESTRICTED]"));
+        assert!(imposed_dm_json.contains("⏸️ Channel Flag Access Paused in WLMN Community"));
+        assert!(!imposed_dm_json.contains("[RESTRICTED]"));
         assert!(imposed_dm_json.contains("/ask-a-mod open"));
         assert!(!imposed_dm_json.contains(secret_summary));
         assert!(!imposed_dm_json.contains('—'));
@@ -3275,7 +3256,8 @@ mod tests {
             None,
         ))
         .expect("serialize restored DM");
-        assert!(restored_dm_json.contains("✅ [RESTORED]"));
+        assert!(restored_dm_json.contains("✅ Channel Flag Access Restored in WLMN Community"));
+        assert!(!restored_dm_json.contains("[RESTORED]"));
         assert!(restored_dm_json.contains("/ask-a-mod open"));
         assert!(!restored_dm_json.contains('—'));
     }

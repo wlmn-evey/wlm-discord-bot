@@ -247,7 +247,7 @@ export default function PrivacyAdmin() {
       setNoteDraft(detail.admin_notes || '');
     } catch (err) {
       if (isAbortError(err) || !isCurrent()) return;
-      toast.error(err.message || 'Could not load DSR details.');
+      toast.error(err.message || 'Could not load data request details.');
     } finally {
       if (isCurrent()) setBusy(false);
     }
@@ -464,10 +464,7 @@ export default function PrivacyAdmin() {
           >
             <div className="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-2">
               <div>
-                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                  GOVERNANCE / PRIVACY &amp; COMPLIANCE
-                </p>
-                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                   Privacy &amp; Data Requests
                 </h1>
                 <p className="text-sm text-ink-secondary mt-1 max-w-md leading-relaxed">
@@ -509,7 +506,7 @@ export default function PrivacyAdmin() {
                   id: 'archive',
                   label: 'Compliance Archive',
                   value: formatNumber(archiveTotal),
-                  hint: 'Salted SHA-256',
+                  hint: 'Hashed IDs (HMAC)',
                   toneClass: 'text-ink-muted',
                   active: tab === 'archive',
                   onClick: () => setTab('archive'),
@@ -554,7 +551,7 @@ export default function PrivacyAdmin() {
             <ExclamationTriangleIcon className="h-5 w-5 shrink-0 mt-0.5" aria-hidden="true" />
             <div className="text-xs sm:text-sm space-y-1 leading-relaxed">
               <p className="font-semibold">
-                DSR Compliance Archiving Paused — Missing{' '}
+                DSR Compliance Archiving Paused: Missing{' '}
                 <code className="font-mono text-xs">PRIVACY_ARCHIVE_HASH_SECRET</code>
               </p>
               <p>
@@ -777,9 +774,8 @@ export default function PrivacyAdmin() {
             <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
               <div className="bg-inset/40 px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs text-ink-secondary leading-relaxed max-w-3xl">
-                  Finalized requests older than the archive threshold are moved here with a one-way
-                  salted SHA-256 user hash (no plaintext Discord IDs, usernames, or free-text
-                  notes).
+                  Finalized requests older than the archive threshold are moved here with an
+                  anonymized user hash (no Discord IDs, usernames, or notes).
                 </p>
                 <span className="font-mono text-xs text-ink-muted tabular-nums shrink-0">
                   {formatNumber(archiveTotal)} {archiveTotal === 1 ? 'entry' : 'entries'}
@@ -791,7 +787,7 @@ export default function PrivacyAdmin() {
                   <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
                     <tr>
                       <th className="px-4 py-3 text-left">Original ID</th>
-                      <th className="px-4 py-3 text-left">User Hash (SHA-256)</th>
+                      <th className="px-4 py-3 text-left">User Hash (HMAC)</th>
                       <th className="px-4 py-3 text-left">Type</th>
                       <th className="px-4 py-3 text-left">Outcome</th>
                       <th className="px-4 py-3 text-left">Verified</th>
@@ -879,10 +875,7 @@ export default function PrivacyAdmin() {
             <div className="wlm-ledger rounded-xl overflow-hidden grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-line bg-card">
               <form onSubmit={handleSaveSettings} className="p-6 space-y-5">
                 <div>
-                  <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-accent-ink">
-                    POLICY CONFIGURATION
-                  </p>
-                  <h2 className="font-display text-lg font-bold text-ink mt-0.5">
+                  <h2 className="font-display text-lg font-bold text-ink">
                     Privacy &amp; Retention Settings
                   </h2>
                 </div>
@@ -969,19 +962,16 @@ export default function PrivacyAdmin() {
 
               <div className="p-6 space-y-5 bg-inset/25">
                 <div>
-                  <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-ochre-ink">
-                    SCHEDULED MAINTENANCE
-                  </p>
-                  <h2 className="font-display text-lg font-bold text-ink mt-0.5">
+                  <h2 className="font-display text-lg font-bold text-ink">
                     Daily Retention Sweep
                   </h2>
                 </div>
 
                 <p className="text-sm text-ink-secondary leading-relaxed">
-                  Runs automatically once every 24 hours to archive old finalized DSRs (with
-                  fail-closed archive verification before deleting live rows), anonymize old lifted
-                  opt-outs and revoked consents, and prune expired sessions and old channel-health
-                  snapshots.
+                  Runs automatically once every 24 hours to archive old finalized data requests
+                  (verifying each archived record before removing the original), anonymize old
+                  lifted opt-outs and revoked consents, and prune expired sessions, logs, and
+                  channel-health snapshots.
                 </p>
 
                 <button
@@ -997,29 +987,72 @@ export default function PrivacyAdmin() {
                   <dl className="rounded-xl bg-card border border-line divide-y divide-line text-xs">
                     {retentionReport.dsr_archive_skipped_missing_secret && (
                       <div className="px-4 py-2.5 bg-ochre-bg text-ochre-ink font-medium">
-                        DSR compliance archiving was skipped because{' '}
+                        Data request compliance archiving was skipped because{' '}
                         <code className="font-mono">PRIVACY_ARCHIVE_HASH_SECRET</code> (32+ chars)
                         is not configured; operational cleanup steps still completed.
                       </div>
                     )}
                     {[
-                      ['DSRs archived', retentionReport.dsrs_archived],
-                      ['Abandoned DSRs scrubbed (>90d)', retentionReport.abandoned_dsrs_scrubbed],
+                      ['Data requests archived', retentionReport.dsrs_archived],
                       [
-                        'DSRs skipped (archive integrity mismatch)',
+                        'Abandoned data requests closed (>90d)',
+                        retentionReport.abandoned_dsrs_scrubbed,
+                      ],
+                      [
+                        'Data requests skipped (archive mismatch)',
                         retentionReport.dsrs_skipped_integrity,
                       ],
                       [
-                        'Old lifted restrictions anonymized',
+                        'Old lifted opt-outs anonymized',
                         retentionReport.lifted_restrictions_anonymized,
                       ],
                       [
                         'Old revoked consents anonymized',
                         retentionReport.revoked_consents_scrubbed,
                       ],
-                      ['Stale sessions pruned', retentionReport.stale_sessions_pruned],
-                      ['Old SAM history rows pruned', retentionReport.sam_history_pruned],
+                      ['Expired sessions pruned', retentionReport.stale_sessions_pruned],
+                      [
+                        'Old channel-health snapshots pruned',
+                        retentionReport.sam_history_pruned,
+                      ],
+                      ['Expired Goose ammo pruned', retentionReport.goose_arsenal_pruned],
+                      ['Old Goose activity pruned', retentionReport.goose_activity_pruned],
+                      [
+                        'Old Goose event records anonymized',
+                        retentionReport.goose_records_anonymized,
+                      ],
+                      [
+                        'Expired donation verification codes pruned',
+                        retentionReport.donation_challenges_pruned,
+                      ],
+                      [
+                        'Old donation webhook & sync logs pruned',
+                        retentionReport.donation_logs_pruned,
+                      ],
+                      [
+                        'Revoked donor links pruned',
+                        retentionReport.revoked_donor_links_pruned,
+                      ],
+                      [
+                        'Old scheduled announcements pruned',
+                        retentionReport.scheduled_messages_pruned,
+                      ],
+                      ['Old birthday logs pruned', retentionReport.birthday_logs_pruned],
+                      ['Old XP history rows pruned', retentionReport.xp_ledger_pruned],
+                      ['Old check-in DM records pruned', retentionReport.checkin_dms_pruned],
+                      [
+                        'Completed welcome queue rows pruned',
+                        retentionReport.welcome_queue_pruned,
+                      ],
+                      [
+                        'Old safety flag abuse events pruned',
+                        retentionReport.flag_abuse_events_pruned,
+                      ],
                       ['Old admin audit logs pruned', retentionReport.admin_audit_logs_pruned],
+                      [
+                        'Self-erasure compliance logs anonymized',
+                        retentionReport.self_erasure_logs_pseudonymized,
+                      ],
                     ].map(([label, val]) => (
                       <div key={label} className="px-4 py-2.5 flex items-center justify-between gap-3">
                         <dt className="text-ink-secondary">{label}</dt>
@@ -1056,12 +1089,9 @@ export default function PrivacyAdmin() {
           >
             <div className="px-6 py-4 flex items-start justify-between gap-4 bg-card">
               <div>
-                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-accent-ink">
-                  DATA SUBJECT REQUEST / #{selectedDsr.id}
-                </p>
                 <h2
                   id="privacy-dsr-modal-title"
-                  className="font-display text-lg font-bold text-ink mt-0.5"
+                  className="font-display text-lg font-bold text-ink"
                 >
                   Data Request #{selectedDsr.id} · {selectedDsr.request_type_label}
                 </h2>
@@ -1159,8 +1189,7 @@ export default function PrivacyAdmin() {
                     <div>
                       <p className="text-sm font-semibold text-clay-ink">3. Execute Erasure</p>
                       <p className="text-xs text-ink-secondary mt-0.5">
-                        Erasure requests can only be completed by running this atomic erasure
-                        workflow.
+                        Erasure requests can only be completed by running this erasure workflow.
                       </p>
                     </div>
                     <button
@@ -1311,7 +1340,7 @@ export default function PrivacyAdmin() {
         open={confirmRetention}
         variant="warning"
         title="Run Retention Cleanup Sweep Now?"
-        description="This archives finalized data requests past the archive window, anonymizes old lifted opt-outs and revoked consents, and prunes expired sessions and old SAM history rows."
+        description="This archives finalized data requests past the archive window, anonymizes old lifted opt-outs and revoked consents, and prunes expired sessions, logs, and channel-health snapshots."
         confirmLabel="Run Sweep"
         cancelLabel="Cancel"
         busy={busy}

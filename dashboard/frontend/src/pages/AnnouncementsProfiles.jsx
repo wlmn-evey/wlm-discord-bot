@@ -13,6 +13,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiFetch, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useDossier } from '../context/DossierContext';
 import { useToast } from '../context/ToastContext';
@@ -187,6 +188,11 @@ export default function AnnouncementsProfiles({ user }) {
   const [profilesError, setProfilesError] = useState(null);
   const [selectedProfile, setSelectedProfile] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
+
+  const composerPanelRef = useRef(null);
+  const profilePanelRef = useRef(null);
+  useFocusTrap(composerPanelRef, composerOpen);
+  useFocusTrap(profilePanelRef, Boolean(selectedProfile));
 
   const postableChannels = useMemo(
     () => (channels || []).filter((c) => c.kind === 'text' || c.kind === 'news'),
@@ -532,7 +538,7 @@ export default function AnnouncementsProfiles({ user }) {
         {
           id: 'privacy',
           label: 'List Mode',
-          value: 'PII Hidden',
+          value: 'Private List',
           tone: 'success',
         },
       ];
@@ -620,10 +626,7 @@ export default function AnnouncementsProfiles({ user }) {
           >
             <div className="xl:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-2">
               <div>
-                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                  STAFF OPERATIONS / COMMUNICATIONS DESK
-                </p>
-                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                   Announcements &amp; Profiles
                 </h1>
                 <p className="text-sm text-ink-secondary mt-1 max-w-md leading-relaxed">
@@ -667,7 +670,7 @@ export default function AnnouncementsProfiles({ user }) {
                     value: settingsMeta ? formatNumber(birthdaysCount) : '--',
                     hint: settingsMeta
                       ? savedBdayReady
-                        ? 'Daily sweep armed'
+                        ? 'Daily posts active'
                         : 'Paused or unset'
                       : 'Open settings',
                     toneClass: savedBdayReady ? 'text-ochre-ink' : 'text-ink-muted',
@@ -681,7 +684,7 @@ export default function AnnouncementsProfiles({ user }) {
                       settingsMeta || profilesData?.pagination
                         ? formatNumber(totalProfilesCount)
                         : '--',
-                    hint: 'PII hidden in list',
+                    hint: 'Details hidden in list',
                     toneClass: 'text-ink-muted',
                     active: activeTab === 'profiles',
                     onClick: () => setActiveTab('profiles'),
@@ -724,7 +727,7 @@ export default function AnnouncementsProfiles({ user }) {
                   <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
                     Privacy Guard
                   </span>
-                  <span className="font-mono text-xl font-bold text-ink">PII Hidden</span>
+                  <span className="font-mono text-xl font-bold text-ink">Private List</span>
                   <span className="text-xs font-medium text-sage-ink">
                     Shown only on inspect
                   </span>
@@ -867,7 +870,7 @@ export default function AnnouncementsProfiles({ user }) {
                       No {statusFilter === 'all' ? '' : `${statusFilter} `}scheduled announcements yet.
                     </p>
                     <p className="text-xs text-ink-muted">
-                      Announcements are persisted directly in PostgreSQL and delivered automatically every minute.
+                      Scheduled announcements are saved safely across bot restarts and checked every minute.
                     </p>
                     <button
                       type="button"
@@ -1045,8 +1048,7 @@ export default function AnnouncementsProfiles({ user }) {
                       Announcements &amp; Daily Birthday Delivery
                     </h2>
                     <p className="text-xs text-ink-muted mt-0.5">
-                      Daily birthday posts respect each member&apos;s GDPR{' '}
-                      <code className="font-mono text-accent-ink">birthday_announcements</code> opt-out and celebrate Feb 29 birthdays on
+                      Daily birthday posts honor each member&apos;s birthday opt-out and celebrate Feb 29 birthdays on
                       Feb 28 in non-leap years.
                     </p>
                   </div>
@@ -1083,7 +1085,7 @@ export default function AnnouncementsProfiles({ user }) {
                             Enable Scheduled Announcements Worker
                           </p>
                           <p className="text-xs text-ink-muted mt-0.5">
-                            Automatically deliver due messages from PostgreSQL every 60 seconds.
+                            Automatically post scheduled announcements every minute.
                           </p>
                         </div>
                       </label>
@@ -1149,7 +1151,7 @@ export default function AnnouncementsProfiles({ user }) {
                             htmlFor="guild-tz"
                             className="block text-xs font-semibold text-ink-secondary mb-1.5"
                           >
-                            Guild Timezone (IANA)
+                            Server Timezone
                           </label>
                           <input
                             id="guild-tz"
@@ -1420,8 +1422,10 @@ export default function AnnouncementsProfiles({ user }) {
             aria-hidden="true"
           />
           <form
+            ref={composerPanelRef}
+            tabIndex={-1}
             onSubmit={handleSaveScheduled}
-            className="wlm-popover relative z-10 w-full max-w-xl rounded-2xl p-6 space-y-4"
+            className="wlm-popover relative z-10 w-full max-w-xl rounded-2xl p-6 space-y-4 focus:outline-none"
           >
             <div className="flex items-center justify-between">
               <h3 className="font-display text-lg font-bold text-ink">
@@ -1578,7 +1582,11 @@ export default function AnnouncementsProfiles({ user }) {
             onClick={() => setSelectedProfile(null)}
             aria-hidden="true"
           />
-          <div className="wlm-popover relative z-10 w-full max-w-lg rounded-2xl p-6 space-y-4">
+          <div
+            ref={profilePanelRef}
+            tabIndex={-1}
+            className="wlm-popover relative z-10 w-full max-w-lg rounded-2xl p-6 space-y-4 focus:outline-none"
+          >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
                 <ProfileAvatar
@@ -1607,7 +1615,7 @@ export default function AnnouncementsProfiles({ user }) {
 
             <div className="rounded-xl border border-line overflow-hidden grid grid-cols-2 divide-y divide-x divide-line bg-inset/35 text-xs">
               <div className="p-3">
-                <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
+                <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
                   Pronouns
                 </p>
                 <p className="text-ink font-semibold mt-0.5">
@@ -1615,7 +1623,7 @@ export default function AnnouncementsProfiles({ user }) {
                 </p>
               </div>
               <div className="p-3">
-                <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
+                <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
                   Birthday
                 </p>
                 <p className="text-ink font-semibold mt-0.5">
@@ -1629,7 +1637,7 @@ export default function AnnouncementsProfiles({ user }) {
                 )}
               </div>
               <div className="p-3">
-                <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
+                <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
                   Location
                 </p>
                 <p className="text-ink font-semibold mt-0.5">
@@ -1637,7 +1645,7 @@ export default function AnnouncementsProfiles({ user }) {
                 </p>
               </div>
               <div className="p-3">
-                <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
+                <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
                   Timezone
                 </p>
                 <p className="text-ink font-semibold mt-0.5 font-mono">
@@ -1647,7 +1655,7 @@ export default function AnnouncementsProfiles({ user }) {
             </div>
 
             <div className="wlm-inset p-3.5 text-xs">
-              <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted mb-1">
+              <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted mb-1">
                 Bio
               </p>
               <p className="text-ink whitespace-pre-wrap break-words leading-relaxed">
@@ -1685,7 +1693,7 @@ export default function AnnouncementsProfiles({ user }) {
         open={Boolean(cancelTarget)}
         variant="danger"
         title={`Remove scheduled announcement #${cancelTarget?.id}?`}
-        description="This removes the scheduled announcement from PostgreSQL so it will not be posted to Discord."
+        description="This cancels the scheduled announcement so it will not be posted to Discord."
         confirmLabel="Remove Announcement"
         busy={cancelBusy}
         onConfirm={handleCancelScheduled}

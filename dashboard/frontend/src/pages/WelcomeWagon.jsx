@@ -407,14 +407,11 @@ function WelcomeWagon({ user }) {
             >
               <div className="xl:col-span-4 p-5 sm:p-6 flex flex-col justify-between gap-2">
                 <div>
-                  <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                    STAFF OPERATIONS / ONBOARDING DESK
-                  </p>
-                  <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                  <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                     Welcome Wagon
                   </h1>
                   <p className="text-sm text-ink-secondary mt-1 leading-relaxed">
-                    Guide waiting-room arrivals, claim newcomer welcomes, monitor quiet check-ins, and graduate members smoothly.
+                    Guide waiting-room arrivals, claim newcomer welcomes, monitor quiet check-ins, and graduate active members.
                   </p>
                 </div>
               </div>

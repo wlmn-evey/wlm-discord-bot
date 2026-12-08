@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   BookOpenIcon,
@@ -21,12 +21,28 @@ function readGuidePref(pageKey) {
 
 function CommandChip({ cmd, desc }) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard?.writeText(cmd);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 1800);
     } catch {
       // Clipboard API unavailable in restricted contexts
     }
@@ -116,13 +132,13 @@ function PageGuideLayout({
       type="button"
       onClick={toggleGuide}
       aria-expanded={guideOpen}
-      className={`wlm-pressable inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium border shadow-2xs ${
+      className={`wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border ${
         guideOpen
           ? 'bg-accent-soft text-accent-ink border-accent-border hover:bg-accent-soft-hover'
-          : 'bg-card text-ink-secondary border-line hover:bg-hover hover:text-ink'
+          : 'bg-canvas text-ink-secondary border-line hover:bg-hover hover:text-ink'
       }`}
     >
-      <BookOpenIcon className="h-4 w-4" aria-hidden="true" />
+      <BookOpenIcon className="h-3.5 w-3.5" aria-hidden="true" />
       {guideOpen ? 'Hide Guide' : 'Page Guide'}
     </button>
   ) : null;
@@ -182,7 +198,7 @@ function PageGuideLayout({
               {customRightPane ? (
                 customRightPane
               ) : (
-                <div className="wlm-surface overflow-hidden">
+                <div className="wlm-ledger rounded-xl overflow-hidden">
                   <div className="flex items-start justify-between gap-2 px-5 py-4 bg-accent-soft border-b border-line">
                     <div className="flex items-start gap-2.5">
                       <LightBulbIcon

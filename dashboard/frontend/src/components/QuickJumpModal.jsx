@@ -123,10 +123,10 @@ export default function QuickJumpModal({
         group: 'Display & Comfort',
         label:
           resolvedTheme === 'dark'
-            ? 'Switch to Sunlit Light mode'
-            : 'Switch to Twilight Dark mode',
+            ? 'Switch to Light mode'
+            : 'Switch to Dark mode',
         hint: 'Appearance',
-        keywords: 'theme dark light daylight paper glare color mode',
+        keywords: 'theme dark light sunlit twilight daylight paper glare color mode',
         icon: resolvedTheme === 'dark' ? SunIcon : MoonIcon,
         action: (e) => transitionTheme(resolvedTheme === 'dark' ? 'light' : 'dark', e),
       },
@@ -172,8 +172,14 @@ export default function QuickJumpModal({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return allEntries.slice(0, 12);
-    return allEntries.filter((entry) => entry.keywords.includes(q));
+    const tokens = q.split(/\s+/).filter(Boolean);
+    return allEntries.filter((entry) => {
+      const haystack = `${entry.label} ${entry.group || ''} ${entry.hint || ''} ${entry.keywords || ''}`.toLowerCase();
+      return tokens.every((tok) => haystack.includes(tok));
+    });
   }, [allEntries, query]);
+
+  const isTruncatedDefault = !query.trim() && allEntries.length > filtered.length;
 
   const clampedIndex = filtered.length > 0 ? Math.min(selectedIndex, filtered.length - 1) : 0;
   const activeOptionId =
@@ -254,12 +260,6 @@ export default function QuickJumpModal({
                     setSelectedIndex((i) =>
                       filtered.length ? (i - 1 + filtered.length) % filtered.length : 0
                     );
-                  } else if (e.key === 'Home' && filtered.length) {
-                    e.preventDefault();
-                    setSelectedIndex(0);
-                  } else if (e.key === 'End' && filtered.length) {
-                    e.preventDefault();
-                    setSelectedIndex(filtered.length - 1);
                   } else if (e.key === 'Enter' && filtered[clampedIndex]) {
                     e.preventDefault();
                     activate(filtered[clampedIndex]);
@@ -331,8 +331,12 @@ export default function QuickJumpModal({
               )}
             </div>
 
-            <div className="px-4 py-2.5 border-t border-line bg-inset flex items-center justify-between text-[11px] text-ink-muted">
-              <span>Use ↑ ↓ and Enter to jump</span>
+            <div className="px-4 py-2.5 border-t border-line bg-inset flex items-center justify-between gap-2 text-[11px] text-ink-muted">
+              <span>
+                {isTruncatedDefault
+                  ? `Showing ${filtered.length} of ${allEntries.length} · Type to filter all`
+                  : 'Use ↑ ↓ and Enter to jump'}
+              </span>
               <span>Esc to close</span>
             </div>
           </motion.div>

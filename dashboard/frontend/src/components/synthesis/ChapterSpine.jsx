@@ -5,13 +5,13 @@ import { usePreferences } from '../../context/PreferencesContext';
 const SPINE_SPRING = { type: 'spring', stiffness: 440, damping: 36, mass: 0.75 };
 
 /**
- * Sticky Printshop Atlas Chapter Spine:
- * - Desktop (`lg:`): persistent left index rail with continuous teal progress track and 1-click act jumps.
+ * Sticky Member Hub Section Navigation Rail:
+ * - Desktop (`lg:`): persistent left section index with teal progress track and quick section jumps.
  * - Mobile / Tablet (`< lg:`): compact sticky horizontal pill strip so zero vertical height is wasted.
  */
 export function ChapterSpine({
   brandEyebrow = 'WLMN',
-  brandTitle = 'ATLAS',
+  brandTitle = 'MY HUB',
   chapters = [],
   activeId,
   onSelect,
@@ -28,9 +28,9 @@ export function ChapterSpine({
 
   return (
     <>
-      {/* Mobile & Tablet Sticky Horizontal Spine */}
+      {/* Mobile & Tablet Sticky Horizontal Section Bar */}
       <nav
-        aria-label="Page chapters"
+        aria-label="Page sections"
         className={`lg:hidden sticky top-0 z-20 bg-rail/95 backdrop-blur-xs border-b border-line px-3 py-2.5 ${className}`}
       >
         <div className="flex items-center gap-1.5 overflow-x-auto wlm-no-scrollbar">
@@ -56,15 +56,15 @@ export function ChapterSpine({
         </div>
         <div className="mt-2 h-0.5 w-full bg-line overflow-hidden rounded-full">
           <div
-            className="h-full bg-accent transition-[width] duration-200"
+            className={`h-full bg-accent ${isCalmMotion ? '' : 'transition-[width] duration-200'}`}
             style={{ width: `${progressPct}%` }}
           />
         </div>
       </nav>
 
-      {/* Desktop Sticky Vertical Spine */}
+      {/* Desktop Sticky Vertical Section Rail */}
       <aside
-        aria-label="Page chapters"
+        aria-label="Page sections"
         className={`hidden lg:flex lg:flex-col justify-between sticky top-6 self-start w-[212px] shrink-0 border-r border-line pr-5 py-1 ${className}`}
       >
         <div className="space-y-6">
@@ -85,7 +85,9 @@ export function ChapterSpine({
             />
             <div
               aria-hidden="true"
-              className="absolute left-1 top-1 w-[2px] rounded-full bg-accent transition-[height] duration-300"
+              className={`absolute left-1 top-1 w-[2px] rounded-full bg-accent ${
+                isCalmMotion ? '' : 'transition-[height] duration-300'
+              }`}
               style={{
                 height: `calc(${progressPct}% - 4px)`,
               }}

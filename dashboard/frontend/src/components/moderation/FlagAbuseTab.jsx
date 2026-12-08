@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowsRightLeftIcon,
   BoltIcon,
@@ -10,11 +10,14 @@ import {
   PlusIcon,
   ShieldExclamationIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../../api';
+import { apiFetch, isAbortError } from '../../api';
 import { useToast } from '../../context/ToastContext';
+import { useAbortableRequest } from '../../hooks/useAbortableRequest';
 import { formatNumber } from '../../utils/format';
 import ConfirmDialog from '../ConfirmDialog';
 import TimeDisplay from '../TimeDisplay';
+
+const PAGE_SIZE = 50;
 
 const DURATION_PRESETS = [
   { label: '6h', hours: 6 },
@@ -100,6 +103,7 @@ function RestrictFlagModal({
   const [durationHours, setDurationHours] = useState(String(defaultHours || 24));
   const [reason, setReason] = useState('');
   const [dmUser, setDmUser] = useState(Boolean(defaultDm));
+  const searchGuard = useAbortableRequest();
 
   useEffect(() => {
     if (open) {
@@ -114,23 +118,27 @@ function RestrictFlagModal({
 
   useEffect(() => {
     if (!open || !search.trim() || selectedMember) {
+      searchGuard.abort();
       setMatches([]);
       return undefined;
     }
-    let cancelled = false;
     const timer = window.setTimeout(async () => {
+      const { signal, isCurrent } = searchGuard.begin();
       try {
-        const res = await apiFetch(`/api/members?q=${encodeURIComponent(search.trim())}&limit=8`);
-        if (!cancelled) setMatches(res.members || []);
-      } catch {
-        if (!cancelled) setMatches([]);
+        const res = await apiFetch(
+          `/api/members?q=${encodeURIComponent(search.trim())}&limit=8`,
+          { signal }
+        );
+        if (isCurrent()) setMatches(res.members || []);
+      } catch (err) {
+        if (!isAbortError(err) && isCurrent()) setMatches([]);
       }
     }, 200);
     return () => {
-      cancelled = true;
       window.clearTimeout(timer);
+      searchGuard.abort();
     };
-  }, [open, search, selectedMember]);
+  }, [open, search, selectedMember, searchGuard]);
 
   const parsedHours = Number.parseInt(durationHours, 10);
   const hoursValid = Number.isFinite(parsedHours) && parsedHours >= 1 && parsedHours <= 720;
@@ -291,7 +299,7 @@ function RestrictFlagModal({
             maxLength={450}
             value={reason}
             onChange={(e) => setReason(e.target.value)}
-            placeholder="Explain calmly why channel flag access is temporarily paused..."
+            placeholder="Explain clearly why channel flag access is temporarily paused..."
             className="w-full rounded-lg bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
           />
         </div>
@@ -303,7 +311,7 @@ function RestrictFlagModal({
             onChange={(e) => setDmUser(e.target.checked)}
             className="rounded border-line-strong bg-card accent-accent"
           />
-          Send the member a calm DM explaining the pause and /ask-a-mod open fallback
+          Send the member a DM explaining the pause and /ask-a-mod open fallback
         </label>
       </div>
     </ConfirmDialog>
@@ -338,9 +346,11 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
 
   const [restrictionStatus, setRestrictionStatus] = useState('active');
   const [restrictionSearch, setRestrictionSearch] = useState('');
+  const [restrictionsOffset, setRestrictionsOffset] = useState(0);
   const [restrictionsData, setRestrictionsData] = useState(null);
 
   const [eventTypeFilter, setEventTypeFilter] = useState('');
+  const [eventsOffset, setEventsOffset] = useState(0);
   const [eventsData, setEventsData] = useState(null);
 
   const [savedSettings, setSavedSettings] = useState(null);
@@ -354,69 +364,88 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
   const [liftDmUser, setLiftDmUser] = useState(true);
   const [actionBusy, setActionBusy] = useState(false);
 
-  const loadSettings = useCallback(async (isCancelled = () => false) => {
-    const res = await apiFetch('/api/flags/abuse/settings');
-    if (isCancelled()) return;
+  const settingsGuard = useAbortableRequest();
+  const restrictionsGuard = useAbortableRequest();
+  const eventsGuard = useAbortableRequest();
+
+  const isSettingsDirty = useMemo(() => {
+    if (!savedSettings) return false;
+    return Object.keys(DEFAULT_SETTINGS).some(
+      (key) => settingsForm[key] !== savedSettings[key]
+    );
+  }, [settingsForm, savedSettings]);
+  const isSettingsDirtyRef = useRef(false);
+  isSettingsDirtyRef.current = isSettingsDirty;
+
+  const loadSettings = useCallback(async () => {
+    const { signal, isCurrent } = settingsGuard.begin();
+    const res = await apiFetch('/api/flags/abuse/settings', { signal });
+    if (!isCurrent()) return;
     setSavedSettings(res);
-    setSettingsForm(res);
-  }, []);
+    if (!isSettingsDirtyRef.current) {
+      setSettingsForm(res);
+    }
+  }, [settingsGuard]);
 
-  const loadRestrictions = useCallback(
-    async (isCancelled = () => false) => {
-      const params = new URLSearchParams({
-        status: restrictionStatus,
-        limit: '50',
-        offset: '0',
-      });
-      const res = await apiFetch(`/api/flags/abuse/restrictions?${params.toString()}`);
-      if (isCancelled()) return;
-      setRestrictionsData(res);
-      if (typeof res.active_count === 'number') {
-        onRestrictionsChanged?.(res.active_count);
-      }
-    },
-    [restrictionStatus, onRestrictionsChanged]
-  );
+  const loadRestrictions = useCallback(async () => {
+    const { signal, isCurrent } = restrictionsGuard.begin();
+    const params = new URLSearchParams({
+      status: restrictionStatus,
+      limit: String(PAGE_SIZE),
+      offset: String(restrictionsOffset),
+    });
+    const res = await apiFetch(`/api/flags/abuse/restrictions?${params.toString()}`, { signal });
+    if (!isCurrent()) return;
+    setRestrictionsData(res);
+    const total = res.total_count ?? res.restrictions?.length ?? 0;
+    if (restrictionsOffset > 0 && restrictionsOffset >= total) {
+      setRestrictionsOffset(
+        Math.max(0, Math.floor(Math.max(total - 1, 0) / PAGE_SIZE) * PAGE_SIZE)
+      );
+    }
+    if (typeof res.active_count === 'number') {
+      onRestrictionsChanged?.(res.active_count);
+    }
+  }, [restrictionStatus, restrictionsOffset, onRestrictionsChanged, restrictionsGuard]);
 
-  const loadEvents = useCallback(
-    async (isCancelled = () => false) => {
-      const params = new URLSearchParams({ limit: '50', offset: '0' });
-      if (eventTypeFilter) params.set('event_type', eventTypeFilter);
-      const res = await apiFetch(`/api/flags/abuse/events?${params.toString()}`);
-      if (isCancelled()) return;
-      setEventsData(res);
-    },
-    [eventTypeFilter]
-  );
+  const loadEvents = useCallback(async () => {
+    const { signal, isCurrent } = eventsGuard.begin();
+    const params = new URLSearchParams({
+      limit: String(PAGE_SIZE),
+      offset: String(eventsOffset),
+    });
+    if (eventTypeFilter) params.set('event_type', eventTypeFilter);
+    const res = await apiFetch(`/api/flags/abuse/events?${params.toString()}`, { signal });
+    if (!isCurrent()) return;
+    setEventsData(res);
+    const total = res.total_count ?? res.events?.length ?? 0;
+    if (eventsOffset > 0 && eventsOffset >= total) {
+      setEventsOffset(Math.max(0, Math.floor(Math.max(total - 1, 0) / PAGE_SIZE) * PAGE_SIZE));
+    }
+  }, [eventTypeFilter, eventsOffset, eventsGuard]);
 
   useEffect(() => {
-    let cancelled = false;
-    loadSettings(() => cancelled).catch((err) => {
-      if (!cancelled) toast.error(err.message || 'Could not load flag abuse policy settings.');
+    loadSettings().catch((err) => {
+      if (!isAbortError(err)) {
+        toast.error(err.message || 'Could not load flag abuse policy settings.');
+      }
     });
-    return () => {
-      cancelled = true;
-    };
   }, [loadSettings, refreshTick, toast]);
 
   useEffect(() => {
-    let cancelled = false;
-    loadRestrictions(() => cancelled).catch((err) => {
-      if (!cancelled) toast.error(err.message || 'Could not load flag restrictions.');
+    loadRestrictions().catch((err) => {
+      if (!isAbortError(err)) {
+        toast.error(err.message || 'Could not load flag restrictions.');
+      }
     });
-    return () => {
-      cancelled = true;
-    };
   }, [loadRestrictions, refreshTick, toast]);
 
   useEffect(() => {
-    let cancelled = false;
-    loadEvents(() => cancelled).catch((err) => {
-      if (!cancelled) toast.error(err.message || 'Could not load abuse signal history.');
+    loadEvents().catch((err) => {
+      if (!isAbortError(err)) {
+        toast.error(err.message || 'Could not load abuse signal history.');
+      }
     });
-    return () => {
-      cancelled = true;
-    };
   }, [loadEvents, refreshTick, toast]);
 
   const visibleRestrictions = useMemo(() => {
@@ -566,12 +595,9 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
       <section aria-labelledby="flag-restrictions-heading" className="divide-y divide-line">
         <div className="px-4 sm:px-5 py-4 flex flex-wrap items-center justify-between gap-3 bg-card">
           <div>
-            <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-accent-ink">
-              TEMPORARY RESTRICTIONS
-            </p>
             <h2
               id="flag-restrictions-heading"
-              className="font-display text-lg font-bold text-ink mt-0.5"
+              className="font-display text-lg font-bold text-ink"
             >
               Active &amp; Historical Flag Restrictions
             </h2>
@@ -600,7 +626,10 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 key={opt.id}
                 type="button"
                 aria-pressed={restrictionStatus === opt.id}
-                onClick={() => setRestrictionStatus(opt.id)}
+                onClick={() => {
+                  setRestrictionStatus(opt.id);
+                  setRestrictionsOffset(0);
+                }}
                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
                   restrictionStatus === opt.id
                     ? 'bg-accent-soft border-accent text-accent-ink'
@@ -731,18 +760,50 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
             </table>
           )}
         </div>
+
+        {restrictionsData &&
+          (restrictionsOffset > 0 || (restrictionsData.total_count ?? 0) > PAGE_SIZE) && (
+            <nav
+              aria-label="Restrictions pagination"
+              className="bg-inset/35 px-4 sm:px-5 py-3 flex items-center justify-between text-xs text-ink-muted"
+            >
+              <span className="font-mono tabular-nums">
+                {(restrictionsData.total_count ?? 0) === 0
+                  ? 'No matching restrictions'
+                  : `Showing ${Math.min(restrictionsOffset + 1, restrictionsData.total_count)} to ${Math.min(
+                      restrictionsOffset + PAGE_SIZE,
+                      restrictionsData.total_count
+                    )} of ${formatNumber(restrictionsData.total_count)}`}
+              </span>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={restrictionsOffset === 0}
+                  onClick={() => setRestrictionsOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                  className="wlm-pressable px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  disabled={restrictionsOffset + PAGE_SIZE >= (restrictionsData.total_count ?? 0)}
+                  onClick={() => setRestrictionsOffset((o) => o + PAGE_SIZE)}
+                  className="wlm-pressable px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
+                >
+                  Next
+                </button>
+              </div>
+            </nav>
+          )}
       </section>
 
       {/* Section 2: Recent Abuse Signals & Velocity Escalations */}
       <section aria-labelledby="abuse-signals-heading" className="divide-y divide-line">
         <div className="px-4 sm:px-5 py-4 flex flex-wrap items-center justify-between gap-3 bg-card">
           <div>
-            <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-accent-ink">
-              DETECTION LEDGER
-            </p>
             <h2
               id="abuse-signals-heading"
-              className="font-display text-lg font-bold text-ink mt-0.5"
+              className="font-display text-lg font-bold text-ink"
             >
               Recent Abuse Signals &amp; Velocity Escalations
             </h2>
@@ -752,7 +813,10 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
           </div>
           <select
             value={eventTypeFilter}
-            onChange={(e) => setEventTypeFilter(e.target.value)}
+            onChange={(e) => {
+              setEventTypeFilter(e.target.value);
+              setEventsOffset(0);
+            }}
             aria-label="Filter abuse signal type"
             className="rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink"
           >
@@ -837,7 +901,9 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                           {ev.channel_name || 'Guild-wide'}
                         </div>
                         <div className="font-mono text-[11px] text-ink-muted tabular-nums">
-                          {formatNumber(ev.window_count)} / {formatNumber(ev.threshold)} threshold
+                          {ev.event_type === 'member_cross_channel_pattern'
+                            ? `${formatNumber(ev.distinct_count ?? ev.window_count)} / ${formatNumber(ev.threshold)} ch threshold`
+                            : `${formatNumber(ev.window_count)} / ${formatNumber(ev.threshold)} threshold`}
                         </div>
                       </td>
                       <td className="py-3 px-4 text-xs text-ink-secondary max-w-md break-words">
@@ -867,15 +933,46 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
             </table>
           )}
         </div>
+
+        {eventsData && (eventsOffset > 0 || (eventsData.total_count ?? 0) > PAGE_SIZE) && (
+          <nav
+            aria-label="Abuse signals pagination"
+            className="bg-inset/35 px-4 sm:px-5 py-3 flex items-center justify-between text-xs text-ink-muted"
+          >
+            <span className="font-mono tabular-nums">
+              {(eventsData.total_count ?? 0) === 0
+                ? 'No matching abuse signals'
+                : `Showing ${Math.min(eventsOffset + 1, eventsData.total_count)} to ${Math.min(
+                    eventsOffset + PAGE_SIZE,
+                    eventsData.total_count
+                  )} of ${formatNumber(eventsData.total_count)}`}
+            </span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={eventsOffset === 0}
+                onClick={() => setEventsOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                className="wlm-pressable px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={eventsOffset + PAGE_SIZE >= (eventsData.total_count ?? 0)}
+                onClick={() => setEventsOffset((o) => o + PAGE_SIZE)}
+                className="wlm-pressable px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          </nav>
+        )}
       </section>
 
       {/* Section 3: Abuse Control Thresholds Policy Form */}
       <section aria-labelledby="abuse-policy-heading" className="divide-y divide-line">
         <div className="px-4 sm:px-5 py-4 bg-card">
-          <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-accent-ink">
-            GUILD POLICY THRESHOLDS
-          </p>
-          <h2 id="abuse-policy-heading" className="font-display text-lg font-bold text-ink mt-0.5">
+          <h2 id="abuse-policy-heading" className="font-display text-lg font-bold text-ink">
             Abuse Control Thresholds
           </h2>
           <p className="text-xs text-ink-secondary mt-0.5">
@@ -927,7 +1024,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 <span>
                   <strong className="block text-ink">DM Members on Restriction Changes</strong>
                   <span className="text-ink-muted">
-                    Send calm DMs with the /ask-a-mod open fallback when paused or restored.
+                    Send a DM with the /ask-a-mod open fallback when access is paused or restored.
                   </span>
                 </span>
               </label>
@@ -1178,7 +1275,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
               onChange={(e) => setLiftDmUser(e.target.checked)}
               className="rounded border-line-strong bg-card accent-accent"
             />
-            Send the member a calm DM confirming their flag access is restored
+            Send the member a DM confirming their flag access is restored
           </label>
         </div>
       </ConfirmDialog>

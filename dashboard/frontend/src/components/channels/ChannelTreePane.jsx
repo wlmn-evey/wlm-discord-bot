@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -16,6 +16,7 @@ import {
   formatSlowmode,
   getChannelKindMeta,
   getChannelSortGroup,
+  isChannelManageable,
 } from './channelConstants';
 
 const TYPE_FILTERS = [
@@ -123,38 +124,40 @@ function ChannelRow({
   const visibleUsages = usages.slice(0, 2);
   const overflowCount = Math.max(0, usages.length - visibleUsages.length);
 
+  const rowManageable = isChannelManageable(channel);
+  const canReorderRow = canReorder && rowManageable;
   const sameGroupIds = containerChannels
     .filter((c) => getChannelSortGroup(c.kind) === getChannelSortGroup(channel.kind))
     .map((c) => c.id);
   const idxInGroup = sameGroupIds.indexOf(channel.id);
-  const canMoveUp = canReorder && idxInGroup > 0;
-  const canMoveDown = canReorder && idxInGroup !== -1 && idxInGroup < sameGroupIds.length - 1;
+  const canMoveUp = canReorderRow && idxInGroup > 0;
+  const canMoveDown = canReorderRow && idxInGroup !== -1 && idxInGroup < sameGroupIds.length - 1;
   const isDropTarget =
     dragState?.overType === 'channel' && dragState?.overId === channel.id;
 
   return (
     <div
-      draggable={canReorder}
-      onDragStart={(e) => canReorder && onDragStart(e, { type: 'channel', id: channel.id })}
+      draggable={canReorderRow}
+      onDragStart={(e) => canReorderRow && onDragStart(e, { type: 'channel', id: channel.id })}
       onDragOver={(e) => canReorder && onDragOverChannel(e, channel)}
       onDrop={(e) => canReorder && onDropOnChannel(e, channel)}
       onDragEnd={onDragEnd}
       className={`group flex flex-wrap items-center gap-2 px-3 py-2.5 border-b border-line last:border-b-0 transition-colors ${
         selected
-          ? 'bg-accent-soft border-l-2 border-l-accent'
+          ? 'bg-accent-soft ring-1 ring-inset ring-accent-border'
           : 'bg-card hover:bg-hover'
       } ${isDropTarget ? 'ring-2 ring-inset ring-accent' : ''}`}
     >
       <input
         type="checkbox"
         checked={checked}
-        disabled={!canEdit}
+        disabled={!canEdit || !rowManageable}
         aria-label={`Select #${channel.name} for bulk actions`}
         onChange={() => onToggleChecked(channel.id)}
         className="rounded border-line-strong text-accent focus:ring-accent shrink-0 disabled:opacity-40"
       />
 
-      {canReorder && (
+      {canReorderRow && (
         <span
           title="Drag to reorder or move channel"
           className="text-ink-muted cursor-grab active:cursor-grabbing shrink-0 hidden sm:inline-flex"
@@ -167,7 +170,7 @@ function ChannelRow({
       <button
         type="button"
         onClick={() => onSelect(channel.id)}
-        className="flex-1 min-w-[140px] flex items-center gap-2 text-left focus:outline-none"
+        className="flex-1 min-w-[140px] flex items-center gap-2 text-left rounded-md"
       >
         <Icon className="h-4 w-4 text-ink-muted shrink-0" aria-hidden="true" />
         <span className="text-sm font-medium text-ink truncate">{channel.name}</span>
@@ -214,12 +217,12 @@ function ChannelRow({
       </div>
 
       {/* Keyboard-accessible reorder & quick move-category controls */}
-      {canReorder && (
+      {canReorderRow && (
         <div className="flex items-center gap-1 shrink-0 ml-auto">
           <button
             type="button"
             disabled={!canMoveUp}
-            onClick={() => onMoveChannelUpDown(channel.id, -1)}
+            onClick={() => onMoveChannelUpDown(channel, -1)}
             aria-label={`Move #${channel.name} up`}
             title="Move up"
             className="wlm-pressable p-1 rounded-lg text-ink-muted hover:text-ink hover:bg-inset border border-transparent hover:border-line disabled:opacity-30"
@@ -229,7 +232,7 @@ function ChannelRow({
           <button
             type="button"
             disabled={!canMoveDown}
-            onClick={() => onMoveChannelUpDown(channel.id, 1)}
+            onClick={() => onMoveChannelUpDown(channel, 1)}
             aria-label={`Move #${channel.name} down`}
             title="Move down"
             className="wlm-pressable p-1 rounded-lg text-ink-muted hover:text-ink hover:bg-inset border border-transparent hover:border-line disabled:opacity-30"
@@ -239,7 +242,7 @@ function ChannelRow({
           <select
             aria-label={`Category for #${channel.name}`}
             value={channel.parent_id || ''}
-            onChange={(e) => onMoveChannelCategory(channel.id, e.target.value || null)}
+            onChange={(e) => onMoveChannelCategory(channel, e.target.value || null)}
             className="px-1.5 py-1 rounded-lg text-xs bg-inset border border-line text-ink-secondary max-w-[126px]"
           >
             <option value="">Uncategorized</option>
@@ -261,6 +264,7 @@ function ChannelTreePane({
   selectedBulkIds,
   canEdit,
   canSyncPermissions,
+  atChannelLimit = false,
   maxCategoryChildren = 50,
   positionDiff,
   syncOnMoveMap,
@@ -282,6 +286,47 @@ function ChannelTreePane({
   const [statusFilter, setStatusFilter] = useState('all');
   const [collapsedIds, setCollapsedIds] = useState(() => new Set());
   const [dragState, setDragState] = useState(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState('');
+  const announceRafRef = useRef(null);
+
+  useEffect(
+    () => () => {
+      if (announceRafRef.current != null) {
+        window.cancelAnimationFrame(announceRafRef.current);
+      }
+    },
+    []
+  );
+
+  const announceMove = (message) => {
+    setLiveAnnouncement('');
+    if (announceRafRef.current != null) {
+      window.cancelAnimationFrame(announceRafRef.current);
+    }
+    announceRafRef.current = window.requestAnimationFrame(() => {
+      announceRafRef.current = null;
+      setLiveAnnouncement(message);
+    });
+  };
+
+  const handleMoveChannelStep = (channel, delta) => {
+    onMoveChannelUpDown(channel.id, delta);
+    announceMove(`Moved #${channel.name} ${delta < 0 ? 'up' : 'down'}.`);
+  };
+
+  const handleMoveChannelToCategory = (channel, targetCategoryId) => {
+    onMoveChannelCategory(channel.id, targetCategoryId);
+    const targetCatName = targetCategoryId
+      ? tree.categories.find((g) => g.category.id === targetCategoryId)?.category?.name ||
+        'selected category'
+      : 'Uncategorized';
+    announceMove(`Moved #${channel.name} to ${targetCatName}.`);
+  };
+
+  const handleMoveCategoryStep = (cat, targetIndex, directionLabel) => {
+    onReorderCategory(cat.id, targetIndex);
+    announceMove(`Moved category ${cat.name} ${directionLabel}.`);
+  };
 
   const hasActiveFilters =
     searchQuery.trim() !== '' || typeFilter !== 'all' || statusFilter !== 'all';
@@ -392,8 +437,12 @@ function ChannelTreePane({
 
   return (
     <div className="space-y-4">
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {liveAnnouncement}
+      </div>
+
       {/* Filter Toolbar */}
-      <div className="wlm-ledger rounded-2xl p-4 space-y-3">
+      <div className="wlm-ledger rounded-xl p-4 space-y-3">
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="relative flex-1 min-w-[200px]">
             <MagnifyingGlassIcon
@@ -505,7 +554,7 @@ function ChannelTreePane({
         <div
           role="region"
           aria-label="Unsaved channel order changes"
-          className="sticky top-[54px] z-10 rounded-2xl bg-ochre-bg border border-ochre-border p-3.5 space-y-2.5 shadow-sm"
+          className="sticky top-14 z-10 rounded-xl bg-ochre-bg border border-ochre-border p-3.5 space-y-2.5"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-sm font-semibold text-ochre-ink">
@@ -578,7 +627,7 @@ function ChannelTreePane({
       {(filteredData.uncategorized.length > 0 || !hasActiveFilters) && (
         <section
           aria-label="Uncategorized channels"
-          className={`wlm-ledger rounded-2xl overflow-hidden ${
+          className={`wlm-ledger rounded-xl overflow-hidden ${
             dragState?.overType === 'uncategorized' ? 'ring-2 ring-accent' : ''
           }`}
           onDragOver={(e) => {
@@ -632,8 +681,8 @@ function ChannelTreePane({
                     canEdit={canEdit}
                     onSelect={onSelectChannel}
                     onToggleChecked={onToggleBulkChannel}
-                    onMoveChannelUpDown={onMoveChannelUpDown}
-                    onMoveChannelCategory={onMoveChannelCategory}
+                    onMoveChannelUpDown={handleMoveChannelStep}
+                    onMoveChannelCategory={handleMoveChannelToCategory}
                     dragState={dragState}
                     onDragStart={handleDragStart}
                     onDragOverChannel={(e, target) => {
@@ -657,7 +706,7 @@ function ChannelTreePane({
 
       {/* Category Groups */}
       {filteredData.categories.length === 0 && filteredData.uncategorized.length === 0 ? (
-        <div className="wlm-ledger rounded-2xl p-8 text-center space-y-2">
+        <div className="wlm-ledger rounded-xl p-8 text-center space-y-2">
           <p className="text-sm font-semibold text-ink">No channels match your current filters.</p>
           <p className="text-xs text-ink-muted">
             Try clearing the search query or switching back to All Types and All statuses.
@@ -669,7 +718,9 @@ function ChannelTreePane({
             const cat = group.category;
             const isCollapsed = collapsedIds.has(cat.id);
             const catIndex = tree.categories.findIndex((g) => g.category.id === cat.id);
-            const childIds = group.channels.map((c) => c.id);
+            const catManageable = isChannelManageable(cat);
+            const canReorderCat = canReorder && catManageable;
+            const childIds = group.channels.filter(isChannelManageable).map((c) => c.id);
             const allChildrenSelected =
               childIds.length > 0 && childIds.every((id) => selectedBulkIds.has(id));
             const someChildrenSelected =
@@ -682,13 +733,13 @@ function ChannelTreePane({
               <section
                 key={cat.id}
                 aria-label={`Category ${cat.name}`}
-                className={`wlm-ledger rounded-2xl overflow-hidden ${
+                className={`wlm-ledger rounded-xl overflow-hidden ${
                   isCatDropTarget ? 'ring-2 ring-accent' : ''
                 }`}
               >
                 <div
-                  draggable={canReorder}
-                  onDragStart={(e) => canReorder && handleDragStart(e, { type: 'category', id: cat.id })}
+                  draggable={canReorderCat}
+                  onDragStart={(e) => canReorderCat && handleDragStart(e, { type: 'category', id: cat.id })}
                   onDragOver={(e) => {
                     if (!canReorder || !dragState) return;
                     e.preventDefault();
@@ -701,7 +752,7 @@ function ChannelTreePane({
                   onDrop={(e) => handleDropOnCategory(e, cat.id)}
                   onDragEnd={handleDragEnd}
                   className={`flex flex-wrap items-center gap-2 px-3 py-2.5 border-b border-line transition-colors ${
-                    isSelected ? 'bg-accent-soft' : 'bg-inset'
+                    isSelected ? 'bg-accent-soft ring-1 ring-inset ring-accent-border' : 'bg-inset'
                   }`}
                 >
                   <input
@@ -716,7 +767,7 @@ function ChannelTreePane({
                     className="rounded border-line-strong text-accent focus:ring-accent shrink-0 disabled:opacity-40"
                   />
 
-                  {canReorder && (
+                  {canReorderCat && (
                     <span
                       title="Drag to reorder category"
                       className="text-ink-muted cursor-grab active:cursor-grabbing shrink-0 hidden sm:inline-flex"
@@ -743,7 +794,7 @@ function ChannelTreePane({
                   <button
                     type="button"
                     onClick={() => onSelectChannel(cat.id)}
-                    className="flex-1 min-w-[140px] flex items-center gap-2 text-left focus:outline-none"
+                    className="flex-1 min-w-[140px] flex items-center gap-2 text-left rounded-md"
                   >
                     {isCollapsed ? (
                       <FolderIcon className="h-4 w-4 text-accent-ink shrink-0" aria-hidden="true" />
@@ -773,20 +824,27 @@ function ChannelTreePane({
                     {canEdit && (
                       <button
                         type="button"
+                        disabled={atChannelLimit || group.totalChildrenCount >= maxCategoryChildren}
                         onClick={() => onQuickCreateInCategory(cat.id)}
                         aria-label={`Add channel inside ${cat.name}`}
-                        title={`Add channel inside ${cat.name}`}
-                        className="wlm-pressable p-1 rounded-lg text-ink-muted hover:text-accent-ink hover:bg-accent-soft"
+                        title={
+                          atChannelLimit
+                            ? 'Server channel limit reached'
+                            : group.totalChildrenCount >= maxCategoryChildren
+                              ? `Category limit reached (${maxCategoryChildren} channels)`
+                              : `Add channel inside ${cat.name}`
+                        }
+                        className="wlm-pressable p-1 rounded-lg text-ink-muted hover:text-accent-ink hover:bg-accent-soft disabled:opacity-35 disabled:cursor-not-allowed"
                       >
                         <PlusIcon className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
                     )}
-                    {canReorder && (
+                    {canReorderCat && (
                       <>
                         <button
                           type="button"
                           disabled={catIndex <= 0}
-                          onClick={() => onReorderCategory(cat.id, catIndex - 1)}
+                          onClick={() => handleMoveCategoryStep(cat, catIndex - 1, 'up')}
                           aria-label={`Move category ${cat.name} up`}
                           title="Move category up"
                           className="wlm-pressable p-1 rounded-lg text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-30"
@@ -796,7 +854,7 @@ function ChannelTreePane({
                         <button
                           type="button"
                           disabled={catIndex === -1 || catIndex >= tree.categories.length - 1}
-                          onClick={() => onReorderCategory(cat.id, catIndex + 1)}
+                          onClick={() => handleMoveCategoryStep(cat, catIndex + 1, 'down')}
                           aria-label={`Move category ${cat.name} down`}
                           title="Move category down"
                           className="wlm-pressable p-1 rounded-lg text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-30"
@@ -829,8 +887,8 @@ function ChannelTreePane({
                           canEdit={canEdit}
                           onSelect={onSelectChannel}
                           onToggleChecked={onToggleBulkChannel}
-                          onMoveChannelUpDown={onMoveChannelUpDown}
-                          onMoveChannelCategory={onMoveChannelCategory}
+                          onMoveChannelUpDown={handleMoveChannelStep}
+                          onMoveChannelCategory={handleMoveChannelToCategory}
                           dragState={dragState}
                           onDragStart={handleDragStart}
                           onDragOverChannel={(e, target) => {

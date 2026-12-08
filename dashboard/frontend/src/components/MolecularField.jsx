@@ -10,6 +10,7 @@ export default function MolecularField({
   density = 22,
   className = '',
   interactive = true,
+  eventTargetRef = null,
 }) {
   const canvasRef = useRef(null);
   const pointerRef = useRef({ x: -9999, y: -9999, active: false });
@@ -78,6 +79,36 @@ export default function MolecularField({
             lineAlpha: 0.12,
             haloAlpha: 0.13,
           };
+
+    const createHaloSprite = (rgb, alpha) => {
+      if (typeof document === 'undefined') return null;
+      try {
+        const sprite = document.createElement('canvas');
+        const size = 64;
+        sprite.width = size;
+        sprite.height = size;
+        const sctx = sprite.getContext('2d');
+        if (!sctx) return null;
+        const half = size / 2;
+        const grad = sctx.createRadialGradient(half, half, 0, half, half, half);
+        grad.addColorStop(0, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`);
+        grad.addColorStop(1, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0)`);
+        sctx.fillStyle = grad;
+        if (typeof sctx.fillRect === 'function') {
+          sctx.fillRect(0, 0, size, size);
+        } else {
+          sctx.beginPath();
+          sctx.arc(half, half, half, 0, Math.PI * 2);
+          sctx.fill();
+        }
+        return sprite;
+      } catch {
+        return null;
+      }
+    };
+
+    const tealSprite = createHaloSprite(palette.tealNode, palette.haloAlpha);
+    const warmSprite = createHaloSprite(palette.warmNode, palette.haloAlpha);
 
     const drawFrame = (ts) => {
       ctx.clearRect(0, 0, width, height);
@@ -160,14 +191,23 @@ export default function MolecularField({
         const radius = n.r * pulse;
         const rgb = n.warm ? palette.warmNode : palette.tealNode;
 
-        // Soft halo
-        const grad = ctx.createRadialGradient(n.x, n.y, 0, n.x, n.y, radius * 3.8);
-        grad.addColorStop(0, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${palette.haloAlpha})`);
-        grad.addColorStop(1, `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0)`);
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(n.x, n.y, radius * 3.8, 0, Math.PI * 2);
-        ctx.fill();
+        // Pre-rendered soft halo sprite (no per-frame CanvasGradient allocation)
+        const haloRadius = radius * 3.8;
+        const sprite = n.warm ? warmSprite : tealSprite;
+        if (sprite && typeof ctx.drawImage === 'function') {
+          ctx.drawImage(
+            sprite,
+            n.x - haloRadius,
+            n.y - haloRadius,
+            haloRadius * 2,
+            haloRadius * 2
+          );
+        } else {
+          ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${palette.haloAlpha})`;
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, haloRadius, 0, Math.PI * 2);
+          ctx.fill();
+        }
 
         // Core sphere
         ctx.fillStyle = `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${palette.nodeAlpha})`;
@@ -193,6 +233,30 @@ export default function MolecularField({
 
     resize();
 
+    const stopLoop = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+
+    const tick = (ts) => {
+      rafId = null;
+      if (isCalmMotion || !visible || document.hidden) {
+        return;
+      }
+      drawFrame(ts);
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    const syncLoop = () => {
+      if (isCalmMotion || !visible || document.hidden) {
+        stopLoop();
+      } else if (rafId === null) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resize) : null;
     ro?.observe(canvas);
 
@@ -200,11 +264,24 @@ export default function MolecularField({
       typeof IntersectionObserver !== 'undefined'
         ? new IntersectionObserver((entries) => {
             visible = Boolean(entries[0]?.isIntersecting);
+            syncLoop();
           })
         : null;
     io?.observe(canvas);
 
-    const host = canvas.parentElement;
+    document.addEventListener('visibilitychange', syncLoop);
+
+    let host = eventTargetRef?.current || canvas.parentElement;
+    if (
+      !eventTargetRef?.current &&
+      host &&
+      typeof window.getComputedStyle === 'function' &&
+      window.getComputedStyle(host).pointerEvents === 'none' &&
+      host.parentElement
+    ) {
+      host = host.parentElement;
+    }
+
     const onMove = (e) => {
       const rect = canvas.getBoundingClientRect();
       pointerRef.current = {
@@ -222,18 +299,11 @@ export default function MolecularField({
       host.addEventListener('pointerleave', onLeave, { passive: true });
     }
 
-    if (!isCalmMotion) {
-      const tick = (ts) => {
-        if (visible && !document.hidden) {
-          drawFrame(ts);
-        }
-        rafId = window.requestAnimationFrame(tick);
-      };
-      rafId = window.requestAnimationFrame(tick);
-    }
+    syncLoop();
 
     return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      stopLoop();
+      document.removeEventListener('visibilitychange', syncLoop);
       ro?.disconnect();
       io?.disconnect();
       if (interactive && host) {
@@ -241,7 +311,7 @@ export default function MolecularField({
         host.removeEventListener('pointerleave', onLeave);
       }
     };
-  }, [density, interactive, isCalmMotion, resolvedTheme]);
+  }, [density, interactive, isCalmMotion, resolvedTheme, eventTargetRef]);
 
   return (
     <canvas

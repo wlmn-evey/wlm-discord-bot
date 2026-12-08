@@ -197,8 +197,10 @@ function InspectorBody({
   stageMaxBitrate,
   hasNewsFeature,
   canEdit,
+  atChannelLimit = false,
   saving,
   syncing,
+  embedded = false,
   onDirtyChange,
   onSave,
   onRequestSync,
@@ -209,11 +211,21 @@ function InspectorBody({
   const [form, setForm] = useState(() => createFormState(channel));
   const [copiedId, setCopiedId] = useState(false);
   const [validationError, setValidationError] = useState('');
+  const copyTimerRef = useRef(null);
 
   useEffect(() => {
     setForm(createFormState(channel));
     setValidationError('');
   }, [channel]);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    },
+    []
+  );
 
   const patch = useMemo(() => buildPatchPayload(channel, form), [channel, form]);
   const isDirty = Object.keys(patch).length > 0;
@@ -231,7 +243,7 @@ function InspectorBody({
 
   if (!channel || !form) {
     return (
-      <div className="wlm-ledger rounded-2xl p-8 text-center space-y-2">
+      <div className="wlm-ledger rounded-xl p-8 text-center space-y-2">
         <p className="font-display text-sm font-bold text-ink">Select a channel or category</p>
         <p className="text-xs text-ink-muted max-w-xs mx-auto leading-relaxed">
           Click any row on the left to inspect settings, check permission sync status, or manage forum tags and voice limits.
@@ -243,7 +255,15 @@ function InspectorBody({
   const kindMeta = getChannelKindMeta(form.kind);
   const Icon = kindMeta.icon;
   const channelEditable = canEdit && channel.actor_can_manage && channel.bot_can_manage;
+  const canCloneChannel = Boolean(channelEditable && channel.kind !== 'other' && !atChannelLimit);
+  const cloneDisabledReason = (() => {
+    if (atChannelLimit) return 'Server channel limit reached.';
+    if (channel.kind === 'other') return 'This channel type cannot be cloned from Channels Studio.';
+    if (!channelEditable) return 'Manage Channels permission is required for both you and the bot to clone.';
+    return null;
+  })();
   const maxBitrate = form.kind === 'stage' ? stageMaxBitrate : guildMaxBitrate;
+  const isLegacyOverCapBitrate = kindMeta.supportsVoice && Number(form.bitrate) > maxBitrate;
   const maxUserLimit = form.kind === 'stage' ? 10000 : 99;
   const isCategory = channel.kind === 'category';
   const usages = channel.usages || [];
@@ -268,7 +288,13 @@ function InspectorBody({
     try {
       await navigator.clipboard?.writeText(channel.id);
       setCopiedId(true);
-      window.setTimeout(() => setCopiedId(false), 1800);
+      if (copyTimerRef.current) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedId(false);
+        copyTimerRef.current = null;
+      }, 1800);
     } catch {
       // Clipboard unavailable
     }
@@ -297,7 +323,11 @@ function InspectorBody({
   return (
     <form
       onSubmit={handleSubmit}
-      className="wlm-ledger rounded-2xl overflow-hidden flex flex-col"
+      className={
+        embedded
+          ? 'bg-card flex flex-col min-h-full'
+          : 'wlm-ledger rounded-xl overflow-hidden flex flex-col'
+      }
     >
       {/* Inspector Header */}
       <div className="px-4 py-3.5 bg-inset border-b border-line space-y-2.5">
@@ -352,9 +382,10 @@ function InspectorBody({
           {!isCategory && (
             <button
               type="button"
-              disabled={!canEdit}
+              disabled={!canCloneChannel}
+              title={cloneDisabledReason || `Clone #${channel.name}`}
               onClick={() => onRequestClone(channel)}
-              className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-card hover:bg-hover text-ink border border-line disabled:opacity-50"
+              className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-card hover:bg-hover text-ink border border-line disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <DocumentDuplicateIcon className="h-3.5 w-3.5" aria-hidden="true" />
               Clone
@@ -369,7 +400,7 @@ function InspectorBody({
                 : `Delete ${channel.name}`
             }
             onClick={() => onRequestDelete(channel)}
-            className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-clay-bg hover:opacity-90 text-clay-ink border border-clay-border disabled:opacity-45"
+            className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-clay-bg hover:opacity-90 text-clay-ink border border-clay-border disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <TrashIcon className="h-3.5 w-3.5" aria-hidden="true" />
             Delete
@@ -717,13 +748,15 @@ function InspectorBody({
               Voice &amp; Video
             </h3>
 
-            <div>
+            <div className="space-y-2">
               <div className="flex items-center justify-between gap-2 mb-1">
                 <label htmlFor="inspector-bitrate" className="text-xs font-medium text-ink-secondary">
                   Bitrate
                 </label>
                 <span className="text-xs font-mono font-semibold text-ink tabular-nums">
-                  {formatBitrateKbps(form.bitrate)} (max {formatBitrateKbps(maxBitrate)})
+                  {isLegacyOverCapBitrate
+                    ? `${formatBitrateKbps(form.bitrate)} legacy (slider clamped to ${formatBitrateKbps(maxBitrate)})`
+                    : `${formatBitrateKbps(form.bitrate)} (max ${formatBitrateKbps(maxBitrate)})`}
                 </span>
               </div>
               <input
@@ -737,6 +770,22 @@ function InspectorBody({
                 onChange={(e) => setForm((f) => ({ ...f, bitrate: Number(e.target.value) }))}
                 className="w-full accent-accent"
               />
+              {isLegacyOverCapBitrate && (
+                <div className="rounded-lg bg-ochre-bg border border-ochre-border px-3 py-2 text-xs text-ochre-ink flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    This channel retains a legacy {formatBitrateKbps(form.bitrate)} bitrate above the current server cap ({formatBitrateKbps(maxBitrate)}). Lower it to save bitrate changes.
+                  </span>
+                  {channelEditable && (
+                    <button
+                      type="button"
+                      onClick={() => setForm((f) => ({ ...f, bitrate: maxBitrate }))}
+                      className="wlm-pressable px-2.5 py-1 rounded-md text-[11px] font-semibold bg-card border border-ochre-border text-ink hover:bg-hover shrink-0"
+                    >
+                      Reset to server max
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1051,9 +1100,9 @@ function ChannelInspectorPane({
             animate={isCalmMotion ? { opacity: 1 } : { opacity: 1, x: 0 }}
             exit={isCalmMotion ? { opacity: 0 } : { opacity: 0, x: 20 }}
             transition={{ duration: isCalmMotion ? 0.08 : 0.22 }}
-            className="relative z-10 w-full max-w-lg h-full bg-canvas border-l border-line overflow-y-auto p-4 focus:outline-none"
+            className="relative z-10 w-full max-w-lg h-full bg-card border-l border-line overflow-y-auto focus:outline-none"
           >
-            <InspectorBody {...bodyProps} onCloseMobile={onCloseMobile} />
+            <InspectorBody {...bodyProps} embedded onCloseMobile={onCloseMobile} />
           </motion.div>
         </div>
       )}

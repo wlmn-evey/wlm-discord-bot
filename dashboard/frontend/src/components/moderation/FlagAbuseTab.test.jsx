@@ -11,6 +11,7 @@ const apiFetchMock = vi.fn();
 
 vi.mock('../../api', () => ({
   apiFetch: (...args) => apiFetchMock(...args),
+  isAbortError: (err) => Boolean(err && err.name === 'AbortError'),
 }));
 
 const BASE_SETTINGS = {
@@ -321,11 +322,151 @@ describe('FlagAbuseTab & ResolveFlagModal', () => {
 
     await waitFor(() => {
       expect(apiFetchMock).toHaveBeenCalledWith(
-        expect.stringContaining('event_type=channel_velocity_escalation')
+        expect.stringContaining('event_type=channel_velocity_escalation'),
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
       );
     });
     expect(screen.getByText('Anonymous reporters')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Casey' })).not.toBeInTheDocument();
+  });
+
+  it('displays distinct_count on cross-channel events, paginates restrictions and events, and preserves dirty settings across refreshTick', async () => {
+    const user = userEvent.setup();
+    apiFetchMock.mockImplementation(async (url, opts = {}) => {
+      if (url === '/api/flags/abuse/settings' && (!opts.method || opts.method === 'GET')) {
+        return { ...BASE_SETTINGS };
+      }
+      if (url.startsWith('/api/flags/abuse/restrictions?')) {
+        const parsed = new URL(url, 'http://localhost');
+        const offset = Number(parsed.searchParams.get('offset') || 0);
+        return {
+          active_count: 60,
+          total_count: 60,
+          limit: 50,
+          offset,
+          restrictions: [
+            {
+              ...ACTIVE_RESTRICTION,
+              id: offset === 0 ? 101 : 151,
+              user_name: offset === 0 ? 'Riley Page 1' : 'Jordan Page 2',
+            },
+          ],
+        };
+      }
+      if (url.startsWith('/api/flags/abuse/events?')) {
+        const parsed = new URL(url, 'http://localhost');
+        const offset = Number(parsed.searchParams.get('offset') || 0);
+        return {
+          total_count: 75,
+          limit: 50,
+          offset,
+          events: [
+            {
+              id: offset === 0 ? 301 : 351,
+              guild_id: '123456789012345678',
+              event_type: 'member_cross_channel_pattern',
+              channel_id: null,
+              channel_name: null,
+              user_id: '900000000000000005',
+              user_name: offset === 0 ? 'CrossModMember' : 'PageTwoMember',
+              user_avatar_url: null,
+              trigger_flag_id: 70,
+              window_count: 9,
+              distinct_count: 4,
+              threshold: 3,
+              summary: 'Flagged across 4 distinct channels in 60m.',
+              auto_restricted: false,
+              created_at: '2026-12-07T11:55:00Z',
+            },
+          ],
+        };
+      }
+      if (url.startsWith('/api/members?')) {
+        return {
+          members: [
+            {
+              id: '900000000000000088',
+              display_name: 'Autocomplete Alex',
+              username: 'autoalex',
+              avatar_url: null,
+            },
+          ],
+        };
+      }
+      throw new Error(`Unexpected apiFetch call: ${url}`);
+    });
+
+    const { rerender } = renderWithProviders(
+      <FlagAbuseTab
+        user={{ capabilities: { is_admin: true, is_moderator: true } }}
+        onOpenDossier={vi.fn()}
+        onRestrictionsChanged={vi.fn()}
+        refreshTick={0}
+      />
+    );
+
+    // Cross-channel event renders distinct_count (4 / 3 ch threshold), not window_count (9)
+    expect(await screen.findByText('4 / 3 ch threshold')).toBeInTheDocument();
+    expect(screen.queryByText('9 / 3 threshold')).not.toBeInTheDocument();
+
+    // Paginate restrictions to offset=50
+    const restrictionsNav = screen.getByRole('navigation', { name: 'Restrictions pagination' });
+    expect(within(restrictionsNav).getByText('Showing 1 to 50 of 60')).toBeInTheDocument();
+    await user.click(within(restrictionsNav).getByRole('button', { name: 'Next' }));
+    expect(await screen.findByText('Jordan Page 2')).toBeInTheDocument();
+    expect(apiFetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/api/flags/abuse/restrictions?status=active&limit=50&offset=50'),
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
+
+    // Paginate events to offset=50
+    const eventsNav = screen.getByRole('navigation', { name: 'Abuse signals pagination' });
+    await user.click(within(eventsNav).getByRole('button', { name: 'Next' }));
+    expect(await screen.findByText('PageTwoMember')).toBeInTheDocument();
+    expect(apiFetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/api/flags/abuse/events?limit=50&offset=50'),
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
+
+    // Dirty settings edit is preserved across background refreshTick
+    const dailyCapInput = screen.getByLabelText(/daily member flag cap/i);
+    await user.clear(dailyCapInput);
+    await user.type(dailyCapInput, '12');
+    expect(dailyCapInput).toHaveValue(12);
+
+    rerender(
+      <PreferencesProvider>
+        <ToastProvider>
+          <FlagAbuseTab
+            user={{ capabilities: { is_admin: true, is_moderator: true } }}
+            onOpenDossier={vi.fn()}
+            onRestrictionsChanged={vi.fn()}
+            refreshTick={1}
+          />
+        </ToastProvider>
+      </PreferencesProvider>
+    );
+
+    await waitFor(() => {
+      const settingsCalls = apiFetchMock.mock.calls.filter(
+        ([u, o]) => u === '/api/flags/abuse/settings' && (!o?.method || o.method === 'GET')
+      );
+      expect(settingsCalls.length).toBeGreaterThanOrEqual(2);
+    });
+    expect(screen.getByLabelText(/daily member flag cap/i)).toHaveValue(12);
+
+    // Restrict modal disables confirm on invalid duration or short reason and supports autocomplete
+    await user.click(screen.getByRole('button', { name: /restrict member/i }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText(/member or discord user id/i), 'autoalex');
+    const matchBtn = await within(dialog).findByRole('button', { name: /Autocomplete Alex/i });
+    await user.click(matchBtn);
+
+    const hoursInput = within(dialog).getByLabelText(/duration \(1 to 720 hours\)/i);
+    await user.clear(hoursInput);
+    await user.type(hoursInput, '999');
+    await user.type(within(dialog).getByLabelText(/member-facing reason/i), 'hi');
+    expect(within(dialog).getByRole('button', { name: /apply restriction/i })).toBeDisabled();
   });
 
   it('ResolveFlagModal provides accessible Outcome buttons, channel-flag hint, and submits outcome', async () => {

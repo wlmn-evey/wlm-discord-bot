@@ -45,8 +45,10 @@ jobs:
           tool: cargo-audit
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --no-default-features -- -D warnings
       - run: cargo audit
       - run: cargo build --locked --no-default-features --bin wlm-discord-bot
+      - run: cargo test --locked --no-default-features --lib
       - run: cargo test --locked
         env:
           TEST_DATABASE_URL: postgres://wlm:wlm@127.0.0.1:5432/wlm_test
@@ -67,6 +69,7 @@ jobs:
           cache-dependency-path: dashboard/frontend/package-lock.json
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
+      - run: npm audit --audit-level=critical
       - run: npm run lint
       - run: npm test
       - run: npm run build
