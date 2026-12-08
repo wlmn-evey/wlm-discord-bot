@@ -152,6 +152,7 @@ pub const BACKUP_TABLES: &[&str] = &[
     "temp_bans",
     "moderation_templates",
     "automod_rules",
+    "automod_rule_proposals",
     "escalation_tiers",
     "raid_mode_state",
     "member_notes",
