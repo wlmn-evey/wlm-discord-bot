@@ -460,10 +460,7 @@ pub fn is_rule_exempt_for_context(
         return true;
     }
     let exempt_roles = rule.parsed_exempt_roles();
-    if !exempt_roles.is_empty() && role_ids.iter().any(|r| exempt_roles.contains(r)) {
-        return true;
-    }
-    false
+    !exempt_roles.is_empty() && role_ids.iter().any(|r| exempt_roles.contains(r))
 }
 
 /// Returns `true` only when at least one enabled, non-exempt `spam_rate` rule applies to this
