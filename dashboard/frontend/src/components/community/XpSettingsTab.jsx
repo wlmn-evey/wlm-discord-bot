@@ -13,13 +13,25 @@ import {
   SpeakerXMarkIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, isAbortError } from '../../api';
+import {
+  apiFetch,
+  deleteXpLevelReward,
+  getXpLevelRewards,
+  isAbortError,
+  saveXpLevelReward,
+} from '../../api';
 import { useAbortableRequest } from '../../hooks/useAbortableRequest';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
 import ConfirmDialog from '../ConfirmDialog';
 import TimeDisplay from '../TimeDisplay';
+import {
+  CategoryPicker,
+  ChannelPicker,
+  RolePicker,
+  isRoleManageableByBot,
+} from '../pickers';
 
 function roleHexColor(intColor) {
   if (!intColor) return null;
@@ -82,7 +94,7 @@ const INPUT_CLASS =
 
 export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
   const toast = useToast();
-  const { roles, channels, categories, getChannel, botConnected } = useGuildMetadata();
+  const { roles, botTopPosition } = useGuildMetadata();
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -91,20 +103,24 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
   // Settings form state
   const [form, setForm] = useState(null);
   const [excludedRoles, setExcludedRoles] = useState([]);
-  const [roleToExclude, setRoleToExclude] = useState('');
   const [multipliers, setMultipliers] = useState([]);
 
   // Channel & category XP exclusions (backed by GET/PUT /api/config)
   const [configSnapshot, setConfigSnapshot] = useState(null);
   const [xpExcludedChannels, setXpExcludedChannels] = useState([]);
   const [xpExcludedCategories, setXpExcludedCategories] = useState([]);
-  const [channelToExclude, setChannelToExclude] = useState('');
-  const [categoryToExclude, setCategoryToExclude] = useState('');
 
   // Multiplier form state
   const [multRoleId, setMultRoleId] = useState('');
   const [multValue, setMultValue] = useState('1.5');
   const [multBusy, setMultBusy] = useState(false);
+
+  // Level Role Rewards state
+  const [levelRewards, setLevelRewards] = useState([]);
+  const [rewardLevel, setRewardLevel] = useState('5');
+  const [rewardRoleId, setRewardRoleId] = useState('');
+  const [rewardBonusCoins, setRewardBonusCoins] = useState('0');
+  const [rewardBusy, setRewardBusy] = useState(false);
 
   // Two-step Guild XP Reset state
   const [resetPreview, setResetPreview] = useState(null);
@@ -145,13 +161,24 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
       }
       setError(null);
       try {
-        const [res, cfg] = await Promise.all([
+        const [res, cfg, rewardsRes] = await Promise.all([
           apiFetch('/api/xp/settings', { signal }),
           apiFetch('/api/config', { signal }),
+          getXpLevelRewards({ signal }).catch(() => null),
         ]);
         if (!isCurrent()) return;
         setMultipliers(res.multipliers || []);
         setConfigSnapshot(cfg);
+        if (rewardsRes) {
+          const rows = Array.isArray(rewardsRes)
+            ? rewardsRes
+            : Array.isArray(rewardsRes.rewards)
+              ? rewardsRes.rewards
+              : Array.isArray(rewardsRes.level_rewards)
+                ? rewardsRes.level_rewards
+                : [];
+          setLevelRewards([...rows].sort((a, b) => Number(a.level) - Number(b.level)));
+        }
 
         const preserveDirty = !forceHydrate && hasHydratedRef.current && isDirtyRef.current;
         if (!preserveDirty) {
@@ -200,16 +227,6 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
     }
     return map;
   }, [roles]);
-
-  const selectableRoles = useMemo(
-    () => (roles || []).filter((r) => !r.managed),
-    [roles]
-  );
-
-  const selectableChannels = useMemo(
-    () => (channels || []).filter((c) => c.kind !== 'category'),
-    [channels]
-  );
 
   const updateField = (key, val) => {
     setForm((prev) => ({ ...prev, [key]: val }));
@@ -324,34 +341,60 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
     }
   };
 
-  const handleAddExcludedRole = () => {
-    if (!roleToExclude || excludedRoles.includes(roleToExclude)) return;
-    setExcludedRoles((prev) => [...prev, roleToExclude]);
-    setRoleToExclude('');
+  const handleSaveLevelReward = async (e) => {
+    e.preventDefault();
+    const levelNum = Number(rewardLevel);
+    const coinsNum = Number(rewardBonusCoins || 0);
+    if (!Number.isInteger(levelNum) || levelNum < 1 || levelNum > 1000) {
+      toast.error('Milestone level must be a whole number between 1 and 1,000.');
+      return;
+    }
+    if (!Number.isInteger(coinsNum) || coinsNum < 0 || coinsNum > 100000) {
+      toast.error('Bonus coins must be a whole number between 0 and 100,000.');
+      return;
+    }
+    if (!rewardRoleId && coinsNum <= 0) {
+      toast.error('Choose a reward role or enter bonus coins greater than 0.');
+      return;
+    }
+    try {
+      setRewardBusy(true);
+      const saved = await saveXpLevelReward({
+        level: levelNum,
+        role_id: rewardRoleId || null,
+        bonus_coins: coinsNum,
+      });
+      const row = saved?.reward || saved || {
+        level: levelNum,
+        role_id: rewardRoleId || null,
+        bonus_coins: coinsNum,
+      };
+      setLevelRewards((prev) => {
+        const filtered = prev.filter((item) => Number(item.level) !== Number(row.level));
+        return [...filtered, row].sort((a, b) => Number(a.level) - Number(b.level));
+      });
+      toast.success(`Saved Level ${levelNum} milestone reward.`);
+      setRewardLevel(String(levelNum + 5));
+      setRewardRoleId('');
+      setRewardBonusCoins('0');
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setRewardBusy(false);
+    }
   };
 
-  const handleRemoveExcludedRole = (rid) => {
-    setExcludedRoles((prev) => prev.filter((id) => id !== rid));
-  };
-
-  const handleAddExcludedChannel = () => {
-    if (!channelToExclude || xpExcludedChannels.includes(channelToExclude)) return;
-    setXpExcludedChannels((prev) => [...prev, channelToExclude]);
-    setChannelToExclude('');
-  };
-
-  const handleRemoveExcludedChannel = (cid) => {
-    setXpExcludedChannels((prev) => prev.filter((id) => id !== cid));
-  };
-
-  const handleAddExcludedCategory = () => {
-    if (!categoryToExclude || xpExcludedCategories.includes(categoryToExclude)) return;
-    setXpExcludedCategories((prev) => [...prev, categoryToExclude]);
-    setCategoryToExclude('');
-  };
-
-  const handleRemoveExcludedCategory = (cid) => {
-    setXpExcludedCategories((prev) => prev.filter((id) => id !== cid));
+  const handleDeleteLevelReward = async (level) => {
+    try {
+      setRewardBusy(true);
+      await deleteXpLevelReward(level);
+      setLevelRewards((prev) => prev.filter((item) => Number(item.level) !== Number(level)));
+      toast.success(`Removed Level ${level} milestone reward.`);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setRewardBusy(false);
+    }
   };
 
   const handleUpsertMultiplier = async (e) => {
@@ -743,54 +786,16 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
               <p className="text-xs text-ink-muted">
                 Members holding any role below will not earn Message, Voice, or Reaction XP.
               </p>
-              <div className="flex gap-2">
-                <select
-                  value={roleToExclude}
-                  onChange={(e) => setRoleToExclude(e.target.value)}
-                  aria-label="Select role to exclude from passive XP"
-                  className="flex-1 rounded-lg bg-canvas border border-line px-3 py-1.5 text-xs text-ink"
-                >
-                  <option value="">Choose a role to exclude...</option>
-                  {selectableRoles
-                    .filter((r) => !excludedRoles.includes(r.id))
-                    .map((r) => (
-                      <option key={r.id} value={r.id}>
-                        @{r.name}
-                      </option>
-                    ))}
-                </select>
-                <button
-                  type="button"
-                  disabled={!roleToExclude}
-                  onClick={handleAddExcludedRole}
-                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-inset hover:bg-hover border border-line text-ink disabled:opacity-40"
-                >
-                  Add
-                </button>
-              </div>
-              {excludedRoles.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  {excludedRoles.map((rid) => {
-                    const meta = roleLookup.get(rid);
-                    return (
-                      <span
-                        key={rid}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs bg-inset border border-line text-ink"
-                      >
-                        @{meta?.name || rid}
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveExcludedRole(rid)}
-                          aria-label={`Remove excluded role ${meta?.name || rid}`}
-                          className="text-ink-muted hover:text-clay-ink font-semibold"
-                        >
-                          ×
-                        </button>
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
+              <RolePicker
+                ariaLabel="Select roles to exclude from passive XP"
+                multiple
+                allowCreate={false}
+                filterMode="default"
+                value={excludedRoles}
+                onChange={setExcludedRoles}
+                emptyLabel="Search and choose roles to exclude..."
+                compact
+              />
             </div>
           </div>
 
@@ -804,64 +809,17 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
               <p className="text-xs text-ink-muted">
                 Messages, voice sessions, and reactions in these channels will not grant XP.
               </p>
-              <div className="flex gap-2">
-                <select
-                  value={channelToExclude}
-                  onChange={(e) => setChannelToExclude(e.target.value)}
-                  aria-label="Select channel to exclude from passive XP"
-                  className="flex-1 rounded-lg bg-canvas border border-line px-3 py-1.5 text-xs text-ink"
-                >
-                  <option value="">Choose a channel to exclude...</option>
-                  {selectableChannels
-                    .filter((c) => !xpExcludedChannels.includes(c.id))
-                    .map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.kind === 'voice' || c.kind === 'stage' ? `Voice: ${c.name}` : `#${c.name}`}
-                        {c.parent_name ? ` (${c.parent_name})` : ''}
-                      </option>
-                    ))}
-                </select>
-                <button
-                  type="button"
-                  disabled={!channelToExclude}
-                  onClick={handleAddExcludedChannel}
-                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-inset hover:bg-hover border border-line text-ink disabled:opacity-40"
-                >
-                  Add
-                </button>
-              </div>
-              {xpExcludedChannels.length > 0 ? (
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  {xpExcludedChannels.map((cid) => {
-                    const ch = getChannel(cid);
-                    const label = ch
-                      ? ch.kind === 'voice' || ch.kind === 'stage'
-                        ? `Voice: ${ch.name}`
-                        : `#${ch.name}`
-                      : botConnected
-                        ? `Removed channel (${cid})`
-                        : `Channel ${cid}`;
-                    return (
-                      <span
-                        key={cid}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs bg-inset border border-line text-ink"
-                      >
-                        {label}
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveExcludedChannel(cid)}
-                          aria-label={`Remove excluded channel ${label}`}
-                          className="text-ink-muted hover:text-clay-ink font-semibold"
-                        >
-                          ×
-                        </button>
-                      </span>
-                    );
-                  })}
-                </div>
-              ) : (
-                <p className="text-xs text-ink-muted">No individual channels excluded.</p>
-              )}
+              <ChannelPicker
+                ariaLabel="Select channels to exclude from passive XP"
+                multiple
+                kind="all"
+                requiredPermissions={[]}
+                allowCreate={false}
+                value={xpExcludedChannels}
+                onChange={setXpExcludedChannels}
+                emptyLabel="Search and choose channels to exclude..."
+                compact
+              />
             </div>
 
             <div className="p-5 space-y-2.5">
@@ -872,61 +830,15 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
               <p className="text-xs text-ink-muted">
                 Every text, forum, and voice channel inside these categories will be excluded from passive XP.
               </p>
-              <div className="flex gap-2">
-                <select
-                  value={categoryToExclude}
-                  onChange={(e) => setCategoryToExclude(e.target.value)}
-                  aria-label="Select category to exclude from passive XP"
-                  className="flex-1 rounded-lg bg-canvas border border-line px-3 py-1.5 text-xs text-ink"
-                >
-                  <option value="">Choose a category to exclude...</option>
-                  {(categories || [])
-                    .filter((cat) => !xpExcludedCategories.includes(cat.id))
-                    .map((cat) => (
-                      <option key={cat.id} value={cat.id}>
-                        {cat.name}
-                      </option>
-                    ))}
-                </select>
-                <button
-                  type="button"
-                  disabled={!categoryToExclude}
-                  onClick={handleAddExcludedCategory}
-                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-inset hover:bg-hover border border-line text-ink disabled:opacity-40"
-                >
-                  Add
-                </button>
-              </div>
-              {xpExcludedCategories.length > 0 ? (
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  {xpExcludedCategories.map((cid) => {
-                    const cat = getChannel(cid);
-                    const label = cat
-                      ? cat.name
-                      : botConnected
-                        ? `Removed category (${cid})`
-                        : `Category ${cid}`;
-                    return (
-                      <span
-                        key={cid}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs bg-inset border border-line text-ink"
-                      >
-                        {label}
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveExcludedCategory(cid)}
-                          aria-label={`Remove excluded category ${label}`}
-                          className="text-ink-muted hover:text-clay-ink font-semibold"
-                        >
-                          ×
-                        </button>
-                      </span>
-                    );
-                  })}
-                </div>
-              ) : (
-                <p className="text-xs text-ink-muted">No categories excluded.</p>
-              )}
+              <CategoryPicker
+                ariaLabel="Select categories to exclude from passive XP"
+                multiple
+                allowCreate={false}
+                value={xpExcludedCategories}
+                onChange={setXpExcludedCategories}
+                emptyLabel="Search and choose categories to exclude..."
+                compact
+              />
             </div>
           </div>
 
@@ -946,6 +858,146 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
         </section>
       </form>
 
+      {/* Level Role & Coin Milestone Rewards */}
+      <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+        <div className="bg-card px-5 py-4 space-y-4">
+          <div className="flex items-center gap-2.5">
+            <SparklesIcon className="h-5 w-5 text-accent-ink shrink-0" aria-hidden="true" />
+            <div>
+              <h2 className="font-display text-base font-bold text-ink">
+                Level Milestone Role &amp; Coin Rewards
+              </h2>
+              <p className="text-xs text-ink-muted">
+                Automatically grant a cosmetic Discord role or bonus Tomato Coins when members cross
+                a level milestone. Need a new milestone role? Create it right inside the picker.
+              </p>
+            </div>
+          </div>
+
+          <form onSubmit={handleSaveLevelReward} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+            <label className="sm:col-span-2 space-y-1 text-xs">
+              <span className="text-ink-muted font-medium">Level</span>
+              <input
+                type="number"
+                required
+                min={1}
+                max={1000}
+                value={rewardLevel}
+                onChange={(e) => setRewardLevel(e.target.value)}
+                className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs font-mono tabular-nums text-ink focus-visible:ring-2 focus-visible:ring-accent"
+              />
+            </label>
+            <div className="sm:col-span-5">
+              <RolePicker
+                id="xp-level-reward-role"
+                label="Reward Role (Optional)"
+                value={rewardRoleId}
+                onChange={setRewardRoleId}
+                filterMode="cosmetic"
+                mustBeManageable
+                preset="level_reward"
+                emptyLabel="None (bonus coins only)"
+                compact
+              />
+            </div>
+            <label className="sm:col-span-3 space-y-1 text-xs">
+              <span className="text-ink-muted font-medium">Bonus Coins (Optional)</span>
+              <input
+                type="number"
+                min={0}
+                max={100000}
+                value={rewardBonusCoins}
+                onChange={(e) => setRewardBonusCoins(e.target.value)}
+                className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs font-mono tabular-nums text-ink focus-visible:ring-2 focus-visible:ring-accent"
+              />
+            </label>
+            <div className="sm:col-span-2">
+              <button
+                type="submit"
+                disabled={rewardBusy || (!rewardRoleId && Number(rewardBonusCoins || 0) <= 0)}
+                className="wlm-pressable w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
+              >
+                <PlusIcon className="h-4 w-4" aria-hidden="true" />
+                Save Reward
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <div className="bg-card overflow-x-auto">
+          {levelRewards.length === 0 ? (
+            <p className="px-5 py-6 text-xs text-ink-muted">
+              No level milestone rewards configured yet. Add one above to award roles or coins as
+              members level up.
+            </p>
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
+                <tr>
+                  <th className="py-2.5 px-4">Milestone</th>
+                  <th className="py-2.5 px-4">Discord Role</th>
+                  <th className="py-2.5 px-4">Bonus Coins</th>
+                  <th className="py-2.5 px-4 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {levelRewards.map((item) => {
+                  const roleMeta = item.role_id ? roleLookup.get(String(item.role_id)) : null;
+                  const roleColor =
+                    item.role_color || roleHexColor(roleMeta?.color) || 'var(--accent)';
+                  const unmanageable =
+                    roleMeta && !isRoleManageableByBot(roleMeta, botTopPosition);
+                  return (
+                    <tr key={item.level} className="hover:bg-hover/60 transition-colors">
+                      <td className="py-2.5 px-4 font-mono font-bold text-ink tabular-nums">
+                        Level {item.level}
+                      </td>
+                      <td className="py-2.5 px-4 text-ink">
+                        {item.role_id ? (
+                          <span className="inline-flex items-center gap-2 flex-wrap">
+                            <span
+                              className="h-2.5 w-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: roleColor }}
+                              aria-hidden="true"
+                            />
+                            <span className="font-semibold">
+                              @{item.role_name || roleMeta?.name || item.role_id}
+                            </span>
+                            {unmanageable && (
+                              <span className="px-1.5 py-0.5 rounded font-mono text-[10px] bg-ochre-bg text-ochre-ink border border-ochre-border">
+                                Above bot role
+                              </span>
+                            )}
+                          </span>
+                        ) : (
+                          <span className="text-ink-muted">None</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-ink-secondary">
+                        {Number(item.bonus_coins || 0) > 0
+                          ? `+${formatNumber(item.bonus_coins)} coins`
+                          : '0'}
+                      </td>
+                      <td className="py-2.5 px-4 text-right">
+                        <button
+                          type="button"
+                          disabled={rewardBusy}
+                          onClick={() => handleDeleteLevelReward(item.level)}
+                          className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-clay-bg hover:opacity-90 border border-clay-border text-clay-ink font-semibold disabled:opacity-40"
+                        >
+                          <TrashIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                          Remove
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </section>
+
       {/* Role XP Multipliers */}
       <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
         <div className="bg-card px-5 py-4 space-y-4">
@@ -960,21 +1012,18 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
           </div>
 
           <form onSubmit={handleUpsertMultiplier} className="flex flex-wrap items-end gap-2.5">
-            <label className="flex-1 min-w-[200px] space-y-1 text-xs">
-              <span className="text-ink-muted font-medium">Server Role</span>
-              <select
+            <div className="flex-1 min-w-[220px]">
+              <RolePicker
+                id="xp-mult-role"
+                label="Server Role"
                 value={multRoleId}
-                onChange={(e) => setMultRoleId(e.target.value)}
-                className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink"
-              >
-                <option value="">Choose a role...</option>
-                {selectableRoles.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    @{r.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+                onChange={setMultRoleId}
+                filterMode="default"
+                preset="custom"
+                emptyLabel="Choose a role..."
+                compact
+              />
+            </div>
             <label className="w-40 space-y-1 text-xs">
               <span className="text-ink-muted font-medium">Multiplier (0.1-10.0)</span>
               <input

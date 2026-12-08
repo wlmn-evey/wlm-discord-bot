@@ -25,6 +25,7 @@ import ConfirmDialog from '../components/ConfirmDialog';
 import ModalPortal from '../components/ModalPortal';
 import TimeDisplay from '../components/TimeDisplay';
 import { useModalEscape } from '../components/modalStack';
+import { ChannelPicker } from '../components/pickers';
 
 const PAGE_SIZE = 20;
 const MEMBER_SEARCH_MAX_LENGTH = 100;
@@ -1112,33 +1113,15 @@ export default function AnnouncementsProfiles({ user }) {
                     <div className="p-5 sm:p-6 space-y-5">
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                         <div>
-                          <label
-                            htmlFor="bday-channel"
-                            className="block text-xs font-semibold text-ink-secondary mb-1.5"
-                          >
-                            Birthday Announcement Channel
-                          </label>
-                          <select
+                          <ChannelPicker
                             id="bday-channel"
+                            label="Birthday Announcement Channel"
                             value={formBdayChannelId}
-                            onChange={(e) => setFormBdayChannelId(e.target.value)}
-                            className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-                          >
-                            <option value="">Not configured</option>
-                            {bdayChannelMissing && (
-                              <option value={formBdayChannelId}>
-                                {botConnected
-                                  ? `Deleted / unavailable channel (${formBdayChannelId})`
-                                  : `Channel ${formBdayChannelId}`}
-                              </option>
-                            )}
-                            {postableChannels.map((ch) => (
-                              <option key={ch.id} value={ch.id}>
-                                #{ch.name}
-                                {!ch.bot_can_send ? ' (missing Send permission)' : ''}
-                              </option>
-                            ))}
-                          </select>
+                            onChange={setFormBdayChannelId}
+                            kind="text"
+                            preset="birthday_channel"
+                            emptyLabel="Not configured"
+                          />
                           {bdayChannelMissing && botConnected && (
                             <p className="text-[11px] font-medium text-ochre-ink mt-1">
                               Saved channel is no longer available in Discord. Pick an active channel before saving.
@@ -1445,34 +1428,15 @@ export default function AnnouncementsProfiles({ user }) {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label
-                  htmlFor="sched-channel"
-                  className="block text-xs font-semibold text-ink-secondary mb-1"
-                >
-                  Target Channel
-                </label>
-                <select
+                <ChannelPicker
                   id="sched-channel"
-                  required
+                  label="Target Channel"
                   value={compChannelId}
-                  onChange={(e) => setCompChannelId(e.target.value)}
-                  className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-                >
-                  <option value="">Choose a channel...</option>
-                  {compChannelMissing && (
-                    <option value={compChannelId} disabled={botConnected}>
-                      {botConnected
-                        ? `Deleted / unavailable channel (#${editingMsg?.channel_name || compChannelId})`
-                        : `#${editingMsg?.channel_name || compChannelId}`}
-                    </option>
-                  )}
-                  {postableChannels.map((ch) => (
-                    <option key={ch.id} value={ch.id}>
-                      #{ch.name}
-                      {!ch.bot_can_send ? ' (no Send perm)' : ''}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setCompChannelId}
+                  kind="text"
+                  preset="announcement_channel"
+                  emptyLabel="Choose a channel..."
+                />
                 {compChannelInvalid && (
                   <p className="text-[11px] font-medium text-ochre-ink mt-1">
                     Original channel is missing or inaccessible. Select a valid channel before rescheduling.

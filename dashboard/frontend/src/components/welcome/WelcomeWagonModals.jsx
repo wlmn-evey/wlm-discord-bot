@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import ConfirmDialog from '../ConfirmDialog';
-import ChannelPicker from '../setup/ChannelPicker';
+import { ChannelPicker } from '../pickers';
 
 export function GraduateConfirmModal({
   open,
@@ -75,6 +75,8 @@ export function GraduateConfirmModal({
             label="Celebration Channel"
             value={channelId}
             onChange={setChannelId}
+            kind="text"
+            preset="welcome_celebration"
             emptyLabel="Use default celebration channel"
           />
         )}

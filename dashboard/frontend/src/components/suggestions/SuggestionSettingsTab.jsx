@@ -1,10 +1,9 @@
 import React, { useEffect, useId, useState } from 'react';
 import { PaperAirplaneIcon } from '@heroicons/react/24/outline';
+import { ChannelPicker } from '../pickers';
 
 export default function SuggestionSettingsTab({
   settings,
-  textChannels,
-  forumChannels,
   busy,
   onSaveSettings,
   onPostHubPanel,
@@ -60,19 +59,16 @@ export default function SuggestionSettingsTab({
           </p>
         </div>
         <div className="bg-card px-5 py-4 flex flex-wrap items-center gap-3">
-          <select
-            aria-label="Channel for permanent Suggestion Box panel"
-            value={panelChannelId}
-            onChange={(e) => setPanelChannelId(e.target.value)}
-            className="flex-1 min-w-[220px] rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink focus-visible:ring-2 focus-visible:ring-accent"
-          >
-            <option value="">Choose a Discord channel...</option>
-            {(textChannels || []).map((ch) => (
-              <option key={ch.id} value={ch.id}>
-                #{ch.name}
-              </option>
-            ))}
-          </select>
+          <div className="flex-1 min-w-[240px]">
+            <ChannelPicker
+              ariaLabel="Channel for permanent Suggestion Box panel"
+              value={panelChannelId}
+              onChange={setPanelChannelId}
+              kind="text"
+              preset="suggestion_panel"
+              emptyLabel="Choose a Discord channel..."
+            />
+          </div>
           <button
             type="button"
             disabled={busy || !panelChannelId}
@@ -110,62 +106,27 @@ export default function SuggestionSettingsTab({
         </div>
 
         <div className="bg-card p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div>
-            <label htmlFor={`${fieldId}-board-channel`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
-              Public Suggestion Board Channel (Text or Forum)
-            </label>
-            <select
-              id={`${fieldId}-board-channel`}
-              value={form.board_channel_id}
-              onChange={(e) => update('board_channel_id', e.target.value)}
-              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-            >
-              <option value="">None (slash commands &amp; dashboard only)</option>
-              {(textChannels || []).length > 0 && (
-                <optgroup label="Text & Announcement Channels">
-                  {textChannels.map((ch) => (
-                    <option key={ch.id} value={ch.id}>
-                      #{ch.name}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              {(forumChannels || []).length > 0 && (
-                <optgroup label="Forum Channels">
-                  {forumChannels.map((ch) => (
-                    <option key={ch.id} value={ch.id}>
-                      #{ch.name} (Forum)
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-            </select>
-            <p className="text-xs text-ink-muted mt-1">
-              Approved suggestions post here with live upvote and downvote buttons and synced status badges (plus Forum tags when using a Forum channel).
-            </p>
-          </div>
+          <ChannelPicker
+            id={`${fieldId}-board-channel`}
+            label="Public Suggestion Board Channel (Text or Forum)"
+            value={form.board_channel_id}
+            onChange={(val) => update('board_channel_id', val)}
+            kind="text_or_forum"
+            preset="suggestion_board"
+            emptyLabel="None (slash commands & dashboard only)"
+            helperText="Approved suggestions post here with live upvote and downvote buttons and synced status badges (plus Forum tags when using a Forum channel)."
+          />
 
-          <div>
-            <label htmlFor={`${fieldId}-alert-channel`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
-              Staff Moderation Alert Channel
-            </label>
-            <select
-              id={`${fieldId}-alert-channel`}
-              value={form.mod_alert_channel_id}
-              onChange={(e) => update('mod_alert_channel_id', e.target.value)}
-              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-            >
-              <option value="">None (Dashboard queue only)</option>
-              {(textChannels || []).map((ch) => (
-                <option key={ch.id} value={ch.id}>
-                  #{ch.name}
-                </option>
-              ))}
-            </select>
-            <p className="text-xs text-ink-muted mt-1">
-              Posts Approve &amp; Reject review cards whenever a new suggestion awaits approval.
-            </p>
-          </div>
+          <ChannelPicker
+            id={`${fieldId}-alert-channel`}
+            label="Staff Moderation Alert Channel"
+            value={form.mod_alert_channel_id}
+            onChange={(val) => update('mod_alert_channel_id', val)}
+            kind="text"
+            preset="suggestion_mod_alert"
+            emptyLabel="None (Dashboard queue only)"
+            helperText="Posts Approve & Reject review cards whenever a new suggestion awaits approval."
+          />
         </div>
 
         <div className="bg-card p-5 space-y-3.5">

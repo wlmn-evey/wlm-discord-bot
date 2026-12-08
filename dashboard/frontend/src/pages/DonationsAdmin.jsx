@@ -30,6 +30,7 @@ import ConfirmDialog from '../components/ConfirmDialog';
 import ModalPortal from '../components/ModalPortal';
 import TimeDisplay from '../components/TimeDisplay';
 import { useModalEscape } from '../components/modalStack';
+import { ChannelPicker, RolePicker } from '../components/pickers';
 
 const PAGE_SIZE = 20;
 
@@ -149,7 +150,7 @@ function StatusPill({ ok, okLabel, warnLabel }) {
 export default function DonationsAdmin() {
   const toast = useToast();
   const { activeGuild, connectedGuilds, primaryGuildId, isBotOwner } = useGuilds();
-  const { channels, roles, guildId, botConnected } = useGuildMetadata();
+  const { guildId } = useGuildMetadata();
   const { openDossier } = useDossier();
 
   const activeGuildId = activeGuild?.guild_id ?? null;
@@ -202,7 +203,7 @@ export default function DonationsAdmin() {
   // Settings tab state
   const [settingsForm, setSettingsForm] = useState({
     enabled: true,
-    donation_url: 'https://givebutter.com/wlmn',
+    donation_url: '',
     supporter_role_id: '',
     alert_channel_id: '',
     self_service_claim_enabled: true,
@@ -220,7 +221,7 @@ export default function DonationsAdmin() {
   const applySettingsDto = useCallback((cfg) => {
     setSettingsForm({
       enabled: Boolean(cfg.enabled),
-      donation_url: cfg.donation_url || 'https://givebutter.com/wlmn',
+      donation_url: cfg.donation_url || '',
       supporter_role_id: cfg.supporter_role_id || '',
       alert_channel_id: cfg.alert_channel_id || '',
       self_service_claim_enabled: Boolean(cfg.self_service_claim_enabled),
@@ -523,20 +524,15 @@ export default function DonationsAdmin() {
     }
   };
 
-  const assignableRoles = (roles || []).filter((r) => !r.managed);
-  const textChannels = (channels || []).filter((c) => c.kind === 'text' || c.kind === 'news');
-  const supporterRoleMissing = Boolean(
-    settingsForm.supporter_role_id &&
-      !assignableRoles.some((r) => r.id === settingsForm.supporter_role_id)
-  );
-  const alertChannelMissing = Boolean(
-    settingsForm.alert_channel_id &&
-      !textChannels.some((c) => c.id === settingsForm.alert_channel_id)
-  );
   const primaryAdminGuild =
     primaryGuildId && primaryGuildId !== guildId
       ? connectedGuilds.find((g) => g.guild_id === primaryGuildId && g.capabilities?.is_admin)
       : null;
+  const fallbackWebhookUrl =
+    typeof window !== 'undefined' && window.location?.origin
+      ? `${window.location.origin}/api/webhooks/givebutter`
+      : '/api/webhooks/givebutter';
+  const webhookEndpointUrl = overview?.webhook_endpoint_url || fallbackWebhookUrl;
   const safeCampaignUrl = safeHttpsUrl(settingsForm.donation_url);
   const stats = overview?.stats;
   const netTotalsSummary = useMemo(() => formatNetTotalsSummary(stats), [stats]);
@@ -1537,7 +1533,7 @@ export default function DonationsAdmin() {
                         onChange={(e) =>
                           setSettingsForm((s) => ({ ...s, donation_url: e.target.value }))
                         }
-                        placeholder="https://givebutter.com/wlmn"
+                        placeholder="https://givebutter.com/your-campaign"
                         className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
                       />
                       <p className="text-xs text-ink-muted mt-1">
@@ -1547,73 +1543,32 @@ export default function DonationsAdmin() {
                   )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div>
-                      <label
-                        className="block text-xs font-semibold text-ink-secondary mb-1.5"
-                        htmlFor="gb-supporter-role"
-                      >
-                        Discord Supporter Role
-                      </label>
-                      <select
-                        id="gb-supporter-role"
-                        value={settingsForm.supporter_role_id}
-                        onChange={(e) =>
-                          setSettingsForm((s) => ({ ...s, supporter_role_id: e.target.value }))
-                        }
-                        className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-                      >
-                        <option value="">Not selected</option>
-                        {supporterRoleMissing && (
-                          <option value={settingsForm.supporter_role_id}>
-                            {botConnected
-                              ? `Missing role (${settingsForm.supporter_role_id})`
-                              : `Role ${settingsForm.supporter_role_id}`}
-                          </option>
-                        )}
-                        {assignableRoles.map((r) => (
-                          <option key={r.id} value={r.id}>
-                            @{r.name}
-                          </option>
-                        ))}
-                      </select>
-                      <p className="text-xs text-ink-muted mt-1">
-                        Make sure this role sits below the bot&apos;s highest role in Discord.
-                      </p>
-                    </div>
+                    <RolePicker
+                      id="gb-supporter-role"
+                      label="Discord Supporter Role"
+                      value={settingsForm.supporter_role_id}
+                      onChange={(val) =>
+                        setSettingsForm((s) => ({ ...s, supporter_role_id: val }))
+                      }
+                      filterMode="default"
+                      mustBeManageable
+                      preset="supporter"
+                      emptyLabel="Not selected"
+                      helperText="Granted automatically when a member claims their donation. Can be created below the bot role right from this picker."
+                    />
 
-                    <div>
-                      <label
-                        className="block text-xs font-semibold text-ink-secondary mb-1.5"
-                        htmlFor="gb-alert-channel"
-                      >
-                        Sync &amp; Refund Alert Channel (Optional)
-                      </label>
-                      <select
-                        id="gb-alert-channel"
-                        value={settingsForm.alert_channel_id}
-                        onChange={(e) =>
-                          setSettingsForm((s) => ({ ...s, alert_channel_id: e.target.value }))
-                        }
-                        className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-                      >
-                        <option value="">None (dashboard only)</option>
-                        {alertChannelMissing && (
-                          <option value={settingsForm.alert_channel_id}>
-                            {botConnected
-                              ? `Missing channel (${settingsForm.alert_channel_id})`
-                              : `Channel ${settingsForm.alert_channel_id}`}
-                          </option>
-                        )}
-                        {textChannels.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            #{c.name}
-                          </option>
-                        ))}
-                      </select>
-                      <p className="text-xs text-ink-muted mt-1">
-                        Posts a staff notice if Givebutter reconciliation fails or auto-revokes roles on refund.
-                      </p>
-                    </div>
+                    <ChannelPicker
+                      id="gb-alert-channel"
+                      label="Sync & Refund Alert Channel (Optional)"
+                      value={settingsForm.alert_channel_id}
+                      onChange={(val) =>
+                        setSettingsForm((s) => ({ ...s, alert_channel_id: val }))
+                      }
+                      kind="text"
+                      preset="donation_alert"
+                      emptyLabel="None (dashboard only)"
+                      helperText="Posts a staff notice if Givebutter reconciliation fails or auto-revokes roles on refund."
+                    />
                   </div>
                 </div>
 
@@ -1898,16 +1853,11 @@ export default function DonationsAdmin() {
                     </p>
                     <div className="wlm-inset flex items-center gap-2 px-3 py-2">
                       <code className="font-mono text-accent-ink break-all flex-1">
-                        {overview?.webhook_endpoint_url || 'https://bot.wlmn.org/api/webhooks/givebutter'}
+                        {webhookEndpointUrl}
                       </code>
                       <button
                         type="button"
-                        onClick={() =>
-                          copyText(
-                            overview?.webhook_endpoint_url || 'https://bot.wlmn.org/api/webhooks/givebutter',
-                            'webhook URL'
-                          )
-                        }
+                        onClick={() => copyText(webhookEndpointUrl, 'webhook URL')}
                         className="wlm-pressable text-ink-muted hover:text-ink hover:bg-hover p-1 rounded-lg"
                         title="Copy webhook URL"
                         aria-label="Copy webhook URL"

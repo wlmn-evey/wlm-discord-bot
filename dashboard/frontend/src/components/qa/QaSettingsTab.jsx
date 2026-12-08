@@ -1,11 +1,9 @@
 import React, { useEffect, useId, useState } from 'react';
 import { PaperAirplaneIcon } from '@heroicons/react/24/outline';
+import { ChannelPicker, RolePicker } from '../pickers';
 
 export default function QaSettingsTab({
   settings,
-  textChannels,
-  forumChannels,
-  roles,
   busy,
   onSaveSettings,
   onPostHubPanel,
@@ -79,19 +77,16 @@ export default function QaSettingsTab({
           </p>
         </div>
         <div className="bg-card px-5 py-4 flex flex-wrap items-center gap-3">
-          <select
-            aria-label="Channel for permanent Q&A Hub Panel"
-            value={panelChannelId}
-            onChange={(e) => setPanelChannelId(e.target.value)}
-            className="flex-1 min-w-[220px] rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink focus-visible:ring-2 focus-visible:ring-accent"
-          >
-            <option value="">Choose a Discord channel...</option>
-            {(textChannels || []).map((ch) => (
-              <option key={ch.id} value={ch.id}>
-                #{ch.name}
-              </option>
-            ))}
-          </select>
+          <div className="flex-1 min-w-[240px]">
+            <ChannelPicker
+              ariaLabel="Channel for permanent Q&A Hub Panel"
+              value={panelChannelId}
+              onChange={setPanelChannelId}
+              kind="text"
+              preset="qa_panel"
+              emptyLabel="Choose a Discord channel..."
+            />
+          </div>
           <button
             type="button"
             disabled={busy || !panelChannelId}
@@ -138,71 +133,38 @@ export default function QaSettingsTab({
         </div>
 
         <div className="bg-card p-5 grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div>
-            <label htmlFor={`${fieldId}-mod-alert`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
-              Staff Moderation Alert Channel
-            </label>
-            <select
-              id={`${fieldId}-mod-alert`}
-              value={form.mod_alert_channel_id}
-              onChange={(e) => update('mod_alert_channel_id', e.target.value)}
-              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-            >
-              <option value="">None (Dashboard queue only)</option>
-              {(textChannels || []).map((ch) => (
-                <option key={ch.id} value={ch.id}>
-                  #{ch.name}
-                </option>
-              ))}
-            </select>
-            <p className="text-xs text-ink-muted mt-1">
-              Posts Approve / Reject cards whenever new questions or answers arrive.
-            </p>
-          </div>
+          <ChannelPicker
+            id={`${fieldId}-mod-alert`}
+            label="Staff Moderation Alert Channel"
+            value={form.mod_alert_channel_id}
+            onChange={(val) => update('mod_alert_channel_id', val)}
+            kind="text"
+            preset="qa_mod_alert"
+            emptyLabel="None (Dashboard queue only)"
+            helperText="Posts Approve / Reject cards whenever new questions or answers arrive."
+          />
 
-          <div>
-            <label htmlFor={`${fieldId}-helper-ch`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
-              Stale Question Helper Channel
-            </label>
-            <select
-              id={`${fieldId}-helper-ch`}
-              value={form.helper_channel_id}
-              onChange={(e) => update('helper_channel_id', e.target.value)}
-              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-            >
-              <option value="">None</option>
-              {(textChannels || []).map((ch) => (
-                <option key={ch.id} value={ch.id}>
-                  #{ch.name}
-                </option>
-              ))}
-            </select>
-            <p className="text-xs text-ink-muted mt-1">
-              Receives 24h / 48h / 72h alerts for unanswered approved questions.
-            </p>
-          </div>
+          <ChannelPicker
+            id={`${fieldId}-helper-ch`}
+            label="Stale Question Helper Channel"
+            value={form.helper_channel_id}
+            onChange={(val) => update('helper_channel_id', val)}
+            kind="text"
+            preset="qa_helper"
+            emptyLabel="None"
+            helperText="Receives 24h / 48h / 72h alerts for unanswered approved questions."
+          />
 
-          <div>
-            <label htmlFor={`${fieldId}-helper-role`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
-              Helper Role to Ping (optional)
-            </label>
-            <select
-              id={`${fieldId}-helper-role`}
-              value={form.helper_role_id}
-              onChange={(e) => update('helper_role_id', e.target.value)}
-              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-            >
-              <option value="">No role ping</option>
-              {(roles || []).map((role) => (
-                <option key={role.id} value={role.id}>
-                  @{role.name}
-                </option>
-              ))}
-            </select>
-            <p className="text-xs text-ink-muted mt-1">
-              Pinged at 24h and 72h escalation tiers.
-            </p>
-          </div>
+          <RolePicker
+            id={`${fieldId}-helper-role`}
+            label="Helper Role to Ping (optional)"
+            value={form.helper_role_id}
+            onChange={(val) => update('helper_role_id', val)}
+            filterMode="default"
+            preset="qa_helper"
+            emptyLabel="No role ping"
+            helperText="Pinged at 24h and 72h escalation tiers."
+          />
         </div>
 
         {/* Discord Forum Integration */}
@@ -230,29 +192,16 @@ export default function QaSettingsTab({
               form.forum_sync_enabled ? 'opacity-100' : 'opacity-50'
             }`}
           >
-            <div>
-              <label htmlFor={`${fieldId}-forum-ch`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
-                Default Q&amp;A Forum Channel
-              </label>
-              <select
-                id={`${fieldId}-forum-ch`}
-                value={form.default_forum_channel_id}
-                onChange={(e) => update('default_forum_channel_id', e.target.value)}
-                className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-              >
-                <option value="">None (Hub &amp; slash commands only)</option>
-                {(forumChannels || []).map((ch) => (
-                  <option key={ch.id} value={ch.id}>
-                    #{ch.name}
-                  </option>
-                ))}
-              </select>
-              <p className="text-xs text-ink-muted mt-1">
-                Tip: deny <code className="font-mono text-accent-ink">@everyone</code>{' '}
-                <strong>Send Messages</strong> (post creation) while allowing{' '}
-                <strong>Send Messages in Threads</strong> for open discussion and anonymous answers via the button.
-              </p>
-            </div>
+            <ChannelPicker
+              id={`${fieldId}-forum-ch`}
+              label="Default Q&A Forum Channel"
+              value={form.default_forum_channel_id}
+              onChange={(val) => update('default_forum_channel_id', val)}
+              kind="forum"
+              preset="qa_forum"
+              emptyLabel="None (Hub & slash commands only)"
+              helperText="Need a Forum channel? Use the bot setup action in the picker to create #community-qa with starter tags and safe thread-reply permissions automatically."
+            />
 
             <div className="flex items-center">
               <label className="inline-flex items-start gap-2.5 text-sm text-ink cursor-pointer">
@@ -415,16 +364,16 @@ export default function QaSettingsTab({
         </div>
       </form>
 
-      {/* Public Q&A API Reference for external projects (e.g. wlmn-site) */}
+      {/* Public Q&A API Reference for external websites */}
       <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
         <div className="bg-card px-5 py-4 flex flex-wrap items-start justify-between gap-3">
           <div className="max-w-2xl">
             <h2 className="font-display text-sm font-bold text-ink">
-              Public Q&amp;A REST API (External Projects)
+              Public Q&amp;A REST API (External Websites)
             </h2>
             <p className="text-xs text-ink-muted mt-0.5">
-              Approved-only, privacy-safe JSON endpoints designed for external websites like{' '}
-              <code className="font-mono text-accent-ink">wlmn-site</code>. Configure{' '}
+              Approved-only, privacy-safe JSON endpoints designed for external community websites.
+              Configure{' '}
               <code className="font-mono text-accent-ink">PUBLIC_API_ORIGINS</code> for browser CORS and optional{' '}
               <code className="font-mono text-accent-ink">PUBLIC_QA_API_KEY</code> +{' '}
               <code className="font-mono text-accent-ink">X-WLM-User-Id</code> (or Discord Member OAuth) for member writes.

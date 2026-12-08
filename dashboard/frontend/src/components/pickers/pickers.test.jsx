@@ -1,0 +1,655 @@
+import React, { useState } from 'react';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as api from '../../api';
+import { GuildMetadataContext } from '../../context/GuildMetadataContext';
+import { GuildMetadataProvider } from '../../context/GuildMetadataProvider';
+import { ToastProvider } from '../../context/ToastProvider';
+import {
+  CategoryPicker,
+  ChannelPicker,
+  MemberPicker,
+  RolePicker,
+} from './index';
+
+const MOCK_CHANNELS = [
+  { id: '100', name: 'Staff & Moderation', kind: 'category', position: 0 },
+  { id: '101', name: 'Community', kind: 'category', position: 1 },
+  {
+    id: '201',
+    name: 'general',
+    kind: 'text',
+    parent_id: '101',
+    parent_name: 'Community',
+    position: 0,
+    bot_can_view: true,
+    bot_can_send: true,
+    bot_can_create_private_threads: true,
+    bot_can_manage_threads: true,
+    bot_can_embed_links: true,
+  },
+  {
+    id: '202',
+    name: 'announcements',
+    kind: 'news',
+    parent_id: '101',
+    parent_name: 'Community',
+    position: 1,
+    bot_can_view: true,
+    bot_can_send: true,
+  },
+  {
+    id: '203',
+    name: 'mod-alerts',
+    kind: 'text',
+    parent_id: '100',
+    parent_name: 'Staff & Moderation',
+    position: 0,
+    bot_can_view: true,
+    bot_can_send: false,
+    bot_can_create_private_threads: false,
+    bot_can_manage_threads: false,
+  },
+  {
+    id: '204',
+    name: 'secret-vault',
+    kind: 'text',
+    parent_id: '100',
+    parent_name: 'Staff & Moderation',
+    position: 1,
+    bot_can_view: false,
+    bot_can_send: false,
+  },
+];
+
+const MOCK_ROLES = [
+  { id: '999999999999999999', name: '@everyone', position: 0, managed: false, is_everyone: true, color: 0 },
+  { id: '301', name: 'Admin', position: 20, managed: false, bot_can_manage: false, member_count: 3, color: 0xe74c3c },
+  { id: '302', name: 'Bot Role', position: 15, managed: true, bot_can_manage: false, member_count: 1, color: 0x3498db },
+  { id: '303', name: 'Member', position: 10, managed: false, bot_can_manage: true, cosmetic_eligible: true, member_count: 2450, color: 0x2ecc71 },
+  { id: '304', name: 'Supporter', position: 8, managed: false, bot_can_manage: true, cosmetic_eligible: true, member_count: 42, color: 0 },
+  { id: '305', name: 'Helper', position: 6, managed: false, bot_can_manage: true, cosmetic_eligible: true, member_count: 12, color: 0x0d9488 },
+];
+
+function makeMetaValue(overrides = {}) {
+  const channels = overrides.channels ?? MOCK_CHANNELS;
+  const roles = overrides.roles ?? MOCK_ROLES;
+  return {
+    guildId: '999999999999999999',
+    guildName: 'Existing Community',
+    botConnected: true,
+    botPermissions: {
+      manage_channels: true,
+      manage_roles: true,
+      manage_nicknames: true,
+      create_private_threads: true,
+      manage_threads: true,
+      embed_links: true,
+    },
+    botTopPosition: 15,
+    botTopRoleId: '302',
+    botCeilingCompressed: false,
+    hasCommunity: true,
+    hasNewsFeature: true,
+    memberCount: 2500,
+    channels,
+    textChannels: channels.filter((c) => c.kind === 'text' || c.kind === 'news'),
+    forumChannels: channels.filter((c) => c.kind === 'forum'),
+    categories: channels.filter((c) => c.kind === 'category'),
+    roles,
+    upsertChannel: vi.fn(),
+    upsertRole: vi.fn(),
+    refreshMetadata: vi.fn(),
+    ...overrides,
+  };
+}
+
+function renderWithMeta(ui, metaOverrides = {}) {
+  const metaValue = makeMetaValue(metaOverrides);
+  const result = render(
+    <ToastProvider>
+      <GuildMetadataContext.Provider value={metaValue}>{ui}</GuildMetadataContext.Provider>
+    </ToastProvider>
+  );
+  return { ...result, metaValue };
+}
+
+describe('ChannelPicker', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('groups channels by category, searches, highlights suggested match, and shows live permission badges', async () => {
+    const user = userEvent.setup();
+
+    function Harness() {
+      const [val, setVal] = useState('');
+      return (
+        <ChannelPicker
+          id="host-ch"
+          label="Private Thread Host"
+          value={val}
+          onChange={setVal}
+          kind="text_only"
+          requiredPermissions={['view', 'send', 'create_private_threads', 'manage_threads']}
+          preset="ask_mod_parent"
+          suggestedId="201"
+          suggestedReason="Matched #general"
+        />
+      );
+    }
+
+    renderWithMeta(<Harness />);
+
+    const trigger = screen.getByRole('combobox', { name: 'Private Thread Host' });
+    await user.click(trigger);
+
+    // Excludes Announcement (`news`) channel when kind="text_only"
+    expect(screen.queryByRole('option', { name: /#announcements|📢announcements/i })).not.toBeInTheDocument();
+    expect(screen.getByText('Suggested match')).toBeInTheDocument();
+    expect(screen.getByText('Community')).toBeInTheDocument();
+    expect(screen.getByText('Staff & Moderation')).toBeInTheDocument();
+
+    // Selecting suggested match applies value and shows Bot ready badge
+    await user.click(screen.getByRole('button', { name: 'Use match' }));
+    expect(screen.getByText('Bot ready')).toBeInTheDocument();
+
+    // Search for a channel missing send permission and select it
+    await user.click(trigger);
+    await user.type(screen.getByRole('searchbox'), 'mod-alerts');
+    await user.click(screen.getByRole('option', { name: /#mod-alerts/i }));
+    expect(screen.getByText('Needs Send Messages permission')).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/[—–]/);
+  });
+
+  it('shows inline bot-create CTA when 0 Forum channels exist and disables creation cleanly when Manage Channels is missing', async () => {
+    const user = userEvent.setup();
+
+    const { rerender } = renderWithMeta(
+      <ChannelPicker
+        id="qa-forum"
+        label="Default Q&A Forum"
+        value=""
+        onChange={vi.fn()}
+        kind="forum"
+        preset="qa_forum"
+      />
+    );
+
+    await user.click(screen.getByRole('combobox', { name: 'Default Q&A Forum' }));
+    expect(screen.getByText('No Forum channels exist in this server yet.')).toBeInTheDocument();
+    const createButtons = screen.getAllByRole('button', {
+      name: /Let the bot set up 💬community-qa/i,
+    });
+    expect(createButtons.length).toBeGreaterThanOrEqual(1);
+    expect(createButtons[0]).not.toBeDisabled();
+
+    // Now test missing Manage Channels permission
+    const lockedMeta = makeMetaValue({
+      botPermissions: { manage_channels: false, manage_roles: true },
+    });
+    rerender(
+      <ToastProvider>
+        <GuildMetadataContext.Provider value={lockedMeta}>
+          <ChannelPicker
+            id="qa-forum"
+            label="Default Q&A Forum"
+            value=""
+            onChange={vi.fn()}
+            kind="forum"
+            preset="qa_forum"
+          />
+        </GuildMetadataContext.Provider>
+      </ToastProvider>
+    );
+
+    const footerBtn = screen.getByRole('button', {
+      name: /Let the bot set up 💬community-qa/i,
+    });
+    expect(footerBtn).toBeDisabled();
+    expect(screen.getByText('Needs Manage Channels permission in Discord.')).toBeInTheDocument();
+  });
+
+  it('supports multi-select with removable chips', async () => {
+    const user = userEvent.setup();
+
+    function MultiHarness() {
+      const [vals, setVals] = useState([]);
+      return (
+        <ChannelPicker
+          id="exempt-chs"
+          label="Exempt Channels"
+          multiple
+          value={vals}
+          onChange={setVals}
+          kind="text"
+          allowCreate={false}
+        />
+      );
+    }
+
+    renderWithMeta(<MultiHarness />);
+    await user.click(screen.getByRole('combobox', { name: 'Exempt Channels' }));
+    await user.click(screen.getByRole('option', { name: /#general/i }));
+    await user.click(screen.getByRole('option', { name: /announcements/i }));
+    await user.click(screen.getByRole('button', { name: 'Done' }));
+
+    expect(screen.getByRole('button', { name: 'Remove #general' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Remove .*announcements/i })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Remove #general' }));
+    expect(screen.queryByRole('button', { name: 'Remove #general' })).not.toBeInTheDocument();
+  });
+});
+
+describe('RolePicker', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('strips @everyone and managed roles, flags roles above bot ceiling, and supports color-shadow checks', async () => {
+    const user = userEvent.setup();
+
+    function Harness() {
+      const [val, setVal] = useState('');
+      return (
+        <RolePicker
+          id="member-role"
+          label="Member Role"
+          value={val}
+          onChange={setVal}
+          mustBeManageable
+          showColorShadowWarning
+          preset="approval_member"
+        />
+      );
+    }
+
+    renderWithMeta(<Harness />);
+    const trigger = screen.getByRole('combobox', { name: 'Member Role' });
+    await user.click(trigger);
+
+    // @everyone and managed bot role must be filtered out
+    expect(screen.queryByRole('option', { name: /@everyone/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /@Bot Role/i })).not.toBeInTheDocument();
+
+    // Admin role above bot ceiling shows "Above bot role" badge
+    const adminOpt = screen.getByRole('option', { name: /@Admin/i });
+    expect(within(adminOpt).getByText('Above bot role')).toBeInTheDocument();
+
+    // Selecting Admin shows alert explaining how to drag bot role above it
+    await user.click(adminOpt);
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /sits at or above the bot's highest role in Discord/i
+    );
+
+    // Selecting uncolored Supporter triggers no-color guidance
+    await user.click(trigger);
+    await user.click(screen.getByRole('option', { name: /@Supporter/i }));
+    expect(screen.getByText(/has no role color set in Discord/i)).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/[—–]/);
+  });
+
+  it('disables inline role creation when Manage Roles permission is missing', async () => {
+    const user = userEvent.setup();
+
+    renderWithMeta(
+      <RolePicker
+        id="supporter-role"
+        label="Supporter Role"
+        value=""
+        onChange={vi.fn()}
+        preset="supporter"
+      />,
+      { botPermissions: { manage_channels: true, manage_roles: false } }
+    );
+
+    await user.click(screen.getByRole('combobox', { name: 'Supporter Role' }));
+    const createBtn = screen.getByRole('button', {
+      name: /Let the bot create & set up @Supporter/i,
+    });
+    expect(createBtn).toBeDisabled();
+    expect(screen.getByText('Needs Manage Roles permission in Discord.')).toBeInTheDocument();
+  });
+});
+
+describe('CategoryPicker and MemberPicker', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('lists categories with channel counts and allows multi-select', async () => {
+    const user = userEvent.setup();
+
+    function CatHarness() {
+      const [vals, setVals] = useState([]);
+      return (
+        <CategoryPicker
+          id="xp-cats"
+          label="Excluded Categories"
+          multiple
+          value={vals}
+          onChange={setVals}
+        />
+      );
+    }
+
+    renderWithMeta(<CatHarness />);
+    await user.click(screen.getByRole('combobox', { name: 'Excluded Categories' }));
+    const staffOpt = screen.getByRole('option', { name: /Staff & Moderation/i });
+    expect(within(staffOpt).getByText('2 chs')).toBeInTheDocument();
+    await user.click(staffOpt);
+    await user.click(screen.getByRole('button', { name: 'Done' }));
+    expect(screen.getByRole('button', { name: 'Remove Staff & Moderation' })).toBeInTheDocument();
+  });
+
+  it('searches /api/members and supports direct Discord User ID fallback in MemberPicker', async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(api, 'apiFetch').mockResolvedValue({
+      members: [
+        {
+          user_id: '555555555555555555',
+          display_name: 'Alex (she/her)',
+          username: 'alex_dev',
+          is_bot: false,
+        },
+      ],
+    });
+
+    function MemberHarness() {
+      const [vals, setVals] = useState([]);
+      return (
+        <MemberPicker
+          id="notify-users"
+          label="Notify Staff Members"
+          multiple
+          value={vals}
+          onChange={setVals}
+        />
+      );
+    }
+
+    renderWithMeta(<MemberHarness />);
+    await user.click(screen.getByRole('combobox', { name: 'Notify Staff Members' }));
+    const searchBox = screen.getByRole('searchbox');
+    await user.type(searchBox, 'alex');
+
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/members?q=alex&limit=12',
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      );
+    });
+
+    const opt = await screen.findByRole('option', { name: /Alex \(she\/her\)/i });
+    await user.click(opt);
+    expect(screen.getByRole('button', { name: /Remove Alex \(she\/her\)/i })).toBeInTheDocument();
+
+    // Direct uncached snowflake ID fallback
+    fetchSpy.mockResolvedValueOnce({ members: [] });
+    await user.clear(searchBox);
+    await user.type(searchBox, '777777777777777777');
+    const rawOpt = await screen.findByRole('option', { name: /Discord User 777777777777777777/i });
+    await user.click(rawOpt);
+    expect(
+      screen.getByRole('button', { name: 'Remove User 777777777777777777' })
+    ).toBeInTheDocument();
+  });
+});
+
+describe('InlineProvisionModal & GuildMetadataProvider optimistic upsert', () => {
+  beforeEach(() => {
+    api.setActiveGuildId('999999999999999999');
+  });
+
+  afterEach(() => {
+    api.setActiveGuildId(null);
+    vi.restoreAllMocks();
+  });
+
+  it('provisions a channel, upserts created category + channel into GuildMetadataProvider immediately, and auto-selects it', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'getGuildMetadata').mockResolvedValue({
+      bot_connected: true,
+      guild_id: '999999999999999999',
+      guild_name: 'Existing Community',
+      bot_permissions: { manage_channels: true, manage_roles: true },
+      bot_top_role_position: 15,
+      has_community: true,
+      channels: MOCK_CHANNELS,
+      roles: MOCK_ROLES,
+    });
+
+    const provisionSpy = vi.spyOn(api, 'provisionChannel').mockResolvedValue({
+      ok: true,
+      created_category: { id: '900', name: 'Moderation', kind: 'category', position: 2 },
+      channel: {
+        id: '901',
+        name: 'mod-log',
+        kind: 'text',
+        parent_id: '900',
+        parent_name: 'Moderation',
+        bot_can_view: true,
+        bot_can_send: true,
+      },
+      warnings: [],
+    });
+
+    function LiveHarness() {
+      const [chId, setChId] = useState('');
+      return (
+        <GuildMetadataProvider enabled guildId="999999999999999999" botOnline>
+          <ChannelPicker
+            id="mod-log-live"
+            label="Mod Log Channel"
+            value={chId}
+            onChange={setChId}
+            preset="mod_log"
+          />
+          <div data-testid="selected-channel-id">{chId}</div>
+        </GuildMetadataProvider>
+      );
+    }
+
+    render(
+      <ToastProvider>
+        <LiveHarness />
+      </ToastProvider>
+    );
+
+    await waitFor(() => {
+      expect(api.getGuildMetadata).toHaveBeenCalledTimes(1);
+    });
+
+    await user.click(screen.getByRole('combobox', { name: 'Mod Log Channel' }));
+    await user.click(screen.getByRole('button', { name: /Let the bot set up #mod-log/i }));
+
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Let the bot create & set up a channel',
+    });
+    await user.click(within(dialog).getByRole('button', { name: 'Create & Select Channel' }));
+
+    await waitFor(() => {
+      expect(provisionSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          purpose: 'mod_log',
+          name: 'mod-log',
+          kind: 'text',
+          privacy_preset: 'staff_only',
+        }),
+        '999999999999999999'
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('selected-channel-id')).toHaveTextContent('901');
+    });
+
+    // Trigger immediately shows #mod-log (no stale "Missing channel" flash) and Bot ready
+    expect(screen.getByRole('combobox', { name: 'Mod Log Channel' })).toHaveTextContent('#mod-log');
+    expect(screen.getByText('Bot ready')).toBeInTheDocument();
+  });
+
+  it('handles 409 channel_already_exists recovery (reuse existing or create duplicate)', async () => {
+    const user = userEvent.setup();
+    const provisionSpy = vi.spyOn(api, 'provisionChannel').mockRejectedValueOnce(
+      new api.ApiError('A channel named #mod-log already exists.', {
+        status: 409,
+        code: 'channel_already_exists',
+        data: {
+          code: 'channel_already_exists',
+          existing_channel: {
+            id: '888',
+            name: 'mod-log',
+            kind: 'text',
+            bot_can_view: true,
+            bot_can_send: true,
+          },
+        },
+      })
+    );
+
+    const onChange = vi.fn();
+    const { metaValue } = renderWithMeta(
+      <ChannelPicker
+        id="dup-ch"
+        label="Mod Log"
+        value=""
+        onChange={onChange}
+        preset="mod_log"
+      />
+    );
+
+    await user.click(screen.getByRole('combobox', { name: 'Mod Log' }));
+    await user.click(screen.getByRole('button', { name: /Let the bot set up #mod-log/i }));
+
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Create & Select Channel' }));
+
+    const reuseBtn = await within(dialog).findByRole('button', { name: 'Use existing #mod-log' });
+    expect(within(dialog).getByRole('button', { name: 'Create duplicate anyway' })).toBeInTheDocument();
+
+    await user.click(reuseBtn);
+    expect(provisionSpy).toHaveBeenCalledTimes(1);
+    expect(metaValue.upsertChannel).toHaveBeenCalledWith(
+      expect.objectContaining({ id: '888', name: 'mod-log' })
+    );
+    expect(onChange).toHaveBeenCalledWith('888');
+  });
+
+  it('handles 400 community_required by offering one-click fallback to Standard Text Channel', async () => {
+    const user = userEvent.setup();
+    const provisionSpy = vi
+      .spyOn(api, 'provisionChannel')
+      .mockRejectedValueOnce(
+        new api.ApiError('Forum channels require Discord Community Mode.', {
+          status: 400,
+          code: 'community_required',
+          data: { code: 'community_required', fallback_kind: 'text' },
+        })
+      )
+      .mockResolvedValueOnce({
+        ok: true,
+        channel: {
+          id: '955',
+          name: 'suggestions',
+          kind: 'text',
+          bot_can_view: true,
+          bot_can_send: true,
+        },
+        warnings: [],
+      });
+
+    const onChange = vi.fn();
+    renderWithMeta(
+      <ChannelPicker
+        id="board-ch"
+        label="Suggestion Board"
+        value=""
+        onChange={onChange}
+        kind="text_or_forum"
+        preset="suggestion_board"
+      />,
+      { hasCommunity: false }
+    );
+
+    await user.click(screen.getByRole('combobox', { name: 'Suggestion Board' }));
+    await user.click(screen.getByRole('button', { name: /Let the bot set up 💬suggestions/i }));
+
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Create & Select Channel' }));
+
+    const fallbackBtn = await within(dialog).findByRole('button', {
+      name: /Create as Standard Text Channel/i,
+    });
+    await user.click(fallbackBtn);
+
+    await waitFor(() => {
+      expect(provisionSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(provisionSpy.mock.calls[1][0].kind).toBe('text');
+    expect(onChange).toHaveBeenCalledWith('955');
+  });
+
+  it('provisions a role with optimistic upsertRole and handles 409 role_already_exists cleanly', async () => {
+    const user = userEvent.setup();
+    const provisionSpy = vi
+      .spyOn(api, 'provisionRole')
+      .mockRejectedValueOnce(
+        new api.ApiError('Role @Supporter already exists.', {
+          status: 409,
+          code: 'role_already_exists',
+          data: {
+            code: 'role_already_exists',
+            existing_role: { id: '304', name: 'Supporter', color: 0xf1c40f, bot_can_manage: true },
+          },
+        })
+      )
+      .mockResolvedValueOnce({
+        ok: true,
+        role: { id: '777', name: 'Supporter', color: 0xf1c40f, position: 5, bot_can_manage: true },
+      });
+
+    const onChange = vi.fn();
+    const { metaValue } = renderWithMeta(
+      <RolePicker
+        id="supporter-create"
+        label="Supporter Role"
+        value=""
+        onChange={onChange}
+        mustBeManageable
+        preset="supporter"
+      />
+    );
+
+    await user.click(screen.getByRole('combobox', { name: 'Supporter Role' }));
+    await user.click(
+      screen.getByRole('button', { name: /Let the bot create & set up @Supporter/i })
+    );
+
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Let the bot create & set up a role',
+    });
+    await user.click(within(dialog).getByRole('button', { name: 'Create & Select Role' }));
+
+    // 409 conflict offers "Create duplicate anyway" -> triggers retry with allow_duplicate: true
+    const dupBtn = await within(dialog).findByRole('button', { name: 'Create duplicate anyway' });
+    await user.click(dupBtn);
+
+    await waitFor(() => {
+      expect(provisionSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(provisionSpy.mock.calls[1][0]).toEqual(
+      expect.objectContaining({
+        purpose: 'supporter',
+        name: 'Supporter',
+        allow_duplicate: true,
+      })
+    );
+    expect(metaValue.upsertRole).toHaveBeenCalledWith(
+      expect.objectContaining({ id: '777', name: 'Supporter' })
+    );
+    expect(onChange).toHaveBeenCalledWith('777');
+  });
+});

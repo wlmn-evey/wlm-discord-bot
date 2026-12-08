@@ -24,6 +24,7 @@ import ConfirmDialog from '../components/ConfirmDialog';
 import ModalPortal from '../components/ModalPortal';
 import TimeDisplay from '../components/TimeDisplay';
 import { useModalEscape } from '../components/modalStack';
+import { ChannelPicker } from '../components/pickers';
 
 const HISTORY_PAGE_SIZE = 15;
 const DETAIL_PAGE_SIZE = 20;
@@ -101,7 +102,7 @@ function ActionBadge({ type }) {
 
 function GooseEvents({ user }) {
   const toast = useToast();
-  const { textChannels, getChannel } = useGuildMetadata();
+  const { getChannel } = useGuildMetadata();
   const { openDossier } = useDossier();
   const caps = user?.capabilities;
   const isAdmin = Boolean(caps && caps.is_admin);
@@ -1240,26 +1241,17 @@ function GooseEvents({ user }) {
 
               <div className="bg-card p-6 grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="md:col-span-2">
-                  <label htmlFor={`${fieldId}-channel`} className="block text-xs font-medium text-ink-secondary mb-1.5">
-                    Goose Chaos &amp; Gazette Channel
-                  </label>
-                  <select
+                  <ChannelPicker
                     id={`${fieldId}-channel`}
+                    label="Goose Chaos & Gazette Channel"
                     disabled={!isAdmin}
                     value={form.channel_id}
-                    onChange={(e) => setForm({ ...form, channel_id: e.target.value })}
-                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink disabled:opacity-60"
-                  >
-                    <option value="">(Use triggering channel on natural spawns)</option>
-                    {textChannels.map((ch) => (
-                      <option key={ch.id} value={ch.id}>
-                        #{ch.name} {ch.parent_name ? `(${ch.parent_name})` : ''}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-ink-muted mt-1 leading-relaxed">
-                    Spawn Alerts and the end-of-rampage Goose Gazette post here; periodic chaos actions run inside a public Goose Watch thread attached to the Spawn Alert.
-                  </p>
+                    onChange={(val) => setForm({ ...form, channel_id: val })}
+                    kind="text"
+                    preset="goose_channel"
+                    emptyLabel="(Use triggering channel on natural spawns)"
+                    helperText="Spawn Alerts and the end-of-rampage Goose Gazette post here; periodic chaos actions run inside a public Goose Watch thread attached to the Spawn Alert."
+                  />
                 </div>
 
                 <div>
@@ -1555,28 +1547,19 @@ function GooseEvents({ user }) {
         onConfirm={handleForceSpawn}
         onCancel={() => setSpawnDialogOpen(false)}
       >
-        <div>
-          <label htmlFor={`${fieldId}-spawn-ch`} className="block text-xs font-medium text-ink-secondary mb-1.5">
-            Target Broadcast Channel
-          </label>
-          <select
-            id={`${fieldId}-spawn-ch`}
-            value={spawnChannelOverride}
-            onChange={(e) => setSpawnChannelOverride(e.target.value)}
-            className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-          >
-            <option value="">
-              {configuredChannel
-                ? `Default (#${configuredChannel.name})`
-                : '(No channel: DB-only unless picked)'}
-            </option>
-            {textChannels.map((ch) => (
-              <option key={ch.id} value={ch.id}>
-                #{ch.name} {ch.parent_name ? `(${ch.parent_name})` : ''}
-              </option>
-            ))}
-          </select>
-        </div>
+        <ChannelPicker
+          id={`${fieldId}-spawn-ch`}
+          label="Target Broadcast Channel"
+          value={spawnChannelOverride}
+          onChange={setSpawnChannelOverride}
+          kind="text"
+          preset="goose_channel"
+          emptyLabel={
+            configuredChannel
+              ? `Default (#${configuredChannel.name})`
+              : '(No channel: DB-only unless picked)'
+          }
+        />
       </ConfirmDialog>
 
       {/* Force End Dialog */}
