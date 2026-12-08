@@ -1,14 +1,14 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ChannelId, Color, ComponentInteraction, CreateAllowedMentions, CreateComponent,
-    CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse, GuildId,
-    Interaction, MessageFlags, ModalInteraction,
+    Color, ComponentInteraction, CreateAllowedMentions, CreateComponent, CreateInteractionResponse,
+    CreateInteractionResponseMessage, EditInteractionResponse, GuildId, Interaction, MessageFlags,
+    ModalInteraction,
 };
 use tracing::warn;
 
 use crate::bot::audit_entry_for_user;
 use crate::bot::moderation::member_is_staff_moderator;
-use crate::bot::ui::{ModalValues, container, text, v2_channel_message};
+use crate::bot::ui::ModalValues;
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::ask_mod::{self, AskModFilter};
@@ -28,7 +28,7 @@ use super::modals::{
 };
 use super::{
     ASK_MOD_CUSTOM_ID_PREFIX, apply_close_to_discord, apply_reopen_to_discord,
-    open_ask_mod_inquiry, sync_inquiry_cards, thread_url,
+    open_ask_mod_inquiry, post_claim_notice_to_discord, sync_inquiry_cards, thread_url,
 };
 
 /// Global persistent dispatcher for all `modq:*` component and modal interactions.
@@ -347,16 +347,16 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                     } else {
                         format!("↩️ **{actor}** unclaimed this Ask a Mod thread.")
                     };
-                    let _ = ChannelId::new(tid_nz.get())
-                        .widen()
-                        .send_message(
-                            &ctx.http,
-                            v2_channel_message(
-                                vec![container(Color::from_rgb(99, 102, 241), vec![text(note)])],
-                                CreateAllowedMentions::new(),
-                            ),
-                        )
-                        .await;
+                    post_claim_notice_to_discord(
+                        &ctx.http,
+                        Some(&ctx.cache),
+                        state,
+                        gid,
+                        inquiry_id,
+                        tid_nz.get(),
+                        &note,
+                    )
+                    .await;
                 }
                 let msg = if next_claim.is_some() {
                     if was_claimed_by_other {

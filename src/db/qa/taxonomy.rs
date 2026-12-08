@@ -584,9 +584,11 @@ pub async fn list_public_tags(pool: &PgPool, guild_id: u64) -> QaResult<Vec<QaTa
                 SELECT COUNT(*)
                 FROM qa_question_tags qt
                 INNER JOIN qa_questions q ON q.id = qt.question_id
+                INNER JOIN qa_categories c ON c.id = q.category_id AND c.guild_id = q.guild_id
                 WHERE qt.tag_id = t.id
                   AND q.guild_id = t.guild_id
                   AND q.status = 'approved'
+                  AND c.enabled = TRUE
             ) AS question_count,
             t.created_at
         FROM qa_tags t

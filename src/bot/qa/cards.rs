@@ -1142,6 +1142,12 @@ pub fn build_mod_alert_question<'a>(
         "Anonymous publicly"
     };
 
+    let rev = crate::db::qa::question_revision_token(
+        &question.title,
+        &question.body,
+        &question.updated_at,
+    );
+
     vec![container(
         Color::GOLD,
         vec![
@@ -1159,7 +1165,7 @@ pub fn build_mod_alert_question<'a>(
             )),
             divider(),
             button_row(vec![
-                CreateButton::new(format!("{MOD_Q_PREFIX}{}:approve", question.id))
+                CreateButton::new(format!("{MOD_Q_PREFIX}{}:approve:{rev}", question.id))
                     .label("Approve")
                     .emoji(unicode_emoji("✅"))
                     .style(ButtonStyle::Success),

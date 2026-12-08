@@ -13,7 +13,27 @@ use crate::db::suggestions::{
 use crate::serde_snowflake::truncate_chars;
 
 pub const MODAL_SUBMIT: &str = "sug:modal:submit";
+pub const MODAL_SUBMIT_ANON: &str = "sug:modal:submit:anon";
+pub const MODAL_SUBMIT_NAMED: &str = "sug:modal:submit:named";
 pub const MODAL_REJECT_PREFIX: &str = "sug:modal:reject:";
+
+/// Decode `(expect_anonymous_allowed, requested_show_name)` from a Suggestion submit modal (`QA-06`).
+pub fn parse_submit_modal_anonymity(
+    custom_id: &str,
+    show_name_checkbox: Option<bool>,
+) -> (bool, bool) {
+    if custom_id == MODAL_SUBMIT_ANON {
+        (true, show_name_checkbox.unwrap_or(false))
+    } else if custom_id == MODAL_SUBMIT_NAMED {
+        (false, true)
+    } else {
+        match show_name_checkbox {
+            Some(false) => (true, false),
+            Some(true) => (true, true),
+            None => (false, true),
+        }
+    }
+}
 
 pub const FIELD_CATEGORY: &str = "sug_category";
 pub const FIELD_TITLE: &str = "sug_title";
@@ -87,7 +107,13 @@ pub fn build_submit_modal<'a>(allow_anonymous: bool, require_approval: bool) -> 
         ));
     }
 
-    CreateModal::new(MODAL_SUBMIT, "Submit a Suggestion").components(components)
+    let custom_id = if allow_anonymous {
+        MODAL_SUBMIT_ANON
+    } else {
+        MODAL_SUBMIT_NAMED
+    };
+
+    CreateModal::new(custom_id, "Submit a Suggestion").components(components)
 }
 
 /// Modals V2 dialog for staff to optionally provide feedback when rejecting a pending suggestion.

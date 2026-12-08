@@ -6,10 +6,13 @@ use serenity::{
 };
 use tracing::warn;
 
+use crate::bot::audit_entry_for_user;
 use crate::bot::moderation::member_is_staff_moderator;
 use crate::bot::ui::ModalValues;
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::suggestions::{self, SuggestionFilter, SuggestionSort, VoteAction};
+use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
 use super::cards::{
@@ -20,10 +23,12 @@ use super::cards::{
 };
 use super::modals::{
     FIELD_BODY, FIELD_CATEGORY, FIELD_REJECT_REASON, FIELD_SHOW_NAME, FIELD_TITLE,
-    MODAL_REJECT_PREFIX, MODAL_SUBMIT, build_reject_modal, build_submit_modal,
+    MODAL_REJECT_PREFIX, MODAL_SUBMIT, MODAL_SUBMIT_ANON, MODAL_SUBMIT_NAMED, build_reject_modal,
+    build_submit_modal, parse_submit_modal_anonymity,
 };
 use super::{
     SUG_CUSTOM_ID_PREFIX, notify_author_suggestion_updated, post_suggestion_mod_alert,
+    refresh_suggestion_board_card_debounced, refresh_suggestion_board_card_with_status,
     resolve_public_author_label, suggestion_board_url, sync_suggestion_board_post,
     sync_suggestion_board_post_with_status, sync_suggestion_mod_alert,
 };
@@ -358,7 +363,14 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         let _ = comp.defer_ephemeral(&ctx.http).await;
         match suggestions::cast_vote(&state.pool, gid, sid, uid, value).await {
             Ok(outcome) => {
-                sync_suggestion_board_post(&ctx.http, Some(&ctx.cache), state, gid, sid).await;
+                refresh_suggestion_board_card_debounced(
+                    &ctx.http,
+                    Some(&ctx.cache),
+                    state,
+                    gid,
+                    sid,
+                )
+                .await;
                 let msg = match (outcome.action, outcome.viewer_vote) {
                     (VoteAction::Added, Some(1)) => {
                         format!(
@@ -425,7 +437,14 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         let _ = comp.defer(&ctx.http).await;
         let notice = match suggestions::cast_vote(&state.pool, gid, sid, uid, value).await {
             Ok(outcome) => {
-                sync_suggestion_board_post(&ctx.http, Some(&ctx.cache), state, gid, sid).await;
+                refresh_suggestion_board_card_debounced(
+                    &ctx.http,
+                    Some(&ctx.cache),
+                    state,
+                    gid,
+                    sid,
+                )
+                .await;
                 match (outcome.action, outcome.viewer_vote) {
                     (VoteAction::Removed, _) => "Removed your vote.".to_string(),
                     (_, Some(1)) => "Recorded your 👍 upvote!".to_string(),
@@ -452,7 +471,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                     Ok(updated) => {
                         let has_board_post = updated.board_channel_id.is_some()
                             && updated.board_message_id.is_some();
-                        let (_, board_synced) = sync_suggestion_board_post_with_status(
+                        let (_, board_synced) = refresh_suggestion_board_card_with_status(
                             &ctx.http,
                             Some(&ctx.cache),
                             state,
@@ -662,7 +681,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                     Ok(updated) => {
                         let has_board_post = updated.board_channel_id.is_some()
                             && updated.board_message_id.is_some();
-                        let (_, board_synced) = sync_suggestion_board_post_with_status(
+                        let (_, board_synced) = refresh_suggestion_board_card_with_status(
                             &ctx.http,
                             Some(&ctx.cache),
                             state,
@@ -748,6 +767,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                 return;
             };
             if row.status != "pending" {
+                let _ = comp.defer_ephemeral(&ctx.http).await;
                 sync_suggestion_mod_alert(
                     &ctx.http,
                     Some(&ctx.cache),
@@ -756,7 +776,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                     "Another staff member",
                 )
                 .await;
-                reply_comp_ephemeral(
+                edit_comp_deferred(
                     &ctx.http,
                     comp,
                     build_info_card(
@@ -827,6 +847,27 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                         &format!("Approved Suggestion #{}", published.id),
                     )
                     .await;
+                    let mut audit = audit_entry_for_user(
+                        &comp.user,
+                        gid,
+                        AuditCategory::Community,
+                        "community.suggestion_approved",
+                        format!("Approved suggestion #{}", published.id),
+                    )
+                    .target(
+                        AuditTargetType::Suggestion,
+                        published.id.to_string(),
+                        format!("Suggestion #{}", published.id),
+                    )
+                    .details(serde_json::json!({
+                        "suggestion_id": published.id,
+                        "approved": true,
+                        "board_synced": board_synced,
+                    }));
+                    if let Some(author_uid) = from_db_id(published.author_id) {
+                        audit = audit.target_user_ref(author_uid.get());
+                    }
+                    let _ = db::admin_audit::record(&state.pool, audit).await;
                     let publish_note = if board_synced {
                         "and published it to the Suggestion Board."
                     } else {
@@ -885,8 +926,8 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
     let uid = modal.user.id.get();
     let cid = modal.data.custom_id.as_str();
 
-    // ── Submit Suggestion modal (`sug:modal:submit`) ────────────────────────
-    if cid == MODAL_SUBMIT {
+    // ── Submit Suggestion modal (`sug:modal:submit[:anon|:named]`) ─────────
+    if cid == MODAL_SUBMIT || cid == MODAL_SUBMIT_ANON || cid == MODAL_SUBMIT_NAMED {
         let _ = modal.defer_ephemeral(&ctx.http).await;
         let vals = ModalValues::extract(&modal.data.components);
         let category = vals
@@ -896,9 +937,10 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
             .unwrap_or("general");
         let title = vals.text(FIELD_TITLE).unwrap_or("");
         let body = vals.text(FIELD_BODY).unwrap_or("");
-        let show_name = vals.checkbox(FIELD_SHOW_NAME).unwrap_or(false);
+        let (expect_anonymous_allowed, show_name) =
+            parse_submit_modal_anonymity(cid, vals.checkbox(FIELD_SHOW_NAME));
 
-        match suggestions::submit_suggestion(
+        match suggestions::submit_suggestion_checked(
             &state.pool,
             gid,
             uid,
@@ -906,6 +948,7 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
             title,
             body,
             show_name,
+            expect_anonymous_allowed,
         )
         .await
         {
@@ -989,6 +1032,27 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
                         .unwrap_or("Rejected pending suggestion"),
                 )
                 .await;
+                let mut audit = audit_entry_for_user(
+                    &modal.user,
+                    gid,
+                    AuditCategory::Community,
+                    "community.suggestion_rejected",
+                    format!("Rejected suggestion #{}", rejected.id),
+                )
+                .target(
+                    AuditTargetType::Suggestion,
+                    rejected.id.to_string(),
+                    format!("Suggestion #{}", rejected.id),
+                )
+                .details(serde_json::json!({
+                    "suggestion_id": rejected.id,
+                    "approved": false,
+                    "has_reason": rejected.staff_response.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                }));
+                if let Some(author_uid) = from_db_id(rejected.author_id) {
+                    audit = audit.target_user_ref(author_uid.get());
+                }
+                let _ = db::admin_audit::record(&state.pool, audit).await;
                 let dm_note = if dm_sent {
                     "and sent a polite DM notification to the author."
                 } else {

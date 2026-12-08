@@ -285,17 +285,18 @@ pub struct QaEscalationLogRow {
 }
 
 pub use answers_votes::{
-    QaForumReplyRecord, accept_answer, cast_vote, clear_answer_forum_message, delete_answer,
-    delete_forum_reply_by_message, get_answer, get_user_vote, list_answers,
-    list_forum_reply_records, list_pending_answers, list_user_answers,
+    QaForumReplyRecord, accept_answer, cast_vote, clear_answer_forum_message,
+    clear_answer_forum_message_link_only, delete_answer, delete_forum_reply_by_message, get_answer,
+    get_user_vote, list_answers, list_forum_reply_records, list_pending_answers, list_user_answers,
     list_user_votes_for_question, moderate_answer, record_forum_reply, set_answer_attribution,
     set_answer_forum_message, set_answer_mod_alert_message, submit_answer, update_forum_reply_body,
 };
 pub use questions::{
-    PublicQuestionSort, QuestionFilter, ask_question, close_question, count_approved_questions,
-    count_pending_items, edit_question, get_question, get_question_by_forum_thread,
-    increment_view_count_if_approved, list_forum_linked_questions, list_public_questions,
-    list_questions, moderate_question, search_public_questions, search_questions,
+    PublicQuestionSort, QuestionFilter, ask_question, clear_question_forum_post, close_question,
+    count_approved_questions, count_pending_items, edit_question, get_question,
+    get_question_by_forum_thread, increment_view_count_if_approved, list_forum_linked_questions,
+    list_forum_linked_questions_windowed, list_public_questions, list_questions, moderate_question,
+    moderate_question_checked, question_revision_token, search_public_questions, search_questions,
     search_questions_filtered, set_question_attribution, set_question_forum_post,
     set_question_mod_alert_message,
 };
@@ -307,6 +308,7 @@ pub use taxonomy::{
     slugify, update_category,
 };
 pub use workers::{
-    XpAwardKind, XpCandidate, find_stale_unanswered_questions, list_escalation_logs,
-    list_xp_candidates, reconcile_counters, record_escalation, record_xp_award_and_grant,
+    XpAwardKind, XpCandidate, find_stale_unanswered_questions, is_accepted_answer_xp_eligible,
+    list_escalation_logs, list_xp_candidates, reconcile_counters, record_escalation,
+    record_xp_award_and_grant,
 };

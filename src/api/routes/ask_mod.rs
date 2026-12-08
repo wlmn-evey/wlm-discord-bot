@@ -6,13 +6,13 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serenity::model::channel::ChannelType;
 use serenity::model::id::{ChannelId, GuildId, UserId};
+use serenity::model::permissions::Permissions;
 
 use crate::api::auth::{AdminAuth, ApiError, ModeratorAuth, StaffSession};
 use crate::bot::ask_mod::{
     apply_close_to_discord, apply_reopen_to_discord, post_ask_mod_hub_panel,
-    post_dashboard_staff_reply, sync_inquiry_cards, thread_url,
+    post_claim_notice_to_discord, post_dashboard_staff_reply, sync_inquiry_cards, thread_url,
 };
-use crate::bot::ui::{container, text, v2_channel_message};
 use crate::db;
 use crate::db::ask_mod::{
     self, AskModAttachment, AskModCounts, AskModError, AskModFilter, AskModMessageRow,
@@ -83,6 +83,17 @@ pub struct AskModInquiryDetailResponse {
     pub inquiry: StaffAskModInquiryDto,
     pub messages: Vec<AskModMessageDto>,
     pub messages_total: i64,
+    pub total_count: i64,
+    pub limit: i64,
+    pub offset: i64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AskModDetailQuery {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    pub tail: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -298,6 +309,61 @@ fn to_message_dto(row: AskModMessageRow) -> AskModMessageDto {
     }
 }
 
+/// Strictly validate an Ask a Mod host channel (`QA-05`):
+/// - Belongs to `guild_id` and is viewable by the bot
+/// - Must be a standard `ChannelType::Text` channel (Discord forbids `PrivateThread` inside
+///   Announcement/`News` channels)
+/// - When the bot's guild member is cached, verifies `CREATE_PRIVATE_THREADS` and
+///   `SEND_MESSAGES_IN_THREADS` permissions.
+async fn validate_ask_mod_host_channel_strict(
+    state: &AppState,
+    guild_id: u64,
+    channel_id: u64,
+) -> Result<(), ApiError> {
+    validate_guild_channel_strict(
+        state,
+        guild_id,
+        channel_id,
+        "Ask a Mod parent channel",
+        AllowedChannelKinds::TextOrNews,
+        false,
+        false,
+    )
+    .await?;
+
+    if let Some(handle) = state.discord_handle().await
+        && let Some(guild) = handle.cache.guild(GuildId::new(guild_id))
+        && let Some(ch) = guild.viewable_channels.get(&ChannelId::new(channel_id))
+    {
+        if ch.base.kind != ChannelType::Text {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Ask a Mod parent channel (`#{}`) must be a standard Text channel (Discord does not allow private threads in Announcement channels).",
+                    ch.base.name
+                ),
+            ));
+        }
+        let bot_id = handle.cache.current_user().id;
+        if let Some(bot_member) = guild.members.get(&bot_id) {
+            let perms = guild.user_permissions_in(ch, bot_member);
+            if !perms.contains(
+                Permissions::CREATE_PRIVATE_THREADS | Permissions::SEND_MESSAGES_IN_THREADS,
+            ) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "The bot needs Create Private Threads and Send Messages in Threads permissions in `#{}` before hosting Ask a Mod threads there.",
+                        ch.base.name
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub async fn get_ask_mod_settings(
     ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
@@ -334,16 +400,7 @@ pub async fn update_ask_mod_settings(
     if let Some(cid) = parent_channel_id
         && parent_channel_id != prev_parent
     {
-        validate_guild_channel_strict(
-            &state,
-            guild_id,
-            cid,
-            "Ask a Mod parent channel",
-            AllowedChannelKinds::TextOrNews,
-            false,
-            false,
-        )
-        .await?;
+        validate_ask_mod_host_channel_strict(&state, guild_id, cid).await?;
     }
     if let Some(cid) = staff_alert_channel_id
         && staff_alert_channel_id != prev_alert
@@ -570,20 +627,29 @@ pub async fn get_ask_mod_inquiry_detail(
     ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    Query(query): Query<AskModDetailQuery>,
 ) -> Result<Json<AskModInquiryDetailResponse>, ApiError> {
     let guild_id = staff.require_guild_id()?;
     let row = ask_mod::get_inquiry(&state.pool, guild_id, id)
         .await
         .map_err(map_ask_mod_error)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Ask a Mod inquiry not found."))?;
-    let (messages, messages_total) = ask_mod::list_messages(&state.pool, guild_id, id, 200, 0)
-        .await
-        .map_err(map_ask_mod_error)?;
+    let limit = query.limit.unwrap_or(200).clamp(1, 200);
+    let tail = query.tail.unwrap_or(query.offset.is_none());
+    let (messages, messages_total, offset) =
+        ask_mod::list_messages_paged(&state.pool, guild_id, id, limit, query.offset, tail)
+            .await
+            .map_err(map_ask_mod_error)?;
+    let has_more = offset > 0 || offset.saturating_add(messages.len() as i64) < messages_total;
 
     Ok(Json(AskModInquiryDetailResponse {
         inquiry: enrich_inquiry(&state, guild_id, row).await,
         messages: messages.into_iter().map(to_message_dto).collect(),
         messages_total,
+        total_count: messages_total,
+        limit,
+        offset,
+        has_more,
     }))
 }
 
@@ -622,19 +688,16 @@ pub async fn claim_ask_mod_inquiry(
                     staff.display_name
                 )
             };
-            let _ = ChannelId::new(tid_nz.get())
-                .widen()
-                .send_message(
-                    &handle.http,
-                    v2_channel_message(
-                        vec![container(
-                            serenity::all::Color::from_rgb(99, 102, 241),
-                            vec![text(note)],
-                        )],
-                        serenity::all::CreateAllowedMentions::new(),
-                    ),
-                )
-                .await;
+            post_claim_notice_to_discord(
+                &handle.http,
+                Some(&handle.cache),
+                &state,
+                guild_id,
+                updated.id,
+                tid_nz.get(),
+                &note,
+            )
+            .await;
         }
     }
 
@@ -701,6 +764,29 @@ pub async fn reply_ask_mod_inquiry(
     )
     .await
     .map_err(map_ask_mod_error)?;
+
+    let mut reply_entry = super::audit_log::staff_audit_entry(
+        &staff,
+        guild_id,
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.ask_mod_replied",
+        format!("Replied to Ask a Mod inquiry #{}", inquiry.id),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Inquiry,
+        inquiry.id,
+        format!("Inquiry #{}", inquiry.id),
+    )
+    .details(serde_json::json!({
+        "inquiry_id": inquiry.id,
+        "message_id": saved.id,
+        "discord_message_id": saved.discord_message_id.map(|v| v.to_string()),
+        "reply_len": payload.content.trim().chars().count(),
+    }));
+    if let Some(uid) = from_db_id(inquiry.author_id).map(|nz| nz.get()) {
+        reply_entry = reply_entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, reply_entry).await;
 
     Ok(Json(to_message_dto(saved)))
 }

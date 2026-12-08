@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowTopRightOnSquareIcon,
   CheckCircleIcon,
@@ -11,6 +11,7 @@ import {
   UserCircleIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
+import { apiFetch } from '../../api';
 import TimeDisplay from '../TimeDisplay';
 import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
@@ -180,11 +181,18 @@ export function AskModDetailModal({
 }) {
   const fieldId = useId();
   const dialogRef = useRef(null);
+  const pageReqRef = useRef(0);
   const [replyText, setReplyText] = useState('');
   const [internalNote, setInternalNote] = useState('');
+  const [earlierMessages, setEarlierMessages] = useState([]);
+  const [laterMessages, setLaterMessages] = useState([]);
+  const [earliestOffset, setEarliestOffset] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadError, setLoadError] = useState(null);
 
   const inquiry = detail?.inquiry;
-  const messages = detail?.messages || [];
+  const baseMessages = useMemo(() => detail?.messages || [], [detail]);
+  const initialOffset = typeof detail?.offset === 'number' ? detail.offset : 0;
 
   // Only reset the reply draft when switching to a different inquiry, so saving
   // an internal note never wipes out an in-progress reply.
@@ -196,10 +204,84 @@ export function AskModDetailModal({
     setInternalNote(inquiry?.internal_note || '');
   }, [inquiry?.id, inquiry?.internal_note]);
 
+  useEffect(() => {
+    pageReqRef.current += 1;
+    setEarlierMessages([]);
+    setLaterMessages([]);
+    setEarliestOffset(initialOffset);
+    setLoadingMore(false);
+    setLoadError(null);
+  }, [detail, initialOffset]);
+
+  const messages = useMemo(() => {
+    const seen = new Set();
+    const combined = [];
+    for (const m of [...earlierMessages, ...baseMessages, ...laterMessages]) {
+      if (!seen.has(m.id)) {
+        seen.add(m.id);
+        combined.push(m);
+      }
+    }
+    return combined;
+  }, [earlierMessages, baseMessages, laterMessages]);
+
   useFocusTrap(dialogRef, Boolean(inquiry));
   useModalEscape(Boolean(inquiry), onClose, busy);
 
   if (!inquiry) return null;
+
+  const totalMessages = detail?.messages_total ?? detail?.total_count ?? messages.length;
+  const pageSize = detail?.limit || 200;
+  const loadedEndOffset = initialOffset + baseMessages.length + laterMessages.length;
+  const hasEarlier = earliestOffset > 0;
+  const hasLater = loadedEndOffset < totalMessages;
+
+  const handleLoadEarlier = async () => {
+    if (loadingMore || !hasEarlier) return;
+    const reqId = ++pageReqRef.current;
+    const fetchLimit = Math.min(pageSize, earliestOffset);
+    const nextOffset = Math.max(0, earliestOffset - fetchLimit);
+    setLoadingMore(true);
+    setLoadError(null);
+    try {
+      const res = await apiFetch(
+        `/api/ask-mod/inquiries/${inquiry.id}?offset=${nextOffset}&limit=${fetchLimit}&tail=false`
+      );
+      if (pageReqRef.current !== reqId) return;
+      const incoming = res?.messages || [];
+      setEarlierMessages((prev) => [...incoming, ...prev]);
+      setEarliestOffset(typeof res?.offset === 'number' ? res.offset : nextOffset);
+    } catch (err) {
+      if (pageReqRef.current !== reqId) return;
+      setLoadError(err?.message || 'Could not load earlier messages.');
+    } finally {
+      if (pageReqRef.current === reqId) {
+        setLoadingMore(false);
+      }
+    }
+  };
+
+  const handleLoadLater = async () => {
+    if (loadingMore || !hasLater) return;
+    const reqId = ++pageReqRef.current;
+    setLoadingMore(true);
+    setLoadError(null);
+    try {
+      const res = await apiFetch(
+        `/api/ask-mod/inquiries/${inquiry.id}?offset=${loadedEndOffset}&limit=${pageSize}&tail=false`
+      );
+      if (pageReqRef.current !== reqId) return;
+      const incoming = res?.messages || [];
+      setLaterMessages((prev) => [...prev, ...incoming]);
+    } catch (err) {
+      if (pageReqRef.current !== reqId) return;
+      setLoadError(err?.message || 'Could not load more messages.');
+    } finally {
+      if (pageReqRef.current === reqId) {
+        setLoadingMore(false);
+      }
+    }
+  };
 
   const isActive = inquiry.status === 'open' || inquiry.status === 'claimed';
   const claimedByMe =
@@ -351,9 +433,29 @@ export function AskModDetailModal({
 
           {/* Thread Transcript */}
           <div className="p-5 space-y-3">
-            <h4 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted tabular-nums">
-              Private Thread Transcript ({messages.length} message{messages.length === 1 ? '' : 's'})
-            </h4>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted tabular-nums">
+                Private Thread Transcript ({totalMessages} message{totalMessages === 1 ? '' : 's'})
+                {messages.length < totalMessages && (
+                  <span className="ml-1.5 text-ink-secondary">
+                    · Showing {messages.length} of {totalMessages}
+                  </span>
+                )}
+              </h4>
+              {hasEarlier && (
+                <button
+                  type="button"
+                  disabled={loadingMore || busy}
+                  onClick={handleLoadEarlier}
+                  className="wlm-pressable px-2.5 py-1 rounded-lg text-xs font-semibold bg-inset hover:bg-hover text-ink border border-line disabled:opacity-50"
+                >
+                  {loadingMore ? 'Loading...' : `Load earlier messages (${earliestOffset} older)`}
+                </button>
+              )}
+            </div>
+            {loadError && (
+              <p className="text-xs text-clay-ink font-medium">{loadError}</p>
+            )}
             <div className="space-y-2.5">
               {messages.map((m) => (
                 <div
@@ -426,6 +528,20 @@ export function AskModDetailModal({
                 </div>
               ))}
             </div>
+            {hasLater && (
+              <div className="pt-2 flex justify-center">
+                <button
+                  type="button"
+                  disabled={loadingMore || busy}
+                  onClick={handleLoadLater}
+                  className="wlm-pressable px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-inset hover:bg-hover text-ink border border-line disabled:opacity-50"
+                >
+                  {loadingMore
+                    ? 'Loading...'
+                    : `Load more messages (${totalMessages - loadedEndOffset} remaining)`}
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Reply box */}

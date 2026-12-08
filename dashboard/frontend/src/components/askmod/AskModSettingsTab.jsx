@@ -70,6 +70,13 @@ export default function AskModSettingsTab({
   };
 
   const selectableRoles = (roles || []).filter((r) => !r.managed);
+  // Discord private threads are only supported in standard text channels, never Announcement (`news`) channels (`QA-05`).
+  const hostTextChannels = (textChannels || []).filter((ch) => !ch.kind || ch.kind === 'text');
+  const legacyNonTextHost = form.parent_channel_id
+    ? (textChannels || []).find(
+        (ch) => ch.id === form.parent_channel_id && ch.kind && ch.kind !== 'text'
+      )
+    : null;
 
   return (
     <div className="space-y-6">
@@ -143,15 +150,20 @@ export default function AskModSettingsTab({
               onChange={(e) => update('parent_channel_id', e.target.value)}
               className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
             >
-              <option value="">Select a text channel...</option>
-              {(textChannels || []).map((ch) => (
+              <option value="">Select a standard text channel...</option>
+              {hostTextChannels.map((ch) => (
                 <option key={ch.id} value={ch.id}>
                   #{ch.name}
                 </option>
               ))}
             </select>
+            {legacyNonTextHost && (
+              <p className="text-xs text-clay-ink font-medium mt-1">
+                #{legacyNonTextHost.name} is an Announcement channel and cannot host Discord private threads. Please select a standard text channel above.
+              </p>
+            )}
             <p className="text-xs text-ink-muted mt-1">
-              Private threads are created under this channel (often the same channel where you post the Ask a Mod panel). Ensure the bot has <strong>Create Private Threads</strong> &amp; <strong>Manage Threads</strong> permissions.
+              Private threads are created under this standard text channel (Announcement channels are excluded because Discord does not support private threads in them). Ensure the bot has <strong>Create Private Threads</strong> &amp; <strong>Manage Threads</strong> permissions.
             </p>
           </div>
 

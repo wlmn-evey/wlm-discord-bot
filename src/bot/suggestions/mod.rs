@@ -4,7 +4,9 @@ pub mod interactions;
 pub mod modals;
 
 use std::collections::HashSet;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use poise::serenity_prelude as serenity;
@@ -105,9 +107,136 @@ const MANAGED_STATUS_KEYS: &[&str] = &[
     "rejected",
 ];
 
+const SUGGESTION_VOTE_SYNC_DEBOUNCE_SECS: u64 = 10;
+
 type SuggestionSyncLockMap = DashMap<(u64, i64), Arc<Mutex<()>>>;
 
 static SUGGESTION_SYNC_LOCKS: OnceLock<SuggestionSyncLockMap> = OnceLock::new();
+static SUGGESTION_VOTE_SYNC_DEBOUNCE: OnceLock<DashMap<(u64, i64), Instant>> = OnceLock::new();
+static SUGGESTION_VOTE_SYNC_DEBOUNCE_LAST_PRUNE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuggestionSyncMode {
+    /// Refresh only the board card message content (votes, attribution). Never changes `locked`,
+    /// never leaves an archived thread unarchived, and never syncs Forum tags (`QA-07`).
+    CardContentOnly,
+    /// Full publication or staff status-transition sync: publishes if unlinked, syncs Forum
+    /// status tags, and applies lock/archive state for non-votable statuses.
+    StatusTransition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelGuildStatus {
+    MatchesGuild,
+    DifferentGuild,
+    NotFound,
+    TransientError,
+}
+
+fn is_discord_not_found(err: &serenity::Error) -> bool {
+    match err {
+        serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp)) => {
+            resp.status_code == serenity::http::StatusCode::NOT_FOUND
+                || matches!(resp.error.code.0 as i64, 10003 | 10008)
+        }
+        serenity::Error::Http(http_err) => {
+            http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND)
+        }
+        _ => false,
+    }
+}
+
+fn is_thread_archived_error(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp))
+            if resp.error.code.0 as i64 == 50083
+    )
+}
+
+async fn inspect_channel_guild_status(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    guild_id: u64,
+    channel_id: u64,
+) -> ChannelGuildStatus {
+    if let Some(c) = cache {
+        let cid = ChannelId::new(channel_id);
+        if c.guild(GuildId::new(guild_id)).is_some_and(|g| {
+            g.viewable_channels.contains_key(&cid)
+                || g.threads.iter().any(|t| t.id.get() == channel_id)
+        }) {
+            return ChannelGuildStatus::MatchesGuild;
+        }
+        for other_gid in c.guilds() {
+            if other_gid.get() != guild_id
+                && c.guild(other_gid).is_some_and(|g| {
+                    g.viewable_channels.contains_key(&cid)
+                        || g.threads.iter().any(|t| t.id.get() == channel_id)
+                })
+            {
+                return ChannelGuildStatus::DifferentGuild;
+            }
+        }
+    }
+    match ChannelId::new(channel_id)
+        .widen()
+        .to_channel(http, None)
+        .await
+    {
+        Ok(serenity::Channel::GuildViewable(ch)) => {
+            if ch.base.guild_id.get() == guild_id {
+                ChannelGuildStatus::MatchesGuild
+            } else {
+                ChannelGuildStatus::DifferentGuild
+            }
+        }
+        Ok(serenity::Channel::GuildThread(th)) => {
+            if th.base.guild_id.get() == guild_id {
+                ChannelGuildStatus::MatchesGuild
+            } else {
+                ChannelGuildStatus::DifferentGuild
+            }
+        }
+        Ok(_) => ChannelGuildStatus::DifferentGuild,
+        Err(ref err) if is_discord_not_found(err) => ChannelGuildStatus::NotFound,
+        Err(_) => ChannelGuildStatus::TransientError,
+    }
+}
+
+/// Select the Discord thread type for auto-created Suggestion discussion threads (`QA-05`):
+/// Announcement (`News`) channels require `ChannelType::NewsThread`; standard Text channels use
+/// `ChannelType::PublicThread`.
+pub fn discussion_thread_kind_for_board(board_kind: Option<ChannelType>) -> ChannelType {
+    match board_kind {
+        Some(ChannelType::News) => ChannelType::NewsThread,
+        _ => ChannelType::PublicThread,
+    }
+}
+
+fn should_run_debounced_suggestion_vote_sync(guild_id: u64, suggestion_id: i64) -> bool {
+    let map = SUGGESTION_VOTE_SYNC_DEBOUNCE.get_or_init(DashMap::new);
+    let now = Instant::now();
+    let window = Duration::from_secs(SUGGESTION_VOTE_SYNC_DEBOUNCE_SECS);
+    let key = (guild_id, suggestion_id);
+    crate::state::ensure_bounded_throttled_capacity(
+        map,
+        &key,
+        &SUGGESTION_VOTE_SYNC_DEBOUNCE_LAST_PRUNE,
+        crate::state::DEFAULT_MAP_PRUNE_INTERVAL_SECS,
+        2_000,
+        4_096,
+        |ts| now.saturating_duration_since(*ts) < window,
+        |ts| *ts,
+    );
+    if let Some(prev) = map.get(&key)
+        && now.saturating_duration_since(*prev) < window
+    {
+        return false;
+    }
+    map.insert(key, now);
+    true
+}
 
 fn suggestion_sync_lock_for(guild_id: u64, suggestion_id: i64) -> Arc<Mutex<()>> {
     let map = SUGGESTION_SYNC_LOCKS.get_or_init(DashMap::new);
@@ -119,10 +248,13 @@ fn suggestion_sync_lock_for(guild_id: u64, suggestion_id: i64) -> Arc<Mutex<()>>
         .clone()
 }
 
-/// Purge idle per-suggestion sync locks belonging to a departed guild (`GuildDelete`).
+/// Purge idle per-suggestion sync locks and vote debounce state belonging to a departed guild (`GuildDelete`).
 pub fn cleanup_guild_state(guild_id: u64) {
     if let Some(map) = SUGGESTION_SYNC_LOCKS.get() {
         map.retain(|(g, _), lock| *g != guild_id || Arc::strong_count(lock) > 1);
+    }
+    if let Some(map) = SUGGESTION_VOTE_SYNC_DEBOUNCE.get() {
+        map.retain(|(g, _), _| *g != guild_id);
     }
 }
 
@@ -262,10 +394,66 @@ pub async fn sync_suggestion_board_post_with_status(
     guild_id: u64,
     suggestion_id: i64,
 ) -> (Option<SuggestionRow>, bool) {
+    sync_suggestion_board_post_mode(
+        http,
+        cache,
+        state,
+        guild_id,
+        suggestion_id,
+        SuggestionSyncMode::StatusTransition,
+    )
+    .await
+}
+
+/// Refresh ONLY an existing suggestion board card's content/counters/attribution without ever
+/// changing thread `locked`/`archived` state or patching Forum tags (`QA-07`).
+pub async fn refresh_suggestion_board_card_with_status(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    state: &AppState,
+    guild_id: u64,
+    suggestion_id: i64,
+) -> (Option<SuggestionRow>, bool) {
+    sync_suggestion_board_post_mode(
+        http,
+        cache,
+        state,
+        guild_id,
+        suggestion_id,
+        SuggestionSyncMode::CardContentOnly,
+    )
+    .await
+}
+
+/// Debounced card-content refresh for Suggestion Box vote clicks (`QA-07`).
+/// Never mutates thread `locked` state, never syncs Forum tags, and coalesces rapid votes.
+pub async fn refresh_suggestion_board_card_debounced(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    state: &AppState,
+    guild_id: u64,
+    suggestion_id: i64,
+) -> Option<SuggestionRow> {
+    if !should_run_debounced_suggestion_vote_sync(guild_id, suggestion_id) {
+        return None;
+    }
+    refresh_suggestion_board_card_with_status(http, cache, state, guild_id, suggestion_id)
+        .await
+        .0
+}
+
+async fn sync_suggestion_board_post_mode(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    state: &AppState,
+    guild_id: u64,
+    suggestion_id: i64,
+    mode: SuggestionSyncMode,
+) -> (Option<SuggestionRow>, bool) {
     let sync_lock = suggestion_sync_lock_for(guild_id, suggestion_id);
     let _guard = sync_lock.lock().await;
 
-    let Some(suggestion) = suggestions::get_suggestion(&state.pool, guild_id, suggestion_id)
+    let Some(mut suggestion) = suggestions::get_suggestion(&state.pool, guild_id, suggestion_id)
         .await
         .ok()
         .flatten()
@@ -282,155 +470,328 @@ pub async fn sync_suggestion_board_post_with_status(
         suggestion.author_id,
         suggestion.show_author_name,
     );
-    let components = cards::build_board_card(&suggestion, &author_label);
 
-    // Existing board post: update card in-place (and Forum tags/archive state or discussion thread lock).
+    // Existing board post: update card in-place (and for StatusTransition only, Forum tags/locks).
     if let (Some(ch_nz), Some(msg_nz)) = (
         suggestion.board_channel_id.and_then(from_db_id),
         suggestion.board_message_id.and_then(from_db_id),
     ) {
-        if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, ch_nz.get()).await {
-            warn!(
-                guild_id,
-                suggestion_id = suggestion.id,
-                channel_id = ch_nz.get(),
-                "Refusing to sync Suggestion Box board post in channel outside guild"
-            );
-            return (Some(suggestion), false);
-        }
-        let is_forum_post = suggestion
-            .board_thread_id
-            .and_then(from_db_id)
-            .is_some_and(|tid| tid.get() == msg_nz.get());
-
-        let mut synced = true;
-        if is_forum_post {
-            if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, msg_nz.get())
-                .await
-            {
+        let mut stale_cleared = false;
+        match inspect_channel_guild_status(http, cache, guild_id, ch_nz.get()).await {
+            ChannelGuildStatus::MatchesGuild => {}
+            ChannelGuildStatus::NotFound => {
                 warn!(
                     guild_id,
                     suggestion_id = suggestion.id,
-                    thread_id = msg_nz.get(),
-                    "Refusing to sync Suggestion Box Forum thread outside guild"
+                    channel_id = ch_nz.get(),
+                    "Suggestion Box board channel was deleted in Discord (404); clearing stale board link"
+                );
+                let _ = suggestions::clear_board_post(&state.pool, guild_id, suggestion.id).await;
+                suggestion.board_channel_id = None;
+                suggestion.board_message_id = None;
+                suggestion.board_thread_id = None;
+                stale_cleared = true;
+            }
+            ChannelGuildStatus::DifferentGuild | ChannelGuildStatus::TransientError => {
+                warn!(
+                    guild_id,
+                    suggestion_id = suggestion.id,
+                    channel_id = ch_nz.get(),
+                    "Refusing to sync Suggestion Box board post in unverified/foreign channel"
                 );
                 return (Some(suggestion), false);
             }
-            let tid = ThreadId::new(msg_nz.get());
-            let mut existing_applied_tags: Option<Vec<ForumTagId>> = EditThread::new()
-                .archived(false)
-                .locked(false)
-                .execute(http, tid)
-                .await
-                .ok()
-                .map(|th| th.applied_tags.to_vec());
+        }
 
-            if existing_applied_tags.is_none() {
-                existing_applied_tags = match tid.widen().to_channel(http, None).await {
-                    Ok(serenity::Channel::GuildThread(th)) => Some(th.applied_tags.to_vec()),
-                    _ => cache.and_then(|c| {
-                        c.guild(GuildId::new(guild_id)).and_then(|g| {
-                            g.threads
-                                .iter()
-                                .find(|t| t.id == tid)
-                                .map(|t| t.applied_tags.to_vec())
-                        })
-                    }),
-                };
-            }
+        if !stale_cleared {
+            let is_forum_post = suggestion
+                .board_thread_id
+                .and_then(from_db_id)
+                .is_some_and(|tid| tid.get() == msg_nz.get());
 
-            if let Err(err) = ChannelId::new(msg_nz.get())
-                .widen()
-                .edit_message(
-                    http,
-                    MessageId::new(msg_nz.get()),
-                    EditMessage::new()
-                        .flags(MessageFlags::IS_COMPONENTS_V2)
-                        .components(components)
-                        .allowed_mentions(CreateAllowedMentions::new()),
-                )
-                .await
-            {
-                synced = false;
-                warn!(
-                    suggestion_id = suggestion.id,
-                    thread_id = msg_nz.get(),
-                    error = %err,
-                    "Failed to edit Suggestion Box Forum starter card"
-                );
+            if is_forum_post {
+                match inspect_channel_guild_status(http, cache, guild_id, msg_nz.get()).await {
+                    ChannelGuildStatus::MatchesGuild => {}
+                    ChannelGuildStatus::NotFound => {
+                        warn!(
+                            guild_id,
+                            suggestion_id = suggestion.id,
+                            thread_id = msg_nz.get(),
+                            "Suggestion Box Forum thread was deleted in Discord (404); clearing stale board link"
+                        );
+                        let _ = suggestions::clear_board_post(&state.pool, guild_id, suggestion.id)
+                            .await;
+                        suggestion.board_channel_id = None;
+                        suggestion.board_message_id = None;
+                        suggestion.board_thread_id = None;
+                        stale_cleared = true;
+                    }
+                    ChannelGuildStatus::DifferentGuild | ChannelGuildStatus::TransientError => {
+                        warn!(
+                            guild_id,
+                            suggestion_id = suggestion.id,
+                            thread_id = msg_nz.get(),
+                            "Refusing to sync Suggestion Box Forum thread outside guild"
+                        );
+                        return (Some(suggestion), false);
+                    }
+                }
             }
 
-            let mut edit_thread = EditThread::new();
-            let mut has_thread_changes = false;
-            if let Some(tag_res) = ensure_forum_status_tag(
-                http,
-                guild_id,
-                ChannelId::new(ch_nz.get()),
-                &suggestion.status,
-            )
-            .await
-                && let Some(existing_tags) = existing_applied_tags.as_deref()
-            {
-                let merged = merge_forum_status_tags(
-                    existing_tags,
-                    &tag_res.managed_status_tag_ids,
-                    tag_res.target_tag,
-                );
-                edit_thread = edit_thread.applied_tags(merged);
-                has_thread_changes = true;
-            }
-            if !is_votable_status(&suggestion.status) {
-                edit_thread = edit_thread.locked(true).archived(true);
-                has_thread_changes = true;
-            }
-            if has_thread_changes {
-                let _ = edit_thread.execute(http, tid).await;
-            }
-        } else {
-            if let Err(err) = ChannelId::new(ch_nz.get())
-                .widen()
-                .edit_message(
-                    http,
-                    MessageId::new(msg_nz.get()),
-                    EditMessage::new()
-                        .flags(MessageFlags::IS_COMPONENTS_V2)
-                        .components(components)
-                        .allowed_mentions(CreateAllowedMentions::new()),
-                )
-                .await
-            {
-                synced = false;
-                warn!(
-                    suggestion_id = suggestion.id,
-                    channel_id = ch_nz.get(),
-                    message_id = msg_nz.get(),
-                    error = %err,
-                    "Failed to edit Suggestion Box board message"
-                );
-            }
-            // Also lock & archive (or unlock/unarchive) attached discussion threads on text-channel boards.
-            if let Some(tid_nz) = suggestion.board_thread_id.and_then(from_db_id) {
-                let tid = ThreadId::new(tid_nz.get());
-                let thread_edit = if !is_votable_status(&suggestion.status) {
-                    EditThread::new().locked(true).archived(true)
+            if !stale_cleared {
+                let mut synced = true;
+                if mode == SuggestionSyncMode::CardContentOnly {
+                    // Card-content-only refresh (`QA-07`): edit the message directly, NEVER touch
+                    // `locked`, NEVER sync Forum tags, and ONLY unarchive/re-archive transiently on `50083`.
+                    let target_channel = if is_forum_post {
+                        ChannelId::new(msg_nz.get())
+                    } else {
+                        ChannelId::new(ch_nz.get())
+                    };
+                    let build_edit = || {
+                        let comps = cards::build_board_card(&suggestion, &author_label);
+                        EditMessage::new()
+                            .flags(MessageFlags::IS_COMPONENTS_V2)
+                            .components(comps)
+                            .allowed_mentions(CreateAllowedMentions::new())
+                    };
+                    match target_channel
+                        .widen()
+                        .edit_message(http, MessageId::new(msg_nz.get()), build_edit())
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(err) if is_forum_post && is_thread_archived_error(&err) => {
+                            let tid = ThreadId::new(msg_nz.get());
+                            let _ = EditThread::new().archived(false).execute(http, tid).await;
+                            if let Err(retry_err) = target_channel
+                                .widen()
+                                .edit_message(http, MessageId::new(msg_nz.get()), build_edit())
+                                .await
+                            {
+                                synced = false;
+                                if is_discord_not_found(&retry_err) {
+                                    let _ = suggestions::clear_board_post(
+                                        &state.pool,
+                                        guild_id,
+                                        suggestion.id,
+                                    )
+                                    .await;
+                                } else {
+                                    warn!(
+                                        suggestion_id = suggestion.id,
+                                        thread_id = msg_nz.get(),
+                                        error = %retry_err,
+                                        "Failed to edit archived Suggestion Box Forum card"
+                                    );
+                                }
+                            }
+                            let _ = EditThread::new().archived(true).execute(http, tid).await;
+                        }
+                        Err(err) if is_discord_not_found(&err) => {
+                            synced = false;
+                            warn!(
+                                suggestion_id = suggestion.id,
+                                channel_id = target_channel.get(),
+                                message_id = msg_nz.get(),
+                                "Suggestion Box board message was deleted in Discord (404); clearing stale link"
+                            );
+                            let _ =
+                                suggestions::clear_board_post(&state.pool, guild_id, suggestion.id)
+                                    .await;
+                        }
+                        Err(err) => {
+                            synced = false;
+                            warn!(
+                                suggestion_id = suggestion.id,
+                                channel_id = target_channel.get(),
+                                message_id = msg_nz.get(),
+                                error = %err,
+                                "Failed to refresh Suggestion Box board card"
+                            );
+                        }
+                    }
+                    return (Some(suggestion), synced);
+                }
+
+                // Full StatusTransition sync: update card content, Forum status tags, and lock/archive state.
+                let components = cards::build_board_card(&suggestion, &author_label);
+                if is_forum_post {
+                    let tid = ThreadId::new(msg_nz.get());
+                    let mut existing_applied_tags: Option<Vec<ForumTagId>> = EditThread::new()
+                        .archived(false)
+                        .locked(false)
+                        .execute(http, tid)
+                        .await
+                        .ok()
+                        .map(|th| th.applied_tags.to_vec());
+
+                    if existing_applied_tags.is_none() {
+                        existing_applied_tags = match tid.widen().to_channel(http, None).await {
+                            Ok(serenity::Channel::GuildThread(th)) => {
+                                Some(th.applied_tags.to_vec())
+                            }
+                            _ => cache.and_then(|c| {
+                                c.guild(GuildId::new(guild_id)).and_then(|g| {
+                                    g.threads
+                                        .iter()
+                                        .find(|t| t.id == tid)
+                                        .map(|t| t.applied_tags.to_vec())
+                                })
+                            }),
+                        };
+                    }
+
+                    if let Err(err) = ChannelId::new(msg_nz.get())
+                        .widen()
+                        .edit_message(
+                            http,
+                            MessageId::new(msg_nz.get()),
+                            EditMessage::new()
+                                .flags(MessageFlags::IS_COMPONENTS_V2)
+                                .components(components)
+                                .allowed_mentions(CreateAllowedMentions::new()),
+                        )
+                        .await
+                    {
+                        if is_discord_not_found(&err) {
+                            warn!(
+                                suggestion_id = suggestion.id,
+                                thread_id = msg_nz.get(),
+                                "Suggestion Box Forum starter card returned 404; clearing stale link to republish"
+                            );
+                            let _ =
+                                suggestions::clear_board_post(&state.pool, guild_id, suggestion.id)
+                                    .await;
+                            suggestion.board_channel_id = None;
+                            suggestion.board_message_id = None;
+                            suggestion.board_thread_id = None;
+                            stale_cleared = true;
+                        } else {
+                            synced = false;
+                            warn!(
+                                suggestion_id = suggestion.id,
+                                thread_id = msg_nz.get(),
+                                error = %err,
+                                "Failed to edit Suggestion Box Forum starter card"
+                            );
+                        }
+                    }
+
+                    if !stale_cleared {
+                        let mut edit_thread = EditThread::new();
+                        let mut has_thread_changes = false;
+                        if let Some(tag_res) = ensure_forum_status_tag(
+                            http,
+                            guild_id,
+                            ChannelId::new(ch_nz.get()),
+                            &suggestion.status,
+                        )
+                        .await
+                            && let Some(existing_tags) = existing_applied_tags.as_deref()
+                        {
+                            let merged = merge_forum_status_tags(
+                                existing_tags,
+                                &tag_res.managed_status_tag_ids,
+                                tag_res.target_tag,
+                            );
+                            edit_thread = edit_thread.applied_tags(merged);
+                            has_thread_changes = true;
+                        }
+                        if !is_votable_status(&suggestion.status) {
+                            edit_thread = edit_thread.locked(true).archived(true);
+                            has_thread_changes = true;
+                        }
+                        if has_thread_changes {
+                            let _ = edit_thread.execute(http, tid).await;
+                        }
+                    }
                 } else {
-                    EditThread::new().archived(false).locked(false)
-                };
-                if let Err(err) = thread_edit.execute(http, tid).await {
-                    warn!(
-                        suggestion_id = suggestion.id,
-                        thread_id = tid_nz.get(),
-                        error = %err,
-                        "Failed to update Suggestion Box discussion thread lock state"
-                    );
+                    if let Err(err) = ChannelId::new(ch_nz.get())
+                        .widen()
+                        .edit_message(
+                            http,
+                            MessageId::new(msg_nz.get()),
+                            EditMessage::new()
+                                .flags(MessageFlags::IS_COMPONENTS_V2)
+                                .components(components)
+                                .allowed_mentions(CreateAllowedMentions::new()),
+                        )
+                        .await
+                    {
+                        if is_discord_not_found(&err) {
+                            warn!(
+                                suggestion_id = suggestion.id,
+                                channel_id = ch_nz.get(),
+                                message_id = msg_nz.get(),
+                                "Suggestion Box board message returned 404; clearing stale link to republish"
+                            );
+                            let _ =
+                                suggestions::clear_board_post(&state.pool, guild_id, suggestion.id)
+                                    .await;
+                            suggestion.board_channel_id = None;
+                            suggestion.board_message_id = None;
+                            suggestion.board_thread_id = None;
+                            stale_cleared = true;
+                        } else {
+                            synced = false;
+                            warn!(
+                                suggestion_id = suggestion.id,
+                                channel_id = ch_nz.get(),
+                                message_id = msg_nz.get(),
+                                error = %err,
+                                "Failed to edit Suggestion Box board message"
+                            );
+                        }
+                    }
+                    // Also lock & archive (or unlock/unarchive) attached discussion threads on text/news boards.
+                    if !stale_cleared
+                        && let Some(tid_nz) = suggestion.board_thread_id.and_then(from_db_id)
+                    {
+                        let tid = ThreadId::new(tid_nz.get());
+                        let thread_edit = if !is_votable_status(&suggestion.status) {
+                            EditThread::new().locked(true).archived(true)
+                        } else {
+                            EditThread::new().archived(false).locked(false)
+                        };
+                        if let Err(err) = thread_edit.execute(http, tid).await {
+                            if is_discord_not_found(&err) {
+                                let _ = suggestions::clear_board_thread(
+                                    &state.pool,
+                                    guild_id,
+                                    suggestion.id,
+                                )
+                                .await;
+                            } else {
+                                warn!(
+                                    suggestion_id = suggestion.id,
+                                    thread_id = tid_nz.get(),
+                                    error = %err,
+                                    "Failed to update Suggestion Box discussion thread lock state"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if !stale_cleared {
+                    return (Some(suggestion), synced);
                 }
             }
         }
 
-        return (Some(suggestion), synced);
+        // For card-content-only refreshes, never auto-republish a brand-new post on a vote click.
+        if mode == SuggestionSyncMode::CardContentOnly {
+            return (Some(suggestion), false);
+        }
     }
 
-    // Not yet published: check configured board channel.
+    if mode == SuggestionSyncMode::CardContentOnly {
+        return (Some(suggestion), false);
+    }
+
+    // Not yet published (or stale 404 link just cleared on StatusTransition): publish to configured board channel.
+    let components = cards::build_board_card(&suggestion, &author_label);
     let Ok(cfg) = suggestions::get_settings(&state.pool, guild_id).await else {
         return (Some(suggestion), false);
     };
@@ -451,24 +812,21 @@ pub async fn sync_suggestion_board_post_with_status(
         return (Some(suggestion), false);
     }
 
-    let is_forum = match cache.and_then(|c| {
-        c.guild(GuildId::new(guild_id)).and_then(|g| {
-            g.viewable_channels
-                .get(&board_cid)
-                .map(|ch| ch.base.kind == ChannelType::Forum)
-        })
+    let board_kind: Option<ChannelType> = match cache.and_then(|c| {
+        c.guild(GuildId::new(guild_id))
+            .and_then(|g| g.viewable_channels.get(&board_cid).map(|ch| ch.base.kind))
     }) {
-        Some(v) => v,
+        Some(kind) => Some(kind),
         None => board_cid
             .widen()
             .to_channel(http, None)
             .await
             .ok()
             .and_then(|ch| ch.guild())
-            .is_some_and(|g| {
-                g.base.guild_id.get() == guild_id && g.base.kind == ChannelType::Forum
-            }),
+            .filter(|g| g.base.guild_id.get() == guild_id)
+            .map(|g| g.base.kind),
     };
+    let is_forum = board_kind == Some(ChannelType::Forum);
 
     let mut published = false;
     if is_forum {
@@ -549,7 +907,7 @@ pub async fn sync_suggestion_board_post_with_status(
                         100,
                     );
                     if let Ok(th) = CreateThread::new(thread_name)
-                        .kind(ChannelType::PublicThread)
+                        .kind(discussion_thread_kind_for_board(board_kind))
                         .execute(http, board_cid, Some(sent.id))
                         .await
                     {

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowPathIcon,
   ArrowTopRightOnSquareIcon,
@@ -13,6 +13,7 @@ import {
   XCircleIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
+import { apiFetch } from '../../api';
 import TimeDisplay from '../TimeDisplay';
 import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
@@ -282,15 +283,37 @@ export function QuestionDetailModal({
   onModerateResponseAction,
 }) {
   const dialogRef = useRef(null);
+  const pageReqRef = useRef(0);
   const [selectedTagIds, setSelectedTagIds] = useState([]);
   const [tagsDirty, setTagsDirty] = useState(false);
+  const [extraAnswers, setExtraAnswers] = useState([]);
+  const [loadingMoreAnswers, setLoadingMoreAnswers] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState(null);
 
   useEffect(() => {
+    pageReqRef.current += 1;
+    setExtraAnswers([]);
+    setLoadingMoreAnswers(false);
+    setLoadMoreError(null);
     if (detail?.question) {
       setSelectedTagIds((detail.question.tags || []).map((t) => t.id));
       setTagsDirty(false);
     }
   }, [detail]);
+
+  const allAnswers = useMemo(() => {
+    const base = detail?.answers || [];
+    if (extraAnswers.length === 0) return base;
+    const seen = new Set();
+    const combined = [];
+    for (const ans of [...base, ...extraAnswers]) {
+      if (!seen.has(ans.id)) {
+        seen.add(ans.id);
+        combined.push(ans);
+      }
+    }
+    return combined;
+  }, [detail, extraAnswers]);
 
   useFocusTrap(dialogRef, Boolean(detail || loading));
   useModalEscape(Boolean(detail || loading), onClose, busy);
@@ -298,6 +321,34 @@ export function QuestionDetailModal({
   if (!detail && !loading) return null;
 
   const q = detail?.question;
+  const answersTotal = detail?.answers_total ?? detail?.total_count ?? allAnswers.length;
+  const answerPageSize = detail?.limit || 100;
+  const hasMoreAnswers = Boolean(q) && allAnswers.length < answersTotal;
+
+  const handleLoadMoreAnswers = async () => {
+    if (!q || loadingMoreAnswers || !hasMoreAnswers) return;
+    const reqId = ++pageReqRef.current;
+    const nextOffset = (typeof detail?.offset === 'number' ? detail.offset : 0) + allAnswers.length;
+    setLoadingMoreAnswers(true);
+    setLoadMoreError(null);
+    try {
+      const res = await apiFetch(
+        `/api/qa/questions/${q.id}?offset=${nextOffset}&limit=${answerPageSize}`
+      );
+      if (pageReqRef.current !== reqId) return;
+      const incoming = res?.answers || [];
+      if (incoming.length > 0) {
+        setExtraAnswers((prev) => [...prev, ...incoming]);
+      }
+    } catch (err) {
+      if (pageReqRef.current !== reqId) return;
+      setLoadMoreError(err?.message || 'Could not load more responses.');
+    } finally {
+      if (pageReqRef.current === reqId) {
+        setLoadingMoreAnswers(false);
+      }
+    }
+  };
   const isSelfQuestion = q && currentUserId && String(q.author_id) === String(currentUserId);
   const forumPostUrl = q?.forum_thread_id
     ? safeHttpsUrl(`https://discord.com/channels/${q.guild_id}/${q.forum_thread_id}`)
@@ -534,18 +585,23 @@ export function QuestionDetailModal({
 
             {/* Answers */}
             <div className="divide-y divide-line">
-              <div className="bg-inset/35 px-5 py-3">
+              <div className="bg-inset/35 px-5 py-3 flex flex-wrap items-center justify-between gap-2">
                 <h4 className="font-display text-sm font-bold text-ink">
                   Answers{' '}
                   <span className="font-mono text-ink-muted tabular-nums">
-                    ({detail.answers?.length || 0})
+                    ({answersTotal})
                   </span>
                 </h4>
+                {hasMoreAnswers && (
+                  <span className="text-xs font-mono text-ink-muted tabular-nums">
+                    Showing {allAnswers.length} of {answersTotal}
+                  </span>
+                )}
               </div>
-              {!detail.answers || detail.answers.length === 0 ? (
+              {allAnswers.length === 0 ? (
                 <p className="px-5 py-6 text-xs text-ink-muted">No answers submitted yet.</p>
               ) : (
-                detail.answers.map((ans) => {
+                allAnswers.map((ans) => {
                   const isSelfAns =
                     currentUserId && String(ans.author_id) === String(currentUserId);
                   const isTimedOut = Boolean(ans.author_timed_out_until);
@@ -748,6 +804,25 @@ export function QuestionDetailModal({
                     </div>
                   );
                 })
+              )}
+              {loadMoreError && (
+                <p className="px-5 py-2.5 text-xs text-clay-ink font-medium bg-card">
+                  {loadMoreError}
+                </p>
+              )}
+              {hasMoreAnswers && (
+                <div className="px-5 py-3.5 bg-inset/20 flex justify-center">
+                  <button
+                    type="button"
+                    disabled={loadingMoreAnswers || busy}
+                    onClick={handleLoadMoreAnswers}
+                    className="wlm-pressable px-4 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-50"
+                  >
+                    {loadingMoreAnswers
+                      ? 'Loading responses...'
+                      : `Load more responses (${answersTotal - allAnswers.length} remaining)`}
+                  </button>
+                </div>
               )}
             </div>
 

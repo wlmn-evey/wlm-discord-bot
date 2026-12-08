@@ -47,6 +47,36 @@ pub async fn submit_suggestion(
     body: &str,
     requested_show_name: bool,
 ) -> SuggestionResult<SuggestionRow> {
+    submit_suggestion_checked(
+        pool,
+        guild_id,
+        author_id,
+        category,
+        title,
+        body,
+        requested_show_name,
+        false,
+    )
+    .await
+}
+
+/// Submit a suggestion with an optional anonymity-availability guard (`QA-06`) and per-user
+/// transaction-scoped advisory locking (`QA-08`) to serialize daily quota enforcement.
+///
+/// When `expect_anonymous_allowed` is `true` and `requested_show_name` is `false`, if staff
+/// disabled `allow_anonymous` before submission completed, this returns `SuggestionError::Conflict`
+/// instead of silently flipping the suggestion to show the member's real name.
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_suggestion_checked(
+    pool: &PgPool,
+    guild_id: u64,
+    author_id: u64,
+    category: &str,
+    title: &str,
+    body: &str,
+    requested_show_name: bool,
+    expect_anonymous_allowed: bool,
+) -> SuggestionResult<SuggestionRow> {
     let clean_category = category.trim().to_ascii_lowercase();
     if !is_valid_category(&clean_category) {
         return Err(SuggestionError::Validation(
@@ -76,6 +106,12 @@ pub async fn submit_suggestion(
             "The Suggestion Box is currently paused by server staff.".to_string(),
         ));
     }
+    if expect_anonymous_allowed && !requested_show_name && !cfg.allow_anonymous {
+        return Err(SuggestionError::Conflict(
+            "Anonymous suggestions were just disabled by staff; your suggestion was NOT posted so your name would not be exposed. Please re-open the form if you'd like to submit with your name shown."
+                .to_string(),
+        ));
+    }
 
     let effective_show_name = if cfg.allow_anonymous {
         requested_show_name
@@ -89,6 +125,13 @@ pub async fn submit_suggestion(
     };
 
     let mut tx = pool.begin().await?;
+
+    // Serialize daily quota checks per (feature, guild, author) (`QA-08`).
+    let lock_key = format!("sug:{guild_id}:{author_id}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0::bigint))")
+        .bind(&lock_key)
+        .execute(&mut *tx)
+        .await?;
 
     let since_24h = (Utc::now() - Duration::hours(24))
         .format("%Y-%m-%dT%H:%M:%SZ")
@@ -713,6 +756,48 @@ pub async fn set_board_post(
     .bind(channel_id as i64)
     .bind(message_id as i64)
     .bind(thread_id.map(|v| v as i64))
+    .bind(guild_id as i64)
+    .bind(suggestion_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn clear_board_post(
+    pool: &PgPool,
+    guild_id: u64,
+    suggestion_id: i64,
+) -> SuggestionResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE suggestions
+        SET board_channel_id = NULL,
+            board_message_id = NULL,
+            board_thread_id = NULL,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1 AND id = $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(suggestion_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn clear_board_thread(
+    pool: &PgPool,
+    guild_id: u64,
+    suggestion_id: i64,
+) -> SuggestionResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE suggestions
+        SET board_thread_id = NULL,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1 AND id = $2
+        "#,
+    )
     .bind(guild_id as i64)
     .bind(suggestion_id)
     .execute(pool)

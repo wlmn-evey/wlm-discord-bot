@@ -20,11 +20,13 @@ pub const QA_CUSTOM_ID_PREFIX: &str = "qa:";
 
 pub use commands::{post_qa_hub_panel, qa, setup_qa_panel};
 pub use forum::{
-    ForumReconcileSummary, ForumReplyMessage, ForumThreadReconcileStats, JOB_QA_FORUM_RECONCILE,
-    QaForumSyncError, delete_forum_answer_message, forum_thread_url, on_forum_message,
-    on_forum_message_update, on_forum_messages_deleted, reconcile_all_forum_replies_once,
-    reconcile_forum_thread_replies, reconcile_forum_thread_snapshot,
-    spawn_qa_forum_reply_reconcile_task, sync_answer_forum_message,
+    CLOSED_FORUM_RECONCILE_WINDOW_DAYS, ForumReconcileSummary, ForumReplyMessage,
+    ForumThreadReconcileStats, JOB_QA_FORUM_RECONCILE, QaForumSyncError,
+    delete_forum_answer_message, delete_forum_answer_message_in_guild, forum_thread_url,
+    merge_qa_forum_applied_tags, on_forum_message, on_forum_message_update,
+    on_forum_messages_deleted, reconcile_all_forum_replies_once, reconcile_forum_thread_replies,
+    reconcile_forum_thread_snapshot, spawn_qa_forum_reply_reconcile_task,
+    sync_answer_forum_message, sync_answer_forum_message_debounced,
     sync_question_and_answers_forum, sync_question_forum_post, sync_question_forum_post_debounced,
     trigger_qa_forum_reply_reconciliation,
 };
@@ -179,6 +181,49 @@ pub async fn post_answer_mod_alert(
             );
         }
     }
+}
+
+/// Refresh the existing persistent staff Discord mod-alert card when a `pending` question is
+/// edited before review (`QA-01`), updating its text and revision-guarded Approve button in-place.
+/// Falls back to posting a fresh card if the prior card was deleted or not yet posted.
+pub async fn refresh_pending_question_mod_alert(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    state: &AppState,
+    guild_id: u64,
+    question: &QaQuestionRow,
+    tags: &[QaTagRow],
+) {
+    if let (Some(ch_raw), Some(msg_raw)) = (
+        question.mod_alert_channel_id.and_then(from_db_id),
+        question.mod_alert_message_id.and_then(from_db_id),
+    ) && crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, ch_raw.get()).await
+    {
+        let author_label = resolve_staff_author_label(cache, guild_id, question.author_id);
+        let components = cards::build_mod_alert_question(question, tags, &author_label, true);
+        let edit = EditMessage::new()
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(components)
+            .allowed_mentions(CreateAllowedMentions::new());
+        match ChannelId::new(ch_raw.get())
+            .widen()
+            .edit_message(http, MessageId::new(msg_raw.get()), edit)
+            .await
+        {
+            Ok(_) => return,
+            Err(err) => {
+                warn!(
+                    guild_id,
+                    question_id = question.id,
+                    channel_id = ch_raw.get(),
+                    message_id = msg_raw.get(),
+                    error = %err,
+                    "Failed to refresh pending Q&A mod-alert card in-place; posting fresh card"
+                );
+            }
+        }
+    }
+    post_question_mod_alert(http, cache, state, guild_id, question, tags, true).await;
 }
 
 /// Update the persisted Discord mod-alert card for a question once it has been moderated
