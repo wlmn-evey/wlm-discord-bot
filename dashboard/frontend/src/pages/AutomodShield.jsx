@@ -58,7 +58,8 @@ export default function AutomodShield({ user = null }) {
   const isAdmin = Boolean(user?.is_bot_owner || caps?.is_admin);
   const canModerate = Boolean(isAdmin || caps?.is_moderator);
   const isWelcomeWagonOnly = Boolean(!canModerate && caps?.is_welcome_wagon);
-  const currentUserId = user?.id ? String(user.id) : null;
+  const rawUserId = user?.user_id || user?.id;
+  const currentUserId = rawUserId ? String(rawUserId) : null;
 
   const [tab, setTab] = useState(() => (canModerate ? 'rules' : 'proposals'));
   const [raidMode, setRaidMode] = useState(null);

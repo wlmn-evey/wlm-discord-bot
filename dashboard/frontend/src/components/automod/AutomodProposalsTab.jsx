@@ -31,6 +31,16 @@ const STATUS_FILTERS = [
   { id: 'all', label: 'All' },
 ];
 
+function isPromoteTargetDeleted(proposal) {
+  return proposal?.proposal_kind === 'promote_rule' && proposal?.target_rule_id == null;
+}
+
+function formatPromoteTarget(proposal) {
+  if (proposal?.target_rule_name) return `"${proposal.target_rule_name}"`;
+  if (proposal?.target_rule_id != null) return `"Rule #${proposal.target_rule_id}"`;
+  return 'Deleted rule';
+}
+
 function ProposalReviewModal({ proposal, decision, eligibleRules, busy, onClose, onConfirm }) {
   const dialogRef = useRef(null);
   const titleId = useId();
@@ -50,13 +60,17 @@ function ProposalReviewModal({ proposal, decision, eligibleRules, busy, onClose,
   useModalEscape(open, onClose, busy);
 
   const matchedRule = useMemo(() => {
-    if (!proposal || proposal.proposal_kind !== 'promote_rule') return null;
+    if (!proposal || proposal.proposal_kind !== 'promote_rule' || proposal.target_rule_id == null) {
+      return null;
+    }
     return (eligibleRules || []).find((r) => Number(r.id) === Number(proposal.target_rule_id)) || null;
   }, [proposal, eligibleRules]);
 
   if (!open) return null;
 
   const isApprove = decision === 'approve';
+  const targetDeleted = isPromoteTargetDeleted(proposal);
+  const approveBlockedByDeletedTarget = isApprove && targetDeleted;
   const effectiveAction =
     proposal.proposal_kind === 'create_rule'
       ? proposal.rule_payload?.action
@@ -73,7 +87,7 @@ function ProposalReviewModal({ proposal, decision, eligibleRules, busy, onClose,
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (busy) return;
+    if (busy || approveBlockedByDeletedTarget) return;
     setError('');
     try {
       const ok = await onConfirm(proposal.id, reviewNote.trim() || null);
@@ -112,7 +126,7 @@ function ProposalReviewModal({ proposal, decision, eligibleRules, busy, onClose,
               </h3>
               <p className="text-xs text-ink-muted mt-0.5">
                 {proposal.proposal_kind === 'promote_rule'
-                  ? `Promote "${proposal.target_rule_name || `Rule #${proposal.target_rule_id}`}" to ${proposal.proposed_tier} tier.`
+                  ? `Promote ${formatPromoteTarget(proposal)} to ${proposal.proposed_tier} tier.`
                   : `Create "${proposal.rule_payload?.name || 'New Rule'}" in ${proposal.proposed_tier} tier.`}
               </p>
             </div>
@@ -136,7 +150,17 @@ function ProposalReviewModal({ proposal, decision, eligibleRules, busy, onClose,
               <p className="text-ink whitespace-pre-wrap leading-relaxed">{proposal.rationale}</p>
             </div>
 
-            {permHint && (
+            {approveBlockedByDeletedTarget && (
+              <div className="rounded-xl bg-ochre-bg border border-ochre-border p-3.5 text-xs text-ochre-ink flex items-start gap-2">
+                <ExclamationTriangleIcon className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  The target rule was deleted and can no longer be promoted. Reject or withdraw
+                  this suggestion instead.
+                </span>
+              </div>
+            )}
+
+            {permHint && !approveBlockedByDeletedTarget && (
               <div className="rounded-xl bg-ochre-bg border border-ochre-border p-3.5 text-xs text-ochre-ink flex items-start gap-2">
                 <ExclamationTriangleIcon className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
                 <span>{permHint}</span>
@@ -190,7 +214,7 @@ function ProposalReviewModal({ proposal, decision, eligibleRules, busy, onClose,
             </button>
             <button
               type="submit"
-              disabled={busy}
+              disabled={busy || approveBlockedByDeletedTarget}
               className={`wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold text-on-accent disabled:opacity-50 ${
                 isApprove ? 'bg-sage-fill hover:opacity-90' : 'bg-clay-fill hover:opacity-90'
               }`}
@@ -341,9 +365,10 @@ function AutomodProposalsTab({
         <div className="divide-y divide-line">
           {proposals.map((p) => {
             const isPromote = p.proposal_kind === 'promote_rule';
+            const targetDeleted = isPromoteTargetDeleted(p);
             const payload = p.rule_payload;
             const title = isPromote
-              ? `Promote "${p.target_rule_name || `Rule #${p.target_rule_id}`}"`
+              ? `Promote ${formatPromoteTarget(p)}`
               : payload?.name || `New Rule Suggestion #${p.id}`;
 
             return (
@@ -385,6 +410,14 @@ function AutomodProposalsTab({
                   </div>
 
                   <p className="text-sm font-semibold text-ink">{title}</p>
+
+                  {targetDeleted && (
+                    <p className="text-xs text-ochre-ink">
+                      {p.status === 'pending'
+                        ? 'Target rule was deleted and can no longer be promoted. Reject or withdraw this suggestion.'
+                        : 'Target rule was deleted.'}
+                    </p>
+                  )}
 
                   {!isPromote && payload && (
                     <div className="space-y-0.5">
@@ -463,7 +496,12 @@ function AutomodProposalsTab({
                       <>
                         <button
                           type="button"
-                          disabled={busy}
+                          disabled={busy || targetDeleted}
+                          title={
+                            targetDeleted
+                              ? 'Target rule was deleted and cannot be promoted'
+                              : undefined
+                          }
                           onClick={() => setReviewState({ proposal: p, decision: 'approve' })}
                           className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg bg-sage-fill hover:opacity-90 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-on-accent"
                         >

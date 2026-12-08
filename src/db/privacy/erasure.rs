@@ -1176,6 +1176,14 @@ pub async fn preview_member_erasure_scoped(
                     uid,
                     guild_filter,
                 )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM automod_rule_proposals WHERE proposed_by = $1 OR reviewed_by = $1",
+                    "SELECT COUNT(*) FROM automod_rule_proposals WHERE (proposed_by = $1 OR reviewed_by = $1) AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
                 .await?,
             "Staff actor IDs scrubbed while preserving server moderation and community records",
         ),
@@ -2298,6 +2306,25 @@ pub(crate) async fn execute_member_erasure_in_tx(
     )
     .await?;
 
+    let anon_automod_proposals_staff = exec_guilds(
+        tx,
+        "UPDATE automod_rule_proposals
+         SET proposed_by = CASE WHEN proposed_by = $1 THEN 0 ELSE proposed_by END,
+             proposed_by_name = CASE WHEN proposed_by = $1 THEN '[erased]' ELSE proposed_by_name END,
+             reviewed_by = CASE WHEN reviewed_by = $1 THEN NULL ELSE reviewed_by END,
+             reviewed_by_name = CASE WHEN reviewed_by = $1 THEN '[erased]' ELSE reviewed_by_name END
+         WHERE proposed_by = $1 OR reviewed_by = $1",
+        "UPDATE automod_rule_proposals
+         SET proposed_by = CASE WHEN proposed_by = $1 THEN 0 ELSE proposed_by END,
+             proposed_by_name = CASE WHEN proposed_by = $1 THEN '[erased]' ELSE proposed_by_name END,
+             reviewed_by = CASE WHEN reviewed_by = $1 THEN NULL ELSE reviewed_by END,
+             reviewed_by_name = CASE WHEN reviewed_by = $1 THEN '[erased]' ELSE reviewed_by_name END
+         WHERE (proposed_by = $1 OR reviewed_by = $1) AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
     let anon_staff_actor_refs = anon_member_notes_author
         + anon_ask_mod_staff
         + anon_case_comments
@@ -2305,7 +2332,8 @@ pub(crate) async fn execute_member_erasure_in_tx(
         + anon_qa_a_staff
         + anon_sug_staff
         + anon_appeal_reviewer
-        + anon_flag_restriction_staff;
+        + anon_flag_restriction_staff
+        + anon_automod_proposals_staff;
 
     // Count legal-exempt moderation records (retained per GDPR Art. 17(3)(e))
     let exempt_warnings = count_guilds_rows_in_tx(

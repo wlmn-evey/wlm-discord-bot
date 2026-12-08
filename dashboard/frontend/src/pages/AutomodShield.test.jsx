@@ -299,7 +299,7 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
   it('scopes Welcome Wagon to Rule Suggestions only, portals suggestion modal, and lets them submit and withdraw their own suggestions', async () => {
     const user = userEvent.setup();
     const { container } = renderAutomodShield({
-      id: '333333333333333333',
+      user_id: '333333333333333333',
       display_name: 'Willa Welcomer',
       capabilities: { is_admin: false, is_moderator: false, is_welcome_wagon: true },
     });
@@ -367,10 +367,10 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
     expect(document.body.textContent).not.toMatch(/[—–]/);
   });
 
-  it('restricts non-admin Moderators to shadow CRUD and provides Suggest Promotion / Suggest Rule workflows', async () => {
+  it('restricts non-admin Moderators to shadow CRUD, provides Suggest Promotion / Suggest Rule workflows, and lets them withdraw their own pending suggestion using user_id', async () => {
     const user = userEvent.setup();
     renderAutomodShield({
-      id: '222222222222222222',
+      user_id: '222222222222222222',
       display_name: 'Milo Mod',
       capabilities: { is_admin: false, is_moderator: true, is_welcome_wagon: false },
     });
@@ -428,12 +428,33 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
       expect(body.target_rule_id).toBe(11);
       expect(body.proposed_tier).toBe('soft');
     });
+
+    // Switch to Rule Suggestions tab and verify Moderator can withdraw ONLY their own proposal (#202)
+    await user.click(screen.getByRole('tab', { name: /Rule Suggestions/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Promote "Shadow Scam Watch"')).toBeInTheDocument();
+    });
+    const modWithdrawButtons = screen.getAllByRole('button', { name: 'Withdraw' });
+    expect(modWithdrawButtons).toHaveLength(1);
+
+    await user.click(modWithdrawButtons[0]);
+    const modWithdrawDialog = screen.getByRole('dialog', { name: 'Withdraw suggestion #202?' });
+    await user.click(
+      within(modWithdrawDialog).getByRole('button', { name: 'Withdraw Suggestion' })
+    );
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/automod/proposals/202',
+        expect.objectContaining({ method: 'DELETE' })
+      );
+    });
   });
 
   it('gives Admins full rule controls, Approve & Enact / Reject queue actions, and clear 403 enforce permission feedback', async () => {
     const user = userEvent.setup();
     renderAutomodShield({
-      id: '999999999999999999',
+      user_id: '999999999999999999',
       display_name: 'Evey Admin',
       capabilities: { is_admin: true, is_moderator: true, is_welcome_wagon: true },
     });
@@ -530,5 +551,94 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
         })
       );
     });
+  });
+
+  it('renders "Deleted rule" instead of "Rule #null" when a promote_rule proposal target was deleted and disables Approve while keeping Reject working', async () => {
+    const user = userEvent.setup();
+    const deletedTargetProposal = {
+      id: 205,
+      guild_id: '111111111111111111',
+      proposal_kind: 'promote_rule',
+      target_rule_id: null,
+      target_rule_name: null,
+      proposed_tier: 'enforce',
+      rule_payload: null,
+      rationale: 'Rule had clean hits before it was deleted.',
+      status: 'pending',
+      proposed_by: '222222222222222222',
+      proposed_by_name: 'Milo Mod',
+      proposed_by_role: 'moderator',
+      reviewed_by: null,
+      reviewed_by_name: null,
+      review_note: null,
+      enacted_rule_id: null,
+      created_at: '2026-12-07T18:30:00Z',
+      reviewed_at: null,
+    };
+
+    const baseImpl = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation(async (url, init = {}) => {
+      const method = (init.method || 'GET').toUpperCase();
+      if (url.includes('/api/automod/proposals') && method === 'GET') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            proposals: [deletedTargetProposal],
+            eligible_rules: MOCK_ELIGIBLE_RULES,
+          }),
+        };
+      }
+      if (url.includes('/api/automod/proposals/205/reject') && method === 'POST') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            proposal: { ...deletedTargetProposal, status: 'rejected' },
+          }),
+        };
+      }
+      return baseImpl(url, init);
+    });
+
+    renderAutomodShield({
+      user_id: '999999999999999999',
+      display_name: 'Evey Admin',
+      capabilities: { is_admin: true, is_moderator: true, is_welcome_wagon: true },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Shadow Scam Watch')).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('tab', { name: /Rule Suggestions/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Promote Deleted rule')).toBeInTheDocument();
+    });
+    expect(document.body.textContent).not.toContain('Rule #null');
+    expect(
+      screen.getByText(/Target rule was deleted and can no longer be promoted/i)
+    ).toBeInTheDocument();
+
+    const approveBtn = screen.getByRole('button', { name: /Approve & Enact/i });
+    expect(approveBtn).toBeDisabled();
+
+    // Rejecting an orphaned promote_rule proposal still works and modal subtitle says Deleted rule
+    await user.click(screen.getByRole('button', { name: /^Reject$/i }));
+    const rejectDialog = screen.getByRole('dialog', { name: /Reject Suggestion #205/i });
+    expect(
+      within(rejectDialog).getByText(/Promote Deleted rule to enforce tier\./i)
+    ).toBeInTheDocument();
+    expect(rejectDialog.textContent).not.toContain('Rule #null');
+
+    await user.click(within(rejectDialog).getByRole('button', { name: 'Reject Suggestion' }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/automod/proposals/205/reject',
+        expect.objectContaining({ method: 'POST' })
+      );
+    });
+    expect(document.body.textContent).not.toMatch(/[—–]/);
   });
 });

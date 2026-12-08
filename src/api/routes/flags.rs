@@ -150,7 +150,8 @@ pub async fn get_flags(
 ///   blocks overriding Guild Owner / Bot Owner and requires live Discord `ADMINISTRATOR` or a
 ///   strictly higher role than `existing.moderator_id`.
 /// - When `DISCORD_BOT_TOKEN` is configured and the Discord handle or guild cache is unavailable,
-///   fails closed with `503 Service Unavailable`.
+///   fails closed with `503 Service Unavailable` whenever a Discord role-hierarchy check is
+///   required (personal warnings, or deleting another staff member's channel flag).
 async fn verify_web_warning_action_authority(
     state: &AppState,
     gid: u64,
@@ -195,13 +196,6 @@ async fn verify_web_warning_action_authority(
                 ),
             ));
         }
-        if state.config.discord_bot_token.is_some() {
-            return Err(ApiError::with_code(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "bot_offline",
-                "Discord bot is temporarily disconnected; staff role hierarchy cannot be verified right now.",
-            ));
-        }
         if target_uid.is_some_and(|tid| state.config.bot_owner_ids.contains(&tid)) {
             return Err(ApiError::with_code(
                 StatusCode::FORBIDDEN,
@@ -217,6 +211,15 @@ async fn verify_web_warning_action_authority(
                 StatusCode::FORBIDDEN,
                 "hierarchy_forbidden",
                 "Only the server owner or a bot owner can override a warning or flag issued by a bot owner.",
+            ));
+        }
+        let needs_discord_hierarchy_check = target_uid.is_some()
+            || (require_issuing_mod_rank && issuing_mod_uid.is_some_and(|u| u != staff_uid));
+        if state.config.discord_bot_token.is_some() && needs_discord_hierarchy_check {
+            return Err(ApiError::with_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "bot_offline",
+                "Discord bot is temporarily disconnected; staff role hierarchy cannot be verified right now.",
             ));
         }
         return Ok(());

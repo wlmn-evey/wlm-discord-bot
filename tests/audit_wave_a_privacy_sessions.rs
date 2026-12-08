@@ -158,6 +158,58 @@ async fn priv_01_audit_log_gdpr_summary_redaction_trigger_and_caller_hygiene() {
     .await
     .unwrap();
 
+    // Seed automod_rule_proposals (migration 0025) staff PII in Guild A (proposer & reviewer)
+    // and Guild B (both proposer & reviewer) to verify guild-scoped AND network-wide scrubbing.
+    let prop_a_proposed_id: i64 = sqlx::query_scalar(
+        "INSERT INTO automod_rule_proposals
+            (guild_id, proposal_kind, proposed_tier, rationale, status,
+             proposed_by, proposed_by_name, proposed_by_role)
+         VALUES ($1, 'create_rule', 'soft', 'Propose scam filter', 'pending',
+                 $2, $3, 'moderator')
+         RETURNING id",
+    )
+    .bind(GUILD_A as i64)
+    .bind(TARGET_UID as i64)
+    .bind(alias)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let prop_a_reviewed_id: i64 = sqlx::query_scalar(
+        "INSERT INTO automod_rule_proposals
+            (guild_id, proposal_kind, proposed_tier, rationale, status,
+             proposed_by, proposed_by_name, proposed_by_role,
+             reviewed_by, reviewed_by_name, review_note, reviewed_at)
+         VALUES ($1, 'create_rule', 'enforce', 'Review another staff proposal', 'rejected',
+                 $2, 'AdminAlice', 'admin',
+                 $3, $4, 'Too broad', NOW())
+         RETURNING id",
+    )
+    .bind(GUILD_A as i64)
+    .bind(ADMIN_A_UID as i64)
+    .bind(TARGET_UID as i64)
+    .bind(alias)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let prop_b_both_id: i64 = sqlx::query_scalar(
+        "INSERT INTO automod_rule_proposals
+            (guild_id, proposal_kind, proposed_tier, rationale, status,
+             proposed_by, proposed_by_name, proposed_by_role,
+             reviewed_by, reviewed_by_name, review_note, reviewed_at)
+         VALUES ($1, 'create_rule', 'soft', 'Guild B proposal', 'approved',
+                 $2, $3, 'admin',
+                 $2, $3, 'Self approved in Guild B', NOW())
+         RETURNING id",
+    )
+    .bind(GUILD_B as i64)
+    .bind(TARGET_UID as i64)
+    .bind(alias)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
     // Seed exempt rows (`moderation`, `automod`, `privacy`) that MUST remain immutable.
     let mod_id = db::admin_audit::record_strict(
         &pool,
@@ -285,6 +337,16 @@ async fn priv_01_audit_log_gdpr_summary_redaction_trigger_and_caller_hygiene() {
 
     // 2. Execute GDPR erasure for TARGET_UID in GUILD_A.
     let scope_a = PrivacyScope::for_guild(&pool, GUILD_A).await.unwrap();
+    let preview_a = db::privacy::preview_member_erasure_scoped(&pool, TARGET_UID, &scope_a)
+        .await
+        .unwrap();
+    assert!(
+        preview_a
+            .steps
+            .iter()
+            .any(|s| s.category == "staff_actor_refs" && s.row_count == 2),
+        "Guild A erasure preview must count the 2 Guild A automod_rule_proposals rows (excluding Guild B)"
+    );
     let (erasure_summary, _) =
         db::privacy::execute_member_erasure_scoped(&pool, TARGET_UID, &scope_a)
             .await
@@ -294,6 +356,59 @@ async fn priv_01_audit_log_gdpr_summary_redaction_trigger_and_caller_hygiene() {
             .steps
             .iter()
             .any(|s| s.category == "admin_audit_target_non_exempt" && s.row_count == 2)
+    );
+    assert!(
+        erasure_summary
+            .steps
+            .iter()
+            .any(|s| s.category == "staff_actor_refs" && s.row_count == 2)
+    );
+
+    // Guild A automod_rule_proposals staff PII is scrubbed while Guild B remains untouched.
+    let prop_a_proposed: (i64, String, Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT proposed_by, proposed_by_name, reviewed_by, reviewed_by_name
+         FROM automod_rule_proposals WHERE id = $1",
+    )
+    .bind(prop_a_proposed_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(prop_a_proposed, (0, "[erased]".to_string(), None, None));
+
+    let prop_a_reviewed: (i64, String, Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT proposed_by, proposed_by_name, reviewed_by, reviewed_by_name
+         FROM automod_rule_proposals WHERE id = $1",
+    )
+    .bind(prop_a_reviewed_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        prop_a_reviewed,
+        (
+            ADMIN_A_UID as i64,
+            "AdminAlice".to_string(),
+            None,
+            Some("[erased]".to_string())
+        )
+    );
+
+    let prop_b_before_net: (i64, String, Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT proposed_by, proposed_by_name, reviewed_by, reviewed_by_name
+         FROM automod_rule_proposals WHERE id = $1",
+    )
+    .bind(prop_b_both_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        prop_b_before_net,
+        (
+            TARGET_UID as i64,
+            alias.to_string(),
+            Some(TARGET_UID as i64),
+            Some(alias.to_string())
+        )
     );
 
     // Non-exempt rows now have redacted summary, NULL target_user_id, '[erased]' label, and NULL target_id.
@@ -502,6 +617,25 @@ async fn priv_01_audit_log_gdpr_summary_redaction_trigger_and_caller_hygiene() {
         .await
         .unwrap();
     assert_eq!(net_erase.status(), StatusCode::OK);
+
+    // Network-wide erasure must also scrub Guild B's automod_rule_proposals proposer & reviewer PII.
+    let prop_b_after_net: (i64, String, Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT proposed_by, proposed_by_name, reviewed_by, reviewed_by_name
+         FROM automod_rule_proposals WHERE id = $1",
+    )
+    .bind(prop_b_both_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        prop_b_after_net,
+        (
+            0,
+            "[erased]".to_string(),
+            None,
+            Some("[erased]".to_string())
+        )
+    );
 
     let duplicate_owner_cnt: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM admin_audit_logs WHERE action = 'owner.network_erasure_executed'",

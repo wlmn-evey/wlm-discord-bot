@@ -798,6 +798,94 @@ async fn mod01_web_flag_mutations_enforce_hierarchy_issuing_mod_and_offline_fail
     .await;
     assert_eq!(st, StatusCode::OK);
 
+    // Channel flags (`user_id == None`) offline:
+    // - Resolve and reopen need NO Discord role-hierarchy check -> 200 OK even when bot is offline.
+    // - Deleting another mod's channel flag needs hierarchy check -> 503 bot_offline.
+    // - Deleting a bot-owner-issued channel flag -> 403 hierarchy_forbidden.
+    // - Deleting your own channel flag needs NO hierarchy check -> 200 OK.
+    let offline_ch_senior = db::warnings::add_channel_warning(
+        &pool,
+        GUILD_ID,
+        CH_GENERAL,
+        SENIOR_MOD_UID,
+        "Offline channel flag by senior mod",
+        FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+    let offline_ch_owner = db::warnings::add_channel_warning(
+        &pool,
+        GUILD_ID,
+        CH_GENERAL,
+        BOT_OWNER_UID,
+        "Offline channel flag by bot owner",
+        FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+    let offline_ch_own = db::warnings::add_channel_warning(
+        &pool,
+        GUILD_ID,
+        CH_GENERAL,
+        JUNIOR_MOD_UID,
+        "Offline channel flag by junior mod",
+        FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+
+    let (st_ch_res, _) = send_req(
+        &router,
+        Method::POST,
+        &format!("/api/flags/{offline_ch_senior}/resolve"),
+        Some(&junior_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_ch_res, StatusCode::OK);
+
+    let (st_ch_reopen, _) = send_req(
+        &router,
+        Method::POST,
+        &format!("/api/flags/{offline_ch_senior}/reopen"),
+        Some(&junior_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_ch_reopen, StatusCode::OK);
+
+    let (st_ch_del_other, body_ch_del_other) = send_req(
+        &router,
+        Method::DELETE,
+        &format!("/api/flags/{offline_ch_senior}"),
+        Some(&junior_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_ch_del_other, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_ch_del_other["code"], "bot_offline");
+
+    let (st_ch_del_owner, body_ch_del_owner) = send_req(
+        &router,
+        Method::DELETE,
+        &format!("/api/flags/{offline_ch_owner}"),
+        Some(&junior_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_ch_del_owner, StatusCode::FORBIDDEN);
+    assert_eq!(body_ch_del_owner["code"], "hierarchy_forbidden");
+
+    let (st_ch_del_self, _) = send_req(
+        &router,
+        Method::DELETE,
+        &format!("/api/flags/{offline_ch_own}"),
+        Some(&junior_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_ch_del_self, StatusCode::OK);
+
     // Local dev bypass succeeds offline too.
     let local_state = build_state(pool.clone(), true, true, HashMap::new());
     let local_router = api::build_router(local_state);
