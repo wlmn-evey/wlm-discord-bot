@@ -45,10 +45,19 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
 
   const [open, setOpen] = useState(false);
   const rootRef = useRef(null);
+  const triggerRef = useRef(null);
+  const popoverRef = useRef(null);
   const themeRadioRefs = useRef([]);
   const densityRadioRefs = useRef([]);
 
-  useModalEscape(open, () => setOpen(false), false);
+  const closeAndRestoreFocus = () => {
+    setOpen(false);
+    window.requestAnimationFrame(() => {
+      triggerRef.current?.focus();
+    });
+  };
+
+  useModalEscape(open, closeAndRestoreFocus, false);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -58,17 +67,40 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
       }
     };
     document.addEventListener('mousedown', onPointerDown);
+    const activeThemeIdx = Math.max(
+      0,
+      THEME_OPTIONS.findIndex((opt) => opt.id === themePreference)
+    );
+    const frameId = window.requestAnimationFrame(() => {
+      const targetEl = themeRadioRefs.current[activeThemeIdx] || popoverRef.current;
+      targetEl?.focus();
+    });
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
+      window.cancelAnimationFrame(frameId);
     };
-  }, [open]);
+  }, [open, themePreference]);
+
+  const handleContainerBlur = (e) => {
+    if (!open) return;
+    if (e.relatedTarget instanceof Node && rootRef.current?.contains(e.relatedTarget)) {
+      return;
+    }
+    if (e.relatedTarget !== null) {
+      setOpen(false);
+    }
+  };
 
   const quickFlipTheme = (e) => {
     transitionTheme(resolvedTheme === 'dark' ? 'light' : 'dark', e);
   };
 
   return (
-    <div ref={rootRef} className="relative inline-flex items-center gap-1.5">
+    <div
+      ref={rootRef}
+      onBlur={handleContainerBlur}
+      className="relative inline-flex items-center gap-1.5"
+    >
       {/* Direct 1-click circular View-Transition Light / Dark toggle */}
       <button
         type="button"
@@ -76,13 +108,13 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
         className="wlm-pressable inline-flex items-center justify-center gap-1.5 rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 text-xs font-medium shadow-2xs"
         title={
           resolvedTheme === 'dark'
-            ? 'Switch to Sunlit Light mode'
-            : 'Switch to Twilight Dark mode'
+            ? 'Switch to Light mode'
+            : 'Switch to Dark mode'
         }
         aria-label={
           resolvedTheme === 'dark'
-            ? 'Switch to Sunlit Light mode'
-            : 'Switch to Twilight Dark mode'
+            ? 'Switch to Light mode'
+            : 'Switch to Dark mode'
         }
       >
         <span className="relative h-4 w-4 inline-flex items-center justify-center">
@@ -121,6 +153,7 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
 
       {/* Sensory Comfort popover trigger */}
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
@@ -140,13 +173,15 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
       <AnimatePresence>
         {open && (
           <motion.div
+            ref={popoverRef}
+            tabIndex={-1}
             role="dialog"
             aria-label="Display and sensory comfort settings"
             initial={{ opacity: 0, y: -6, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -4, scale: 0.98 }}
             transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-            className={`wlm-popover absolute top-full mt-2 z-50 w-76 max-w-[calc(100vw-2rem)] rounded-2xl p-4 space-y-4 ${
+            className={`wlm-popover absolute top-full mt-2 z-50 w-76 max-w-[calc(100vw-2rem)] rounded-2xl p-4 space-y-4 focus:outline-none ${
               align === 'left' ? 'left-0 origin-top-left' : 'right-0 origin-top-right'
             }`}
           >
@@ -223,7 +258,8 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
                   <span className="text-xs font-semibold text-ink">Calm Motion</span>
                 </div>
                 <p className="text-[11px] text-ink-muted mt-0.5 leading-snug">
-                  Turns off ambient nodes, springs, and wipes while keeping focus and loading cues.
+                  Turns off background motion and page transitions while keeping clear focus rings
+                  and loading indicators.
                   {systemPrefersReducedMotion ? ' (Matches system setting.)' : ''}
                 </p>
               </div>

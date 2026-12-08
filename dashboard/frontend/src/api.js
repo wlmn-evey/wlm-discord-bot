@@ -1,9 +1,10 @@
 export class ApiError extends Error {
-  constructor(message, { status = null, code = null } = {}) {
+  constructor(message, { status = null, code = null, retryAfter = null } = {}) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -115,7 +116,10 @@ export function resolveApiPath(path, options = {}) {
 
   const targetGid = explicitGid || activeGuildId;
   if (!targetGid) {
-    return { resolvedPath: path, headerGuildId: null };
+    throw new ApiError('No active Discord server is selected for this request.', {
+      status: 400,
+      code: 'missing_guild_scope',
+    });
   }
 
   const rest = path.slice('/api/'.length);
@@ -156,19 +160,69 @@ function fallbackHttpMessage(status, statusText) {
   }
 }
 
+function parseRetryAfterSeconds(headerValue) {
+  if (!headerValue) return null;
+  const trimmed = String(headerValue).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number.parseInt(trimmed, 10);
+    return Number.isFinite(secs) ? Math.max(1, secs) : null;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const deltaSecs = Math.ceil((dateMs - Date.now()) / 1000);
+    return Math.max(1, deltaSecs);
+  }
+  return null;
+}
+
+function formatRetryWait(seconds) {
+  if (seconds < 120) {
+    return `${seconds} second${seconds === 1 ? '' : 's'}`;
+  }
+  const mins = Math.ceil(seconds / 60);
+  return `${mins} minute${mins === 1 ? '' : 's'}`;
+}
+
+function enrichRateLimitDetail(detail, retryAfter, isFallback) {
+  if (!retryAfter) return detail;
+  const wait = formatRetryWait(retryAfter);
+  if (isFallback) {
+    return `Too many requests. Please wait ${wait} and try again.`;
+  }
+  if (/\b\d+\s*(second|sec|minute|min|s\b)/i.test(detail)) {
+    return detail;
+  }
+  const punctuated = /[.!?]$/.test(detail) ? detail : `${detail}.`;
+  return `${punctuated} Try again in ${wait}.`;
+}
+
 async function extractErrorInfo(response) {
   const fallback = fallbackHttpMessage(response.status, response.statusText);
-  const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  const rawText = await response.text().catch(() => '');
+  const contentType = (response.headers?.get?.('content-type') || '').toLowerCase();
+  const retryAfter =
+    response.status === 429
+      ? parseRetryAfterSeconds(response.headers?.get?.('retry-after'))
+      : null;
+  const rawText =
+    typeof response.text === 'function' ? await response.text().catch(() => '') : '';
   const trimmed = rawText.trim();
 
   if (!trimmed) {
-    return { detail: fallback, code: null };
+    return {
+      detail: enrichRateLimitDetail(fallback, retryAfter, true),
+      code: null,
+      retryAfter,
+    };
   }
 
   // Never dump reverse-proxy HTML error pages directly into banners/toasts.
   if (contentType.includes('text/html') || trimmed.startsWith('<')) {
-    return { detail: fallback, code: null };
+    return {
+      detail: enrichRateLimitDetail(fallback, retryAfter, true),
+      code: null,
+      retryAfter,
+    };
   }
 
   try {
@@ -177,18 +231,103 @@ async function extractErrorInfo(response) {
       const msg = data.error || data.detail || data.message;
       const code = typeof data.code === 'string' ? data.code : null;
       if (typeof msg === 'string' && msg.trim()) {
-        return { detail: msg.trim(), code };
+        return {
+          detail: enrichRateLimitDetail(msg.trim(), retryAfter, false),
+          code,
+          retryAfter,
+        };
       }
-      return { detail: fallback, code };
+      return {
+        detail: enrichRateLimitDetail(fallback, retryAfter, true),
+        code,
+        retryAfter,
+      };
     }
   } catch {
     // Plain-text error body; keep short non-HTML text or fall back if oversized
     if (trimmed.length <= 300) {
-      return { detail: trimmed, code: null };
+      return {
+        detail: enrichRateLimitDetail(trimmed, retryAfter, false),
+        code: null,
+        retryAfter,
+      };
     }
   }
 
-  return { detail: fallback, code: null };
+  return {
+    detail: enrichRateLimitDetail(fallback, retryAfter, true),
+    code: null,
+    retryAfter,
+  };
+}
+
+async function fetchWithNetworkGuard(url, init) {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    if (isAbortError(err)) {
+      throw err;
+    }
+    throw new ApiError('Unable to reach the server. Check your connection and try again.', {
+      status: 0,
+      code: 'network_error',
+    });
+  }
+}
+
+async function parseJsonResponse(response) {
+  if (response.status === 204 || response.status === 205) {
+    return null;
+  }
+
+  const contentType = (response.headers?.get?.('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html')) {
+    throw new ApiError('Received an unexpected response from the server. Please reload and try again.', {
+      status: response.status,
+      code: 'invalid_response',
+    });
+  }
+
+  if (typeof response.text === 'function') {
+    const raw = (await response.text()).trim();
+    if (!raw) {
+      return null;
+    }
+    if (raw.startsWith('<') || (contentType && !contentType.includes('json'))) {
+      try {
+        return JSON.parse(raw);
+      } catch {
+        throw new ApiError(
+          'Received an unexpected response from the server. Please reload and try again.',
+          { status: response.status, code: 'invalid_response' }
+        );
+      }
+    }
+    try {
+      return JSON.parse(raw);
+    } catch {
+      throw new ApiError('Received an invalid response from the server. Please try again.', {
+        status: response.status,
+        code: 'invalid_response',
+      });
+    }
+  }
+
+  if (contentType && !contentType.includes('json')) {
+    throw new ApiError('Received an unexpected response from the server. Please reload and try again.', {
+      status: response.status,
+      code: 'invalid_response',
+    });
+  }
+
+  try {
+    return await response.json();
+  } catch {
+    throw new ApiError('Received an invalid response from the server. Please try again.', {
+      status: response.status,
+      code: 'invalid_response',
+    });
+  }
 }
 
 export async function apiFetch(path, options = {}) {
@@ -217,24 +356,21 @@ export async function apiFetch(path, options = {}) {
     mergedHeaders['Content-Type'] = 'application/json';
   }
 
-  const response = await fetch(apiUrl(resolvedPath), {
+  const response = await fetchWithNetworkGuard(apiUrl(resolvedPath), {
     ...rest,
     credentials,
     headers: mergedHeaders,
   });
 
   if (!response.ok) {
-    const { detail, code } = await extractErrorInfo(response);
+    const { detail, code, retryAfter } = await extractErrorInfo(response);
     if (response.status === 401 && !suppressUnauthorized && unauthorizedHandler) {
       unauthorizedHandler(detail, code);
     }
-    throw new ApiError(detail, { status: response.status, code });
+    throw new ApiError(detail, { status: response.status, code, retryAfter });
   }
 
-  if (response.status === 204) {
-    return null;
-  }
-  return response.json();
+  return parseJsonResponse(response);
 }
 
 /**
@@ -255,7 +391,7 @@ export async function apiDownload(path, options = {}) {
 
   const { resolvedPath, headerGuildId } = resolveApiPath(path, { guildId, skipGuildScope });
 
-  const response = await fetch(apiUrl(resolvedPath), {
+  const response = await fetchWithNetworkGuard(apiUrl(resolvedPath), {
     method,
     credentials: 'include',
     signal,
@@ -267,11 +403,11 @@ export async function apiDownload(path, options = {}) {
   });
 
   if (!response.ok) {
-    const { detail, code } = await extractErrorInfo(response);
+    const { detail, code, retryAfter } = await extractErrorInfo(response);
     if (response.status === 401 && !suppressUnauthorized && unauthorizedHandler) {
       unauthorizedHandler(detail, code);
     }
-    throw new ApiError(detail, { status: response.status, code });
+    throw new ApiError(detail, { status: response.status, code, retryAfter });
   }
 
   const disposition = response.headers.get('Content-Disposition') || '';

@@ -17,6 +17,10 @@ export function isTopModal(id) {
   return modalStack.length > 0 && modalStack[modalStack.length - 1] === id;
 }
 
+export function hasOpenModal() {
+  return modalStack.length > 0;
+}
+
 /**
  * Registers an open modal/drawer on a shared LIFO stack and handles Escape
  * strictly for the topmost layer. While `busy` is true, Escape is consumed
@@ -42,14 +46,14 @@ export function useModalEscape(open, onClose, busy = false) {
       if (e.key !== 'Escape') return;
       if (!isTopModal(modalId)) return;
       e.preventDefault();
-      e.stopPropagation();
+      e.stopImmediatePropagation();
       if (!busyRef.current) {
         onCloseRef.current?.();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
       popModal(modalId);
     };
   }, [open, modalId]);

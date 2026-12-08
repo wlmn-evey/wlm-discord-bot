@@ -8,7 +8,7 @@ export function SkeletonCard({ lines = 2, className = '' }) {
   return (
     <div
       aria-hidden="true"
-      className={`wlm-surface p-5 space-y-3 ${className}`}
+      className={`wlm-ledger rounded-xl p-5 space-y-3 ${className}`}
     >
       <div className="flex items-center justify-between gap-3">
         <SkeletonLine className="h-3.5 w-28" />
@@ -20,10 +20,30 @@ export function SkeletonCard({ lines = 2, className = '' }) {
   );
 }
 
+export function LedgerSkeleton({ rows = 5, className = '', label = 'Loading...' }) {
+  return (
+    <div
+      role="status"
+      aria-label={label}
+      className={`wlm-ledger rounded-xl divide-y divide-line overflow-hidden ${className}`.trim()}
+    >
+      {Array.from({ length: Math.max(1, rows) }, (_, idx) => (
+        <div key={idx} className="px-5 py-3.5 flex items-center justify-between gap-4">
+          <div className="space-y-2 flex-1 min-w-0">
+            <SkeletonLine className="h-4 w-48 max-w-full" />
+            <SkeletonLine className="h-3 w-72 max-w-full" />
+          </div>
+          <SkeletonLine className="h-6 w-20 rounded-lg shrink-0" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function OverviewSkeleton() {
   return (
     <div role="status" aria-label="Loading server overview" className="space-y-6">
-      <div className="wlm-surface p-5 space-y-3">
+      <div className="wlm-ledger rounded-xl p-5 space-y-3">
         <SkeletonLine className="h-4 w-44" />
         <SkeletonLine className="h-3.5 w-72 max-w-full" />
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
@@ -36,7 +56,7 @@ export function OverviewSkeleton() {
         <SkeletonCard />
         <SkeletonCard />
       </div>
-      <div className="wlm-surface p-5 space-y-3">
+      <div className="wlm-ledger rounded-xl p-5 space-y-3">
         <SkeletonLine className="h-4 w-48" />
         <SkeletonLine className="h-12 w-full rounded-xl" />
         <SkeletonLine className="h-12 w-full rounded-xl" />

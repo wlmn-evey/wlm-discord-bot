@@ -1,23 +1,32 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
+  apiDownload,
   apiFetch,
   getActiveGuildId,
+  guildPath,
   isAbortError,
+  resolveApiPath,
   setActiveGuildId,
   setUnauthorizedHandler,
+  withGuildQuery,
 } from './api';
 import { safeHttpsUrl } from './utils/format';
 
-function mockJsonResponse(body, { status = 200, statusText = 'OK', contentType = 'application/json' } = {}) {
+function mockJsonResponse(
+  body,
+  { status = 200, statusText = 'OK', contentType = 'application/json', headers = {} } = {}
+) {
   const textBody = typeof body === 'string' ? body : JSON.stringify(body);
+  const allHeaders = new Headers({ 'content-type': contentType, ...headers });
   return {
     ok: status >= 200 && status < 300,
     status,
     statusText,
-    headers: new Headers({ 'content-type': contentType }),
+    headers: allHeaders,
     json: async () => (typeof body === 'string' ? JSON.parse(body) : body),
     text: async () => textBody,
+    blob: async () => new Blob([textBody], { type: contentType }),
   };
 }
 
@@ -51,11 +60,67 @@ describe('apiFetch guild scoping, AbortSignal, and ApiError parsing', () => {
     expect(init.headers['X-Requested-With']).toBe('fetch');
   });
 
+  it('rejects missing targetGid on guild-required staff paths before issuing fetch', async () => {
+    setActiveGuildId(null);
+
+    await expect(apiFetch('/api/overview')).rejects.toSatisfy((err) => {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.status).toBe(400);
+      expect(err.code).toBe('missing_guild_scope');
+      return true;
+    });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid snowflake values in setActiveGuildId and resolveApiPath', () => {
+    setActiveGuildId('not-a-snowflake');
+    expect(getActiveGuildId()).toBeNull();
+    setActiveGuildId('12345');
+    expect(getActiveGuildId()).toBeNull();
+    setActiveGuildId('  111111111111111111  ');
+    expect(getActiveGuildId()).toBe('111111111111111111');
+
+    expect(resolveApiPath('/api/overview', { skipGuildScope: true })).toEqual({
+      resolvedPath: '/api/overview',
+      headerGuildId: null,
+    });
+    expect(
+      resolveApiPath('/api/member/portal?tab=xp', { guildId: '222222222222222222' })
+    ).toEqual({
+      resolvedPath: '/api/member/portal?tab=xp&guild_id=222222222222222222',
+      headerGuildId: '222222222222222222',
+    });
+    expect(resolveApiPath('/api/member/portal', { guildId: 'bad-id' })).toEqual({
+      resolvedPath: '/api/member/portal',
+      headerGuildId: null,
+    });
+  });
+
+  it('builds guild-scoped routes and query strings via guildPath and withGuildQuery', () => {
+    expect(guildPath('111111111111111111', '/roles-permissions?user=42')).toBe(
+      '/g/111111111111111111/roles-permissions?user=42'
+    );
+    expect(guildPath('111111111111111111', 'channels')).toBe('/g/111111111111111111/channels');
+    expect(guildPath('111111111111111111', '/')).toBe('/g/111111111111111111');
+    expect(guildPath('invalid', '/members')).toBe('/members');
+    expect(guildPath(null, '')).toBe('/');
+
+    expect(withGuildQuery('/portal', '111111111111111111')).toBe(
+      '/portal?guild_id=111111111111111111'
+    );
+    expect(withGuildQuery('/portal?tab=xp#top', '111111111111111111')).toBe(
+      '/portal?tab=xp&guild_id=111111111111111111#top'
+    );
+    expect(
+      withGuildQuery('/portal?guild_id=999999999999999999', '111111111111111111')
+    ).toBe('/portal?guild_id=999999999999999999');
+    expect(withGuildQuery('/portal', 'invalid')).toBe('/portal');
+  });
+
   it('prefers explicit { guildId } override over activeGuildId (undo-toast cross-guild safety)', async () => {
     const originGuildId = '111111111111111111';
     const newlySelectedGuildId = '222222222222222222';
 
-    // Simulate switching to another server after an Undo toast was queued
     setActiveGuildId(newlySelectedGuildId);
     globalThis.fetch.mockResolvedValueOnce(mockJsonResponse({ reverted: true }));
 
@@ -72,7 +137,23 @@ describe('apiFetch guild scoping, AbortSignal, and ApiError parsing', () => {
     expect(init.headers['X-WLM-Guild-Id']).not.toBe(newlySelectedGuildId);
   });
 
-  it('forwards AbortSignal to fetch and identifies AbortError cleanly', async () => {
+  it('omits Content-Type header for FormData bodies while setting application/json for string bodies', async () => {
+    setActiveGuildId('111111111111111111');
+    const form = new FormData();
+    form.append('file', 'abc');
+
+    globalThis.fetch.mockResolvedValueOnce(mockJsonResponse({ uploaded: true }));
+    await apiFetch('/api/config/upload', { method: 'POST', body: form });
+    const [, formInit] = globalThis.fetch.mock.calls[0];
+    expect(formInit.headers['Content-Type']).toBeUndefined();
+
+    globalThis.fetch.mockResolvedValueOnce(mockJsonResponse({ saved: true }));
+    await apiFetch('/api/config', { method: 'PUT', body: JSON.stringify({ a: 1 }) });
+    const [, jsonInit] = globalThis.fetch.mock.calls[1];
+    expect(jsonInit.headers['Content-Type']).toBe('application/json');
+  });
+
+  it('normalizes offline/network fetch TypeErrors into ApiError while preserving AbortError', async () => {
     const controller = new AbortController();
     const abortErr = new DOMException('The operation was aborted.', 'AbortError');
     globalThis.fetch.mockRejectedValueOnce(abortErr);
@@ -89,9 +170,42 @@ describe('apiFetch guild scoping, AbortSignal, and ApiError parsing', () => {
     expect(caught).toBe(abortErr);
     expect(isAbortError(caught)).toBe(true);
     expect(isAbortError(new Error('network error'))).toBe(false);
+
+    globalThis.fetch.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(apiFetch('/api/status')).rejects.toSatisfy((err) => {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.status).toBe(0);
+      expect(err.code).toBe('network_error');
+      expect(err.message).toContain('Unable to reach the server');
+      return true;
+    });
   });
 
-  it('parses structured JSON ApiError payloads with status and code', async () => {
+  it('rejects unexpected HTML 200 proxy responses cleanly instead of throwing SyntaxError', async () => {
+    globalThis.fetch.mockResolvedValueOnce(
+      mockJsonResponse('<!doctype html><html><body>Captive Portal</body></html>', {
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+      })
+    );
+
+    await expect(apiFetch('/api/status')).rejects.toSatisfy((err) => {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.status).toBe(200);
+      expect(err.code).toBe('invalid_response');
+      expect(err.message).not.toContain('<html>');
+      return true;
+    });
+  });
+
+  it('handles empty 200 bodies cleanly as null', async () => {
+    globalThis.fetch.mockResolvedValueOnce(
+      mockJsonResponse('', { status: 200, contentType: 'application/json' })
+    );
+    await expect(apiFetch('/api/status')).resolves.toBeNull();
+  });
+
+  it('parses structured JSON ApiError payloads and enriches HTTP 429 with Retry-After', async () => {
     globalThis.fetch.mockResolvedValueOnce(
       mockJsonResponse(
         { error: 'Donations are disabled on this server.', code: 'donations_not_enabled_for_guild' },
@@ -107,9 +221,41 @@ describe('apiFetch guild scoping, AbortSignal, and ApiError parsing', () => {
       expect(err.code).toBe('donations_not_enabled_for_guild');
       return true;
     });
+
+    globalThis.fetch.mockResolvedValueOnce(
+      mockJsonResponse(
+        { error: 'Rate limit exceeded', code: 'rate_limited' },
+        { status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': '45' } }
+      )
+    );
+
+    await expect(apiFetch('/api/status')).rejects.toSatisfy((err) => {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.status).toBe(429);
+      expect(err.retryAfter).toBe(45);
+      expect(err.message).toContain('45 seconds');
+      return true;
+    });
+
+    const futureDate = new Date(Date.now() + 180_000).toUTCString();
+    globalThis.fetch.mockResolvedValueOnce(
+      mockJsonResponse('', {
+        status: 429,
+        statusText: 'Too Many Requests',
+        contentType: 'text/plain',
+        headers: { 'Retry-After': futureDate },
+      })
+    );
+    await expect(apiFetch('/api/status')).rejects.toSatisfy((err) => {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.status).toBe(429);
+      expect(err.retryAfter).toBeGreaterThanOrEqual(120);
+      expect(err.message).toMatch(/minutes?/);
+      return true;
+    });
   });
 
-  it('falls back cleanly on reverse-proxy HTML 502 responses without leaking raw markup', async () => {
+  it('falls back cleanly on reverse-proxy HTML 502 and oversized (>300 char) plain-text errors', async () => {
     globalThis.fetch.mockResolvedValueOnce(
       mockJsonResponse('<html><body><h1>502 Bad Gateway</h1></body></html>', {
         status: 502,
@@ -126,9 +272,26 @@ describe('apiFetch guild scoping, AbortSignal, and ApiError parsing', () => {
       expect(err.message).not.toContain('<html>');
       return true;
     });
+
+    globalThis.fetch.mockResolvedValueOnce(
+      mockJsonResponse('x'.repeat(350), {
+        status: 500,
+        statusText: 'Internal Server Error',
+        contentType: 'text/plain',
+      })
+    );
+
+    await expect(apiFetch('/api/status')).rejects.toSatisfy((err) => {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.status).toBe(500);
+      expect(err.message).toContain('unexpected error');
+      expect(err.message.length).toBeLessThan(120);
+      return true;
+    });
   });
 
   it('invokes unauthorizedHandler on 401 unless suppressUnauthorized is true', async () => {
+    setActiveGuildId('111111111111111111');
     const onUnauth = vi.fn();
     setUnauthorizedHandler(onUnauth);
 
@@ -160,6 +323,40 @@ describe('apiFetch guild scoping, AbortSignal, and ApiError parsing', () => {
 
     const result = await apiFetch('/api/auth/logout', { method: 'POST' });
     expect(result).toBeNull();
+  });
+
+  it('handles apiDownload 401 handler, error payloads, and network errors cleanly', async () => {
+    setActiveGuildId('111111111111111111');
+    const onUnauth = vi.fn();
+    setUnauthorizedHandler(onUnauth);
+
+    globalThis.fetch.mockResolvedValueOnce(
+      mockJsonResponse({ error: 'Re-authenticate to export', code: 'session_expired' }, { status: 401 })
+    );
+    await expect(apiDownload('/api/audit-log/export.csv')).rejects.toSatisfy((err) => {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.status).toBe(401);
+      expect(err.message).toBe('Re-authenticate to export');
+      return true;
+    });
+    expect(onUnauth).toHaveBeenCalledWith('Re-authenticate to export', 'session_expired');
+
+    onUnauth.mockClear();
+    globalThis.fetch.mockResolvedValueOnce(
+      mockJsonResponse({ error: 'Not authorized' }, { status: 401 })
+    );
+    await expect(
+      apiDownload('/api/audit-log/export.csv', { suppressUnauthorized: true })
+    ).rejects.toThrow('Not authorized');
+    expect(onUnauth).not.toHaveBeenCalled();
+
+    globalThis.fetch.mockRejectedValueOnce(new TypeError('NetworkError'));
+    await expect(apiDownload('/api/audit-log/export.csv')).rejects.toSatisfy((err) => {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.status).toBe(0);
+      expect(err.code).toBe('network_error');
+      return true;
+    });
   });
 });
 

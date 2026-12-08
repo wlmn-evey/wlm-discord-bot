@@ -1,6 +1,7 @@
 import React, {
   Suspense,
   lazy,
+  useContext,
   useState,
   useEffect,
   useLayoutEffect,
@@ -13,6 +14,7 @@ import {
   Route,
   Navigate,
   Link,
+  UNSAFE_NavigationContext,
   useLocation,
   useNavigate,
   useParams,
@@ -20,7 +22,10 @@ import {
 } from 'react-router-dom';
 import { motion } from 'motion/react';
 import {
+  ArrowPathIcon,
   ArrowRightIcon,
+  ArrowTopRightOnSquareIcon,
+  ExclamationTriangleIcon,
 } from '@heroicons/react/24/outline';
 import BrandLogo from './components/BrandLogo';
 import ComfortControls from './components/ComfortControls';
@@ -28,6 +33,9 @@ import MolecularField from './components/MolecularField';
 import ConfigError from './components/ConfigError';
 import ConfirmDialog from './components/ConfirmDialog';
 import ErrorBoundary from './components/ErrorBoundary';
+import ModalPortal from './components/ModalPortal';
+import { hasOpenModal, useModalEscape } from './components/modalStack';
+import { useFocusTrap } from './hooks/useFocusTrap';
 import { useToast } from './context/ToastContext';
 import { ToastProvider } from './context/ToastProvider';
 import { PreferencesProvider } from './context/PreferencesProvider';
@@ -80,7 +88,7 @@ function FullPageFallback() {
     <div
       role="status"
       aria-label="Loading page"
-      className="wlm-atelier-bg text-ink min-h-screen flex flex-col items-center justify-center gap-4 p-6"
+      className="bg-canvas text-ink min-h-screen flex flex-col items-center justify-center gap-4 p-6"
     >
       <BrandLogo className="h-14 w-auto opacity-95" />
       <p className="text-sm text-ink-muted">Loading view...</p>
@@ -101,23 +109,23 @@ function SectionRouteFallback() {
         <div className="wlm-skeleton h-4 w-96 max-w-full" />
       </div>
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="wlm-surface p-5 space-y-3">
+        <div className="wlm-ledger rounded-xl p-5 space-y-3">
           <div className="wlm-skeleton h-4 w-28" />
           <div className="wlm-skeleton h-8 w-20" />
           <div className="wlm-skeleton h-3 w-full" />
         </div>
-        <div className="wlm-surface p-5 space-y-3">
+        <div className="wlm-ledger rounded-xl p-5 space-y-3">
           <div className="wlm-skeleton h-4 w-32" />
           <div className="wlm-skeleton h-8 w-24" />
           <div className="wlm-skeleton h-3 w-full" />
         </div>
-        <div className="wlm-surface p-5 space-y-3">
+        <div className="wlm-ledger rounded-xl p-5 space-y-3">
           <div className="wlm-skeleton h-4 w-24" />
           <div className="wlm-skeleton h-8 w-16" />
           <div className="wlm-skeleton h-3 w-full" />
         </div>
       </div>
-      <div className="wlm-surface p-6 space-y-3">
+      <div className="wlm-ledger rounded-xl p-6 space-y-3">
         <div className="wlm-skeleton h-5 w-44" />
         <div className="wlm-skeleton h-14 w-full" />
         <div className="wlm-skeleton h-14 w-full" />
@@ -153,17 +161,304 @@ function extractGuildSubpath(pathname, guildId) {
   return rest === '' ? '/' : rest.replace(/\/+$/, '') || '/';
 }
 
-function useQuickJumpShortcut(onOpen) {
+function buildStaffLoginHref(pathname, search = '') {
+  const candidate = `${pathname || '/'}${search || ''}`;
+  if (candidate && candidate !== '/' && candidate.startsWith('/') && !candidate.startsWith('//')) {
+    return apiUrl(`/api/auth/login?return_to=${encodeURIComponent(candidate)}`);
+  }
+  return apiUrl('/api/auth/login');
+}
+
+function resolveTargetPathname(to, currentPathname) {
+  if (typeof to === 'string') {
+    if (!to) return currentPathname;
+    try {
+      const base = new URL(currentPathname || '/', 'http://localhost');
+      return new URL(to, base).pathname.replace(/\/+$/, '') || '/';
+    } catch {
+      return to.split(/[?#]/)[0].replace(/\/+$/, '') || '/';
+    }
+  }
+  if (to && typeof to === 'object' && typeof to.pathname === 'string') {
+    return to.pathname.replace(/\/+$/, '') || '/';
+  }
+  return currentPathname;
+}
+
+function useQuickJumpShortcut(onOpen, isQuickJumpOpen = false) {
   useEffect(() => {
     const onKeyDown = (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (!isQuickJumpOpen && hasOpenModal()) {
+          return;
+        }
         e.preventDefault();
         onOpen();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onOpen]);
+  }, [onOpen, isQuickJumpOpen]);
+}
+
+function useDirtyNavigationBlocker(isDirty, location, onBlock, bypassGuardRef) {
+  const navCtx = useContext(UNSAFE_NavigationContext);
+  const navigator = navCtx?.navigator;
+  const onBlockRef = useRef(onBlock);
+  onBlockRef.current = onBlock;
+
+  const currentPathname = (location.pathname || '/').replace(/\/+$/, '') || '/';
+  const currentFullUrl = `${location.pathname}${location.search || ''}${location.hash || ''}`;
+  const lastHistoryStateRef = useRef(
+    typeof window !== 'undefined' ? window.history.state : null
+  );
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      lastHistoryStateRef.current = window.history.state;
+    }
+  }, [location.pathname, location.search, location.hash]);
+
+  useEffect(() => {
+    if (!isDirty || !navigator) return undefined;
+
+    const origPush = typeof navigator.push === 'function' ? navigator.push : null;
+    const origReplace = typeof navigator.replace === 'function' ? navigator.replace : null;
+    const origGo = typeof navigator.go === 'function' ? navigator.go : null;
+
+    if (origPush) {
+      navigator.push = function guardedPush(to, state, opts) {
+        if (bypassGuardRef.current) {
+          return origPush.call(navigator, to, state, opts);
+        }
+        const nextPath = resolveTargetPathname(to, currentPathname);
+        if (nextPath === currentPathname) {
+          return origPush.call(navigator, to, state, opts);
+        }
+        onBlockRef.current({
+          run: () => origPush.call(navigator, to, state, opts),
+        });
+        return undefined;
+      };
+    }
+
+    if (origReplace) {
+      navigator.replace = function guardedReplace(to, state, opts) {
+        if (bypassGuardRef.current) {
+          return origReplace.call(navigator, to, state, opts);
+        }
+        const nextPath = resolveTargetPathname(to, currentPathname);
+        if (nextPath === currentPathname) {
+          return origReplace.call(navigator, to, state, opts);
+        }
+        onBlockRef.current({
+          run: () => origReplace.call(navigator, to, state, opts),
+        });
+        return undefined;
+      };
+    }
+
+    if (origGo) {
+      navigator.go = function guardedGo(delta) {
+        if (bypassGuardRef.current || delta === 0) {
+          return origGo.call(navigator, delta);
+        }
+        onBlockRef.current({
+          run: () => origGo.call(navigator, delta),
+        });
+        return undefined;
+      };
+    }
+
+    const handlePopState = (e) => {
+      if (bypassGuardRef.current) return;
+      const nextPath = (window.location.pathname || '/').replace(/\/+$/, '') || '/';
+      if (nextPath === currentPathname) return;
+      const targetUrl = `${window.location.pathname}${window.location.search || ''}${window.location.hash || ''}`;
+      e.stopImmediatePropagation();
+      try {
+        window.history.pushState(lastHistoryStateRef.current, '', currentFullUrl);
+      } catch {
+        // Ignore restricted history API contexts
+      }
+      onBlockRef.current({
+        run: () => {
+          if (origReplace) {
+            origReplace.call(navigator, targetUrl);
+          } else if (origPush) {
+            origPush.call(navigator, targetUrl);
+          }
+        },
+      });
+    };
+
+    window.addEventListener('popstate', handlePopState, true);
+
+    return () => {
+      window.removeEventListener('popstate', handlePopState, true);
+      if (origPush) navigator.push = origPush;
+      if (origReplace) navigator.replace = origReplace;
+      if (origGo) navigator.go = origGo;
+    };
+  }, [isDirty, navigator, currentPathname, currentFullUrl, bypassGuardRef]);
+}
+
+function SessionReauthModal({ open, detail, loginHref, onRecovered, onSignOutToLogin }) {
+  const panelRef = useRef(null);
+  const [checking, setChecking] = useState(false);
+  const [statusMessage, setStatusMessage] = useState(null);
+  const inFlightRef = useRef(false);
+
+  useFocusTrap(panelRef, open);
+  useModalEscape(open, () => {}, true);
+
+  const checkSession = useCallback(
+    async ({ silent = false } = {}) => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      if (!silent) {
+        setChecking(true);
+        setStatusMessage(null);
+      }
+      try {
+        const me = await apiFetch('/api/auth/me', { suppressUnauthorized: true });
+        if (me) {
+          setStatusMessage(null);
+          onRecovered(me);
+        }
+      } catch (err) {
+        if (!silent) {
+          setStatusMessage(
+            err?.status === 401
+              ? 'Still signed out. Finish signing in with Discord in the other tab, then click Resume Session.'
+              : err?.message || 'Could not check your session right now. Please try again.'
+          );
+        }
+      } finally {
+        inFlightRef.current = false;
+        if (!silent) {
+          setChecking(false);
+        }
+      }
+    },
+    [onRecovered]
+  );
+
+  useEffect(() => {
+    if (!open) {
+      setStatusMessage(null);
+      setChecking(false);
+      return undefined;
+    }
+    const onFocusOrVisible = () => {
+      if (!document.hidden) {
+        checkSession({ silent: true });
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    const pollId = window.setInterval(() => {
+      if (!document.hidden) {
+        checkSession({ silent: true });
+      }
+    }, 4000);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.clearInterval(pollId);
+    };
+  }, [open, checkSession]);
+
+  if (!open) return null;
+
+  return (
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-[75] flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="session-reauth-title"
+      >
+        <div
+          className="fixed inset-0 backdrop-blur-[2px]"
+          style={{ backgroundColor: 'var(--scrim)' }}
+          aria-hidden="true"
+        />
+        <div
+          ref={panelRef}
+          tabIndex={-1}
+          className="wlm-popover relative z-10 w-full max-w-md rounded-2xl p-6 space-y-4 focus:outline-none"
+        >
+          <div className="flex items-start gap-3">
+            <div className="p-2.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink shrink-0">
+              <ExclamationTriangleIcon className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <h2
+                id="session-reauth-title"
+                className="font-display text-lg font-bold text-ink tracking-tight"
+              >
+                Session Expired
+              </h2>
+              <p className="text-sm text-ink-secondary mt-1 leading-relaxed">
+                {detail ||
+                  'Your staff session ended, but your open page and any unsaved edits are still preserved behind this dialog.'}
+              </p>
+            </div>
+          </div>
+
+          <p className="text-xs text-ink-muted leading-relaxed">
+            Sign back in with Discord in a new tab so your current edits stay untouched, then
+            return here to resume automatically.
+          </p>
+
+          {statusMessage && (
+            <div
+              role="status"
+              className="rounded-xl bg-ochre-bg border border-ochre-border px-3.5 py-2.5 text-xs text-ochre-ink"
+            >
+              {statusMessage}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+            <a
+              href={loginHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="wlm-pressable inline-flex items-center justify-center gap-1.5 rounded-xl bg-accent hover:bg-accent-hover text-on-accent text-sm font-semibold px-4 py-2.5"
+            >
+              <span>Sign in in New Tab</span>
+              <ArrowTopRightOnSquareIcon className="h-4 w-4" aria-hidden="true" />
+            </a>
+            <button
+              type="button"
+              disabled={checking}
+              onClick={() => checkSession({ silent: false })}
+              className="wlm-pressable inline-flex items-center justify-center gap-1.5 rounded-xl border border-line bg-card hover:bg-hover text-ink text-sm font-semibold px-4 py-2.5 disabled:opacity-50"
+            >
+              <ArrowPathIcon
+                className={`h-4 w-4 ${checking ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{checking ? 'Checking...' : 'Resume Session'}</span>
+            </button>
+          </div>
+
+          <div className="pt-2 border-t border-line flex items-center justify-between gap-2 text-xs">
+            <span className="text-ink-muted">Want to discard unsaved work instead?</span>
+            <button
+              type="button"
+              onClick={onSignOutToLogin}
+              className="font-semibold text-clay-ink hover:underline"
+            >
+              Go to Sign-In Screen
+            </button>
+          </div>
+        </div>
+      </div>
+    </ModalPortal>
+  );
 }
 
 function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentSection, children }) {
@@ -175,7 +470,7 @@ function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentS
   const location = useLocation();
 
   const toggleQuickJump = useCallback(() => setQuickJumpOpen((v) => !v), []);
-  useQuickJumpShortcut(toggleQuickJump);
+  useQuickJumpShortcut(toggleQuickJump, quickJumpOpen);
 
   useEffect(() => {
     if (mainRef.current) {
@@ -186,7 +481,7 @@ function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentS
   const openSessions = status?.auth_required ? () => setSessionsOpen(true) : null;
 
   return (
-    <div className="flex h-screen wlm-atelier-bg text-ink overflow-hidden">
+    <div className="flex h-screen bg-canvas text-ink overflow-hidden">
       <a
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[80] focus:px-3.5 focus:py-2 focus:rounded-xl focus:bg-accent focus:text-on-accent focus:text-sm focus:font-semibold"
@@ -231,7 +526,7 @@ function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentS
             key={location.pathname}
             variant="section"
             title="This view ran into a snag"
-            description="An unexpected display error occurred in this view. Your session is safe — try again or choose another section from the sidebar."
+            description="An unexpected display error occurred in this view. Your session is safe. Try again or choose another section from the sidebar."
           >
             <Suspense fallback={<SectionRouteFallback />}>{children}</Suspense>
           </ErrorBoundary>
@@ -268,7 +563,8 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
   const [hasUnsavedConfig, setHasUnsavedConfig] = useState(false);
   const [hasUnsavedRoles, setHasUnsavedRoles] = useState(false);
   const [hasUnsavedChannels, setHasUnsavedChannels] = useState(false);
-  const [pendingHref, setPendingHref] = useState(null);
+  const [pendingNav, setPendingNav] = useState(null);
+  const bypassGuardRef = useRef(false);
   const mainRef = useRef(null);
   const { guildName, error: metadataError, loading: metadataLoading, refreshMetadata } = useGuildMetadata();
   const { connectedGuilds, isBotOwner } = useGuilds();
@@ -277,7 +573,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
   const navigate = useNavigate();
 
   const toggleQuickJump = useCallback(() => setQuickJumpOpen((v) => !v), []);
-  useQuickJumpShortcut(toggleQuickJump);
+  useQuickJumpShortcut(toggleQuickJump, quickJumpOpen);
 
   useEffect(() => {
     if (mainRef.current) {
@@ -294,7 +590,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
     () => ({
       ...user,
       guild_id: guildId,
-      capabilities: activeGuild?.capabilities || user?.capabilities,
+      capabilities: activeGuild?.capabilities || null,
     }),
     [user, guildId, activeGuild]
   );
@@ -329,24 +625,15 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [isDirty]);
 
+  useDirtyNavigationBlocker(isDirty, location, setPendingNav, bypassGuardRef);
+
   const handleGuardedNavigate = (href) => {
-    if (hasUnsavedConfig && subPath === '/configuration' && href !== `/g/${guildId}/configuration`) {
-      setPendingHref(href);
-      return false;
-    }
-    if (
-      hasUnsavedRoles &&
-      subPath === '/roles-permissions' &&
-      href !== `/g/${guildId}/roles-permissions`
-    ) {
-      setPendingHref(href);
-      return false;
-    }
-    if (hasUnsavedChannels && subPath === '/channels' && href !== `/g/${guildId}/channels`) {
-      setPendingHref(href);
-      return false;
-    }
-    return true;
+    if (!isDirty) return true;
+    const nextPath = resolveTargetPathname(href, location.pathname);
+    const currentPath = (location.pathname || '/').replace(/\/+$/, '') || '/';
+    if (nextPath === currentPath) return true;
+    setPendingNav({ run: () => navigate(href) });
+    return false;
   };
 
   const caps = effectiveUser?.capabilities;
@@ -361,7 +648,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
   const guildHome = `/g/${guildId}`;
 
   return (
-    <div className="flex h-screen wlm-atelier-bg text-ink overflow-hidden">
+    <div className="flex h-screen bg-canvas text-ink overflow-hidden">
       <a
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[80] focus:px-3.5 focus:py-2 focus:rounded-xl focus:bg-accent focus:text-on-accent focus:text-sm focus:font-semibold"
@@ -440,7 +727,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
             key={location.pathname}
             variant="section"
             title="This section ran into a snag"
-            description="An unexpected display error occurred on this page. Your navigation and other tools are unaffected — try again or switch sections."
+            description="An unexpected display error occurred on this page. Your navigation and other tools are unaffected. Try again or switch sections."
           >
               <Suspense fallback={<SectionRouteFallback />}>
                 <Routes>
@@ -600,7 +887,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
         </Suspense>
       )}
       <ConfirmDialog
-        open={Boolean(pendingHref)}
+        open={Boolean(pendingNav)}
         variant="warning"
         title="Leave without saving changes?"
         description={
@@ -613,15 +900,22 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
         confirmLabel="Discard Changes"
         cancelLabel="Stay Here"
         onConfirm={() => {
-          const dest = pendingHref;
-          setPendingHref(null);
+          const action = pendingNav;
+          setPendingNav(null);
+          bypassGuardRef.current = true;
           setHasUnsavedConfig(false);
           setHasUnsavedRoles(false);
           setHasUnsavedChannels(false);
           setMobileMenuOpen(false);
-          if (dest) navigate(dest);
+          try {
+            action?.run?.();
+          } finally {
+            queueMicrotask(() => {
+              bypassGuardRef.current = false;
+            });
+          }
         }}
-        onCancel={() => setPendingHref(null)}
+        onCancel={() => setPendingNav(null)}
       />
     </div>
   );
@@ -629,31 +923,48 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
 
 function GuildScopedRoute({ status, user, onLogout, onSignedOutEverywhere }) {
   const { guildId } = useParams();
-  const { connectedGuilds, loadedOnce, selectGuild } = useGuilds();
+  const { connectedGuilds, guildsLoaded, loadedOnce, selectGuild } = useGuilds();
+  const isGuildsReady = guildsLoaded ?? loadedOnce;
   const validSnowflake = Boolean(guildId && /^\d{15,22}$/.test(guildId));
+  const activeGuild = validSnowflake
+    ? connectedGuilds.find((g) => g.guild_id === guildId) || null
+    : null;
+  const authorized = Boolean(validSnowflake && isGuildsReady && activeGuild);
 
-  // Set module-level guild scope in layout phase before child effects issue fetches,
+  // Set module-level guild scope only after guild access is verified,
   // and clear it cleanly when leaving the guild-scoped route.
   useLayoutEffect(() => {
-    if (!validSnowflake) return undefined;
+    if (!authorized) return undefined;
     setActiveGuildId(guildId);
     return () => {
       setActiveGuildId(null);
     };
-  }, [guildId, validSnowflake]);
+  }, [guildId, authorized]);
 
   useEffect(() => {
-    if (validSnowflake) {
+    if (authorized) {
       selectGuild(guildId);
     }
-  }, [guildId, validSnowflake, selectGuild]);
+  }, [guildId, authorized, selectGuild]);
 
   if (!validSnowflake) {
     return <Navigate to="/servers" replace />;
   }
 
-  const activeGuild = connectedGuilds.find((g) => g.guild_id === guildId) || null;
-  if (loadedOnce && !activeGuild) {
+  if (!isGuildsReady) {
+    return (
+      <div
+        role="status"
+        aria-label="Verifying server access"
+        className="bg-canvas text-ink h-screen flex flex-col items-center justify-center gap-4 p-6"
+      >
+        <BrandLogo className="h-16 w-auto opacity-95" />
+        <p className="text-sm text-ink-muted">Loading server access...</p>
+      </div>
+    );
+  }
+
+  if (!activeGuild) {
     return <Navigate to="/servers" replace />;
   }
 
@@ -690,7 +1001,7 @@ function LegacyGuildRedirect({ subPath = '' }) {
 
   if (!loadedOnce && connectedGuilds.length === 0) {
     return (
-      <div className="wlm-atelier-bg text-ink h-screen flex flex-col items-center justify-center gap-4 p-6">
+      <div className="bg-canvas text-ink h-screen flex flex-col items-center justify-center gap-4 p-6">
         <BrandLogo className="h-16 w-auto opacity-95" />
         <p className="text-sm text-ink-muted">Loading your Discord servers...</p>
       </div>
@@ -759,13 +1070,18 @@ function AuthenticatedApp({ status, user, onLogout, onSignedOutEverywhere }) {
 
 function AppInner() {
   const toast = useToast();
+  const location = useLocation();
   const [status, setStatus] = useState(null);
   const [user, setUser] = useState(null);
+  const userRef = useRef(null);
+  const [reauthPrompt, setReauthPrompt] = useState(null);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [staffAccessDenied, setStaffAccessDenied] = useState(false);
   const [localAuthBlockedMessage, setLocalAuthBlockedMessage] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+
+  userRef.current = user;
 
   const [searchParams, setSearchParams] = useSearchParams();
   const [authErrorParam] = useState(() => searchParams.get('auth_error'));
@@ -779,16 +1095,34 @@ function AppInner() {
 
   useEffect(() => {
     setUnauthorizedHandler((detail, code) => {
-      setUser(null);
-      setActiveGuildId(null);
       if (code === 'local_bypass_rejected') {
+        setUser(null);
+        setActiveGuildId(null);
+        setReauthPrompt(null);
         setLocalAuthBlockedMessage(
           detail || 'Local development bypass cannot be used through proxies or non-loopback hosts.'
         );
         setSessionExpired(false);
-      } else {
-        setSessionExpired(true);
+        setStaffAccessDenied(false);
+        return;
       }
+
+      if (userRef.current) {
+        // Keep the active workspace mounted so unsaved edits are preserved while re-authenticating.
+        setReauthPrompt((prev) =>
+          prev || {
+            detail:
+              detail ||
+              'Your staff session expired. Sign in again in a new tab to resume without losing unsaved edits.',
+            code: code || null,
+          }
+        );
+        return;
+      }
+
+      setUser(null);
+      setActiveGuildId(null);
+      setSessionExpired(true);
       setStaffAccessDenied(false);
     });
     return () => setUnauthorizedHandler(null);
@@ -875,6 +1209,7 @@ function AppInner() {
       await apiFetch('/api/auth/logout', { method: 'POST', suppressUnauthorized: true });
       setUser(null);
       setActiveGuildId(null);
+      setReauthPrompt(null);
       setSessionExpired(false);
       setStaffAccessDenied(false);
     } catch (e) {
@@ -885,23 +1220,44 @@ function AppInner() {
   const handleSignedOutEverywhere = () => {
     setUser(null);
     setActiveGuildId(null);
+    setReauthPrompt(null);
     setSessionExpired(false);
     setStaffAccessDenied(false);
     toast.success('Signed out of all active browsers.');
   };
 
+  const handleReauthRecovered = useCallback(
+    (freshUser) => {
+      setUser(freshUser);
+      setReauthPrompt(null);
+      setSessionExpired(false);
+      toast.success('Session restored. You can continue your work.');
+    },
+    [toast]
+  );
+
+  const handleLeaveToSignIn = useCallback(() => {
+    setReauthPrompt(null);
+    setUser(null);
+    setActiveGuildId(null);
+    setSessionExpired(true);
+    setStaffAccessDenied(false);
+  }, []);
+
+  const staffLoginHref = buildStaffLoginHref(location.pathname, location.search);
+
   if (loading) {
     return (
-      <div className="wlm-atelier-bg text-ink h-screen flex flex-col items-center justify-center gap-4 p-6">
+      <div className="bg-canvas text-ink h-screen flex flex-col items-center justify-center gap-4 p-6">
         <BrandLogo className="h-18 w-auto opacity-95" />
-        <p className="text-sm text-ink-muted">Loading WLM Staff Dashboard...</p>
+        <p className="text-sm text-ink-muted">Loading WLM Staff Console...</p>
       </div>
     );
   }
 
   if (error) {
     return (
-      <div className="wlm-atelier-bg text-ink h-screen flex flex-col items-center justify-center p-6 relative">
+      <div className="bg-canvas text-ink h-screen flex flex-col items-center justify-center p-6 relative">
         <div className="fixed top-4 right-4 z-30">
           <ComfortControls />
         </div>
@@ -909,7 +1265,7 @@ function AppInner() {
           initial={{ opacity: 0, y: 12, scale: 0.985 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           transition={{ duration: 0.36, ease: [0.16, 1, 0.3, 1] }}
-          className="wlm-surface p-7 max-w-lg w-full space-y-4"
+          className="wlm-ledger rounded-xl p-7 max-w-lg w-full space-y-4"
         >
           <BrandLogo className="h-12 w-auto" />
           <div>
@@ -938,7 +1294,7 @@ function AppInner() {
 
   if (status && !status.auth_required && !user) {
     return (
-      <div className="min-h-screen wlm-atelier-bg text-ink flex items-center justify-center p-4 relative">
+      <div className="min-h-screen bg-canvas text-ink flex items-center justify-center p-4 relative">
         <div className="fixed top-4 right-4 z-30">
           <ComfortControls />
         </div>
@@ -946,7 +1302,7 @@ function AppInner() {
           initial={{ opacity: 0, y: 12, scale: 0.985 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           transition={{ duration: 0.36, ease: [0.16, 1, 0.3, 1] }}
-          className="wlm-surface p-7 sm:p-8 max-w-lg w-full space-y-4"
+          className="wlm-ledger rounded-xl p-7 sm:p-8 max-w-lg w-full space-y-4"
         >
           <BrandLogo className="h-12 w-auto" />
           <div>
@@ -972,7 +1328,7 @@ function AppInner() {
 
   if (status && status.auth_required && !user) {
     const portalLinks = [
-      { num: '01', to: '/portal', label: 'Member Hub', desc: '14-day XP ledger, Tomato pouch & activity' },
+      { num: '01', to: '/portal', label: 'Member Hub', desc: '14-day XP chart, Tomato Bag & activity' },
       { num: '02', to: '/leaderboard', label: 'Leaderboards', desc: 'Public XP & 11-category Tomato rankings' },
       { num: '03', to: '/profile', label: 'Community Profile', desc: 'Bio, pronouns, timezone & birthday' },
       { num: '04', to: '/privacy', label: 'Privacy Settings', desc: 'Data exports, consents & granular opt-outs' },
@@ -992,7 +1348,7 @@ function AppInner() {
                   Wanna Learn More Network
                 </span>
                 <span className="font-mono text-[11px] text-ink-muted block">
-                  Staff Console &amp; Member Atlas
+                  Staff Console &amp; Member Hub
                 </span>
               </div>
             </div>
@@ -1017,22 +1373,22 @@ function AppInner() {
           </div>
         </header>
 
-        {/* Main Asymmetric Printshop Atlas Entry */}
+        {/* Main Asymmetric Entry */}
         <main className="flex-1 flex items-center justify-center px-4 sm:px-6 py-8 sm:py-12">
           <div className="w-full max-w-[1160px] border border-line rounded-2xl overflow-hidden grid grid-cols-1 lg:grid-cols-12">
-            {/* Left 7 Cols: Drenched Deep Lagoon Staff & Community Entry */}
+            {/* Left 7 Cols: Deep Lagoon Staff & Community Entry */}
             <section className="lg:col-span-7 wlm-band-lagoon relative overflow-hidden p-7 sm:p-10 flex flex-col justify-between gap-8">
               <MolecularField density={18} />
               <div className="relative z-10 space-y-5">
                 <p className="font-mono text-xs font-semibold uppercase tracking-[0.12em] text-band-lagoon-muted">
-                  WLMN / Community Operations
+                  WLMN / Staff Console
                 </p>
                 <h1 className="font-atlas text-3xl sm:text-4xl font-extrabold tracking-tight text-band-lagoon-ink leading-[1.12]">
-                  A calm command center for a busy learning network.
+                  Manage your Discord community without the clutter.
                 </h1>
                 <p className="text-base text-band-lagoon-muted leading-relaxed max-w-[54ch]">
-                  Sign in with Discord to triage member flags, welcome newcomers, inspect channel
-                  health in the SAM Observatory, and manage connected sister servers.
+                  Sign in with Discord to triage member flags, welcome newcomers, inspect Channel
+                  Health, and manage connected sister servers.
                 </p>
 
                 <div className="space-y-2.5">
@@ -1075,7 +1431,7 @@ function AppInner() {
                 {status.oauth_configured ? (
                   <div className="flex flex-wrap items-center gap-3 pt-1">
                     <a
-                      href={apiUrl('/api/auth/login')}
+                      href={staffLoginHref}
                       className="group wlm-pressable inline-flex items-center justify-center gap-2 rounded-xl bg-band-lagoon-ink text-band-lagoon font-semibold py-3.5 px-6 text-sm hover:opacity-95 transition-opacity"
                     >
                       <span>Sign in with Discord</span>
@@ -1109,11 +1465,11 @@ function AppInner() {
               </div>
 
               <div className="relative z-10 pt-5 border-t border-band-lagoon-line/70 flex flex-wrap items-center gap-x-5 gap-y-2 font-mono text-xs text-band-lagoon-muted">
-                <span>Built-in Calm Motion</span>
+                <span>Calm Motion</span>
                 <span aria-hidden="true">·</span>
-                <span>Daylight &amp; Twilight Themes</span>
+                <span>Light &amp; Dark Themes</span>
                 <span aria-hidden="true">·</span>
-                <span>Atkinson Hyperlegible Type</span>
+                <span>High-Legibility Text</span>
               </div>
             </section>
 
@@ -1187,6 +1543,13 @@ function AppInner() {
         user={user}
         onLogout={handleLogout}
         onSignedOutEverywhere={handleSignedOutEverywhere}
+      />
+      <SessionReauthModal
+        open={Boolean(reauthPrompt)}
+        detail={reauthPrompt?.detail}
+        loginHref={staffLoginHref}
+        onRecovered={handleReauthRecovered}
+        onSignOutToLogin={handleLeaveToSignIn}
       />
     </GuildProvider>
   );

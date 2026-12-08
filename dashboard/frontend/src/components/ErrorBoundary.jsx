@@ -5,17 +5,23 @@ import {
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import ModalPortal from './ModalPortal';
+import { isTopModal, popModal, pushModal } from './modalStack';
+
+let nextDrawerModalSeq = 0;
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
 const DEFAULT_DESCRIPTIONS = {
   page: 'An unexpected error interrupted this page. Try again or reload to get back to work.',
   section:
-    'An unexpected error interrupted this view. Your navigation and other tools are unaffected — try again or open another section.',
+    'An unexpected error interrupted this view. Your navigation and other tools are unaffected. Try again or open another section.',
   drawer:
     'An unexpected error interrupted this panel. The rest of your dashboard is unaffected.',
 };
 
 /**
- * Sunlit Atelier ErrorBoundary for root, route outlets, and slide-over drawers.
+ * Synthesis ErrorBoundary for root, route outlets, and slide-over drawers.
  * Intentionally avoids React Router or context hooks so it can safely render
  * even if providers higher in the tree throw.
  */
@@ -23,6 +29,10 @@ class ErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
     this.state = { hasError: false, error: null, prevResetKey: props.resetKey };
+    this.modalId = `error-boundary-drawer-${++nextDrawerModalSeq}`;
+    this.drawerPanelRef = React.createRef();
+    this.previouslyFocused = null;
+    this.drawerModalActive = false;
     this.handleRetry = this.handleRetry.bind(this);
     this.handleDismiss = this.handleDismiss.bind(this);
     this.handleReload = this.handleReload.bind(this);
@@ -48,29 +58,89 @@ class ErrorBoundary extends React.Component {
     console.error('[ErrorBoundary] Uncaught render error:', error, errorInfo);
   }
 
+  activateDrawerModal() {
+    if (this.drawerModalActive) return;
+    this.drawerModalActive = true;
+    this.previouslyFocused =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    pushModal(this.modalId);
+    window.addEventListener('keydown', this.handleKeyDown, true);
+    const panel = this.drawerPanelRef.current;
+    if (panel) {
+      const firstFocusable = panel.querySelector(FOCUSABLE_SELECTOR);
+      if (firstFocusable instanceof HTMLElement) {
+        firstFocusable.focus();
+      } else {
+        panel.focus();
+      }
+    }
+  }
+
+  deactivateDrawerModal() {
+    if (!this.drawerModalActive) return;
+    this.drawerModalActive = false;
+    window.removeEventListener('keydown', this.handleKeyDown, true);
+    popModal(this.modalId);
+    const prev = this.previouslyFocused;
+    this.previouslyFocused = null;
+    if (prev && prev.isConnected) {
+      prev.focus();
+    }
+  }
+
   componentDidMount() {
     if (this.props.variant === 'drawer' && this.state.hasError) {
-      window.addEventListener('keydown', this.handleKeyDown);
+      this.activateDrawerModal();
     }
   }
 
   componentDidUpdate(_prevProps, prevState) {
     if (this.props.variant !== 'drawer') return;
     if (!prevState.hasError && this.state.hasError) {
-      window.addEventListener('keydown', this.handleKeyDown);
+      this.activateDrawerModal();
     } else if (prevState.hasError && !this.state.hasError) {
-      window.removeEventListener('keydown', this.handleKeyDown);
+      this.deactivateDrawerModal();
     }
   }
 
   componentWillUnmount() {
-    window.removeEventListener('keydown', this.handleKeyDown);
+    this.deactivateDrawerModal();
   }
 
   handleKeyDown(e) {
+    if (!isTopModal(this.modalId)) return;
     if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopImmediatePropagation();
       this.handleDismiss();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const panel = this.drawerPanelRef.current;
+      if (!panel) return;
+      const focusables = Array.from(panel.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+        (el) => el instanceof HTMLElement
+      );
+      if (focusables.length === 0) {
+        e.preventDefault();
+        panel.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (!panel.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   }
 
@@ -181,8 +251,10 @@ class ErrorBoundary extends React.Component {
               aria-hidden="true"
             />
             <div
+              ref={this.drawerPanelRef}
+              tabIndex={-1}
               role="alert"
-              className="relative z-10 w-full max-w-md bg-card border-l border-line shadow-2xl h-full flex flex-col justify-center p-6 sm:p-8"
+              className="relative z-10 w-full max-w-md bg-card border-l border-line shadow-2xl h-full flex flex-col justify-center p-6 sm:p-8 focus:outline-none"
             >
               {cardBody}
             </div>
@@ -193,10 +265,10 @@ class ErrorBoundary extends React.Component {
 
     if (variant === 'page') {
       return (
-        <div className="min-h-screen wlm-atelier-bg text-ink flex items-center justify-center p-4 sm:p-6">
+        <div className="min-h-screen bg-canvas text-ink flex items-center justify-center p-4 sm:p-6">
           <div
             role="alert"
-            className="wlm-surface wlm-page-enter p-7 sm:p-8 max-w-lg w-full"
+            className="wlm-ledger rounded-xl p-7 sm:p-8 max-w-lg w-full"
           >
             {cardBody}
           </div>
@@ -208,7 +280,7 @@ class ErrorBoundary extends React.Component {
       <div className="p-6 sm:p-10 flex items-center justify-center min-h-[50vh]">
         <div
           role="alert"
-          className="wlm-surface wlm-page-enter p-6 sm:p-7 max-w-lg w-full"
+          className="wlm-ledger rounded-xl p-6 sm:p-7 max-w-lg w-full"
         >
           {cardBody}
         </div>

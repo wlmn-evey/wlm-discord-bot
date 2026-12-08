@@ -54,7 +54,7 @@ export function GuildMetadataProvider({ enabled, guildId, botOnline, children })
     }
   }, [enabled, guildId, botOnline, refreshMetadata, metaGuard]);
 
-  const value = useMemo(() => {
+  const derived = useMemo(() => {
     const channels = metadata?.channels || [];
     const roles = metadata?.roles || [];
     const channelMap = new Map(channels.map((c) => [c.id, c]));
@@ -82,9 +82,6 @@ export function GuildMetadataProvider({ enabled, guildId, botOnline, children })
     const botGlobalName = metadata?.bot_global_name || DEFAULT_BOT_NAME;
 
     return {
-      metadata,
-      loading,
-      error,
       botConnected: Boolean(metadata?.bot_connected),
       botNickname,
       botDisplayName,
@@ -101,10 +98,20 @@ export function GuildMetadataProvider({ enabled, guildId, botOnline, children })
       getChannel,
       getRole,
       channelPermissionStatus,
+    };
+  }, [metadata, guildId]);
+
+  const value = useMemo(
+    () => ({
+      metadata,
+      loading,
+      error,
+      ...derived,
       refreshMetadata,
       applyBotNicknameUpdate,
-    };
-  }, [metadata, guildId, loading, error, refreshMetadata, applyBotNicknameUpdate]);
+    }),
+    [metadata, loading, error, derived, refreshMetadata, applyBotNicknameUpdate]
+  );
 
   return <GuildMetadataContext.Provider value={value}>{children}</GuildMetadataContext.Provider>;
 }

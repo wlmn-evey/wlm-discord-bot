@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useRef } from 'react';
 export function useAbortableRequest() {
   const seqRef = useRef(0);
   const abortRef = useRef(null);
+  const mountedRef = useRef(true);
 
   const abort = useCallback(() => {
     seqRef.current += 1;
@@ -22,15 +23,29 @@ export function useAbortableRequest() {
       abortRef.current.abort();
     }
     const controller = new AbortController();
+    if (!mountedRef.current) {
+      controller.abort();
+      return {
+        signal: controller.signal,
+        isCurrent: () => false,
+      };
+    }
     abortRef.current = controller;
     const seq = ++seqRef.current;
     return {
       signal: controller.signal,
-      isCurrent: () => !controller.signal.aborted && seq === seqRef.current,
+      isCurrent: () =>
+        mountedRef.current && !controller.signal.aborted && seq === seqRef.current,
     };
   }, []);
 
-  useEffect(() => abort, [abort]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abort();
+    };
+  }, [abort]);
 
   return useMemo(() => ({ begin, abort }), [begin, abort]);
 }
