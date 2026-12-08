@@ -1,0 +1,134 @@
+import React from 'react';
+import { MemoryRouter } from 'react-router-dom';
+import { render, screen, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as api from '../api';
+import { DossierContext } from '../context/DossierContext';
+import { GuildContext } from '../context/GuildContext';
+import { GuildMetadataContext } from '../context/GuildMetadataContext';
+import { PreferencesProvider } from '../context/PreferencesProvider';
+import { ToastProvider } from '../context/ToastProvider';
+import WelcomeWagon from './WelcomeWagon';
+
+describe('WelcomeWagon paginated KPI and tab counts', () => {
+  beforeEach(() => {
+    api.setActiveGuildId('555111222333444555');
+  });
+
+  afterEach(() => {
+    api.setActiveGuildId(null);
+    vi.restoreAllMocks();
+  });
+
+  it('uses data.total and queueData.total instead of paginated page lengths', async () => {
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => {
+      if (path === '/api/welcome-wagon/new-members') {
+        return {
+          bot_connected: true,
+          graduation_threshold: 50,
+          ready_count: 14,
+          queued_count: 0,
+          total: 142,
+          limit: 100,
+          offset: 0,
+          pending_queue: [],
+          members: [
+            {
+              id: '1',
+              name: 'alice',
+              display_name: 'Alice',
+              avatar_url: 'https://example.com/1.png',
+              message_count: 60,
+              ready_for_graduation: true,
+              graduation_queued: false,
+              joined_at: '2026-12-01T00:00:00Z',
+            },
+          ],
+        };
+      }
+      if (path === '/api/welcome-wagon/queue') {
+        return {
+          bot_connected: true,
+          counts: { pending: 38, falling_off: 4 },
+          total: 125,
+          limit: 100,
+          offset: 0,
+          items: [
+            {
+              user_id: '2',
+              display_name: 'Bob',
+              status: 'pending',
+              claimed_by: null,
+              notes: '',
+            },
+          ],
+        };
+      }
+      if (path === '/api/welcome-wagon/waiting-room') {
+        return { count: 7, members: [] };
+      }
+      if (path.startsWith('/api/welcome-wagon/history')) {
+        return { total_count: 19, logs: [] };
+      }
+      return {};
+    });
+
+    const guildMeta = {
+      guildId: '555111222333444555',
+      guildName: 'Oakridge Makers',
+      botConnected: true,
+      channels: [],
+      roles: [],
+      getRole: () => null,
+      getChannel: () => null,
+    };
+
+    const guildCtx = {
+      connectedGuilds: [{ guild_id: '555111222333444555', name: 'Oakridge Makers', setup_completed: true }],
+      invitableGuilds: [],
+      primaryGuildId: '555111222333444555',
+      botClientId: '999',
+      allowlistEnabled: false,
+      isBotOwner: false,
+      selectedGuildId: '555111222333444555',
+      activeGuild: { guild_id: '555111222333444555', name: 'Oakridge Makers', setup_completed: true },
+      loading: false,
+      loadedOnce: true,
+      guildsLoaded: true,
+      error: null,
+      selectGuild: vi.fn(),
+      resolveDefaultGuildId: () => '555111222333444555',
+      refreshGuilds: vi.fn(),
+    };
+
+    render(
+      <MemoryRouter>
+        <PreferencesProvider>
+          <ToastProvider>
+            <GuildContext.Provider value={guildCtx}>
+              <DossierContext.Provider value={{ openDossier: vi.fn(), refreshTick: 0 }}>
+                <GuildMetadataContext.Provider value={guildMeta}>
+                  <WelcomeWagon
+                    user={{
+                      user_id: '10',
+                      capabilities: { is_admin: true, is_moderator: true, is_welcome_wagon: true },
+                    }}
+                  />
+                </GuildMetadataContext.Provider>
+              </DossierContext.Provider>
+            </GuildContext.Provider>
+          </ToastProvider>
+        </PreferencesProvider>
+      </MemoryRouter>
+    );
+
+    const queueTab = await screen.findByRole('tab', { name: /Welcome Queue/i });
+    expect(within(queueTab).getByText('125')).toBeInTheDocument();
+
+    const newcomerTab = screen.getByRole('tab', { name: /Newcomer Role/i });
+    expect(within(newcomerTab).getByText('142')).toBeInTheDocument();
+
+    const summary = screen.getByRole('region', { name: /Welcome Wagon summary/i });
+    expect(within(summary).getByText('142')).toBeInTheDocument();
+  });
+});

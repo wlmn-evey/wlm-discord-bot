@@ -1,7 +1,7 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ChannelId, Color, CreateAllowedMentions, CreateContainerComponent, CreateInteractionResponse,
-    EditMember, Member, RoleId,
+    Color, CreateAllowedMentions, CreateContainerComponent, CreateInteractionResponse, EditMember,
+    Member, RoleId,
 };
 use tracing::warn;
 
@@ -317,15 +317,21 @@ pub async fn approve(
             let nick_note = updated_nick
                 .map(|n| format!(" (nickname set to `{n}`)"))
                 .unwrap_or_default();
+            let nit_mention =
+                crate::bot::role_mention_or_label(gcfg.welcome_new_in_town_role_id, "Newcomer");
+            let unapproved_mention =
+                crate::bot::role_mention_or_label(gcfg.approval_unapproved_role_id, "Unapproved");
             let nit_note = if granted_new_in_town {
-                " and added to **New In Town**"
+                format!(" and added to {nit_mention}")
             } else {
-                ""
+                String::new()
             };
             let enforcement_warn = if missing_pronouns_after {
-                "\n⚠️ **Heads up:** their current display name doesn't match the server's pronoun format yet, so the hourly check will move them back to Unapproved unless they run `/pronouns` (or you update their server nickname with pronouns directly)."
+                format!(
+                    "\n⚠️ **Heads up:** their current display name doesn't match the server's pronoun format yet, so the hourly check may move them back to {unapproved_mention} unless they run `/pronouns` (or you update their server nickname with pronouns directly)."
+                )
             } else {
-                ""
+                String::new()
             };
             format!(
                 "{warn_prefix}✅ Approved **{}** (<@{}>){nick_note}{nit_note}.{enforcement_warn}",
@@ -363,22 +369,37 @@ pub async fn setup_waiting_room(
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
 
-    let configured_waiting_room = match ctx.guild_id() {
-        Some(gid) => {
-            ctx.data()
-                .guild_config(gid.get())
-                .await
-                .approval_waiting_room_channel_id
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    if !gcfg.approval_ready() {
+        let setup_link =
+            crate::bot::dashboard_guild_url(&ctx.data(), guild_id.get(), "configuration")
+                .map(|u| format!(" ([Open Setup & Settings]({u}))"))
+                .unwrap_or_default();
+        ctx.say(format!(
+            "⚠️ Pronoun approval isn't fully configured yet. Enable **Pronoun Approval** and select the Waiting Room channel, Unapproved role, and Member role in **Setup & Settings**{setup_link} first."
+        ))
+        .await?;
+        return Ok(());
+    }
+
+    let (target_cid, fell_back) = match crate::bot::resolve_panel_target_channel(
+        ctx.cache(),
+        ctx.framework().bot_id(),
+        guild_id,
+        channel.as_ref(),
+        gcfg.approval_waiting_room_channel_id,
+        ctx.channel_id(),
+    ) {
+        Ok(res) => res,
+        Err(msg) => {
+            ctx.say(format!("⚠️ {msg}")).await?;
+            return Ok(());
         }
-        None => None,
     };
-    let (target_channel, fell_back) = if let Some(ch) = channel {
-        (ch.id.widen(), false)
-    } else if let Some(configured) = configured_waiting_room {
-        (ChannelId::new(configured).widen(), false)
-    } else {
-        (ctx.channel_id(), true)
-    };
+    let target_channel = target_cid.widen();
 
     // Enforce target-channel authorization: caller must be guild/bot owner, Administrator,
     // or hold VIEW_CHANNEL + SEND_MESSAGES in the destination channel.

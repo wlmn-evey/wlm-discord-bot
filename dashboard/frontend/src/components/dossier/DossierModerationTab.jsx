@@ -497,7 +497,9 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
             <h4 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-clay-ink">
               Danger Zone · Server Removals
             </h4>
-            <span className="text-[11px] text-clay-ink/80">Logged to Discord &amp; #mod-log</span>
+            <span className="text-[11px] text-clay-ink/80">
+              Logged to Discord &amp; moderation log
+            </span>
           </div>
 
           {/* Kick */}

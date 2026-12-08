@@ -1049,6 +1049,77 @@ impl MockDiscordServer {
                 ),
             )
             .route(
+                "/api/v10/guilds/{guild_id}/members/{user_id}/roles/{role_id}",
+                put(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath((gid, uid, rid)): AxumPath<(u64, u64, u64)>,
+                     headers: HeaderMap| async move {
+                        let path = format!("/api/v10/guilds/{gid}/members/{uid}/roles/{rid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("PUT", &path, &headers, &Value::Null)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(m) = guard
+                            .guilds
+                            .get_mut(&gid)
+                            .and_then(|g| g.members.get_mut(&uid))
+                        {
+                            let role_id = serenity::model::id::RoleId::new(rid);
+                            if !m.roles.contains(&role_id) {
+                                let mut roles_vec: Vec<String> =
+                                    m.roles.iter().map(|r| r.get().to_string()).collect();
+                                roles_vec.push(rid.to_string());
+                                m.roles = serde_json::from_value(json!(roles_vec)).unwrap();
+                            }
+                            StatusCode::NO_CONTENT.into_response()
+                        } else {
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10007, "message": "Unknown Member"})),
+                            )
+                                .into_response()
+                        }
+                    },
+                )
+                .delete(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath((gid, uid, rid)): AxumPath<(u64, u64, u64)>,
+                     headers: HeaderMap| async move {
+                        let path = format!("/api/v10/guilds/{gid}/members/{uid}/roles/{rid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("DELETE", &path, &headers, &Value::Null)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(m) = guard
+                            .guilds
+                            .get_mut(&gid)
+                            .and_then(|g| g.members.get_mut(&uid))
+                        {
+                            let roles_vec: Vec<String> = m
+                                .roles
+                                .iter()
+                                .filter(|r| r.get() != rid)
+                                .map(|r| r.get().to_string())
+                                .collect();
+                            m.roles = serde_json::from_value(json!(roles_vec)).unwrap();
+                            StatusCode::NO_CONTENT.into_response()
+                        } else {
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10007, "message": "Unknown Member"})),
+                            )
+                                .into_response()
+                        }
+                    },
+                ),
+            )
+            .route(
                 "/api/v10/guilds/{guild_id}/channels",
                 get(
                     |AxumState(shared): AxumState<Arc<MockDiscordShared>>,

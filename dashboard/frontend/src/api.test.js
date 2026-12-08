@@ -3,12 +3,25 @@ import {
   ApiError,
   apiDownload,
   apiFetch,
+  cancelOnboardingGrandfatherJob,
+  completeOnboardingSetup,
+  deleteXpLevelReward,
   getActiveGuildId,
+  getGuildMetadata,
+  getOnboardingDiscovery,
+  getOnboardingGrandfatherJob,
+  getXpLevelRewards,
   guildPath,
   isAbortError,
+  previewOnboardingGrandfather,
+  provisionChannel,
+  provisionRole,
   resolveApiPath,
+  runOnboardingGrandfather,
+  saveXpLevelReward,
   setActiveGuildId,
   setUnauthorizedHandler,
+  testPronounRegex,
   withGuildQuery,
 } from './api';
 import { safeHttpsUrl } from './utils/format';
@@ -379,5 +392,140 @@ describe('safeHttpsUrl', () => {
     expect(safeHttpsUrl('')).toBeNull();
     expect(safeHttpsUrl(null)).toBeNull();
     expect(safeHttpsUrl(undefined)).toBeNull();
+  });
+});
+
+describe('Onboarding, provisioning, metadata, and XP level reward API helpers', () => {
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    setActiveGuildId('111111111111111111');
+    globalThis.fetch = vi.fn();
+  });
+
+  afterEach(() => {
+    setActiveGuildId(null);
+    globalThis.fetch = originalFetch;
+  });
+
+  it('attaches structured JSON payload on ApiError.data for 409 conflict and 400 fallback responses', async () => {
+    globalThis.fetch.mockResolvedValueOnce(
+      mockJsonResponse(
+        {
+          error: 'Channel #mod-log already exists.',
+          code: 'channel_already_exists',
+          existing_channel: { id: '444', name: 'mod-log', kind: 'text' },
+        },
+        { status: 409, statusText: 'Conflict' }
+      )
+    );
+
+    await expect(provisionChannel({ purpose: 'mod_log', name: 'mod-log' })).rejects.toSatisfy(
+      (err) => {
+        expect(err).toBeInstanceOf(ApiError);
+        expect(err.status).toBe(409);
+        expect(err.code).toBe('channel_already_exists');
+        expect(err.data?.existing_channel).toEqual({ id: '444', name: 'mod-log', kind: 'text' });
+        return true;
+      }
+    );
+  });
+
+  it('calls exact REST routes and payloads for onboarding, metadata, and XP level reward helpers', async () => {
+    globalThis.fetch.mockImplementation(async () => mockJsonResponse({ ok: true }));
+
+    await getGuildMetadata('222222222222222222', { fresh: true });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/222222222222222222/guild/metadata?fresh=true',
+      expect.objectContaining({ credentials: 'include' })
+    );
+
+    await getOnboardingDiscovery();
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/onboarding/discovery',
+      expect.objectContaining({ credentials: 'include' })
+    );
+
+    await provisionRole({ purpose: 'supporter', name: 'Supporter', color: 0xf1c40f });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/onboarding/provision/role',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ purpose: 'supporter', name: 'Supporter', color: 0xf1c40f }),
+      })
+    );
+
+    await previewOnboardingGrandfather({ member_role_id: '555' });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/onboarding/grandfather/preview',
+      expect.objectContaining({ method: 'POST' })
+    );
+
+    await runOnboardingGrandfather({ mode: 'set_cutoff_only' });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/onboarding/grandfather',
+      expect.objectContaining({ method: 'POST' })
+    );
+
+    await getOnboardingGrandfatherJob('job-123');
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/onboarding/grandfather/job-123',
+      expect.any(Object)
+    );
+
+    await cancelOnboardingGrandfatherJob('job-123');
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/onboarding/grandfather/job-123',
+      expect.objectContaining({ method: 'DELETE' })
+    );
+
+    await completeOnboardingSetup({ onboarding_mode: 'existing_server' });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/onboarding/complete',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ onboarding_mode: 'existing_server' }),
+      })
+    );
+
+    await testPronounRegex({
+      pattern: '\\([^/]+/[^/]+\\)',
+      dry_run_guild: true,
+      candidate_member_role_id: '303',
+      scope: 'all_non_staff',
+    });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/config/test-pronoun-regex',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          pattern: '\\([^/]+/[^/]+\\)',
+          dry_run_guild: true,
+          candidate_member_role_id: '303',
+          scope: 'all_non_staff',
+        }),
+      })
+    );
+
+    await getXpLevelRewards();
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/xp/level-rewards',
+      expect.any(Object)
+    );
+
+    await saveXpLevelReward({ level: 10, role_id: '305', bonus_coins: 50 });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/xp/level-rewards',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ level: 10, role_id: '305', bonus_coins: 50 }),
+      })
+    );
+
+    await deleteXpLevelReward(10);
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/xp/level-rewards/10',
+      expect.objectContaining({ method: 'DELETE' })
+    );
   });
 });

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, ChannelId, ChannelType, Color, ComponentInteraction, ComponentInteractionDataKind,
+    ButtonStyle, ChannelId, Color, ComponentInteraction, ComponentInteractionDataKind,
     CreateAllowedMentions, CreateButton, CreateComponent, CreateSelectMenu, CreateSelectMenuKind,
     CreateSelectMenuOption, EditInteractionResponse, GuildChannel, GuildId, Interaction,
     MessageFlags, RoleId,
@@ -327,29 +327,54 @@ pub async fn setup_census_panel(
         return Ok(());
     }
 
-    let target_channel = match channel {
-        Some(ch) => {
-            if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
-                send_v2_deferred(
-                    ctx,
-                    vec![container(
-                        Color::GOLD,
-                        vec![text(
-                            "### ⚠️ Invalid Channel\nPick a regular text or announcement channel.",
-                        )],
-                    )],
-                    CreateAllowedMentions::new(),
-                )
-                .await?;
-                return Ok(());
-            }
-            ch.id
-        }
-        None => ChannelId::new(ctx.channel_id().get()),
-    };
-
     let state = ctx.data();
     let gid = guild_id.get();
+
+    // Prerequisite check: ensure Onboarding Census is enabled and has active options.
+    let census_cfg = db::onboarding::census::get_settings(&state.pool, gid).await?;
+    let active_cats =
+        db::onboarding::census::list_categories_with_options(&state.pool, gid, true).await?;
+    if !census_cfg.enabled || !active_cats.iter().any(|c| !c.options.is_empty()) {
+        let setup_link = crate::bot::dashboard_guild_url(&state, gid, "configuration")
+            .map(|u| format!(" ([Open Dashboard]({u}))"))
+            .unwrap_or_default();
+        send_v2_deferred(
+            ctx,
+            vec![container(
+                Color::GOLD,
+                vec![text(format!(
+                    "### ⚠️ Onboarding Census Not Ready\nEnable **Onboarding Census** and add at least one active question with options in the Staff Dashboard{setup_link} before posting the panel."
+                ))],
+            )],
+            CreateAllowedMentions::new(),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let target_channel = match crate::bot::resolve_panel_target_channel(
+        ctx.cache(),
+        ctx.framework().bot_id(),
+        guild_id,
+        channel.as_ref(),
+        None,
+        ctx.channel_id(),
+    ) {
+        Ok((cid, _)) => cid,
+        Err(msg) => {
+            send_v2_deferred(
+                ctx,
+                vec![container(
+                    Color::GOLD,
+                    vec![text(format!("### ⚠️ Invalid Channel\n{msg}"))],
+                )],
+                CreateAllowedMentions::new(),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
     let guild_name = ctx
         .cache()
         .guild(guild_id)

@@ -173,28 +173,32 @@ pub async fn about(ctx: BotContext<'_>) -> Result<(), BotError> {
         format!("{days}d {hours}h {minutes}m")
     };
     let gid_opt = ctx.guild_id().map(|g| g.get());
-    let (bot_name, bot_avatar) = match gid_opt {
+    let (bot_name, bot_avatar, org_name) = match gid_opt {
         Some(gid) => {
             let ident = state.resolve_bot_guild_identity(gid).await;
+            let gcfg = state.guild_config(gid).await;
+            let org = gcfg.effective_organization_name(&state.config);
             (
                 ident.bot_display_name,
                 ident
                     .bot_avatar_url
                     .unwrap_or_else(|| ctx.cache().current_user().face()),
+                Some(org),
             )
         }
         None => (
             crate::config::DEFAULT_BOT_NAME.to_string(),
             ctx.cache().current_user().face(),
+            state.config.default_organization_name.clone(),
         ),
     };
-    let subtitle = if bot_name == crate::config::DEFAULT_BOT_NAME {
-        "Community bot for the Wanna Learn More Network.".to_string()
-    } else {
-        format!(
-            "Powered by {} · Community bot for the Wanna Learn More Network.",
-            crate::config::DEFAULT_BOT_NAME
-        )
+    let subtitle = match org_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != crate::config::DEFAULT_ORGANIZATION_NAME)
+    {
+        Some(org) => format!("Community bot for {org}."),
+        None => "Community onboarding, moderation, and engagement bot.".to_string(),
     };
 
     let card = vec![container(

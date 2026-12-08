@@ -115,6 +115,7 @@ pub(super) fn render_newmembers_card<'a>(
     ready_only: bool,
     sort: NewMemberSort,
     page: usize,
+    newcomer_role_label: &str,
     controls: Option<NewMembersControls<'_>>,
 ) -> (Vec<CreateComponent<'a>>, usize, usize, Vec<NewMemberEntry>) {
     let total_all = all_members.len();
@@ -145,14 +146,16 @@ pub(super) fn render_newmembers_card<'a>(
                 "messages"
             };
             if total_all == 1 {
-                format!("Your **1** New In Town member hasn't hit **{threshold} {msg_word}** yet.")
+                format!(
+                    "Your **1** **{newcomer_role_label}** member hasn't hit **{threshold} {msg_word}** yet."
+                )
             } else {
                 format!(
-                    "None of the **{total_all}** New In Town members have hit **{threshold} {msg_word}** yet."
+                    "None of the **{total_all}** **{newcomer_role_label}** members have hit **{threshold} {msg_word}** yet."
                 )
             }
         } else {
-            "Nobody has the **New In Town** role right now.".to_string()
+            format!("Nobody has the **{newcomer_role_label}** role right now.")
         }
     } else {
         let joined = page_items
@@ -194,7 +197,7 @@ pub(super) fn render_newmembers_card<'a>(
     };
     let mut children = vec![
         text(format!(
-            "## 🌱 New In Town: {mode_tag}\n**{ready_count} / {total_all}** ready · Goal: **{threshold} msgs** · Sort: **{}**",
+            "## 🌱 {newcomer_role_label}: {mode_tag}\n**{ready_count} / {total_all}** ready · Goal: **{threshold} msgs** · Sort: **{}**",
             sort.label()
         )),
         divider(),
@@ -276,6 +279,7 @@ pub(super) fn build_quick_graduate_modal<'a>(
     candidates: &[NewMemberEntry],
     threshold: i64,
     default_celebration_channel: Option<u64>,
+    newcomer_role_label: &str,
 ) -> CreateModal<'a> {
     let options: Vec<CreateSelectMenuOption<'a>> = candidates
         .iter()
@@ -297,11 +301,11 @@ pub(super) fn build_quick_graduate_modal<'a>(
     };
     let note_text = if candidates.len() > 25 {
         format!(
-            "Pick who you'd like to graduate from **New In Town** (showing top 25 of {} — use `/newmembers` for the rest).",
+            "Pick who you'd like to graduate from **{newcomer_role_label}** (showing top 25 of {} — use `/newmembers` for the rest).",
             candidates.len()
         )
     } else {
-        "Pick who you'd like to graduate from **New In Town**.".to_string()
+        format!("Pick who you'd like to graduate from **{newcomer_role_label}**.")
     };
     CreateModal::new(modal_id, "Quick Graduate").components(vec![
         modal_note(note_text),

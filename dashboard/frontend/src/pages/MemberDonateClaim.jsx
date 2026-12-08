@@ -223,7 +223,7 @@ export default function MemberDonateClaim() {
   // Reset open unlink modal, claim flow drafts, and banners on any guild switch
   // (including Browser Back/Forward), while avoiding double-loads on bare /donate -> primary.
   useEffect(() => {
-    document.title = 'Support & Supporter Role · WLMN';
+    document.title = 'Community Supporters';
 
     if (
       selectedGuildId &&
@@ -412,8 +412,13 @@ export default function MemberDonateClaim() {
     (activeGuild && (!selectedGuildId || activeGuild.guild_id === selectedGuildId)
       ? activeGuild.name
       : null);
-  const donationUrl = safeHttpsUrl(statusData?.donation_url) || 'https://givebutter.com/wlmn';
+  const orgName = statusData?.organization_name || guildName || null;
+  const donationUrl = safeHttpsUrl(statusData?.donation_url);
   const activeLinks = (statusData?.links || []).filter((l) => l.status !== 'revoked');
+
+  useEffect(() => {
+    document.title = orgName ? `Support ${orgName} · Community Supporters` : 'Community Supporters';
+  }, [orgName]);
 
   return (
     <>
@@ -432,10 +437,10 @@ export default function MemberDonateClaim() {
               <div className="space-y-2 max-w-xl">
                 <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-band-apricot-accent flex items-center gap-1.5">
                   <HeartIcon className="h-4 w-4" aria-hidden="true" />
-                  WLMN · Community Supporters
+                  {orgName ? `${orgName} · Community Supporters` : 'Community Supporters'}
                 </p>
                 <h1 className="font-atlas text-2xl sm:text-3xl font-extrabold tracking-tight text-band-apricot-ink">
-                  Support WLMN
+                  {orgName ? `Support ${orgName}` : 'Support Our Community'}
                 </h1>
                 <p className="text-sm text-band-apricot-muted leading-relaxed">
                   Donate via Givebutter to sustain community programs, and optionally claim your
@@ -472,15 +477,17 @@ export default function MemberDonateClaim() {
                   privately.
                 </p>
               </div>
-              <a
-                href={donationUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="wlm-pressable inline-flex items-center gap-1.5 rounded-xl bg-band-apricot-fill hover:opacity-90 text-on-accent font-semibold text-sm px-4 py-2.5 transition-opacity shrink-0"
-              >
-                Donate via Givebutter
-                <ArrowTopRightOnSquareIcon className="h-4 w-4" aria-hidden="true" />
-              </a>
+              {donationUrl && (
+                <a
+                  href={donationUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="wlm-pressable inline-flex items-center gap-1.5 rounded-xl bg-band-apricot-fill hover:opacity-90 text-on-accent font-semibold text-sm px-4 py-2.5 transition-opacity shrink-0"
+                >
+                  Donate via Givebutter
+                  <ArrowTopRightOnSquareIcon className="h-4 w-4" aria-hidden="true" />
+                </a>
+              )}
             </div>
           </header>
 
@@ -554,9 +561,9 @@ export default function MemberDonateClaim() {
                   Supporter Role Claiming Not Enabled for This Server
                 </h2>
                 <p className="text-sm text-ink-muted max-w-md mx-auto">
-                  Givebutter Supporter role perks are available on the primary WLMN server and
-                  connected Community Network servers. Use the server picker above if you belong to
-                  an eligible server.
+                  Givebutter Supporter role perks are available on the primary server and connected
+                  Community Network servers. Use the server picker above if you belong to an
+                  eligible server.
                 </p>
               </div>
             ) : statusData ? (

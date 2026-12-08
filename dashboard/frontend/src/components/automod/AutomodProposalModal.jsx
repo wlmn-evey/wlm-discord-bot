@@ -7,6 +7,7 @@ import {
 import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
+import { ChannelPicker, RolePicker } from '../pickers';
 import {
   EMPTY_RULE,
   RULE_TYPE_LABELS,
@@ -555,65 +556,41 @@ function AutomodProposalModal({
 
                 {(textChannels.length > 0 || roles.length > 0) && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label
-                        htmlFor={`${fieldId}-exempt-ch`}
-                        className="block text-xs font-medium text-ink-secondary mb-1"
-                      >
-                        Exempt Channels (optional)
-                      </label>
-                      <select
-                        id={`${fieldId}-exempt-ch`}
-                        multiple
-                        size={3}
-                        disabled={busy}
-                        value={form.exempt_channel_ids}
-                        onChange={(e) =>
-                          setForm((p) => ({
-                            ...p,
-                            exempt_channel_ids: Array.from(
-                              e.target.selectedOptions,
-                              (o) => o.value
-                            ),
-                          }))
-                        }
-                        className="w-full rounded-lg bg-canvas border border-line px-2 py-1 text-xs text-ink"
-                      >
-                        {textChannels.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            #{c.name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label
-                        htmlFor={`${fieldId}-exempt-roles`}
-                        className="block text-xs font-medium text-ink-secondary mb-1"
-                      >
-                        Exempt Roles (optional)
-                      </label>
-                      <select
-                        id={`${fieldId}-exempt-roles`}
-                        multiple
-                        size={3}
-                        disabled={busy}
-                        value={form.exempt_role_ids}
-                        onChange={(e) =>
-                          setForm((p) => ({
-                            ...p,
-                            exempt_role_ids: Array.from(e.target.selectedOptions, (o) => o.value),
-                          }))
-                        }
-                        className="w-full rounded-lg bg-canvas border border-line px-2 py-1 text-xs text-ink"
-                      >
-                        {roles.map((r) => (
-                          <option key={r.id} value={r.id}>
-                            @{r.name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                    <ChannelPicker
+                      id={`${fieldId}-exempt-ch`}
+                      label="Exempt Channels (optional)"
+                      multiple
+                      disabled={busy}
+                      kind="text"
+                      requiredPermissions={[]}
+                      allowCreate={false}
+                      value={form.exempt_channel_ids}
+                      onChange={(vals) =>
+                        setForm((p) => ({
+                          ...p,
+                          exempt_channel_ids: vals,
+                        }))
+                      }
+                      emptyLabel="Search exempt channels..."
+                      compact
+                    />
+                    <RolePicker
+                      id={`${fieldId}-exempt-roles`}
+                      label="Exempt Roles (optional)"
+                      multiple
+                      disabled={busy}
+                      filterMode="default"
+                      allowCreate={false}
+                      value={form.exempt_role_ids}
+                      onChange={(vals) =>
+                        setForm((p) => ({
+                          ...p,
+                          exempt_role_ids: vals,
+                        }))
+                      }
+                      emptyLabel="Search exempt roles..."
+                      compact
+                    />
                   </div>
                 )}
               </div>

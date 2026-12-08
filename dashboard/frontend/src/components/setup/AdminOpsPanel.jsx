@@ -44,11 +44,11 @@ function formatSessionRoles(s) {
   if (s.is_admin) return 'Admin';
   const roles = [];
   if (s.is_moderator) roles.push('Moderator');
-  if (s.is_welcome_wagon) roles.push('Welcome Wagon');
+  if (s.is_welcome_wagon) roles.push('Welcome Team');
   return roles.length > 0 ? roles.join(' & ') : 'Staff';
 }
 
-function AdminOpsPanel({ config, currentUserId, isBotOwner = false }) {
+function AdminOpsPanel({ config, form = null, currentUserId, isBotOwner = false }) {
   const toast = useToast();
   const [sessions, setSessions] = useState([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
@@ -58,6 +58,8 @@ function AdminOpsPanel({ config, currentUserId, isBotOwner = false }) {
   const [revokeTarget, setRevokeTarget] = useState(null);
   const [revoking, setRevoking] = useState(false);
   const sessionsGuard = useAbortableRequest();
+
+  const summary = form || config || {};
 
   const loadAdminSessions = useCallback(async () => {
     const { signal, isCurrent } = sessionsGuard.begin();
@@ -96,7 +98,7 @@ function AdminOpsPanel({ config, currentUserId, isBotOwner = false }) {
       setBackingUp(true);
       const filename = await apiDownload('/api/owner/backup', {
         method: 'POST',
-        filenameFallback: 'wlm-bot-backup.json',
+        filenameFallback: 'server-bot-backup.json',
       });
       toast.success(`Downloaded clean database backup (${filename}).`);
     } catch (err) {
@@ -151,11 +153,11 @@ function AdminOpsPanel({ config, currentUserId, isBotOwner = false }) {
       <div className="rounded-xl border border-line overflow-hidden bg-card divide-y divide-line">
         <div className="px-4 py-3 bg-inset/35">
           <h4 className="font-display text-sm font-bold text-ink">
-            Connected Discord Roles &amp; Waiting Room
+            Mapped Discord Channels &amp; Roles Summary
           </h4>
           <p className="text-xs text-ink-secondary mt-0.5">
-            Live summary of this server&apos;s saved onboarding, Welcome Wagon, and moderator mappings.
-            Edit any of these in Steps 1 to 3 above.
+            Live summary of this server&apos;s onboarding, welcome team, moderation, and restricted
+            role mappings. Edit any of these in Steps 1 to 3 above.
           </p>
         </div>
 
@@ -164,55 +166,75 @@ function AdminOpsPanel({ config, currentUserId, isBotOwner = false }) {
             <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-ink-muted block">
               Waiting Room Channel
             </span>
-            <ResolvedChannelPill channelId={config?.approval_waiting_room_channel_id} />
+            <ResolvedChannelPill channelId={summary.approval_waiting_room_channel_id} />
           </div>
           <div className="bg-card px-4 py-3 space-y-1.5">
             <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-ink-muted block">
-              Unapproved Role
+              Waiting Room / Unapproved Role
             </span>
-            <ResolvedRolePill roleId={config?.approval_unapproved_role_id} />
+            <ResolvedRolePill roleId={summary.approval_unapproved_role_id} />
           </div>
           <div className="bg-card px-4 py-3 space-y-1.5">
             <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-ink-muted block">
               Approved Member Role
             </span>
-            <ResolvedRolePill roleId={config?.approval_member_role_id} />
+            <ResolvedRolePill roleId={summary.approval_member_role_id} />
           </div>
           <div className="bg-card px-4 py-3 space-y-1.5">
             <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-ink-muted block">
-              New In Town Role
+              Newcomer Role
             </span>
-            <ResolvedRolePill roleId={config?.welcome_new_in_town_role_id} />
+            <ResolvedRolePill roleId={summary.welcome_new_in_town_role_id} />
           </div>
           <div className="bg-card px-4 py-3 space-y-1.5">
             <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-ink-muted block">
-              Welcome Wagon Role
+              Welcome Team Role
             </span>
-            <ResolvedRolePill roleId={config?.welcome_wagon_role_id} />
+            <ResolvedRolePill roleId={summary.welcome_wagon_role_id} />
+          </div>
+          <div className="bg-card px-4 py-3 space-y-1.5">
+            <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-ink-muted block">
+              Moderation Log Channel
+            </span>
+            <ResolvedChannelPill channelId={summary.mod_log_channel_id} />
           </div>
           <div className="bg-card px-4 py-3 space-y-1.5">
             <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-ink-muted block">
               Moderator Roles
             </span>
             <div className="flex flex-wrap gap-1.5">
-              {(config?.flag_moderator_role_ids || []).length > 0 ? (
-                config.flag_moderator_role_ids.map((rid) => (
+              {(summary.flag_moderator_role_ids || []).length > 0 ? (
+                summary.flag_moderator_role_ids.map((rid) => (
                   <ResolvedRolePill key={rid} roleId={rid} />
                 ))
               ) : (
-                <span className="text-ink-muted">Server Moderators / Admins only</span>
+                <span className="text-ink-muted">Server Administrators only</span>
+              )}
+            </div>
+          </div>
+          <div className="bg-card px-4 py-3 space-y-1.5">
+            <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-ink-muted block">
+              Restricted / Mute Roles
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {(summary.restricted_role_ids || []).length > 0 ? (
+                summary.restricted_role_ids.map((rid) => (
+                  <ResolvedRolePill key={rid} roleId={rid} />
+                ))
+              ) : (
+                <span className="text-ink-muted">None configured</span>
               )}
             </div>
           </div>
         </div>
 
-        {(config?.flag_notify_user_ids || []).length > 0 && (
+        {(summary.flag_notify_user_ids || []).length > 0 && (
           <div className="px-4 py-2.5 bg-inset/25 text-xs text-ink-secondary">
             Flag DM alerts also notify{' '}
             <span className="font-mono font-semibold text-ink tabular-nums">
-              {config.flag_notify_user_ids.length}
+              {summary.flag_notify_user_ids.length}
             </span>{' '}
-            configured staff {config.flag_notify_user_ids.length === 1 ? 'account' : 'accounts'}.
+            configured staff {summary.flag_notify_user_ids.length === 1 ? 'account' : 'accounts'}.
           </div>
         )}
       </div>
@@ -334,7 +356,7 @@ function AdminOpsPanel({ config, currentUserId, isBotOwner = false }) {
                   </div>
                   {isOwnAccount ? (
                     <span className="text-[11px] text-ink-muted">
-                      {s.is_current ? 'Current session' : 'Manage via Header → Sessions'}
+                      {s.is_current ? 'Current session' : 'Manage via Header > Sessions'}
                     </span>
                   ) : (
                     <button

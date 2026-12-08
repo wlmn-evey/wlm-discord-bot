@@ -6,10 +6,10 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiFetch, isAbortError } from '../../api';
 import { useAbortableRequest } from '../../hooks/useAbortableRequest';
-import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
+import { ChannelPicker } from '../pickers';
 
 const STATUS_LABEL = {
   pending: 'Scheduled',
@@ -28,7 +28,6 @@ const RESPONSE_LABEL = {
 
 export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
   const toast = useToast();
-  const { channels } = useGuildMetadata();
   const [overview, setOverview] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -129,7 +128,6 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
     }
   };
 
-  const textChannels = (channels || []).filter((c) => c.kind === 'text' || c.kind === 'news');
   const stats = overview?.stats || {};
 
   if (loading && !overview) {
@@ -282,24 +280,15 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
                   />
                 </div>
 
-                <div>
-                  <label htmlFor="falling-off-channel" className="block text-xs font-semibold text-ink mb-1">
-                    Falling-Off Digest Channel (optional override)
-                  </label>
-                  <select
-                    id="falling-off-channel"
-                    value={fallingOffChannelId}
-                    onChange={(e) => setFallingOffChannelId(e.target.value)}
-                    className="w-full rounded-xl bg-card border border-line px-3 py-2 text-sm text-ink focus-visible:ring-2 focus-visible:ring-accent focus:border-accent"
-                  >
-                    <option value="">Use default Welcome Wagon Report channel</option>
-                    {textChannels.map((ch) => (
-                      <option key={ch.id} value={ch.id}>
-                        #{ch.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <ChannelPicker
+                  id="falling-off-channel"
+                  label="Falling-Off Digest Channel (optional override)"
+                  value={fallingOffChannelId}
+                  onChange={setFallingOffChannelId}
+                  kind="text"
+                  preset="falling_off_report"
+                  emptyLabel="Use default Welcome Wagon Report channel"
+                />
               </div>
             </div>
 

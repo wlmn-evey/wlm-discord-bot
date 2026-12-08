@@ -82,6 +82,8 @@ impl From<DonorMemberLinkRow> for MemberDonorLinkDto {
 
 #[derive(Debug, Serialize)]
 pub struct MemberDonationStatusResponse {
+    pub guild_name: String,
+    pub organization_name: String,
     pub donation_url: String,
     pub self_service_claim_enabled: bool,
     pub claim_ready: bool,
@@ -391,7 +393,7 @@ fn webhook_endpoint_display_url(state: &AppState) -> String {
         };
         return format!("{}://{authority}/api/webhooks/givebutter", parsed.scheme());
     }
-    "https://bot.wlmn.org/api/webhooks/givebutter".to_string()
+    "/api/webhooks/givebutter".to_string()
 }
 
 async fn enrich_donor_links(
@@ -772,7 +774,31 @@ pub async fn get_member_donation_status(
         && email_delivery_configured
         && state.config.valid_donation_hash_secret().is_some();
 
+    let live_guild_name = if let Some(handle) = state.discord_handle().await {
+        handle
+            .cache
+            .guild(GuildId::new(guild_id))
+            .map(|g| g.name.to_string())
+    } else {
+        None
+    };
+    let guild_name = live_guild_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            gcfg.guild_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Server {guild_id}"));
+    let organization_name = gcfg.effective_organization_name(&state.config);
+
     Ok(Json(MemberDonationStatusResponse {
+        guild_name,
+        organization_name,
         donation_url: ledger_settings.donation_url,
         self_service_claim_enabled: ledger_settings.self_service_claim_enabled,
         claim_ready,
@@ -966,6 +992,7 @@ pub async fn request_member_donation_claim(
 
         match send_claim_verification_email(
             &bg_state,
+            guild_id,
             &normalized_email,
             &code,
             settings.code_ttl_minutes,
@@ -1280,8 +1307,11 @@ pub async fn verify_member_donation_claim(
     )
     .await;
 
+    let org_name = gcfg.effective_organization_name(&state.config);
     let message = if role_granted {
-        "Donation verified! Your Discord Supporter role is now active — thank you for supporting WLMN!".to_string()
+        format!(
+            "Donation verified! Your Discord Supporter role is now active. Thank you for supporting {org_name}!"
+        )
     } else {
         "Donation verified and linked to your account! An admin will finish syncing the Supporter role shortly.".to_string()
     };

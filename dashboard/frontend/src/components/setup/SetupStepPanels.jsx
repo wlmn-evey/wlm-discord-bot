@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowRightIcon,
@@ -6,70 +6,76 @@ import {
   CheckCircleIcon,
   ExclamationTriangleIcon,
   PaperAirplaneIcon,
-  PlusIcon,
   ShieldExclamationIcon,
-  XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, guildPath } from '../../api';
+import { guildPath, testPronounRegex } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
-import { pluralize, roleColorHex } from '../../utils/format';
+import { pluralize, resolveServerLabels } from '../../utils/format';
+import { CategoryPicker, ChannelPicker, MemberPicker, RolePicker } from '../pickers';
 import BusyAwarenessPanel from './BusyAwarenessPanel';
-import ChannelPicker from './ChannelPicker';
+import ExistingMemberSafetyCard from './ExistingMemberSafetyCard';
 import SplattedRolePicker from './SplattedRolePicker';
+import { extractSuggestion } from './discoveryUtils';
 import { PRONOUN_PRESETS } from './setupSteps';
 
-function RolePickerField({ id, label, value, onChange, onFocusField, emptyLabel, helperText }) {
-  const { roles, botConnected } = useGuildMetadata();
-  const selectable = roles.filter((r) => !r.managed || r.id === value);
-  const currentKnown = !value || selectable.some((r) => r.id === value);
-
-  return (
-    <div className="space-y-1.5" onFocus={onFocusField}>
-      <label htmlFor={id} className="block text-sm font-semibold text-ink">
-        {label}
-      </label>
-      <select
-        id={id}
-        value={value || ''}
-        onChange={(e) => onChange(e.target.value)}
-        className="w-full rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink focus:border-accent"
-      >
-        <option value="">{emptyLabel || 'Not assigned'}</option>
-        {!currentKnown && value && (
-          <option value={value}>
-            {botConnected ? `Missing role (${value})` : `Role ${value}`}
-          </option>
-        )}
-        {selectable.map((r) => (
-          <option key={r.id} value={r.id}>
-            @{r.name}
-          </option>
-        ))}
-      </select>
-      {helperText && <p className="text-xs text-ink-muted leading-relaxed">{helperText}</p>}
-    </div>
-  );
+function buildProvisionContext(form) {
+  return {
+    staff_role_ids: Array.isArray(form?.flag_moderator_role_ids)
+      ? form.flag_moderator_role_ids
+      : [],
+    unapproved_role_id: form?.approval_unapproved_role_id || null,
+    member_role_id: form?.approval_member_role_id || null,
+  };
 }
 
 export function OnboardingStepPanel({
   form,
-  config,
   isDirty,
   updateField,
   sampleNick,
   onSampleNickChange,
   onFocusStep,
+  discovery = null,
+  humanMembers = 0,
+  onSaveAndPostPanel,
+  onGrandfathered,
 }) {
   const toast = useToast();
-  const { getChannel } = useGuildMetadata();
+  const guildMeta = useGuildMetadata();
   const [showAdvancedRegex, setShowAdvancedRegex] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
   const [postingPanel, setPostingPanel] = useState(false);
 
+  const suggestions = discovery?.suggestions || null;
+  const waitingRoomSug = useMemo(
+    () => extractSuggestion(suggestions, 'approval_waiting_room_channel_id'),
+    [suggestions]
+  );
+  const unapprovedSug = useMemo(
+    () => extractSuggestion(suggestions, 'approval_unapproved_role_id'),
+    [suggestions]
+  );
+  const memberRoleSug = useMemo(
+    () => extractSuggestion(suggestions, 'approval_member_role_id'),
+    [suggestions]
+  );
+
+  const provisionContext = useMemo(() => buildProvisionContext(form), [form]);
+  const labels = useMemo(
+    () => resolveServerLabels({ guildMeta, config: form }),
+    [guildMeta, form]
+  );
+
   const waitingChannelId = form.approval_waiting_room_channel_id ?? '';
-  const waitingChannel = getChannel(waitingChannelId);
+  const waitingChannel = guildMeta.getChannel(waitingChannelId);
+  const roleCollision = Boolean(
+    form.approval_unapproved_role_id &&
+      form.approval_member_role_id &&
+      form.approval_unapproved_role_id === form.approval_member_role_id
+  );
+
   const activePreset =
     PRONOUN_PRESETS.find(
       (p) => p.regex === form.pronoun_regex || p.legacyRegex === form.pronoun_regex
@@ -87,14 +93,16 @@ export function OnboardingStepPanel({
         'Jo (none)',
         'PlainNameWithoutPronouns',
       ];
-      const res = await apiFetch('/api/config/test-pronoun-regex', {
-        method: 'POST',
-        body: JSON.stringify({
+      const res = await testPronounRegex(
+        {
           pattern: form.pronoun_regex,
           sample_nicknames: samples,
           dry_run_guild: true,
-        }),
-      });
+          candidate_member_role_id: form.approval_member_role_id || null,
+          scope: 'member_role',
+        },
+        guildMeta.guildId
+      );
       setTestResult(res);
       if (!res.valid) {
         toast.error(res.error || 'That pattern is not valid yet.');
@@ -107,19 +115,18 @@ export function OnboardingStepPanel({
   };
 
   const handlePostPanel = async () => {
+    if (!onSaveAndPostPanel) return;
     try {
       setPostingPanel(true);
-      const res = await apiFetch('/api/actions/setup-waiting-room', {
-        method: 'POST',
-        body: JSON.stringify({}),
-      });
-      toast.success(res.message || 'Posted the pronoun panel in the waiting room!');
-    } catch (err) {
-      toast.error(err.message);
+      await onSaveAndPostPanel();
     } finally {
       setPostingPanel(false);
     }
   };
+
+  const showSafetyGate = Boolean(
+    form.approval_enabled && (humanMembers > 0 || form.onboarding_mode === 'existing_server')
+  );
 
   return (
     <div className="space-y-5" onFocus={onFocusStep}>
@@ -135,8 +142,8 @@ export function OnboardingStepPanel({
             Enable Pronoun Approval &amp; Waiting Room
           </span>
           <span className="text-xs text-ink-secondary leading-relaxed">
-            Opt-in module. When enabled, newcomers are held in the Waiting Room until their
-            nickname includes pronouns, then automatically granted the Member role.
+            Opt-in module. When enabled, newcomers are greeted in your waiting room until their
+            nickname includes pronouns, then automatically granted @{labels.memberRole}.
           </span>
         </div>
       </label>
@@ -146,55 +153,96 @@ export function OnboardingStepPanel({
           <ChannelPicker
             id="cfg-waiting-room-channel"
             label="Waiting Room Channel"
+            kind="text"
+            requiredPermissions={['view', 'send', 'embed_links']}
+            preset="waiting_room"
+            provisionContext={provisionContext}
             value={form.approval_waiting_room_channel_id}
             onChange={(v) => updateField('approval_waiting_room_channel_id', v)}
+            suggestedId={waitingRoomSug?.id || null}
+            suggestedReason={waitingRoomSug?.reason || ''}
             onFocusField={onFocusStep}
             emptyLabel="Not assigned"
             helperText="Channel where new joins are greeted and the pronoun picker card is posted."
           />
         </div>
-        <RolePickerField
+        <RolePicker
           id="cfg-unapproved-role"
           label="Waiting Room / Unapproved Role"
+          mustBeManageable
+          preset="approval_unapproved"
           value={form.approval_unapproved_role_id}
           onChange={(v) => updateField('approval_unapproved_role_id', v)}
+          suggestedId={unapprovedSug?.id || null}
+          suggestedReason={unapprovedSug?.reason || ''}
           onFocusField={onFocusStep}
           emptyLabel="Not assigned"
           helperText="Assigned to newcomers while they wait to set pronouns."
         />
-        <RolePickerField
+        <RolePicker
           id="cfg-member-role"
           label="Approved Member Role"
+          mustBeManageable
+          preset="approval_member"
           value={form.approval_member_role_id}
           onChange={(v) => updateField('approval_member_role_id', v)}
+          suggestedId={memberRoleSug?.id || null}
+          suggestedReason={memberRoleSug?.reason || ''}
           onFocusField={onFocusStep}
           emptyLabel="Not assigned"
           helperText="Granted automatically once a newcomer sets valid pronouns."
         />
       </div>
 
+      {roleCollision && (
+        <div
+          role="alert"
+          className="rounded-xl bg-clay-bg border border-clay-border px-4 py-3 text-xs text-clay-ink flex items-start gap-2"
+        >
+          <ExclamationTriangleIcon className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <span>
+            The Waiting Room role and Approved Member role cannot be the same Discord role. Pick two
+            distinct roles (or let the bot create one inline).
+          </span>
+        </div>
+      )}
+
+      {showSafetyGate && (
+        <ExistingMemberSafetyCard
+          form={form}
+          updateField={updateField}
+          discovery={discovery}
+          humanMembers={humanMembers}
+          onGrandfathered={onGrandfathered}
+        />
+      )}
+
       <div className="rounded-xl bg-inset/35 border border-line p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <p className="text-sm font-semibold text-ink">Waiting Room Pronoun Panel</p>
           <p className="text-xs text-ink-secondary mt-0.5">
             {waitingChannel
-              ? `Configured channel: #${waitingChannel.name}`
-              : 'Pick a Waiting Room channel above and save before posting the panel.'}
+              ? `Target channel: #${waitingChannel.name}`
+              : 'Pick or create a Waiting Room channel above to post the interactive pronoun panel.'}
           </p>
-          {isDirty && (
+          {isDirty && waitingChannelId && (
             <p className="text-[11px] font-medium text-ochre-ink mt-1">
-              Tip: Save your settings first so the posted panel uses your updated channel and format tip.
+              Clicking the button will save your current draft settings first, then post the panel.
             </p>
           )}
         </div>
         <button
           type="button"
-          disabled={postingPanel || !config?.approval_waiting_room_channel_id}
+          disabled={postingPanel || !waitingChannelId || roleCollision}
           onClick={handlePostPanel}
           className="wlm-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
         >
           <PaperAirplaneIcon className="h-4 w-4" aria-hidden="true" />
-          {postingPanel ? 'Posting Panel...' : 'Post Pronoun Panel Now'}
+          {postingPanel
+            ? 'Posting Panel...'
+            : isDirty
+              ? 'Save & Post Pronoun Panel'
+              : 'Post Pronoun Panel Now'}
         </button>
       </div>
 
@@ -264,7 +312,7 @@ export function OnboardingStepPanel({
           <div>
             <p className="text-sm font-semibold text-ink">Test Pattern Before Saving</p>
             <p className="text-xs text-ink-secondary">
-              Try a sample nickname or test against every approved member currently in the server.
+              Try a sample nickname or dry-run against members holding @{labels.memberRole}.
             </p>
           </div>
           <button
@@ -369,7 +417,38 @@ export function OnboardingStepPanel({
   );
 }
 
-export function WelcomeWagonStepPanel({ form, updateField, onFocusStep }) {
+export function WelcomeWagonStepPanel({ form, updateField, onFocusStep, discovery = null }) {
+  const guildMeta = useGuildMetadata();
+  const suggestions = discovery?.suggestions || null;
+  const wwRoleSug = useMemo(
+    () => extractSuggestion(suggestions, 'welcome_wagon_role_id'),
+    [suggestions]
+  );
+  const newcomerRoleSug = useMemo(
+    () => extractSuggestion(suggestions, 'welcome_new_in_town_role_id'),
+    [suggestions]
+  );
+  const reportChSug = useMemo(
+    () => extractSuggestion(suggestions, 'welcome_wagon_report_channel_id'),
+    [suggestions]
+  );
+  const celebChSug = useMemo(
+    () => extractSuggestion(suggestions, 'welcome_celebration_channel_id'),
+    [suggestions]
+  );
+
+  const provisionContext = useMemo(() => buildProvisionContext(form), [form]);
+  const labels = useMemo(
+    () => resolveServerLabels({ guildMeta, config: form }),
+    [guildMeta, form]
+  );
+
+  const roleCollision = Boolean(
+    form.welcome_wagon_role_id &&
+      form.welcome_new_in_town_role_id &&
+      form.welcome_wagon_role_id === form.welcome_new_in_town_role_id
+  );
+
   return (
     <div className="space-y-5" onFocus={onFocusStep}>
       <label className="flex items-start gap-3 rounded-xl bg-inset/35 border border-line p-4 cursor-pointer">
@@ -381,35 +460,55 @@ export function WelcomeWagonStepPanel({ form, updateField, onFocusStep }) {
         />
         <div>
           <span className="text-sm font-semibold text-ink block">
-            Enable Welcome Wagon &amp; Newcomer Graduations
+            Enable Welcome Team &amp; Newcomer Graduations
           </span>
           <span className="text-xs text-ink-secondary leading-relaxed">
-            Opt-in module. Tracks message milestones for New In Town members and powers daily
-            graduation suggestions and Welcome Wagon dashboard access.
+            Opt-in module. Tracks message milestones for members holding @{labels.newcomerRole} and
+            powers daily graduation suggestions for @{labels.welcomeTeamRole}.
           </span>
         </div>
       </label>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <RolePickerField
+        <RolePicker
           id="cfg-ww-role"
-          label="Welcome Wagon Staff Role"
+          label="Welcome Team Staff Role"
+          preset="welcome_wagon"
           value={form.welcome_wagon_role_id}
           onChange={(v) => updateField('welcome_wagon_role_id', v)}
+          suggestedId={wwRoleSug?.id || null}
+          suggestedReason={wwRoleSug?.reason || ''}
           onFocusField={onFocusStep}
           emptyLabel="Not assigned"
           helperText="Members with this role can manage newcomer graduations in Discord and this dashboard."
         />
-        <RolePickerField
+        <RolePicker
           id="cfg-nit-role"
-          label="New In Town Role"
+          label="Newcomer Role"
+          mustBeManageable
+          preset="welcome_new_in_town"
           value={form.welcome_new_in_town_role_id}
           onChange={(v) => updateField('welcome_new_in_town_role_id', v)}
+          suggestedId={newcomerRoleSug?.id || null}
+          suggestedReason={newcomerRoleSug?.reason || ''}
           onFocusField={onFocusStep}
           emptyLabel="Not assigned"
-          helperText="Role given to recently approved newcomers until staff graduate them."
+          helperText="Temporary role given to newly approved members until welcome staff graduate them."
         />
       </div>
+
+      {roleCollision && (
+        <div
+          role="alert"
+          className="rounded-xl bg-clay-bg border border-clay-border px-4 py-3 text-xs text-clay-ink flex items-start gap-2"
+        >
+          <ExclamationTriangleIcon className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <span>
+            The Welcome Team role and Newcomer role cannot be the same Discord role. Pick two
+            distinct roles.
+          </span>
+        </div>
+      )}
 
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
@@ -449,18 +548,30 @@ export function WelcomeWagonStepPanel({ form, updateField, onFocusStep }) {
       <ChannelPicker
         id="cfg-ww-channel"
         label="Daily Graduation Suggestions Channel"
+        kind="text"
+        requiredPermissions={['view', 'send']}
+        preset="welcome_report"
+        provisionContext={provisionContext}
         value={form.welcome_wagon_report_channel_id}
         onChange={(v) => updateField('welcome_wagon_report_channel_id', v)}
+        suggestedId={reportChSug?.id || null}
+        suggestedReason={reportChSug?.reason || ''}
         onFocusField={onFocusStep}
-        emptyLabel="Paused (don't post daily suggestions)"
-        helperText="Pick the private Welcome Wagon staff channel where daily graduation suggestions should be posted."
+        emptyLabel="Paused (do not post daily suggestions)"
+        helperText="Pick the private welcome-helper channel where daily graduation suggestions should be posted."
       />
 
       <ChannelPicker
         id="cfg-ww-celeb-channel"
         label="Default Graduation Celebration Channel (Optional)"
+        kind="text"
+        requiredPermissions={['view', 'send']}
+        preset="welcome_celebration"
+        provisionContext={provisionContext}
         value={form.welcome_celebration_channel_id}
         onChange={(v) => updateField('welcome_celebration_channel_id', v)}
+        suggestedId={celebChSug?.id || null}
+        suggestedReason={celebChSug?.reason || ''}
         onFocusField={onFocusStep}
         emptyLabel="Post in the channel where staff run /graduate"
         helperText="Optional public channel where congrats cards post by default when staff celebrate a graduation."
@@ -469,54 +580,42 @@ export function WelcomeWagonStepPanel({ form, updateField, onFocusStep }) {
   );
 }
 
-export function ModerationStepPanel({ form, updateField, onFocusStep }) {
-  const { roles, getRole, botConnected, guildId } = useGuildMetadata();
-  const toast = useToast();
-  const [pickModRole, setPickModRole] = useState('');
-  const [notifyUserInput, setNotifyUserInput] = useState('');
+export function ModerationStepPanel({ form, updateField, onFocusStep, discovery = null }) {
+  const { guildId } = useGuildMetadata();
+  const suggestions = discovery?.suggestions || null;
 
-  const modRoles = form.flag_moderator_role_ids || [];
-  const notifyUsers = form.flag_notify_user_ids || [];
+  const modLogSug = useMemo(
+    () => extractSuggestion(suggestions, 'mod_log_channel_id'),
+    [suggestions]
+  );
+  const flagAlertSug = useMemo(
+    () => extractSuggestion(suggestions, 'flag_alert_channel_id'),
+    [suggestions]
+  );
+  const modRolesSug = useMemo(
+    () => extractSuggestion(suggestions, 'flag_moderator_role_ids'),
+    [suggestions]
+  );
+  const restrictedSug = useMemo(
+    () => extractSuggestion(suggestions, 'restricted_role_ids'),
+    [suggestions]
+  );
 
-  const addModRole = () => {
-    if (!pickModRole || modRoles.includes(pickModRole)) return;
-    updateField('flag_moderator_role_ids', [...modRoles, pickModRole]);
-    setPickModRole('');
-  };
-
-  const removeModRole = (rid) => {
-    updateField(
-      'flag_moderator_role_ids',
-      modRoles.filter((id) => id !== rid)
-    );
-  };
-
-  const addNotifyUser = () => {
-    const cleaned = notifyUserInput.trim();
-    if (!/^\d{15,22}$/.test(cleaned)) {
-      toast.error('Enter a valid numeric Discord User ID (15 to 22 digits).');
-      return;
-    }
-    if (!notifyUsers.includes(cleaned)) {
-      updateField('flag_notify_user_ids', [...notifyUsers, cleaned]);
-    }
-    setNotifyUserInput('');
-  };
-
-  const removeNotifyUser = (uid) => {
-    updateField(
-      'flag_notify_user_ids',
-      notifyUsers.filter((id) => id !== uid)
-    );
-  };
+  const provisionContext = useMemo(() => buildProvisionContext(form), [form]);
 
   return (
     <div className="space-y-5" onFocus={onFocusStep}>
       <ChannelPicker
         id="cfg-mod-log"
         label="Moderation Log Channel"
+        kind="text"
+        requiredPermissions={['view', 'send', 'embed_links']}
+        preset="mod_log"
+        provisionContext={provisionContext}
         value={form.mod_log_channel_id}
         onChange={(v) => updateField('mod_log_channel_id', v)}
+        suggestedId={modLogSug?.id || null}
+        suggestedReason={modLogSug?.reason || ''}
         onFocusField={onFocusStep}
         emptyLabel="Not assigned (mod-log cards disabled)"
         helperText="Receives tidy audit cards for warnings, timeouts, kicks, bans, locks, manual approvals, and deleted staff notes."
@@ -525,123 +624,63 @@ export function ModerationStepPanel({ form, updateField, onFocusStep }) {
       <ChannelPicker
         id="cfg-flag-alerts"
         label="Channel Flag Alerts Channel"
+        kind="text"
+        requiredPermissions={['view', 'send', 'embed_links']}
+        preset="flag_alert"
+        provisionContext={provisionContext}
         value={form.flag_alert_channel_id}
         onChange={(v) => updateField('flag_alert_channel_id', v)}
+        suggestedId={flagAlertSug?.id || null}
+        suggestedReason={flagAlertSug?.reason || ''}
         onFocusField={onFocusStep}
         emptyLabel="Not assigned (flag alerts disabled)"
         helperText="Receives live Yellow and Red alerts when members or staff flag a channel with /yellow or /red."
       />
 
-      <div className="space-y-2.5">
-        <label htmlFor="cfg-mod-roles" className="block text-sm font-semibold text-ink">
-          Moderator Roles (Dashboard, Flag Pings &amp; Triage)
-        </label>
-        <p className="text-xs text-ink-secondary leading-relaxed">
-          Server Administrators always have full access. Any approved member can raise /yellow and
-          /red safety flags; add Moderator roles here to receive /red pings, resolve /flags, and
-          unlock Moderator dashboard tabs.
-        </p>
-        <div className="flex gap-2">
-          <select
-            id="cfg-mod-roles"
-            value={pickModRole}
-            onChange={(e) => setPickModRole(e.target.value)}
-            className="flex-1 rounded-lg bg-card border border-line focus:border-accent px-3 py-2 text-sm text-ink"
-          >
-            <option value="">Choose a Moderator role to add...</option>
-            {roles
-              .filter((r) => !r.managed && !modRoles.includes(r.id))
-              .map((r) => (
-                <option key={r.id} value={r.id}>
-                  @{r.name}
-                </option>
-              ))}
-          </select>
-          <button
-            type="button"
-            disabled={!pickModRole}
-            onClick={addModRole}
-            className="wlm-pressable inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
-          >
-            <PlusIcon className="h-4 w-4" aria-hidden="true" />
-            Add
-          </button>
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {modRoles.length === 0 ? (
-            <span className="text-xs text-ink-muted">Server Administrators only.</span>
-          ) : (
-            modRoles.map((rid) => {
-              const role = getRole(rid);
-              return (
-                <span
-                  key={rid}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-inset border border-line text-ink"
-                >
-                  <span
-                    className="h-2 w-2 rounded-full shrink-0"
-                    style={{ backgroundColor: roleColorHex(role?.color) }}
-                  />
-                  @{role ? role.name : botConnected ? 'Removed role' : `Role ${rid}`}
-                  <button
-                    type="button"
-                    onClick={() => removeModRole(rid)}
-                    className="text-ink-muted hover:text-clay-ink transition-colors"
-                    aria-label={`Remove moderator role ${role ? role.name : rid}`}
-                  >
-                    <XMarkIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                </span>
-              );
-            })
-          )}
-        </div>
-      </div>
+      <RolePicker
+        id="cfg-mod-roles"
+        label="Moderator Roles (Dashboard, Flag Pings & Triage)"
+        multiple
+        filterMode="staff"
+        preset="flag_moderator"
+        value={form.flag_moderator_role_ids || []}
+        onChange={(ids) => updateField('flag_moderator_role_ids', ids)}
+        suggestedId={modRolesSug?.id || null}
+        suggestedReason={modRolesSug?.reason || ''}
+        placeholder="Search or create Moderator roles..."
+        onFocusField={onFocusStep}
+        helperText="Server Administrators always have full access. Add Moderator roles here to receive /red pings, resolve /flags, and unlock Moderator dashboard tabs."
+      />
 
-      <div className="space-y-2.5">
-        <label htmlFor="cfg-flag-notify-uid" className="block text-sm font-semibold text-ink">
-          Direct-Message Flag Alert Recipients (Optional User IDs)
-        </label>
-        <div className="flex gap-2">
-          <input
-            id="cfg-flag-notify-uid"
-            type="text"
-            value={notifyUserInput}
-            onChange={(e) => setNotifyUserInput(e.target.value)}
-            placeholder="Discord User ID (e.g. 123456789012345678)"
-            className="flex-1 rounded-lg bg-card border border-line focus:border-accent px-3 py-2 text-sm text-ink font-mono placeholder:text-ink-muted"
-          />
-          <button
-            type="button"
-            disabled={!notifyUserInput.trim()}
-            onClick={addNotifyUser}
-            className="wlm-pressable inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
-          >
-            <PlusIcon className="h-4 w-4" aria-hidden="true" />
-            Add
-          </button>
-        </div>
-        {notifyUsers.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            {notifyUsers.map((uid) => (
-              <span
-                key={uid}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono bg-inset border border-line text-ink"
-              >
-                {uid}
-                <button
-                  type="button"
-                  onClick={() => removeNotifyUser(uid)}
-                  className="text-ink-muted hover:text-clay-ink transition-colors"
-                  aria-label={`Remove user ${uid}`}
-                >
-                  <XMarkIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-      </div>
+      <RolePicker
+        id="cfg-restricted-roles"
+        label="Restricted / Mute / Quarantine Roles (Optional)"
+        multiple
+        preset={{
+          purpose: 'custom',
+          name: 'Restricted',
+          color: 0x64748b,
+          description: 'Restriction or quarantine role excluded from auto-approval.',
+        }}
+        value={form.restricted_role_ids || []}
+        onChange={(ids) => updateField('restricted_role_ids', ids)}
+        suggestedId={restrictedSug?.id || null}
+        suggestedReason={restrictedSug?.reason || ''}
+        placeholder="Search mute, timeout, or quarantine roles..."
+        onFocusField={onFocusStep}
+        helperText="Members holding any role listed here are excluded from automatic waiting-room approval and treated as restricted. Replaces fragile role-name guessing."
+      />
+
+      <MemberPicker
+        id="cfg-flag-notify-users"
+        label="Direct-Message Flag Alert Recipients (Optional Staff)"
+        multiple
+        value={form.flag_notify_user_ids || []}
+        onChange={(ids) => updateField('flag_notify_user_ids', ids)}
+        placeholder="Search staff by name, @username, or Discord User ID..."
+        onFocusField={onFocusStep}
+        helperText="Selected staff members also receive a direct message when a channel flag is raised."
+      />
 
       <div className="rounded-xl bg-inset/35 border border-line p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-start gap-2.5 min-w-0 flex-1">
@@ -670,7 +709,24 @@ export function ModerationStepPanel({ form, updateField, onFocusStep }) {
   );
 }
 
-export function LevelingStepPanel({ form, updateField, onFocusStep, onBeforeNavigate }) {
+export function LevelingStepPanel({
+  form,
+  updateField,
+  onFocusStep,
+  onBeforeNavigate,
+  discovery = null,
+}) {
+  const suggestions = discovery?.suggestions || null;
+  const levelUpSug = useMemo(
+    () => extractSuggestion(suggestions, 'level_up_channel_id'),
+    [suggestions]
+  );
+  const splattedSug = useMemo(
+    () => extractSuggestion(suggestions, 'tomato_splatted_role_id'),
+    [suggestions]
+  );
+  const provisionContext = useMemo(() => buildProvisionContext(form), [form]);
+
   return (
     <div className="space-y-5" onFocus={onFocusStep}>
       <label className="flex items-start gap-3 rounded-xl bg-inset/35 border border-line p-4 cursor-pointer">
@@ -694,80 +750,103 @@ export function LevelingStepPanel({ form, updateField, onFocusStep, onBeforeNavi
         <ChannelPicker
           id="cfg-level-channel"
           label="Level-Up Celebration Channel (Optional)"
+          kind="text"
+          requiredPermissions={['view', 'send']}
+          preset="level_up"
+          provisionContext={provisionContext}
           value={form.level_up_channel_id}
           onChange={(v) => updateField('level_up_channel_id', v)}
+          suggestedId={levelUpSug?.id || null}
+          suggestedReason={levelUpSug?.reason || ''}
           onFocusField={onFocusStep}
           emptyLabel="Post in the same channel where they leveled up"
-          helperText="Leave on the default option to celebrate inline, or choose a dedicated #bot-commands or #level-ups channel."
+          helperText="Leave on the default option to celebrate inline, or pick or create a dedicated level-ups channel."
         />
       )}
 
-      <label className="flex items-start gap-3 rounded-xl bg-inset/35 border border-line p-4 cursor-pointer">
-        <input
-          type="checkbox"
-          checked={Boolean(form.tomato_chat_drops_enabled)}
-          onChange={(e) => updateField('tomato_chat_drops_enabled', e.target.checked)}
-          className="mt-1 h-4 w-4 rounded border-line-strong bg-card accent-clay-fill"
-        />
-        <div>
-          <span className="text-sm font-semibold text-ink block">
-            Enable random Tomato Game chat drops
-          </span>
-          <span className="text-xs text-ink-secondary leading-relaxed">
-            Occasionally spawn interactive bonus Tomato drops in active channels. Newly added servers
-            start with chat drops off until enabled here.
-          </span>
-        </div>
-      </label>
+      <div className="rounded-xl border border-line bg-card divide-y divide-line overflow-hidden">
+        <label className="flex items-start gap-3 p-4 cursor-pointer bg-inset/30">
+          <input
+            type="checkbox"
+            checked={Boolean(form.tomato_enabled)}
+            onChange={(e) => updateField('tomato_enabled', e.target.checked)}
+            className="mt-1 h-4 w-4 rounded border-line-strong bg-card accent-clay-fill"
+          />
+          <div>
+            <span className="text-sm font-semibold text-ink block">
+              Enable Tomato Game (Opt-In)
+            </span>
+            <span className="text-xs text-ink-secondary leading-relaxed">
+              Allows members to play /tomato, /basil, and /caprese in this server. Newly connected
+              servers start with the Tomato Game turned off until you opt in.
+            </span>
+          </div>
+        </label>
+
+        {form.tomato_enabled && (
+          <div className="p-4 space-y-4">
+            <label className="flex items-start gap-3 rounded-xl bg-inset/35 border border-line p-3.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(form.tomato_chat_drops_enabled)}
+                onChange={(e) => updateField('tomato_chat_drops_enabled', e.target.checked)}
+                className="mt-1 h-4 w-4 rounded border-line-strong bg-card accent-clay-fill"
+              />
+              <div>
+                <span className="text-sm font-semibold text-ink block">
+                  Enable random Tomato Game chat drops
+                </span>
+                <span className="text-xs text-ink-secondary leading-relaxed">
+                  Occasionally spawn interactive bonus Tomato drops in active channels.
+                </span>
+              </div>
+            </label>
+
+            <SplattedRolePicker
+              value={form.tomato_splatted_role_id}
+              onChange={(v) => updateField('tomato_splatted_role_id', v)}
+              suggestedId={splattedSug?.id || null}
+              suggestedReason={splattedSug?.reason || ''}
+              onFocus={onFocusStep}
+              onBeforeNavigate={onBeforeNavigate}
+            />
+          </div>
+        )}
+      </div>
 
       <BusyAwarenessPanel form={form} updateField={updateField} onFocus={onFocusStep} />
-
-      <SplattedRolePicker
-        value={form.tomato_splatted_role_id}
-        onChange={(v) => updateField('tomato_splatted_role_id', v)}
-        onFocus={onFocusStep}
-        onBeforeNavigate={onBeforeNavigate}
-      />
     </div>
   );
 }
 
-export function SamSkipListStepPanel({ form, updateField, onFocusStep }) {
-  const { textChannels, categories, getChannel, botConnected } = useGuildMetadata();
-  const [pickChannel, setPickChannel] = useState('');
-  const [pickCategory, setPickCategory] = useState('');
-
-  const excludedChs = form.sam_excluded_channel_ids || [];
-  const excludedCats = form.sam_excluded_category_ids || [];
-
-  const addChannel = () => {
-    if (!pickChannel || excludedChs.includes(pickChannel)) return;
-    updateField('sam_excluded_channel_ids', [...excludedChs, pickChannel]);
-    setPickChannel('');
-  };
-
-  const removeChannel = (id) => {
-    updateField(
-      'sam_excluded_channel_ids',
-      excludedChs.filter((c) => c !== id)
-    );
-  };
-
-  const addCategory = () => {
-    if (!pickCategory || excludedCats.includes(pickCategory)) return;
-    updateField('sam_excluded_category_ids', [...excludedCats, pickCategory]);
-    setPickCategory('');
-  };
-
-  const removeCategory = (id) => {
-    updateField(
-      'sam_excluded_category_ids',
-      excludedCats.filter((c) => c !== id)
-    );
-  };
+export function SamSkipListStepPanel({ form, updateField, onFocusStep, discovery = null }) {
+  const suggestions = discovery?.suggestions || null;
+  const samDigestSug = useMemo(
+    () => extractSuggestion(suggestions, 'sam_report_channel_id'),
+    [suggestions]
+  );
+  const provisionContext = useMemo(() => buildProvisionContext(form), [form]);
 
   return (
     <div className="space-y-5" onFocus={onFocusStep}>
+      <label className="flex items-start gap-3 rounded-xl bg-inset/35 border border-line p-4 cursor-pointer">
+        <input
+          type="checkbox"
+          checked={Boolean(form.sam_enabled)}
+          onChange={(e) => updateField('sam_enabled', e.target.checked)}
+          className="mt-1 h-4 w-4 rounded border-line-strong bg-card accent-accent"
+        />
+        <div>
+          <span className="text-sm font-semibold text-ink block">
+            Enable Channel Health (SAM) Daily Appraisals
+          </span>
+          <span className="text-xs text-ink-secondary leading-relaxed">
+            Opt-in module. Periodically evaluates non-excluded text channels for topics, pins,
+            naming, and activity. Newly added servers stay quiet until enabled here.
+          </span>
+        </div>
+      </label>
+
       <div className="rounded-xl bg-inset/35 border border-line p-4 space-y-3">
         <div>
           <p className="text-sm font-semibold text-ink">Automated SAM Digest</p>
@@ -795,127 +874,45 @@ export function SamSkipListStepPanel({ form, updateField, onFocusStep }) {
           <ChannelPicker
             id="cfg-sam-digest-ch"
             label="Digest Channel"
+            kind="text"
+            requiredPermissions={['view', 'send']}
+            preset="sam_digest"
+            provisionContext={provisionContext}
             value={form.sam_report_channel_id || ''}
             onChange={(v) => updateField('sam_report_channel_id', v)}
+            suggestedId={samDigestSug?.id || null}
+            suggestedReason={samDigestSug?.reason || ''}
             onFocusField={onFocusStep}
             emptyLabel="Not assigned"
           />
         </div>
       </div>
 
-      <div className="space-y-2.5">
-        <label htmlFor="cfg-skip-ch" className="block text-sm font-semibold text-ink">
-          Skip Individual Channels
-        </label>
-        <div className="flex gap-2">
-          <select
-            id="cfg-skip-ch"
-            value={pickChannel}
-            onChange={(e) => setPickChannel(e.target.value)}
-            className="flex-1 rounded-lg bg-card border border-line focus:border-accent px-3 py-2 text-sm text-ink"
-          >
-            <option value="">Choose a channel to skip...</option>
-            {textChannels
-              .filter((c) => !excludedChs.includes(c.id))
-              .map((c) => (
-                <option key={c.id} value={c.id}>
-                  #{c.name} {c.parent_name ? `(${c.parent_name})` : ''}
-                </option>
-              ))}
-          </select>
-          <button
-            type="button"
-            disabled={!pickChannel}
-            onClick={addChannel}
-            className="wlm-pressable inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
-          >
-            <PlusIcon className="h-4 w-4" aria-hidden="true" />
-            Skip
-          </button>
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {excludedChs.length === 0 ? (
-            <span className="text-xs text-ink-muted">No individual channels skipped.</span>
-          ) : (
-            excludedChs.map((cid) => {
-              const ch = getChannel(cid);
-              return (
-                <span
-                  key={cid}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-inset border border-line text-ink"
-                >
-                  #{ch ? ch.name : botConnected ? 'Removed channel' : `Channel ${cid}`}
-                  <button
-                    type="button"
-                    onClick={() => removeChannel(cid)}
-                    className="text-ink-muted hover:text-clay-ink transition-colors"
-                    aria-label={`Stop skipping ${ch ? ch.name : cid}`}
-                  >
-                    <XMarkIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                </span>
-              );
-            })
-          )}
-        </div>
-      </div>
+      <ChannelPicker
+        id="cfg-skip-ch"
+        label="Skip Individual Channels"
+        multiple
+        kind="text"
+        requiredPermissions={['view']}
+        allowCreate={false}
+        value={form.sam_excluded_channel_ids || []}
+        onChange={(ids) => updateField('sam_excluded_channel_ids', ids)}
+        placeholder="Search channels to exclude from health scoring..."
+        onFocusField={onFocusStep}
+        helperText="Excluded channels stay untouched in Discord and are simply omitted from Channel Health scores."
+      />
 
-      <div className="space-y-2.5">
-        <label htmlFor="cfg-skip-cat" className="block text-sm font-semibold text-ink">
-          Skip Whole Categories (e.g. Archives or Staff)
-        </label>
-        <div className="flex gap-2">
-          <select
-            id="cfg-skip-cat"
-            value={pickCategory}
-            onChange={(e) => setPickCategory(e.target.value)}
-            className="flex-1 rounded-lg bg-card border border-line focus:border-accent px-3 py-2 text-sm text-ink"
-          >
-            <option value="">Choose a category to skip...</option>
-            {categories
-              .filter((c) => !excludedCats.includes(c.id))
-              .map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-          </select>
-          <button
-            type="button"
-            disabled={!pickCategory}
-            onClick={addCategory}
-            className="wlm-pressable inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
-          >
-            <PlusIcon className="h-4 w-4" aria-hidden="true" />
-            Skip
-          </button>
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {excludedCats.length === 0 ? (
-            <span className="text-xs text-ink-muted">No categories skipped.</span>
-          ) : (
-            excludedCats.map((cid) => {
-              const cat = getChannel(cid);
-              return (
-                <span
-                  key={cid}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-inset border border-line text-ink"
-                >
-                  {cat ? cat.name : botConnected ? 'Removed category' : `Category ${cid}`}
-                  <button
-                    type="button"
-                    onClick={() => removeCategory(cid)}
-                    className="text-ink-muted hover:text-clay-ink transition-colors"
-                    aria-label={`Stop skipping category ${cat ? cat.name : cid}`}
-                  >
-                    <XMarkIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                </span>
-              );
-            })
-          )}
-        </div>
-      </div>
+      <CategoryPicker
+        id="cfg-skip-cat"
+        label="Skip Whole Categories (e.g. Archives or Staff)"
+        multiple
+        allowCreate={false}
+        value={form.sam_excluded_category_ids || []}
+        onChange={(ids) => updateField('sam_excluded_category_ids', ids)}
+        placeholder="Search categories to exclude from health scoring..."
+        onFocusField={onFocusStep}
+        helperText="Every channel inside a skipped category is excluded from daily SAM appraisals."
+      />
     </div>
   );
 }

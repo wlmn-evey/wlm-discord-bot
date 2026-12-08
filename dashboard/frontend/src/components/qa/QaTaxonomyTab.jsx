@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { PlusIcon, TagIcon, TrashIcon } from '@heroicons/react/24/outline';
+import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import ConfirmDialog from '../ConfirmDialog';
+import { ChannelPicker } from '../pickers';
 
 export default function QaTaxonomyTab({
   categories,
@@ -20,8 +22,13 @@ export default function QaTaxonomyTab({
   const [catForumId, setCatForumId] = useState('');
   const [tagName, setTagName] = useState('');
   const [deleteTarget, setDeleteTarget] = useState(null);
+  const { forumChannels: liveForumChannels } = useGuildMetadata();
 
-  const forumNameById = new Map((forumChannels || []).map((ch) => [String(ch.id), ch.name]));
+  const resolvedForums =
+    Array.isArray(liveForumChannels) && liveForumChannels.length > 0
+      ? liveForumChannels
+      : forumChannels || [];
+  const forumNameById = new Map(resolvedForums.map((ch) => [String(ch.id), ch.name]));
 
   const handleAddCategory = async (e) => {
     e.preventDefault();
@@ -92,22 +99,17 @@ export default function QaTaxonomyTab({
                 aria-label="Category description"
                 className="flex-1 min-w-[200px] rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
               />
-              {(forumChannels || []).length > 0 && (
-                <select
+              <div className="min-w-[200px]">
+                <ChannelPicker
+                  ariaLabel="Category Forum channel override"
                   value={catForumId}
-                  onChange={(e) => setCatForumId(e.target.value)}
-                  title="Optional Discord Forum override for this category"
-                  aria-label="Category Forum channel override"
-                  className="rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink focus-visible:ring-2 focus-visible:ring-accent"
-                >
-                  <option value="">Default Q&amp;A Forum</option>
-                  {(forumChannels || []).map((ch) => (
-                    <option key={ch.id} value={ch.id}>
-                      Forum: #{ch.name}
-                    </option>
-                  ))}
-                </select>
-              )}
+                  onChange={setCatForumId}
+                  kind="forum"
+                  preset="qa_forum"
+                  emptyLabel="Default Q&A Forum"
+                  compact
+                />
+              </div>
               <button
                 type="submit"
                 disabled={busy || !catName.trim()}
@@ -163,27 +165,22 @@ export default function QaTaxonomyTab({
                 </div>
                 {isAdmin && (
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    {(forumChannels || []).length > 0 && (
-                      <select
+                    <div className="w-[175px]">
+                      <ChannelPicker
+                        ariaLabel={`Forum override for ${cat.name}`}
                         disabled={busy}
                         value={cat.forum_channel_id || ''}
-                        onChange={(e) =>
+                        onChange={(val) =>
                           onUpdateCategory(cat.id, {
-                            forum_channel_id: e.target.value || null,
+                            forum_channel_id: val || null,
                           })
                         }
-                        title="Discord Forum channel override for this category"
-                        aria-label={`Forum override for ${cat.name}`}
-                        className="rounded-lg text-xs bg-canvas border border-line px-2 py-1 text-ink max-w-[150px]"
-                      >
-                        <option value="">Default Forum</option>
-                        {(forumChannels || []).map((ch) => (
-                          <option key={ch.id} value={ch.id}>
-                            #{ch.name}
-                          </option>
-                        ))}
-                      </select>
-                    )}
+                        kind="forum"
+                        preset="qa_forum"
+                        emptyLabel="Default Forum"
+                        compact
+                      />
+                    </div>
                     <button
                       type="button"
                       disabled={busy}

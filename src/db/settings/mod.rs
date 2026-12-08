@@ -8,8 +8,9 @@ use sqlx::PgPool;
 use crate::serde_snowflake;
 
 pub use mutations::{
-    SamExclusionMutation, SamExclusionTarget, list_bot_nicknames, mutate_sam_exclusion,
-    mutate_xp_exclusion, set_bot_nickname, set_tomato_splatted_role_id, update_level_up_settings,
+    SamExclusionMutation, SamExclusionTarget, bind_guild_setting_channel, bind_guild_setting_role,
+    list_bot_nicknames, mutate_sam_exclusion, mutate_xp_exclusion, set_approval_grandfather_cutoff,
+    set_bot_nickname, set_onboarding_mode, set_tomato_splatted_role_id, update_level_up_settings,
     update_sam_digest_settings,
 };
 
@@ -61,6 +62,13 @@ pub struct GuildSettingsRow {
     pub busy_mode: String,
     pub busy_exempt_channel_ids: Option<String>,
     pub busy_exempt_category_ids: Option<String>,
+    pub onboarding_mode: String,
+    pub approval_existing_member_policy: String,
+    pub approval_grandfathered_before: Option<String>,
+    pub restricted_role_ids: String,
+    pub tomato_enabled: Option<bool>,
+    pub sam_enabled: Option<bool>,
+    pub organization_name: Option<String>,
     pub cleared_fields: Option<String>,
     pub updated_at: Option<String>,
 }
@@ -118,6 +126,20 @@ impl GuildSettingsRow {
 
     pub fn busy_mode_str(&self) -> &'static str {
         normalize_busy_mode(Some(self.busy_mode.as_str()))
+    }
+
+    pub fn onboarding_mode_str(&self) -> &'static str {
+        normalize_onboarding_mode(Some(self.onboarding_mode.as_str()))
+    }
+
+    pub fn approval_existing_member_policy_str(&self) -> &'static str {
+        normalize_approval_existing_member_policy(Some(
+            self.approval_existing_member_policy.as_str(),
+        ))
+    }
+
+    pub fn restricted_roles(&self) -> HashSet<u64> {
+        parse_id_json_list(Some(self.restricted_role_ids.as_str()))
     }
 
     /// Resolve an optional channel ID respecting explicit admin clearing before falling back to `.env`.
@@ -186,6 +208,13 @@ pub struct UpdateGuildSettings {
     pub busy_mode: Option<String>,
     pub busy_exempt_channel_ids: Option<Vec<String>>,
     pub busy_exempt_category_ids: Option<Vec<String>>,
+    pub onboarding_mode: Option<String>,
+    pub approval_existing_member_policy: Option<String>,
+    pub approval_grandfathered_before: Option<Option<String>>,
+    pub restricted_role_ids: Option<Vec<String>>,
+    pub tomato_enabled: Option<bool>,
+    pub sam_enabled: Option<bool>,
+    pub organization_name: Option<Option<String>>,
     pub cleared_fields: Vec<String>,
 }
 
@@ -204,6 +233,21 @@ pub fn normalize_busy_mode(raw: Option<&str>) -> &'static str {
         "gentle" => "gentle",
         "strict" => "strict",
         _ => "balanced",
+    }
+}
+
+pub fn normalize_onboarding_mode(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).unwrap_or("existing_server") {
+        "new_server" => "new_server",
+        _ => "existing_server",
+    }
+}
+
+pub fn normalize_approval_existing_member_policy(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).unwrap_or("new_joins_only") {
+        "audit_only" => "audit_only",
+        "enforce_all" => "enforce_all",
+        _ => "new_joins_only",
     }
 }
 
@@ -247,6 +291,13 @@ pub async fn get_guild_settings(
             COALESCE(busy_mode, 'balanced') AS busy_mode,
             busy_exempt_channel_ids,
             busy_exempt_category_ids,
+            COALESCE(onboarding_mode, 'existing_server') AS onboarding_mode,
+            COALESCE(approval_existing_member_policy, 'new_joins_only') AS approval_existing_member_policy,
+            approval_grandfathered_before,
+            COALESCE(restricted_role_ids, '[]') AS restricted_role_ids,
+            tomato_enabled,
+            sam_enabled,
+            organization_name,
             cleared_fields,
             updated_at
         FROM guild_settings
@@ -303,6 +354,26 @@ pub async fn upsert_guild_settings(
         .busy_mode
         .as_deref()
         .map(|s| normalize_busy_mode(Some(s)));
+    let onboarding_mode = update
+        .onboarding_mode
+        .as_deref()
+        .map(|s| normalize_onboarding_mode(Some(s)));
+    let approval_existing_member_policy = update
+        .approval_existing_member_policy
+        .as_deref()
+        .map(|s| normalize_approval_existing_member_policy(Some(s)));
+    let (should_update_grandfather, grandfather_val) = match &update.approval_grandfathered_before {
+        Some(opt) => (true, opt.as_deref()),
+        None => (false, None),
+    };
+    let restricted_roles_json = update
+        .restricted_role_ids
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok());
+    let (should_update_org_name, org_name_val) = match &update.organization_name {
+        Some(opt) => (true, opt.as_deref()),
+        None => (false, None),
+    };
     let cleared_json = serde_json::to_string(&update.cleared_fields).ok();
     let splatted_role_enabled_patch = update.tomato_splatted_role_enabled.or_else(|| {
         if update
@@ -372,6 +443,19 @@ pub async fn upsert_guild_settings(
             busy_mode = COALESCE($19, guild_settings.busy_mode),
             busy_exempt_channel_ids = COALESCE($20, guild_settings.busy_exempt_channel_ids),
             busy_exempt_category_ids = COALESCE($21, guild_settings.busy_exempt_category_ids),
+            onboarding_mode = COALESCE($34, guild_settings.onboarding_mode),
+            approval_existing_member_policy = COALESCE($35, guild_settings.approval_existing_member_policy),
+            approval_grandfathered_before = CASE
+                WHEN $36 THEN $37
+                ELSE guild_settings.approval_grandfathered_before
+            END,
+            restricted_role_ids = COALESCE($38, guild_settings.restricted_role_ids),
+            tomato_enabled = COALESCE($39, guild_settings.tomato_enabled),
+            sam_enabled = COALESCE($40, guild_settings.sam_enabled),
+            organization_name = CASE
+                WHEN $41 THEN $42
+                ELSE guild_settings.organization_name
+            END,
             cleared_fields = $22,
             updated_at = utc_now_iso()
         WHERE guild_id = $1
@@ -410,6 +494,15 @@ pub async fn upsert_guild_settings(
     .bind(&flag_notify_users)
     .bind(update.tomato_chat_drops_enabled)
     .bind(splatted_role_enabled_patch)
+    .bind(onboarding_mode)
+    .bind(approval_existing_member_policy)
+    .bind(should_update_grandfather)
+    .bind(grandfather_val)
+    .bind(&restricted_roles_json)
+    .bind(update.tomato_enabled)
+    .bind(update.sam_enabled)
+    .bind(should_update_org_name)
+    .bind(org_name_val)
     .execute(&mut *tx)
     .await?;
 

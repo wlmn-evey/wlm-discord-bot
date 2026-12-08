@@ -76,6 +76,11 @@ pub fn validate_level_reward_role_attrs(
             "The cosmetic Tomato Splatted role cannot be configured as an automatic XP level reward.",
         );
     }
+    if gcfg.restricted_role_ids.contains(&role_id) {
+        return Err(
+            "Moderation restriction roles cannot be self-assigned or granted as automatic rewards.",
+        );
+    }
     if permissions.intersects(dangerous_level_reward_permissions()) {
         return Err(
             "For safety, XP level reward roles cannot have administrative, moderation, or server/channel/message management permissions.",
@@ -98,7 +103,11 @@ fn validate_level_reward_role_in_guild(
     gcfg: &ResolvedGuildConfig,
     supporter_role_id: Option<u64>,
 ) -> Result<(), &'static str> {
-    crate::bot::approval::validate_self_assignable_role_name(&role.name)?;
+    if crate::bot::approval::is_restricted_role(role.id.get(), Some(&role.name), gcfg) {
+        return Err(
+            "Moderation restriction roles (such as Muted, Quarantine, or Jailed) cannot be self-assigned or granted as automatic rewards.",
+        );
+    }
     let bot_top_rank = guild.members.get(&bot_id).and_then(|bm| {
         bm.roles
             .iter()
@@ -399,7 +408,11 @@ pub async fn xp_rewards(ctx: BotContext<'_>) -> Result<(), BotError> {
                 if gcfg.is_system_role(role.id.get())
                     || supporter_role_id == Some(role.id.get())
                     || gcfg.tomato_splatted_role_id == Some(role.id.get())
-                    || crate::bot::approval::validate_self_assignable_role_name(&role.name).is_err()
+                    || crate::bot::approval::is_restricted_role(
+                        role.id.get(),
+                        Some(&role.name),
+                        &gcfg,
+                    )
                     || role
                         .permissions
                         .intersects(dangerous_level_reward_permissions())
@@ -795,6 +808,7 @@ mod tests {
             busy_mode: "balanced".to_string(),
             busy_exempt_channel_ids: HashSet::new(),
             busy_exempt_category_ids: HashSet::new(),
+            ..Default::default()
         }
     }
 

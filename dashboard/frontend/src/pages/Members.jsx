@@ -14,7 +14,7 @@ import { useScrollSpy } from '../hooks/useScrollSpy';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
-import { formatNumber } from '../utils/format';
+import { formatNumber, resolveServerLabels } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import MemberStatsSection from '../components/members/MemberStatsSection';
@@ -31,7 +31,9 @@ function defaultDirForSort(sortKey) {
 function Members({ user }) {
   const toast = useToast();
   const { openDossier, refreshTick, notifyMutation } = useDossier();
-  const { guildId, roles, getRole } = useGuildMetadata();
+  const guildMeta = useGuildMetadata();
+  const { guildId, roles, getRole } = guildMeta;
+  const labels = useMemo(() => resolveServerLabels({ guildMeta, roles }), [guildMeta, roles]);
   const [searchParams, setSearchParams] = useSearchParams();
 
   const caps = user?.capabilities;
@@ -435,7 +437,9 @@ function Members({ user }) {
         toast.warning(`Approved ${res.display_name}. ${res.pronoun_warning}`);
       } else {
         toast.success(
-          `Approved ${res.display_name}${res.granted_new_in_town ? ' and welcomed them to New In Town!' : '!'}`
+          `Approved ${res.display_name}${
+            res.granted_new_in_town ? ` and added ${labels.newcomerRole}!` : '!'
+          }`
         );
       }
       setApproveTarget(null);
@@ -636,7 +640,7 @@ function Members({ user }) {
                   className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-sage-fill text-on-accent"
                 >
                   <AcademicCapIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                  Graduate New In Town ({selectedNewInTownMembers.length})
+                  Graduate {labels.newcomerRole} ({selectedNewInTownMembers.length})
                 </button>
               )}
               <button

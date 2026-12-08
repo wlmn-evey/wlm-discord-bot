@@ -215,10 +215,12 @@ pub async fn run_suggest_graduates_once(
         } else {
             format!("## 🎓 Ready to Graduate (part {})", idx + 1)
         };
+        let nit_mention =
+            crate::bot::role_mention_or_label(gcfg.welcome_new_in_town_role_id, "Newcomer");
         let intro_subject = if total_suggested == 1 {
-            "This New In Town member has"
+            format!("This {nit_mention} member has")
         } else {
-            "These New In Town members have"
+            format!("These {nit_mention} members have")
         };
         let mut children = vec![
             text(format!(

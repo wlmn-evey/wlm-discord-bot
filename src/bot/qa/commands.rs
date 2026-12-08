@@ -343,11 +343,42 @@ pub async fn setup_qa_panel(
     }
 
     ctx.defer_ephemeral().await?;
-    let target_ch = channel
-        .map(|c| c.id)
-        .unwrap_or_else(|| ctx.channel_id().expect_channel());
+    let gid = guild_id.get();
 
-    match post_qa_hub_panel(ctx.http(), &state, guild_id.get(), target_ch).await {
+    // Validate Q&A feature prerequisites before posting a permanent panel.
+    let qa_cfg = qa::get_settings(&state.pool, gid).await?;
+    if !qa_cfg.enabled {
+        let setup_link = crate::bot::dashboard_guild_url(&state, gid, "configuration")
+            .map(|u| format!(" ([Open Setup & Settings]({u}))"))
+            .unwrap_or_default();
+        let card = build_info_card(
+            Color::GOLD,
+            "Community Q&A Is Disabled",
+            format!(
+                "Enable **Community Q&A** in the Staff Dashboard{setup_link} before posting the Q&A Hub panel so its buttons work for members."
+            ),
+        );
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
+
+    let target_ch = match crate::bot::resolve_panel_target_channel(
+        ctx.cache(),
+        ctx.framework().bot_id(),
+        guild_id,
+        channel.as_ref(),
+        None,
+        ctx.channel_id(),
+    ) {
+        Ok((cid, _)) => cid,
+        Err(msg) => {
+            let card = build_info_card(Color::GOLD, "Invalid Panel Channel", msg);
+            send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+            return Ok(());
+        }
+    };
+
+    match post_qa_hub_panel(ctx.http(), &state, gid, target_ch).await {
         Ok(msg) => {
             let _ = db::admin_audit::record(
                 &state.pool,

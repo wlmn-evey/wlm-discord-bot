@@ -1,10 +1,11 @@
 export class ApiError extends Error {
-  constructor(message, { status = null, code = null, retryAfter = null } = {}) {
+  constructor(message, { status = null, code = null, retryAfter = null, data = null } = {}) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.retryAfter = retryAfter;
+    this.data = data;
   }
 }
 
@@ -213,6 +214,7 @@ async function extractErrorInfo(response) {
       detail: enrichRateLimitDetail(fallback, retryAfter, true),
       code: null,
       retryAfter,
+      data: null,
     };
   }
 
@@ -222,6 +224,7 @@ async function extractErrorInfo(response) {
       detail: enrichRateLimitDetail(fallback, retryAfter, true),
       code: null,
       retryAfter,
+      data: null,
     };
   }
 
@@ -235,12 +238,14 @@ async function extractErrorInfo(response) {
           detail: enrichRateLimitDetail(msg.trim(), retryAfter, false),
           code,
           retryAfter,
+          data,
         };
       }
       return {
         detail: enrichRateLimitDetail(fallback, retryAfter, true),
         code,
         retryAfter,
+        data,
       };
     }
   } catch {
@@ -250,6 +255,7 @@ async function extractErrorInfo(response) {
         detail: enrichRateLimitDetail(trimmed, retryAfter, false),
         code: null,
         retryAfter,
+        data: null,
       };
     }
   }
@@ -258,6 +264,7 @@ async function extractErrorInfo(response) {
     detail: enrichRateLimitDetail(fallback, retryAfter, true),
     code: null,
     retryAfter,
+    data: null,
   };
 }
 
@@ -363,11 +370,11 @@ export async function apiFetch(path, options = {}) {
   });
 
   if (!response.ok) {
-    const { detail, code, retryAfter } = await extractErrorInfo(response);
+    const { detail, code, retryAfter, data } = await extractErrorInfo(response);
     if (response.status === 401 && !suppressUnauthorized && unauthorizedHandler) {
       unauthorizedHandler(detail, code);
     }
-    throw new ApiError(detail, { status: response.status, code, retryAfter });
+    throw new ApiError(detail, { status: response.status, code, retryAfter, data });
   }
 
   return parseJsonResponse(response);
@@ -403,11 +410,11 @@ export async function apiDownload(path, options = {}) {
   });
 
   if (!response.ok) {
-    const { detail, code, retryAfter } = await extractErrorInfo(response);
+    const { detail, code, retryAfter, data } = await extractErrorInfo(response);
     if (response.status === 401 && !suppressUnauthorized && unauthorizedHandler) {
       unauthorizedHandler(detail, code);
     }
-    throw new ApiError(detail, { status: response.status, code, retryAfter });
+    throw new ApiError(detail, { status: response.status, code, retryAfter, data });
   }
 
   const disposition = response.headers.get('Content-Disposition') || '';
@@ -491,5 +498,151 @@ export function withdrawAutomodProposal(proposalId, options = {}) {
   return apiFetch(`/api/automod/proposals/${encodeURIComponent(proposalId)}`, {
     method: 'DELETE',
     ...options,
+  });
+}
+
+function normalizeGuildOptions(guildIdOrOptions, options = {}) {
+  if (guildIdOrOptions && typeof guildIdOrOptions === 'object') {
+    return { ...guildIdOrOptions, ...options };
+  }
+  if (guildIdOrOptions !== undefined && guildIdOrOptions !== null && guildIdOrOptions !== '') {
+    return { ...options, guildId: guildIdOrOptions };
+  }
+  return { ...options };
+}
+
+/**
+ * Fetch cached (or live Discord when `{ fresh: true }`) metadata for a server:
+ * channels, roles, bot permissions, hierarchy ceiling, and guild feature flags.
+ */
+export function getGuildMetadata(guildId, options = {}) {
+  const { fresh = false, ...fetchOpts } = normalizeGuildOptions(guildId, options);
+  const qs = fresh ? '?fresh=true' : '';
+  return apiFetch(`/api/guild/metadata${qs}`, fetchOpts);
+}
+
+/**
+ * Auto-discover existing channels, roles, permissions, and readiness metrics for onboarding.
+ */
+export function getOnboardingDiscovery(guildId, options = {}) {
+  return apiFetch('/api/onboarding/discovery', normalizeGuildOptions(guildId, options));
+}
+
+/**
+ * Create and optionally bind a Discord channel (and optional parent category) with safe overwrites.
+ */
+export function provisionChannel(payload, guildId, options = {}) {
+  return apiFetch('/api/onboarding/provision/channel', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Create and optionally bind a Discord role positioned safely below the bot's top role.
+ */
+export function provisionRole(payload, guildId, options = {}) {
+  return apiFetch('/api/onboarding/provision/role', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Dry-run preview of grandfathering existing members before enabling approval gates.
+ */
+export function previewOnboardingGrandfather(payload, guildId, options = {}) {
+  return apiFetch('/api/onboarding/grandfather/preview', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Execute existing-member grandfathering (instant cutoff or paced Member role backfill job).
+ */
+export function runOnboardingGrandfather(payload, guildId, options = {}) {
+  return apiFetch('/api/onboarding/grandfather', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Poll progress of a running onboarding grandfathering backfill job.
+ */
+export function getOnboardingGrandfatherJob(jobId, guildId, options = {}) {
+  return apiFetch(
+    `/api/onboarding/grandfather/${encodeURIComponent(jobId)}`,
+    normalizeGuildOptions(guildId, options)
+  );
+}
+
+/**
+ * Cancel an active onboarding grandfathering backfill job.
+ */
+export function cancelOnboardingGrandfatherJob(jobId, guildId, options = {}) {
+  return apiFetch(`/api/onboarding/grandfather/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE',
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Explicitly mark server onboarding setup as complete (and persist onboarding mode).
+ */
+export function completeOnboardingSetup(payload = {}, guildId, options = {}) {
+  return apiFetch('/api/onboarding/complete', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Dry-run test a pronoun regex against sample nicknames and live guild members.
+ * Forwards optional `candidate_member_role_id` and `scope` for onboarding safety previews.
+ */
+export function testPronounRegex(payload, guildId, options = {}) {
+  const body = { ...(payload || {}) };
+  if (body.candidate_member_role_id === '') {
+    body.candidate_member_role_id = null;
+  }
+  return apiFetch('/api/config/test-pronoun-regex', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * List configured XP milestone role/coin rewards for the server.
+ */
+export function getXpLevelRewards(guildId, options = {}) {
+  return apiFetch('/api/xp/level-rewards', normalizeGuildOptions(guildId, options));
+}
+
+/**
+ * Create or update an XP level milestone reward (role and/or bonus coins).
+ */
+export function saveXpLevelReward(payload, guildId, options = {}) {
+  return apiFetch('/api/xp/level-rewards', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Delete an XP level milestone reward by level number.
+ */
+export function deleteXpLevelReward(level, guildId, options = {}) {
+  return apiFetch(`/api/xp/level-rewards/${encodeURIComponent(level)}`, {
+    method: 'DELETE',
+    ...normalizeGuildOptions(guildId, options),
   });
 }

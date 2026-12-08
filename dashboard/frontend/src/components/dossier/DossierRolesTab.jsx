@@ -11,25 +11,31 @@ import {
 import { apiFetch } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
-import { roleColorHex } from '../../utils/format';
+import { resolveServerLabels, roleColorHex } from '../../utils/format';
 import ConfirmDialog from '../ConfirmDialog';
 
 const STAFF_TAG_LABELS = {
   moderator: 'Moderator Role',
-  welcome_wagon: 'Welcome Wagon',
+  welcome_wagon: 'Welcome Team',
   member: 'Member Role',
-  new_in_town: 'New In Town',
+  new_in_town: 'Newcomer Role',
   unapproved: 'Waiting Room',
   splatted: 'Tomato Cosmetic',
 };
 
 export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
   const toast = useToast();
-  const { textChannels } = useGuildMetadata();
+  const guildMeta = useGuildMetadata();
+  const { textChannels } = guildMeta;
 
   const perms = dossier.actor_permissions || {};
   const manageableRoles = useMemo(() => dossier.manageable_roles || [], [dossier.manageable_roles]);
   const promotionTargets = useMemo(() => dossier.promotion_targets || [], [dossier.promotion_targets]);
+
+  const labels = useMemo(
+    () => resolveServerLabels({ guildMeta, roles: manageableRoles }),
+    [guildMeta, manageableRoles]
+  );
 
   const [busy, setBusy] = useState(false);
 
@@ -144,7 +150,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
       toast.success(
         res.announced
           ? `Graduated ${displayName} and posted a celebration announcement!`
-          : `Graduated ${displayName} from New In Town!`
+          : `Graduated ${displayName} from ${labels.newcomerRole}!`
       );
       setShowGraduate(false);
       resetRoleDiff();
@@ -162,7 +168,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
       await apiFetch(`/api/welcome-wagon/ungraduate/${encodeURIComponent(userId)}`, {
         method: 'POST',
       });
-      toast.success(`Returned ${displayName} to New In Town.`);
+      toast.success(`Returned ${displayName} to ${labels.newcomerRole}.`);
       setConfirmUngrad(false);
       resetRoleDiff();
       onSuccess?.();
@@ -250,17 +256,17 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
           </h3>
           <span className="text-[11px] font-medium text-ink-secondary">
             {lifecycleStage === 'waiting_room'
-              ? 'Waiting Room'
+              ? labels.waitingRoomRole
               : lifecycleStage === 'new_in_town'
-                ? 'New In Town'
+                ? labels.newcomerRole
                 : 'Graduated Member'}
           </span>
         </div>
 
         <div className="grid grid-cols-3 divide-x divide-line rounded-xl border border-line overflow-hidden text-center text-xs">
           {[
-            { key: 'waiting_room', label: '1. Waiting Room' },
-            { key: 'new_in_town', label: '2. New In Town' },
+            { key: 'waiting_room', label: `1. ${labels.waitingRoomRole}` },
+            { key: 'new_in_town', label: `2. ${labels.newcomerRole}` },
             { key: 'graduated', label: '3. Graduated' },
           ].map((step) => {
             const active = lifecycleStage === step.key;
@@ -312,7 +318,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
               onClick={() => setConfirmUngrad(true)}
               className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-ochre-bg hover:opacity-90 text-ochre-ink border border-ochre-border disabled:opacity-50"
             >
-              Return to New In Town
+              Return to {labels.newcomerRole}
             </button>
           )}
         </div>
@@ -377,7 +383,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
                 aria-label="Celebration channel"
                 className="w-full rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink"
               >
-                <option value="">Default celebration / Welcome Wagon report channel</option>
+                <option value="">Default celebration / welcome report channel</option>
                 {textChannels.map((ch) => (
                   <option key={ch.id} value={ch.id}>
                     #{ch.name}
@@ -741,9 +747,9 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
       <ConfirmDialog
         open={confirmUngrad}
         variant="warning"
-        title={`Return ${displayName} to New In Town?`}
-        description="Re-adds the New In Town role so Welcome Wagon can keep welcoming them."
-        confirmLabel="Return to New In Town"
+        title={`Return ${displayName} to ${labels.newcomerRole}?`}
+        description={`Re-adds the ${labels.newcomerRole} role so ${labels.welcomeTeamRole} can keep welcoming them.`}
+        confirmLabel={`Return to ${labels.newcomerRole}`}
         busy={busy}
         onConfirm={handleUngraduate}
         onCancel={() => setConfirmUngrad(false)}

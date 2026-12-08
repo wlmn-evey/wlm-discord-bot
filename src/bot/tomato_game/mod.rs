@@ -50,11 +50,12 @@ pub use player_stats::tomatostats;
 pub(crate) use shop::SHOP_UMBRELLA_MAX;
 pub use shop::tomato_shop;
 pub use splatted::{
-    GuildRoleRankInfo, clear_splatted_across_tomato_network, clear_splatted_for_erased_guilds,
-    clear_user_splatted_across_guilds, compute_target_splatted_role_position,
-    filter_public_splatted_rows, is_reserved_splatted_role, resolve_tomato_network_guild_ids,
-    spawn_old_splatted_role_cleanup, spawn_splatted_cleanup_task, splatted,
-    validate_cosmetic_splatted_role, validate_cosmetic_splatted_role_attrs,
+    GuildRoleRankInfo, can_auto_create_splatted_role, clear_splatted_across_tomato_network,
+    clear_splatted_for_erased_guilds, clear_user_splatted_across_guilds,
+    compute_target_splatted_role_position, filter_public_splatted_rows, is_reserved_splatted_role,
+    is_splatted_role_name_match, resolve_tomato_network_guild_ids, spawn_old_splatted_role_cleanup,
+    spawn_splatted_cleanup_task, splatted, validate_cosmetic_splatted_role,
+    validate_cosmetic_splatted_role_attrs,
 };
 pub(crate) use splatted::{apply_splatted_status, clear_splatted_role_or_queue_retry};
 pub use stats::{
@@ -415,12 +416,14 @@ pub(super) fn roll_chance(probability: f64) -> bool {
     roll_unit() < probability
 }
 
-/// Check that a slash command is running in an allowed guild, replying ephemerally if not.
+/// Check that a slash command is running in an allowed guild with Tomato Game opted in,
+/// replying ephemerally (and refunding any user cooldown) if disabled.
 /// Returns `Ok(Some(guild_id))` when allowed, or `Ok(None)` after replying.
 pub(super) async fn ensure_configured_guild(
     ctx: BotContext<'_>,
 ) -> Result<Option<u64>, crate::bot::BotError> {
     let Some(gid) = ctx.guild_id().map(|g| g.get()) else {
+        refund_user_cooldown(ctx);
         ctx.send(
             poise::CreateReply::default()
                 .content("The Tomato Game only works inside a server.")
@@ -430,9 +433,26 @@ pub(super) async fn ensure_configured_guild(
         return Ok(None);
     };
     if !ctx.data().is_guild_allowed(gid) {
+        refund_user_cooldown(ctx);
         ctx.send(
             poise::CreateReply::default()
                 .content("The Tomato Game isn't enabled in this server.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(None);
+    }
+    let gcfg = ctx.data().guild_config(gid).await;
+    if !gcfg.tomato_enabled {
+        refund_user_cooldown(ctx);
+        let setup_link = crate::bot::dashboard_guild_url(&ctx.data(), gid, "configuration")
+            .map(|url| format!(" ([Open Setup & Settings]({url}))"))
+            .unwrap_or_default();
+        ctx.send(
+            poise::CreateReply::default()
+                .content(format!(
+                    "🍅 The Tomato Game is currently disabled on this server. Admins can enable it anytime in **Setup & Settings**{setup_link}."
+                ))
                 .ephemeral(true),
         )
         .await?;
@@ -482,7 +502,7 @@ pub async fn on_message_with_config(
     if message.content.split_whitespace().count() < 5 {
         return;
     }
-    if !gcfg.tomato_chat_drops_enabled {
+    if !gcfg.tomato_enabled || !gcfg.tomato_chat_drops_enabled {
         return;
     }
     if !crate::bot::goose::is_public_community_channel(

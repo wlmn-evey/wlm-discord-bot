@@ -420,6 +420,35 @@ export default function SuggestionBox({ user }) {
               })}
             </div>
           </section>
+
+          {settings && (!settings.enabled || !settings.board_channel_id) && (
+            <div className="bg-ochre-bg px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-ochre-ink">
+              <p>
+                {!settings.enabled ? (
+                  <>
+                    <strong>Suggestion Box is paused:</strong> Enable it and pick a public board
+                    channel in <em>Settings &amp; Panel</em> when you are ready for member
+                    submissions.
+                  </>
+                ) : (
+                  <>
+                    <strong>Board channel not set:</strong> Pick a public Text or Forum board
+                    channel (or let the bot create one) in <em>Settings &amp; Panel</em> so
+                    approved ideas appear in Discord with voting buttons.
+                  </>
+                )}
+              </p>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setTab('settings')}
+                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-ochre-border"
+                >
+                  Configure Now →
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Hairline Tab Bar */}

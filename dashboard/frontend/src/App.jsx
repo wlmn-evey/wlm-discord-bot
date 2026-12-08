@@ -597,7 +597,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
 
   useEffect(() => {
     const section = PAGE_TITLES[subPath] || 'Dashboard';
-    const label = activeGuild?.name || guildName || 'WLM Staff';
+    const label = activeGuild?.name || guildName || 'Staff Console';
     document.title = `${section} · ${label}`;
     if (subPath !== '/configuration') {
       setHasUnsavedConfig(false);
@@ -646,6 +646,54 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
   const donationsEnabled = Boolean(!activeGuild || activeGuild.share_givebutter_supporters);
 
   const guildHome = `/g/${guildId}`;
+  const setupSkipKey = `wlm_setup_skipped_${guildId}`;
+  const [setupSkipped, setSetupSkipped] = useState(() => {
+    try {
+      return window.sessionStorage.getItem(setupSkipKey) === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      setSetupSkipped(window.sessionStorage.getItem(`wlm_setup_skipped_${guildId}`) === 'true');
+    } catch {
+      setSetupSkipped(false);
+    }
+  }, [guildId]);
+
+  const handleSkipSetup = useCallback(() => {
+    try {
+      window.sessionStorage.setItem(`wlm_setup_skipped_${guildId}`, 'true');
+    } catch {
+      // Ignore storage errors in private browsing
+    }
+    setSetupSkipped(true);
+    navigate(guildHome);
+  }, [guildId, guildHome, navigate]);
+
+  const isPreviewQuery = useMemo(() => {
+    try {
+      return new URLSearchParams(location.search).get('preview') === '1';
+    } catch {
+      return false;
+    }
+  }, [location.search]);
+
+  useEffect(() => {
+    if (!isPreviewQuery || !guildId) return;
+    try {
+      window.sessionStorage.setItem(`wlm_setup_skipped_${guildId}`, 'true');
+    } catch {
+      // Ignore storage errors
+    }
+    setSetupSkipped(true);
+  }, [isPreviewQuery, guildId]);
+
+  const shouldGuideToSetup = Boolean(
+    activeGuild && !activeGuild.setup_completed && isAdmin && !setupSkipped && !isPreviewQuery
+  );
 
   return (
     <div className="flex h-screen bg-canvas text-ink overflow-hidden">
@@ -731,7 +779,16 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
           >
               <Suspense fallback={<SectionRouteFallback />}>
                 <Routes>
-              <Route path="/" element={<Dashboard user={effectiveUser} activeGuild={activeGuild} />} />
+              <Route
+                path="/"
+                element={
+                  shouldGuideToSetup ? (
+                    <Navigate to={`/g/${guildId}/configuration`} replace />
+                  ) : (
+                    <Dashboard user={effectiveUser} activeGuild={activeGuild} />
+                  )
+                }
+              />
               <Route path="/members" element={<Members user={effectiveUser} />} />
               <Route
                 path="/welcome-wagon"
@@ -840,6 +897,8 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
                   isAdmin ? (
                     <Configuration
                       user={effectiveUser}
+                      activeGuild={activeGuild}
+                      onSkipSetup={handleSkipSetup}
                       onDirtyChange={setHasUnsavedConfig}
                       onBeforeNavigate={handleGuardedNavigate}
                     />
@@ -1250,7 +1309,7 @@ function AppInner() {
     return (
       <div className="bg-canvas text-ink h-screen flex flex-col items-center justify-center gap-4 p-6">
         <BrandLogo className="h-18 w-auto opacity-95" />
-        <p className="text-sm text-ink-muted">Loading WLM Staff Console...</p>
+        <p className="text-sm text-ink-muted">Loading Staff Console...</p>
       </div>
     );
   }
@@ -1345,10 +1404,10 @@ function AppInner() {
               <BrandLogo className="h-9 w-auto" />
               <div className="hidden sm:block leading-tight">
                 <span className="font-atlas text-sm font-extrabold tracking-tight text-ink block">
-                  Wanna Learn More Network
+                  {status?.organization_name || 'Community Staff Console'}
                 </span>
                 <span className="font-mono text-[11px] text-ink-muted block">
-                  Staff Console &amp; Member Hub
+                  Discord Operations &amp; Member Hub
                 </span>
               </div>
             </div>
@@ -1381,7 +1440,7 @@ function AppInner() {
               <MolecularField density={18} />
               <div className="relative z-10 space-y-5">
                 <p className="font-mono text-xs font-semibold uppercase tracking-[0.12em] text-band-lagoon-muted">
-                  WLMN / Staff Console
+                  Staff Console
                 </p>
                 <h1 className="font-atlas text-3xl sm:text-4xl font-extrabold tracking-tight text-band-lagoon-ink leading-[1.12]">
                   Manage your Discord community without the clutter.

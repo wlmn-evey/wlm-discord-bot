@@ -1030,6 +1030,9 @@ pub async fn action_setup_census_panel(
 #[derive(Debug, Deserialize, Default)]
 pub struct WelcomeQueueQuery {
     pub status: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub q: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1073,6 +1076,9 @@ pub struct WelcomeQueueEntryDto {
 pub struct WelcomeQueueResponse {
     pub bot_connected: bool,
     pub counts: WelcomeQueueCountsDto,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
     pub items: Vec<WelcomeQueueEntryDto>,
 }
 
@@ -1302,10 +1308,32 @@ pub async fn get_welcome_queue_api(
             .then_with(|| a.approved_at.cmp(&b.approved_at))
     });
 
+    if let Some(needle) = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+    {
+        filtered.retain(|item| {
+            item.display_name.to_lowercase().contains(&needle)
+                || item.user_id.contains(needle.as_str())
+                || item.notes.to_lowercase().contains(&needle)
+        });
+    }
+
+    let limit = query.limit.unwrap_or(100).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0);
+    let total = filtered.len();
+    let page: Vec<WelcomeQueueEntryDto> = filtered.into_iter().skip(offset).take(limit).collect();
+
     Ok(Json(WelcomeQueueResponse {
         bot_connected,
         counts,
-        items: filtered,
+        total,
+        limit,
+        offset,
+        items: page,
     }))
 }
 
@@ -1681,7 +1709,7 @@ pub async fn update_checkin_settings_api(
             "Falling-Off report channel",
             AllowedChannelKinds::TextOrNews,
             false,
-            true,
+            false,
         )
         .await?;
     }

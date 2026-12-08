@@ -9,9 +9,7 @@ use serenity::model::id::{GuildId, RoleId, UserId};
 use tracing::info;
 
 use crate::api::auth::{AdminAuth, ApiError};
-use crate::bot::tomato_game::{
-    is_reserved_splatted_role, spawn_old_splatted_role_cleanup, validate_cosmetic_splatted_role,
-};
+use crate::bot::tomato_game::{is_reserved_splatted_role, spawn_old_splatted_role_cleanup};
 use crate::db;
 use crate::db::settings::UpdateGuildSettings;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
@@ -142,28 +140,40 @@ pub(crate) async fn validate_guild_role_strict(
         return Ok(());
     };
 
-    let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) else {
+    let in_cache = handle
+        .cache
+        .guild(GuildId::new(guild_id))
+        .map(|guild| guild.roles.contains_key(&RoleId::new(role_id)));
+    let Some(in_cache) = in_cache else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "Server role cache is temporarily unavailable. Try again in a moment.",
         ));
     };
 
-    if !guild.roles.contains_key(&RoleId::new(role_id)) {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            format!("{label} (`{role_id}`) was not found in this Discord server."),
-        ));
+    if !in_cache {
+        // Single Discord REST fallback on cache miss so newly provisioned roles bind immediately;
+        // if REST fails while guild cache is already loaded, preserve the cache's 400 rejection.
+        let found_in_rest = GuildId::new(guild_id)
+            .roles(&handle.http)
+            .await
+            .is_ok_and(|live_roles| live_roles.iter().any(|r| r.id == RoleId::new(role_id)));
+        if !found_in_rest {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("{label} (`{role_id}`) was not found in this Discord server."),
+            ));
+        }
     }
 
     Ok(())
 }
 
-pub async fn get_config(
-    AdminAuth(staff): AdminAuth,
-    State(state): State<AppState>,
-) -> Result<Json<ConfigResponse>, ApiError> {
-    let gid = staff.require_guild_id()?;
+async fn build_config_response(
+    state: &AppState,
+    gid: u64,
+    warnings: Vec<String>,
+) -> Result<ConfigResponse, ApiError> {
     let gcfg = state.guild_config(gid).await;
     let bot_identity = state.resolve_bot_guild_identity(gid).await;
     let updated_at = db::settings::get_guild_settings(&state.pool, gid)
@@ -171,8 +181,18 @@ pub async fn get_config(
         .map_err(|err| internal_db_error("get_guild_settings", err))?
         .and_then(|s| s.updated_at);
 
-    Ok(Json(ConfigResponse {
+    Ok(ConfigResponse {
         guild_id: Some(gid.to_string()),
+        setup_completed: gcfg.is_setup_completed(),
+        setup_completed_at: gcfg.setup_completed_at.clone(),
+        onboarding_mode: gcfg.onboarding_mode.clone(),
+        approval_existing_member_policy: gcfg.approval_existing_member_policy.clone(),
+        approval_grandfathered_before: gcfg.approval_grandfathered_before.clone(),
+        restricted_role_ids: sorted_id_strings(gcfg.restricted_role_ids.iter().copied()),
+        tomato_enabled: gcfg.tomato_enabled,
+        sam_enabled: gcfg.sam_enabled,
+        organization_name: gcfg.organization_name.clone(),
+        warnings,
         bot_nickname: bot_identity.bot_nickname,
         bot_display_name: bot_identity.bot_display_name,
         bot_global_name: bot_identity.bot_global_name,
@@ -232,7 +252,15 @@ pub async fn get_config(
             .iter()
             .map(|id| id.to_string())
             .collect(),
-    }))
+    })
+}
+
+pub async fn get_config(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<ConfigResponse>, ApiError> {
+    let gid = staff.require_guild_id()?;
+    Ok(Json(build_config_response(&state, gid, Vec::new()).await?))
 }
 
 pub async fn update_config(
@@ -241,15 +269,26 @@ pub async fn update_config(
     Json(payload): Json<ConfigUpdateRequest>,
 ) -> Result<Json<ConfigResponse>, ApiError> {
     let gid = staff.require_guild_id()?;
+    let current_gcfg = state.guild_config(gid).await;
+    let existing = db::settings::get_guild_settings(&state.pool, gid)
+        .await
+        .map_err(|err| internal_db_error("get_guild_settings", err))?;
 
-    if payload.welcome_graduation_threshold <= 0 {
+    let effective_graduation_threshold = payload
+        .welcome_graduation_threshold
+        .unwrap_or(current_gcfg.welcome_graduation_threshold);
+    if effective_graduation_threshold <= 0 {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Graduation threshold must be a positive integer.",
         ));
     }
 
-    let trimmed_regex = payload.pronoun_regex.trim();
+    let raw_regex = payload
+        .pronoun_regex
+        .as_deref()
+        .unwrap_or(current_gcfg.pronoun_regex.as_str());
+    let trimmed_regex = raw_regex.trim();
     if trimmed_regex.is_empty()
         || trimmed_regex.len() > 256
         || RegexBuilder::new(trimmed_regex)
@@ -264,10 +303,75 @@ pub async fn update_config(
         ));
     }
 
-    let current_gcfg = state.guild_config(gid).await;
-    let existing = db::settings::get_guild_settings(&state.pool, gid)
-        .await
-        .map_err(|err| internal_db_error("get_guild_settings", err))?;
+    let effective_level_up_announcements = payload.level_up_announcements.unwrap_or_else(|| {
+        existing
+            .as_ref()
+            .map(|s| s.level_up_announcements)
+            .unwrap_or(current_gcfg.level_up_announcements)
+    });
+
+    let onboarding_mode = match payload.onboarding_mode.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(val @ ("existing_server" | "new_server")) => Some(val.to_string()),
+        Some(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "onboarding_mode must be 'existing_server' or 'new_server'.",
+            ));
+        }
+    };
+
+    let approval_existing_member_policy = match payload
+        .approval_existing_member_policy
+        .as_deref()
+        .map(str::trim)
+    {
+        None | Some("") => None,
+        Some(val @ ("new_joins_only" | "audit_only" | "enforce_all")) => Some(val.to_string()),
+        Some(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "approval_existing_member_policy must be 'new_joins_only', 'audit_only', or 'enforce_all'.",
+            ));
+        }
+    };
+
+    let approval_grandfathered_before = match &payload.approval_grandfathered_before {
+        PatchField::Missing => None,
+        PatchField::Null => Some(None),
+        PatchField::Value(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                let dt = chrono::DateTime::parse_from_rfc3339(trimmed).map_err(|_| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "approval_grandfathered_before must be a valid RFC3339 timestamp.",
+                    )
+                })?;
+                Some(Some(
+                    dt.with_timezone(&chrono::Utc)
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string(),
+                ))
+            }
+        }
+    };
+
+    let organization_name = match &payload.organization_name {
+        PatchField::Missing => None,
+        PatchField::Null => Some(None),
+        PatchField::Value(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                Some(Some(truncate_chars(trimmed, 120)))
+            }
+        }
+    };
+
     let mut cleared_set = existing
         .as_ref()
         .map(|s| s.cleared_field_set())
@@ -677,53 +781,232 @@ pub async fn update_config(
         }
     }
 
-    // Validate submitted roles against live guild cache when connected.
-    let handle = state.discord_handle().await;
-    let mut validated_splatted_role = false;
-    if let Some(handle) = handle
-        && let Some(guild) = handle.cache.guild(GuildId::new(gid))
-    {
-        for (label, opt_rid) in [
-            ("Waiting Room role", approval_unapproved_role_id),
-            ("Approved Member role", approval_member_role_id),
-            ("Welcome Wagon role", welcome_wagon_role_id),
-            ("New In Town role", welcome_new_in_town_role_id),
-        ] {
-            if let Some(rid) = opt_rid
-                && !guild.roles.contains_key(&RoleId::new(rid))
-            {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("{label} (`{rid}`) was not found in this Discord server."),
-                ));
-            }
-        }
-        if let Some(ref mod_roles) = flag_moderator_role_ids {
-            for raw_id in mod_roles {
-                if let Ok(rid) = raw_id.parse::<u64>()
-                    && !guild.roles.contains_key(&RoleId::new(rid))
-                {
-                    return Err(ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        format!("Moderator role (`{rid}`) was not found in this Discord server."),
-                    ));
+    let restricted_role_ids = match &payload.restricted_role_ids {
+        Some(list) => {
+            let mut validated = validate_snowflake_vec(list, "Restricted roles")?;
+            let mut seen = std::collections::HashSet::with_capacity(validated.len());
+            validated.retain(|id| seen.insert(id.clone()));
+            for raw_id in &validated {
+                if let Ok(rid) = raw_id.parse::<u64>() {
+                    if rid == gid {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "Restricted roles cannot include @everyone.",
+                        ));
+                    }
+                    if !current_gcfg.restricted_role_ids.contains(&rid) {
+                        validate_guild_role_strict(&state, gid, rid, "Restricted role").await?;
+                    }
                 }
             }
+            Some(validated)
         }
-        if let Some(rid) = tomato_splatted_role_id {
-            let bot_id = handle.cache.current_user().id;
-            let Some(role) = guild.roles.get(&RoleId::new(rid)) else {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("Tomato Splatted role (`{rid}`) was not found in this Discord server."),
-                ));
-            };
-            if let Err(reason) =
-                validate_cosmetic_splatted_role(&guild, bot_id, role, &candidate_gcfg)
+        None => None,
+    };
+
+    // Reject hard role collisions across core onboarding and Welcome Wagon roles.
+    let eff_unapproved = candidate_gcfg.approval_unapproved_role_id;
+    let eff_member = candidate_gcfg.approval_member_role_id;
+    let eff_ww = candidate_gcfg.welcome_wagon_role_id;
+    let eff_nit = candidate_gcfg.welcome_new_in_town_role_id;
+    if eff_unapproved.is_some() && eff_unapproved == eff_member {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Waiting Room / Unapproved role and Approved Member role cannot be the same role.",
+        ));
+    }
+    if eff_unapproved.is_some() && eff_unapproved == eff_nit {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Waiting Room / Unapproved role and New In Town role cannot be the same role.",
+        ));
+    }
+    if eff_unapproved.is_some() && eff_unapproved == eff_ww {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Waiting Room / Unapproved role and Welcome Wagon staff role cannot be the same role.",
+        ));
+    }
+    if eff_ww.is_some() && eff_ww == eff_nit {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Welcome Wagon staff role and New In Town role cannot be the same role.",
+        ));
+    }
+    if eff_member.is_some() && eff_member == eff_nit {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Approved Member role and New In Town role cannot be the same role.",
+        ));
+    }
+
+    // Validate submitted roles against live guild cache (with single REST fallback on cache miss)
+    // and collect non-blocking hierarchy/permission warnings for the dashboard response.
+    let handle = state.discord_handle().await;
+    let mut validated_splatted_role = false;
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(handle) = handle {
+        let bot_id = handle.cache.current_user().id;
+        let cached_snapshot = handle.cache.guild(GuildId::new(gid)).map(|guild| {
+            let roles: std::collections::HashMap<RoleId, serenity::model::guild::Role> =
+                guild.roles.iter().map(|r| (r.id, r.clone())).collect();
+            let bot_roles = guild
+                .members
+                .get(&bot_id)
+                .map(|bm| bm.roles.to_vec())
+                .unwrap_or_default();
+            let channels: std::collections::HashMap<
+                serenity::model::id::ChannelId,
+                serenity::model::channel::GuildChannel,
+            > = guild
+                .viewable_channels
+                .iter()
+                .map(|c| (c.id, c.clone()))
+                .collect();
+            (guild.owner_id, roles, bot_roles, channels)
+        });
+
+        if let Some((owner_id, mut roles_map, bot_roles, mut channels_map)) = cached_snapshot {
+            let needed_roles: Vec<u64> = [
+                approval_unapproved_role_id,
+                approval_member_role_id,
+                welcome_wagon_role_id,
+                welcome_new_in_town_role_id,
+                tomato_splatted_role_id,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(
+                flag_moderator_role_ids
+                    .iter()
+                    .flatten()
+                    .filter_map(|s| s.parse::<u64>().ok()),
+            )
+            .collect();
+            if needed_roles
+                .iter()
+                .any(|rid| !roles_map.contains_key(&RoleId::new(*rid)))
+                && let Ok(live_roles) = GuildId::new(gid).roles(&handle.http).await
             {
-                return Err(ApiError::new(StatusCode::BAD_REQUEST, reason));
+                roles_map = live_roles.into_iter().map(|r| (r.id, r)).collect();
             }
-            validated_splatted_role = true;
+
+            let needed_channels: Vec<u64> = [
+                approval_waiting_room_channel_id,
+                report_channel_id,
+                celebration_channel_id,
+                mod_log_channel_id,
+                flag_alert_channel_id,
+                level_up_channel_id,
+                sam_report_channel_id,
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if needed_channels
+                .iter()
+                .any(|cid| !channels_map.contains_key(&serenity::model::id::ChannelId::new(*cid)))
+                && let Ok(live_channels) = GuildId::new(gid).channels(&handle.http).await
+            {
+                channels_map = live_channels.into_iter().map(|ch| (ch.id, ch)).collect();
+            }
+
+            let (bot_top_rank, _, _) =
+                super::overview::compute_bot_top_role(gid, &bot_roles, &roles_map);
+
+            for (label, opt_rid, bot_assigns) in [
+                ("Waiting Room role", approval_unapproved_role_id, true),
+                ("Approved Member role", approval_member_role_id, true),
+                ("Welcome Wagon role", welcome_wagon_role_id, false),
+                ("New In Town role", welcome_new_in_town_role_id, true),
+            ] {
+                if let Some(rid) = opt_rid {
+                    let Some(role) = roles_map.get(&RoleId::new(rid)) else {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            format!("{label} (`{rid}`) was not found in this Discord server."),
+                        ));
+                    };
+                    if bot_assigns {
+                        let rank = (role.position, std::cmp::Reverse(role.id.get()));
+                        if role.managed() {
+                            warnings.push(format!(
+                                "{label} (@{}) is managed by an integration, so the bot cannot assign or remove it.",
+                                role.name
+                            ));
+                        } else if !bot_top_rank.is_some_and(|top| rank < top) {
+                            warnings.push(format!(
+                                "{label} (@{}) sits above the bot's highest role. Drag the bot's role higher in Discord Server Settings -> Roles so it can assign this role.",
+                                role.name
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(ref mod_roles) = flag_moderator_role_ids {
+                for raw_id in mod_roles {
+                    if let Ok(rid) = raw_id.parse::<u64>()
+                        && !roles_map.contains_key(&RoleId::new(rid))
+                    {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "Moderator role (`{rid}`) was not found in this Discord server."
+                            ),
+                        ));
+                    }
+                }
+            }
+            if let Some(rid) = tomato_splatted_role_id {
+                let Some(role) = roles_map.get(&RoleId::new(rid)) else {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Tomato Splatted role (`{rid}`) was not found in this Discord server."
+                        ),
+                    ));
+                };
+                if let Err(reason) = crate::bot::tomato_game::validate_cosmetic_splatted_role_attrs(
+                    gid,
+                    role.id.get(),
+                    role.managed(),
+                    role.permissions,
+                    role.position,
+                    bot_top_rank,
+                    &candidate_gcfg,
+                ) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, reason));
+                }
+                validated_splatted_role = true;
+            }
+
+            // Warn on configured channels where bot lacks send permissions.
+            for (label, opt_cid) in [
+                ("Waiting Room channel", approval_waiting_room_channel_id),
+                ("Welcome Wagon report channel", report_channel_id),
+                ("Welcome celebration channel", celebration_channel_id),
+                ("Moderation log channel", mod_log_channel_id),
+                ("Flag alert channel", flag_alert_channel_id),
+                ("Level-up channel", level_up_channel_id),
+                ("SAM digest channel", sam_report_channel_id),
+            ] {
+                if let Some(cid) = opt_cid
+                    && let Some(ch) = channels_map.get(&serenity::model::id::ChannelId::new(cid))
+                {
+                    let perms = super::overview::compute_channel_permissions_for_member(
+                        gid, owner_id, bot_id, &bot_roles, &roles_map, ch,
+                    );
+                    if !perms.contains(
+                        serenity::model::permissions::Permissions::VIEW_CHANNEL
+                            | serenity::model::permissions::Permissions::SEND_MESSAGES,
+                    ) {
+                        warnings.push(format!(
+                            "The bot is missing View Channel or Send Messages in {label} (#{}).",
+                            ch.base.name
+                        ));
+                    }
+                }
+            }
         }
     }
     if explicit_splatted_role_requested
@@ -796,7 +1079,7 @@ pub async fn update_config(
             welcome_new_in_town_role_id,
             flag_moderator_role_ids,
             flag_notify_user_ids,
-            welcome_graduation_threshold: Some(payload.welcome_graduation_threshold),
+            welcome_graduation_threshold: Some(effective_graduation_threshold),
             welcome_wagon_report_channel_id: report_channel_id,
             welcome_celebration_channel_id: celebration_channel_id,
             pronoun_regex: Some(trimmed_regex.to_string()),
@@ -804,7 +1087,7 @@ pub async fn update_config(
             mod_log_channel_id,
             flag_alert_channel_id,
             level_up_channel_id,
-            level_up_announcements: payload.level_up_announcements,
+            level_up_announcements: effective_level_up_announcements,
             level_up_overflow_only: payload.level_up_overflow_only,
             sam_excluded_channel_ids,
             sam_excluded_category_ids,
@@ -818,13 +1101,22 @@ pub async fn update_config(
             busy_mode,
             busy_exempt_channel_ids,
             busy_exempt_category_ids,
+            onboarding_mode,
+            approval_existing_member_policy,
+            approval_grandfathered_before,
+            restricted_role_ids,
+            tomato_enabled: payload.tomato_enabled,
+            sam_enabled: payload.sam_enabled,
+            organization_name,
             cleared_fields,
         },
     )
     .await
     .map_err(|err| internal_db_error("upsert_guild_settings", err))?;
 
-    let _ = db::guilds::mark_setup_completed(&state.pool, gid).await;
+    if payload.complete_setup == Some(true) {
+        let _ = db::guilds::mark_setup_completed(&state.pool, gid).await;
+    }
     state.invalidate_guild_config(gid);
 
     if let Some(old_rid) = prev_splatted_role_id
@@ -842,8 +1134,7 @@ pub async fn update_config(
         None,
         staff_uid,
         &format!(
-            "Updated guild settings (threshold={}, announcements={})",
-            payload.welcome_graduation_threshold, payload.level_up_announcements
+            "Updated guild settings (threshold={effective_graduation_threshold}, announcements={effective_level_up_announcements})"
         ),
     )
     .await;
@@ -864,15 +1155,16 @@ pub async fn update_config(
         .details(serde_json::json!({
             "approval_enabled": payload.approval_enabled,
             "welcome_wagon_enabled": payload.welcome_wagon_enabled,
-            "welcome_graduation_threshold": payload.welcome_graduation_threshold,
-            "level_up_announcements": payload.level_up_announcements,
+            "welcome_graduation_threshold": effective_graduation_threshold,
+            "level_up_announcements": effective_level_up_announcements,
             "sam_digest_cadence": audit_sam_cadence,
             "busy_mode": audit_busy_mode,
             "cleared_fields": audit_cleared_fields,
+            "complete_setup": payload.complete_setup,
         })),
     )
     .await;
 
     info!(by = %staff.username, guild_id = gid, "Updated guild configuration from dashboard");
-    get_config(AdminAuth(staff), State(state)).await
+    Ok(Json(build_config_response(&state, gid, warnings).await?))
 }

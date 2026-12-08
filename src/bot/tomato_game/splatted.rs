@@ -21,6 +21,37 @@ use super::ensure_configured_guild;
 
 pub const DEFAULT_SPLATTED_ROLE_NAME: &str = "🍅 Splatted";
 
+/// Match an existing cosmetic Splatted role using normalized, emoji-stripped wording
+/// (e.g. `"🍅 Splatted"`, `"Splatted"`, `"🍅Splatted"`, `"splatted"`) so servers that already
+/// have a Splatted role reuse it cleanly instead of getting a duplicate.
+pub fn is_splatted_role_name_match(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case(DEFAULT_SPLATTED_ROLE_NAME) {
+        return true;
+    }
+    let words: Vec<String> = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_ascii_lowercase())
+        .collect();
+    matches!(words.as_slice(), [w] if w == "splatted")
+}
+
+/// Pure opt-in guard deciding whether the bot is allowed to auto-create (and position) a
+/// `🍅 Splatted` role for a guild: requires BOTH `tomato_enabled` AND `tomato_splatted_role_enabled`
+/// (not disabled/cleared) AND auto mode (`saved_role_id.is_none()`).
+pub fn can_auto_create_splatted_role(
+    gcfg: &ResolvedGuildConfig,
+    saved_role_id: Option<u64>,
+    field_cleared: bool,
+) -> bool {
+    gcfg.tomato_enabled
+        && gcfg.tomato_splatted_role_enabled
+        && !gcfg.tomato_splatted_role_disabled
+        && saved_role_id.is_none()
+        && !field_cleared
+}
+
 /// Check whether `role_id` is `@everyone` or one of this guild's configured staff / onboarding
 /// system roles that must never be used as a temporary cosmetic `🍅 Splatted` badge.
 pub fn is_reserved_splatted_role(guild_id: u64, role_id: u64, gcfg: &ResolvedGuildConfig) -> bool {
@@ -309,7 +340,7 @@ async fn ensure_splatted_role_priority_locked(
         state.splatted_role_priority_checked.insert(priority_key);
         return;
     }
-    if !role.name.eq_ignore_ascii_case(DEFAULT_SPLATTED_ROLE_NAME) {
+    if !is_splatted_role_name_match(&role.name) {
         state.splatted_role_priority_checked.insert(priority_key);
         return;
     }
@@ -381,45 +412,6 @@ async fn ensure_splatted_role_priority_locked(
     state.splatted_role_priority_checked.insert(priority_key);
 }
 
-/// One-time check per boot for an already-saved default `🍅 Splatted` role so existing servers
-/// whose role was created at the bottom automatically lift it above other colored cosmetic roles.
-async fn ensure_saved_default_splatted_role_priority(
-    http: &serenity::Http,
-    cache: &serenity::Cache,
-    state: &AppState,
-    guild_id: GuildId,
-    role_id: RoleId,
-) {
-    let priority_key = (guild_id.get(), role_id.get());
-    if state.splatted_role_priority_checked.contains(&priority_key) {
-        return;
-    }
-    let bot_id = cache.current_user().id;
-    let cached_is_default = match cache.guild(guild_id) {
-        None => return,
-        Some(g) => {
-            if !g.members.contains_key(&bot_id) {
-                return;
-            }
-            match g.roles.get(&role_id) {
-                None => return,
-                Some(r) => r.name.eq_ignore_ascii_case(DEFAULT_SPLATTED_ROLE_NAME),
-            }
-        }
-    };
-    if !cached_is_default {
-        state.splatted_role_priority_checked.insert(priority_key);
-        return;
-    }
-
-    let lock = state.splatted_role_lock_for(guild_id.get());
-    let _guard = lock.lock().await;
-    if state.splatted_role_priority_checked.contains(&priority_key) {
-        return;
-    }
-    ensure_splatted_role_priority_locked(http, cache, state, guild_id, role_id, true).await;
-}
-
 enum SavedRoleState {
     Valid(RoleId),
     InvalidExisting(&'static str),
@@ -473,7 +465,7 @@ fn inspect_default_named_splatted_role(
     }
     let mut first_unsafe: Option<(RoleId, &'static str)> = None;
     for role in guild.roles.iter() {
-        if role.name.eq_ignore_ascii_case(DEFAULT_SPLATTED_ROLE_NAME) {
+        if is_splatted_role_name_match(&role.name) {
             match validate_cosmetic_splatted_role(&guild, bot_id, role, gcfg) {
                 Ok(()) => return DefaultRoleScan::FoundSafe(role.id),
                 Err(reason) => {
@@ -501,7 +493,10 @@ async fn resolve_or_create_splatted_role(
 ) -> Option<RoleId> {
     let gid = guild_id.get();
     let gcfg = state.guild_config(gid).await;
-    if !gcfg.tomato_splatted_role_enabled || gcfg.tomato_splatted_role_disabled {
+    if !gcfg.tomato_enabled
+        || !gcfg.tomato_splatted_role_enabled
+        || gcfg.tomato_splatted_role_disabled
+    {
         return None;
     }
     let settings = match db::settings::get_guild_settings(&state.pool, gid).await {
@@ -529,11 +524,8 @@ async fn resolve_or_create_splatted_role(
             }
             let rid = RoleId::new(raw.get());
             match inspect_saved_splatted_role(cache, guild_id, rid, &gcfg) {
+                // Respect explicit saved role IDs without calling `edit_role_positions`.
                 SavedRoleState::Valid(valid_id) => {
-                    ensure_saved_default_splatted_role_priority(
-                        http, cache, state, guild_id, valid_id,
-                    )
-                    .await;
                     return Some(valid_id);
                 }
                 SavedRoleState::InvalidExisting(reason) => {
@@ -547,7 +539,10 @@ async fn resolve_or_create_splatted_role(
                 }
                 SavedRoleState::CacheNotReady => return None,
                 SavedRoleState::Deleted => {
-                    // Fall through under lock to cleanly recover by re-binding or recreating once.
+                    // Fall through under lock ONLY if auto-mode is enabled (tomato_splatted_role_enabled == true).
+                    if !s.tomato_splatted_role_enabled {
+                        return None;
+                    }
                 }
             }
         }
@@ -559,7 +554,10 @@ async fn resolve_or_create_splatted_role(
 
     // Re-check DB under lock in case another task just created/saved or disabled it.
     let fresh_gcfg = state.guild_config(gid).await;
-    if !fresh_gcfg.tomato_splatted_role_enabled || fresh_gcfg.tomato_splatted_role_disabled {
+    if !fresh_gcfg.tomato_enabled
+        || !fresh_gcfg.tomato_splatted_role_enabled
+        || fresh_gcfg.tomato_splatted_role_disabled
+    {
         return None;
     }
     let fresh_settings = match db::settings::get_guild_settings(&state.pool, gid).await {
@@ -569,9 +567,11 @@ async fn resolve_or_create_splatted_role(
             return None;
         }
     };
+    let mut field_cleared = false;
+    let mut saved_role_still_exists = None;
     if let Some(s) = fresh_settings {
-        if s.is_field_cleared("tomato_splatted_role_id")
-            || (!s.tomato_splatted_role_enabled && s.tomato_splatted_role_id.is_none())
+        field_cleared = s.is_field_cleared("tomato_splatted_role_id");
+        if field_cleared || (!s.tomato_splatted_role_enabled && s.tomato_splatted_role_id.is_none())
         {
             return None;
         }
@@ -585,17 +585,8 @@ async fn resolve_or_create_splatted_role(
                 return None;
             }
             let rid = RoleId::new(raw.get());
-            match inspect_saved_splatted_role(cache, guild_id, rid, &gcfg) {
+            match inspect_saved_splatted_role(cache, guild_id, rid, &fresh_gcfg) {
                 SavedRoleState::Valid(valid_id) => {
-                    if !state
-                        .splatted_role_priority_checked
-                        .contains(&(gid, valid_id.get()))
-                    {
-                        ensure_splatted_role_priority_locked(
-                            http, cache, state, guild_id, valid_id, true,
-                        )
-                        .await;
-                    }
                     return Some(valid_id);
                 }
                 SavedRoleState::InvalidExisting(reason) => {
@@ -609,24 +600,33 @@ async fn resolve_or_create_splatted_role(
                 }
                 SavedRoleState::CacheNotReady => return None,
                 SavedRoleState::Deleted => {
+                    if !s.tomato_splatted_role_enabled {
+                        return None;
+                    }
                     info!(
                         guild_id = gid,
                         old_role_id = rid.get(),
                         "Previously saved 🍅 Splatted role was deleted in Discord; recovering"
                     );
+                    saved_role_still_exists = None;
                 }
             }
         }
     }
 
-    // Check if a `🍅 Splatted` role already exists in the guild cache (requiring bot member cached).
-    match inspect_default_named_splatted_role(cache, guild_id, &gcfg) {
+    if !can_auto_create_splatted_role(&fresh_gcfg, saved_role_still_exists, field_cleared) {
+        return None;
+    }
+
+    // Check if a `Splatted` / `🍅 Splatted` role already exists in the guild cache and reuse it
+    // without moving its existing hierarchy position.
+    match inspect_default_named_splatted_role(cache, guild_id, &fresh_gcfg) {
         DefaultRoleScan::FoundSafe(rid) => {
             if supporter_rid == Some(rid.get()) {
                 warn!(
                     guild_id = gid,
                     role_id = rid.get(),
-                    "Existing 🍅 Splatted role matches Supporter role; skipping"
+                    "Existing Splatted role matches Supporter role; skipping"
                 );
                 return None;
             }
@@ -634,7 +634,6 @@ async fn resolve_or_create_splatted_role(
                 db::settings::set_tomato_splatted_role_id(&state.pool, gid, Some(rid.get()), false)
                     .await;
             state.invalidate_guild_config(gid);
-            ensure_splatted_role_priority_locked(http, cache, state, guild_id, rid, false).await;
             return Some(rid);
         }
         DefaultRoleScan::FoundUnsafe { role_id, reason } => {
@@ -642,21 +641,21 @@ async fn resolve_or_create_splatted_role(
                 guild_id = gid,
                 role_id = role_id.get(),
                 reason,
-                "Found existing 🍅 Splatted role but it is not safe/assignable; skipping auto-create to avoid duplicates"
+                "Found existing Splatted role but it is not safe/assignable; skipping auto-create to avoid duplicates"
             );
             return None;
         }
         DefaultRoleScan::CacheNotReady => {
             warn!(
                 guild_id = gid,
-                "Guild or bot member not cached yet; deferring 🍅 Splatted role lookup/creation"
+                "Guild or bot member not cached yet; deferring Splatted role lookup/creation"
             );
             return None;
         }
         DefaultRoleScan::NotFound => {}
     }
 
-    // Otherwise auto-create a safe, non-hoisted cosmetic `🍅 Splatted` role once.
+    // Only auto-create & position when explicitly opted into auto mode (`tomato_splatted_role_enabled == true`).
     match guild_id
         .create_role(
             http,
@@ -1183,7 +1182,6 @@ pub fn spawn_splatted_cleanup_task(state: AppState) {
                     break;
                 }
                 _ = interval.tick() => {
-                    ensure_configured_splatted_role_priority_once(&state).await;
                     sweep_expired_splatted_once(&state).await;
                     match db::tomato::refund_stale_duel_escrows(&state.pool, Utc::now(), 120).await
                     {
@@ -1205,45 +1203,6 @@ pub fn spawn_splatted_cleanup_task(state: AppState) {
             }
         }
     });
-}
-
-async fn ensure_configured_splatted_role_priority_once(state: &AppState) {
-    let Some(handle) = state.discord_handle().await else {
-        return;
-    };
-    for guild_id_raw in state.active_guild_ids().await {
-        if state.shutdown.is_cancelled() {
-            break;
-        }
-        let gcfg = state.guild_config(guild_id_raw).await;
-        if !gcfg.tomato_splatted_role_enabled || gcfg.tomato_splatted_role_disabled {
-            continue;
-        }
-        let Ok(Some(settings)) = db::settings::get_guild_settings(&state.pool, guild_id_raw).await
-        else {
-            continue;
-        };
-        if settings.is_field_cleared("tomato_splatted_role_id") {
-            continue;
-        }
-        let Some(raw) = settings.tomato_splatted_role_id.and_then(from_db_id) else {
-            continue;
-        };
-        if state
-            .splatted_role_priority_checked
-            .contains(&(guild_id_raw, raw.get()))
-        {
-            continue;
-        }
-        ensure_saved_default_splatted_role_priority(
-            &handle.http,
-            &handle.cache,
-            state,
-            GuildId::new(guild_id_raw),
-            RoleId::new(raw.get()),
-        )
-        .await;
-    }
 }
 
 async fn sweep_expired_splatted_once(state: &AppState) {
@@ -1471,6 +1430,7 @@ mod tests {
             busy_mode: "off".into(),
             busy_exempt_channel_ids: HashSet::new(),
             busy_exempt_category_ids: HashSet::new(),
+            ..Default::default()
         }
     }
 
@@ -1612,5 +1572,54 @@ mod tests {
         assert!(!is_permanent_splatted_remove_http_error(Some(50001))); // Missing Access (403)
         assert!(!is_permanent_splatted_remove_http_error(Some(10004))); // Unknown Guild
         assert!(!is_permanent_splatted_remove_http_error(None));
+    }
+
+    #[test]
+    fn splatted_existing_role_matching_and_opt_in_auto_create_guard() {
+        assert!(is_splatted_role_name_match("🍅 Splatted"));
+        assert!(is_splatted_role_name_match("Splatted"));
+        assert!(is_splatted_role_name_match("🍅Splatted"));
+        assert!(is_splatted_role_name_match("splatted!"));
+        assert!(!is_splatted_role_name_match("Splatted Admin"));
+        assert!(!is_splatted_role_name_match("Not Splatted"));
+
+        // Auto-create is blocked when tomato_enabled is false, splatted disabled, explicit ID set, or cleared.
+        let disabled_tomato = ResolvedGuildConfig {
+            tomato_enabled: false,
+            tomato_splatted_role_enabled: true,
+            tomato_splatted_role_disabled: false,
+            ..Default::default()
+        };
+        assert!(!can_auto_create_splatted_role(
+            &disabled_tomato,
+            None,
+            false
+        ));
+
+        let enabled_auto = ResolvedGuildConfig {
+            tomato_enabled: true,
+            tomato_splatted_role_enabled: true,
+            tomato_splatted_role_disabled: false,
+            ..Default::default()
+        };
+        assert!(can_auto_create_splatted_role(&enabled_auto, None, false));
+        assert!(!can_auto_create_splatted_role(
+            &enabled_auto,
+            Some(5001),
+            false
+        ));
+        assert!(!can_auto_create_splatted_role(&enabled_auto, None, true));
+
+        let disabled_splatted = ResolvedGuildConfig {
+            tomato_enabled: true,
+            tomato_splatted_role_enabled: false,
+            tomato_splatted_role_disabled: true,
+            ..Default::default()
+        };
+        assert!(!can_auto_create_splatted_role(
+            &disabled_splatted,
+            None,
+            false
+        ));
     }
 }

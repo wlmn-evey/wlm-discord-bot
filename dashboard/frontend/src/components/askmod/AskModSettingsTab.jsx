@@ -1,5 +1,7 @@
 import React, { useEffect, useId, useState } from 'react';
 import { PaperAirplaneIcon } from '@heroicons/react/24/outline';
+import { useGuildMetadata } from '../../context/GuildMetadataContext';
+import { ChannelPicker, RolePicker } from '../pickers';
 
 const AUTO_ARCHIVE_OPTIONS = [
   { value: 60, label: '1 Hour of inactivity' },
@@ -10,13 +12,12 @@ const AUTO_ARCHIVE_OPTIONS = [
 
 export default function AskModSettingsTab({
   settings,
-  textChannels,
-  roles,
   busy,
   onSaveSettings,
   onPostHubPanel,
 }) {
   const fieldId = useId();
+  const { textChannels } = useGuildMetadata();
   const [form, setForm] = useState(null);
   const [panelChannelId, setPanelChannelId] = useState('');
 
@@ -42,18 +43,6 @@ export default function AskModSettingsTab({
 
   const update = (key, val) => setForm((prev) => ({ ...prev, [key]: val }));
 
-  const toggleRole = (roleId) => {
-    setForm((prev) => {
-      const exists = prev.ping_role_ids.includes(roleId);
-      return {
-        ...prev,
-        ping_role_ids: exists
-          ? prev.ping_role_ids.filter((r) => r !== roleId)
-          : [...prev.ping_role_ids, roleId],
-      };
-    });
-  };
-
   const handleSubmit = (e) => {
     e.preventDefault();
     onSaveSettings({
@@ -69,9 +58,7 @@ export default function AskModSettingsTab({
     });
   };
 
-  const selectableRoles = (roles || []).filter((r) => !r.managed);
   // Discord private threads are only supported in standard text channels, never Announcement (`news`) channels (`QA-05`).
-  const hostTextChannels = (textChannels || []).filter((ch) => !ch.kind || ch.kind === 'text');
   const legacyNonTextHost = form.parent_channel_id
     ? (textChannels || []).find(
         (ch) => ch.id === form.parent_channel_id && ch.kind && ch.kind !== 'text'
@@ -92,19 +79,16 @@ export default function AskModSettingsTab({
           </p>
         </div>
         <div className="bg-card px-5 py-4 flex flex-wrap items-center gap-3">
-          <select
-            aria-label="Channel for permanent Ask a Mod panel"
-            value={panelChannelId}
-            onChange={(e) => setPanelChannelId(e.target.value)}
-            className="flex-1 min-w-[220px] rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink focus-visible:ring-2 focus-visible:ring-accent"
-          >
-            <option value="">Choose a Discord channel...</option>
-            {(textChannels || []).map((ch) => (
-              <option key={ch.id} value={ch.id}>
-                #{ch.name}
-              </option>
-            ))}
-          </select>
+          <div className="flex-1 min-w-[240px]">
+            <ChannelPicker
+              ariaLabel="Channel for permanent Ask a Mod panel"
+              value={panelChannelId}
+              onChange={setPanelChannelId}
+              kind="text"
+              preset="ask_mod_panel"
+              emptyLabel="Choose a Discord channel..."
+            />
+          </div>
           <button
             type="button"
             disabled={busy || !panelChannelId}
@@ -140,88 +124,52 @@ export default function AskModSettingsTab({
         </div>
 
         <div className="bg-card p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div>
-            <label htmlFor={`${fieldId}-parent-channel`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
-              Private Thread Host Channel <span className="text-ochre-ink">(Required)</span>
-            </label>
-            <select
+          <div className="space-y-1">
+            <ChannelPicker
               id={`${fieldId}-parent-channel`}
+              label="Private Thread Host Channel (Required)"
               value={form.parent_channel_id}
-              onChange={(e) => update('parent_channel_id', e.target.value)}
-              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-            >
-              <option value="">Select a standard text channel...</option>
-              {hostTextChannels.map((ch) => (
-                <option key={ch.id} value={ch.id}>
-                  #{ch.name}
-                </option>
-              ))}
-            </select>
+              onChange={(val) => update('parent_channel_id', val)}
+              kind="text_only"
+              requiredPermissions={['view', 'send', 'create_private_threads', 'manage_threads']}
+              preset="ask_mod_parent"
+              provisionContext={{ staff_role_ids: form.ping_role_ids }}
+              emptyLabel="Select a standard text channel..."
+              helperText="Private threads are created under this standard text channel (Announcement channels are excluded). If you do not have one yet, let the bot set up #ask-a-mod with thread permissions."
+            />
             {legacyNonTextHost && (
               <p className="text-xs text-clay-ink font-medium mt-1">
                 #{legacyNonTextHost.name} is an Announcement channel and cannot host Discord private threads. Please select a standard text channel above.
               </p>
             )}
-            <p className="text-xs text-ink-muted mt-1">
-              Private threads are created under this standard text channel (Announcement channels are excluded because Discord does not support private threads in them). Ensure the bot has <strong>Create Private Threads</strong> &amp; <strong>Manage Threads</strong> permissions.
-            </p>
           </div>
 
-          <div>
-            <label htmlFor={`${fieldId}-alert-channel`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
-              Staff Alert Channel (Optional)
-            </label>
-            <select
-              id={`${fieldId}-alert-channel`}
-              value={form.staff_alert_channel_id}
-              onChange={(e) => update('staff_alert_channel_id', e.target.value)}
-              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-            >
-              <option value="">None (thread ping + Dashboard only)</option>
-              {(textChannels || []).map((ch) => (
-                <option key={ch.id} value={ch.id}>
-                  #{ch.name}
-                </option>
-              ))}
-            </select>
-            <p className="text-xs text-ink-muted mt-1">
-              Posts a summary card with a direct Jump-to-Thread &amp; Claim button whenever a member opens a new Ask a Mod thread.
-            </p>
-          </div>
+          <ChannelPicker
+            id={`${fieldId}-alert-channel`}
+            label="Staff Alert Channel (Optional)"
+            value={form.staff_alert_channel_id}
+            onChange={(val) => update('staff_alert_channel_id', val)}
+            kind="text"
+            preset="ask_mod_alert"
+            provisionContext={{ staff_role_ids: form.ping_role_ids }}
+            emptyLabel="None (thread ping + Dashboard only)"
+            helperText="Posts a summary card with a direct Jump-to-Thread & Claim button whenever a member opens a new Ask a Mod thread."
+          />
         </div>
 
         {/* Moderator roles to ping/add */}
-        <div className="bg-card p-5 space-y-2.5">
-          <div>
-            <p className="text-xs font-semibold text-ink-secondary">
-              Moderator Roles Invited into New Private Threads (Optional Override)
-            </p>
-            <p className="text-xs text-ink-muted mt-0.5">
-              Leave unchecked to automatically use your configured moderator roles (
-              <span className="font-mono tabular-nums">
-                {(settings.fallback_mod_role_ids || []).length}
-              </span>{' '}
-              role{(settings.fallback_mod_role_ids || []).length === 1 ? '' : 's'} from server config).
-            </p>
-          </div>
-          {selectableRoles.length > 0 && (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 max-h-44 overflow-y-auto bg-inset/45 border border-line rounded-lg p-3">
-              {selectableRoles.map((role) => (
-                <label
-                  key={role.id}
-                  className="inline-flex items-center gap-2 text-xs text-ink cursor-pointer truncate"
-                >
-                  <input
-                    type="checkbox"
-                    checked={form.ping_role_ids.includes(role.id)}
-                    onChange={() => toggleRole(role.id)}
-                    className="h-3.5 w-3.5 rounded border-line bg-card accent-accent shrink-0"
-                  />
-                  <span className="truncate">@{role.name}</span>
-                </label>
-              ))}
-            </div>
-          )}
+        <div className="bg-card p-5">
+          <RolePicker
+            id={`${fieldId}-ping-roles`}
+            label="Moderator Roles Invited into New Private Threads (Optional Override)"
+            value={form.ping_role_ids}
+            onChange={(vals) => update('ping_role_ids', vals)}
+            multiple
+            filterMode="staff"
+            preset="ask_mod_ping"
+            emptyLabel={`Use configured moderator roles (${(settings.fallback_mod_role_ids || []).length})`}
+            helperText={`Leave empty to automatically use your configured moderator roles (${(settings.fallback_mod_role_ids || []).length} ${(settings.fallback_mod_role_ids || []).length === 1 ? 'role' : 'roles'} from server config).`}
+          />
         </div>
 
         {/* Limits & Auto-archive */}

@@ -1,14 +1,20 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use poise::serenity_prelude as serenity;
 use regex::Regex;
-use serenity::{GuildId, GuildMemberFlags, Member, Permissions, RoleId, UserId};
+use serenity::{
+    ChannelId, Color, CreateAllowedMentions, GuildId, GuildMemberFlags, Member, Permissions,
+    RoleId, UserId,
+};
 use tracing::{info, warn};
 
+use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
+use crate::bot::ui::{container, divider, text, v2_channel_message};
 use crate::config::AppConfig;
 use crate::db;
 use crate::db::guilds::ResolvedGuildConfig;
@@ -20,6 +26,239 @@ use super::{ApprovalOutcome, ApprovalPolicy, approve_member_with_handle_policy};
 
 /// Persistent watermark key in `scheduled_job_runs` tracking the last clean onboarding sweep.
 pub const JOB_ONBOARDING_RECONCILE: &str = "onboarding_reconcile";
+
+/// Maximum members mutated in a single reconciliation pass (drains larger backlogs gradually).
+pub const RECONCILE_MAX_BATCH_PER_PASS: usize = 25;
+/// Backlog size above which reconciliation trips its circuit breaker and alerts staff instead of
+/// mutating a large pre-existing server population.
+pub const RECONCILE_CIRCUIT_BREAKER_THRESHOLD: usize = 100;
+/// Gentle delay between Discord REST calls during reconciliation sweeps (skipped in unit tests).
+const RECONCILE_REST_PACING_MS: u64 = 250;
+/// Cooldown between repeated reconciliation circuit-breaker staff alerts for the same guild.
+const RECONCILE_BREAKER_ALERT_COOLDOWN_SECS: u64 = 6 * 3600;
+
+static RECONCILE_BREAKER_ALERTED: LazyLock<DashMap<u64, Instant>> = LazyLock::new(DashMap::new);
+
+/// Per-guild policy governing how existing members are treated by pronoun approval & reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingMemberPolicy {
+    /// Only enforce on newcomers joining after `approval_grandfathered_before` (or bot onboarding).
+    NewJoinsOnly,
+    /// Log summaries only — perform ZERO role removals, waiting-room pings, or DMs.
+    AuditOnly,
+    /// Explicitly enforce across all non-staff members regardless of join date.
+    EnforceAll,
+}
+
+impl ExistingMemberPolicy {
+    pub fn from_config(raw: &str) -> Self {
+        match raw.trim() {
+            "audit_only" => Self::AuditOnly,
+            "enforce_all" => Self::EnforceAll,
+            // Default safely to `NewJoinsOnly` on unknown/unset values so existing servers are protected.
+            _ => Self::NewJoinsOnly,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NewJoinsOnly => "new_joins_only",
+            Self::AuditOnly => "audit_only",
+            Self::EnforceAll => "enforce_all",
+        }
+    }
+}
+
+/// Parse an optional RFC3339 timestamp string into `DateTime<Utc>`.
+pub fn parse_rfc3339_utc(raw: Option<&str>) -> Option<DateTime<Utc>> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// Resolve the effective grandfathering cutoff for a guild under `NewJoinsOnly`:
+/// 1. Explicit `gcfg.approval_grandfathered_before`
+/// 2. `gcfg.setup_completed_at`
+/// 3. `guilds.joined_at` (when the bot first joined/registered the guild)
+///
+/// Returns `None` for `EnforceAll` or `AuditOnly`.
+pub async fn resolve_effective_grandfather_cutoff(
+    pool: &sqlx::PgPool,
+    guild_id: u64,
+    gcfg: &ResolvedGuildConfig,
+) -> Option<DateTime<Utc>> {
+    if ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy)
+        != ExistingMemberPolicy::NewJoinsOnly
+    {
+        return None;
+    }
+    if let Some(explicit) = parse_rfc3339_utc(gcfg.approval_grandfathered_before.as_deref()) {
+        return Some(explicit);
+    }
+    if let Some(setup_at) = parse_rfc3339_utc(gcfg.setup_completed_at.as_deref()) {
+        return Some(setup_at);
+    }
+    db::guilds::get_guild(pool, guild_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| parse_rfc3339_utc(Some(&row.joined_at)))
+}
+
+/// Convert a Serenity `Member`'s optional `joined_at` timestamp into a UTC `DateTime<Utc>`.
+pub fn member_joined_at_utc(member: &Member) -> Option<DateTime<Utc>> {
+    member
+        .joined_at
+        .and_then(|ts| DateTime::from_timestamp(ts.unix_timestamp(), 0))
+}
+
+/// Returns `true` when a member is grandfathered (exempt from retroactive enforcement/reconciliation)
+/// under the guild's `ExistingMemberPolicy` and grandfather cutoff.
+/// Fails SAFE (`true`) under `NewJoinsOnly` when either the member's `joined_at` or the guild's
+/// cutoff timestamp is unavailable so pre-existing servers are never mass-swept.
+pub fn is_member_grandfathered(
+    member_joined_at: Option<DateTime<Utc>>,
+    policy: ExistingMemberPolicy,
+    grandfather_cutoff: Option<DateTime<Utc>>,
+) -> bool {
+    match policy {
+        ExistingMemberPolicy::EnforceAll | ExistingMemberPolicy::AuditOnly => false,
+        ExistingMemberPolicy::NewJoinsOnly => match (grandfather_cutoff, member_joined_at) {
+            (Some(cutoff), Some(joined)) => joined <= cutoff,
+            _ => true,
+        },
+    }
+}
+
+/// Returns `true` when a non-bot, non-pending, non-guest, non-restricted member missing
+/// `approval_member_role_id` is exempt from access gates (community commands, `/roles`, `/census`,
+/// `/pronouns`, and `@Supporter` grants) due to `audit_only` preview mode or an explicit
+/// `new_joins_only` grandfathering cutoff (`approval_grandfathered_before` or `setup_completed_at`).
+///
+/// Security invariants:
+/// - NEVER bypasses `@Unapproved` (returns `false` unconditionally when `has_unapproved_role` is true).
+/// - Fails CLOSED (`false`) under `NewJoinsOnly` whenever either the explicit cutoff or
+///   `member_joined_at` is `None`, preserving stranded-joiner invariants on guilds without a cutoff.
+/// - Returns `false` under `EnforceAll`.
+pub fn is_member_grandfathered_for_access(
+    member_joined_at: Option<DateTime<Utc>>,
+    has_unapproved_role: bool,
+    gcfg: &ResolvedGuildConfig,
+) -> bool {
+    if has_unapproved_role {
+        return false;
+    }
+    match ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy) {
+        ExistingMemberPolicy::AuditOnly => true,
+        ExistingMemberPolicy::NewJoinsOnly => {
+            let cutoff = parse_rfc3339_utc(gcfg.approval_grandfathered_before.as_deref())
+                .or_else(|| parse_rfc3339_utc(gcfg.setup_completed_at.as_deref()));
+            match (cutoff, member_joined_at) {
+                (Some(cutoff), Some(joined)) => joined <= cutoff,
+                _ => false,
+            }
+        }
+        ExistingMemberPolicy::EnforceAll => false,
+    }
+}
+
+/// Returns `true` when a member is a pre-existing server veteran who must NEVER be enrolled into
+/// `@New In Town`, `welcome_queue`, Check-In DMs, or `"🎉 Welcome!"` DMs.
+pub fn is_preexisting_member_for_welcome_enrollment(
+    member_joined_at: Option<DateTime<Utc>>,
+    grandfather_cutoff: Option<DateTime<Utc>>,
+    bot_joined_guild_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(joined) = member_joined_at else {
+        return false;
+    };
+    if let Some(cutoff) = grandfather_cutoff
+        && joined <= cutoff
+    {
+        return true;
+    }
+    if let Some(bot_joined) = bot_joined_guild_at
+        && joined <= bot_joined
+    {
+        return true;
+    }
+    // On first boot without an explicit cutoff, never treat members who joined >24h ago as fresh arrivals.
+    grandfather_cutoff.is_none()
+        && bot_joined_guild_at.is_none()
+        && now.signed_duration_since(joined) > chrono::Duration::hours(FIRST_BOOT_RECENT_JOIN_HOURS)
+}
+
+/// Returns `true` ONLY when a non-bot, non-owner, non-pending, non-guest member genuinely has
+/// zero roles (`roles_empty`) AND is not staff, not restricted, and not grandfathered.
+/// Prevents `/waitingroom` and `/status` from falsely flagging thousands of existing server members
+/// who hold other roles (VIP, Booster, Level, Custom) as "Roleless / Stranded".
+#[allow(clippy::too_many_arguments)]
+pub fn is_member_stranded_roleless(
+    has_unapproved_role: bool,
+    has_member_role: bool,
+    roles_empty: bool,
+    is_staff: bool,
+    has_restricted_role: bool,
+    joined_at: Option<DateTime<Utc>>,
+    policy: ExistingMemberPolicy,
+    grandfather_cutoff: Option<DateTime<Utc>>,
+) -> bool {
+    if has_unapproved_role || has_member_role || is_staff || has_restricted_role {
+        return false;
+    }
+    if !roles_empty {
+        return false;
+    }
+    !is_member_grandfathered(joined_at, policy, grandfather_cutoff)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileSweepPlan {
+    NoCandidates,
+    AuditOnly { would_affect: usize },
+    CircuitBreakerTripped { would_affect: usize, reason: String },
+    Proceed { batch_limit: usize, truncated: bool },
+}
+
+/// Decide how a missed-join reconciliation pass should execute given policy, candidate backlog,
+/// and whether this is the guild's first reconciliation run.
+pub fn evaluate_reconcile_sweep_plan(
+    policy: ExistingMemberPolicy,
+    total_candidates: usize,
+    is_first_boot: bool,
+) -> ReconcileSweepPlan {
+    if total_candidates == 0 {
+        return ReconcileSweepPlan::NoCandidates;
+    }
+    if policy == ExistingMemberPolicy::AuditOnly {
+        return ReconcileSweepPlan::AuditOnly {
+            would_affect: total_candidates,
+        };
+    }
+    if is_first_boot && total_candidates > RECONCILE_MAX_BATCH_PER_PASS {
+        return ReconcileSweepPlan::CircuitBreakerTripped {
+            would_affect: total_candidates,
+            reason: format!(
+                "First-boot reconciliation detected {total_candidates} unapproved/roleless candidates (exceeds safe first-boot limit of {RECONCILE_MAX_BATCH_PER_PASS})."
+            ),
+        };
+    }
+    if total_candidates > RECONCILE_CIRCUIT_BREAKER_THRESHOLD {
+        return ReconcileSweepPlan::CircuitBreakerTripped {
+            would_affect: total_candidates,
+            reason: format!(
+                "Reconciliation detected {total_candidates} candidates (exceeds safety circuit-breaker limit of {RECONCILE_CIRCUIT_BREAKER_THRESHOLD})."
+            ),
+        };
+    }
+    let truncated = total_candidates > RECONCILE_MAX_BATCH_PER_PASS;
+    ReconcileSweepPlan::Proceed {
+        batch_limit: total_candidates.min(RECONCILE_MAX_BATCH_PER_PASS),
+        truncated,
+    }
+}
 
 /// Safety overlap before `last_reconciled_at` so joins occurring right around a crash/disconnect
 /// are always included in the downtime reconciliation window.
@@ -64,17 +303,49 @@ pub struct MemberOnboardingInput<'a> {
     pub server_nick: Option<&'a str>,
 }
 
-/// Returns `true` when a role name indicates an intentional moderation restriction (such as
-/// `Muted`, `Quarantine`, or `Jailed`) that must never be overridden with `Unapproved`.
+/// Returns `true` when a role name clearly indicates an intentional moderation restriction
+/// (used ONLY as a fallback heuristic when a guild has not configured explicit
+/// `restricted_role_ids`). Tightened to standalone words and explicit moderation phrases so
+/// benign roles like `"Mute Pings"`, `"No Mute"`, `"Restricted Access"`, or `"Jailbreak"` are
+/// never false positives.
 pub fn is_restricted_role_name(name: &str) -> bool {
-    name.split(|c: char| !c.is_alphanumeric())
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|tok| !tok.is_empty())
-        .any(|tok| {
-            matches!(
-                tok.to_ascii_lowercase().as_str(),
-                "muted" | "mute" | "quarantine" | "quarantined" | "jail" | "jailed" | "restricted"
-            )
-        })
+        .map(|tok| tok.to_ascii_lowercase())
+        .collect();
+    match words.as_slice() {
+        [single] => matches!(
+            single.as_str(),
+            "muted" | "quarantine" | "quarantined" | "jail" | "jailed" | "restricted"
+        ),
+        [a, b] => matches!(
+            (a.as_str(), b.as_str()),
+            (
+                "text" | "voice" | "chat" | "server" | "temp" | "temporary" | "auto" | "shadow",
+                "muted"
+            ) | ("muted", "member" | "members" | "user" | "users")
+                | ("in", "jail" | "quarantine")
+                | ("mod" | "staff" | "server", "quarantine" | "jail")
+        ),
+        _ => false,
+    }
+}
+
+/// Authoritative per-guild moderation restriction role check:
+/// - When `gcfg.restricted_role_ids` is non-empty, checks ONLY those explicitly configured IDs
+///   (zero name-based substring/heuristic guessing).
+/// - When `gcfg.restricted_role_ids` is empty, falls back to the tightened `is_restricted_role_name`
+///   heuristic on `role_name`.
+pub fn is_restricted_role(
+    role_id: u64,
+    role_name: Option<&str>,
+    gcfg: &ResolvedGuildConfig,
+) -> bool {
+    if !gcfg.restricted_role_ids.is_empty() {
+        return gcfg.restricted_role_ids.contains(&role_id);
+    }
+    role_name.is_some_and(is_restricted_role_name)
 }
 
 /// Compute a member's highest role rank `(position, Reverse(role_id))`, or `None` if they have
@@ -132,16 +403,19 @@ pub fn is_staff_member(
         )
 }
 
-/// Classify a guild member during missed-join / downtime reconciliation.
+/// Classify a guild member during missed-join / downtime reconciliation using explicit policy
+/// (`NewJoinsOnly` / `AuditOnly` / `EnforceAll`) and grandfathering cutoff protection.
 ///
-/// Pure and deterministic so every edge case (offline roleless joins, Discord Onboarding roles,
-/// offline nickname edits, half-finished approvals, Membership Screening, staff/VIP/muted guards,
-/// and first-boot lookback windows) can be unit-tested thoroughly.
-pub fn classify_member_for_reconciliation(
+/// Pure and deterministic so every edge case (offline roleless joins, pre-existing roleless
+/// veterans, Discord Onboarding roles, offline nickname edits, half-finished approvals,
+/// Membership Screening, staff/VIP/muted guards, and grandfather cutoffs) can be unit-tested.
+pub fn classify_member_for_reconciliation_with_policy(
     input: &MemberOnboardingInput<'_>,
     pronoun_re: &Regex,
     last_reconciled_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
+    policy: ExistingMemberPolicy,
+    grandfather_cutoff: Option<DateTime<Utc>>,
 ) -> MissedJoinAction {
     if input.is_bot
         || input.is_owner
@@ -180,27 +454,35 @@ pub fn classify_member_for_reconciliation(
         };
     }
 
-    // Member holds NEITHER Member NOR Unapproved. Never move staff into the waiting room.
-    if input.is_staff {
+    // Member holds NEITHER Member NOR Unapproved. Never move staff or restricted accounts into
+    // the waiting room.
+    if input.is_staff || input.has_restricted_role_name {
+        return MissedJoinAction::Skip;
+    }
+
+    // Protect pre-existing server members (including roleless veterans on `@everyone`-based
+    // servers!) when `new_joins_only` is active.
+    if is_member_grandfathered(input.joined_at, policy, grandfather_cutoff) {
         return MissedJoinAction::Skip;
     }
 
     let is_missed_join = if input.roles_empty {
-        // Truly roleless members are always stranded and need onboarding regardless of join age.
+        // Post-cutoff roleless newcomer (or explicit `enforce_all` opt-in).
         true
-    } else if input.has_restricted_role_name {
-        // Protect intentionally muted/quarantined/jailed members.
-        false
     } else if let Some(joined) = input.joined_at {
         // Non-roleless newcomer (e.g. selected Discord Server Onboarding self-assignable roles or
         // received a role from another bot while this bot was offline): only include if they
-        // joined during the downtime window (or recent first-boot lookback) so long-standing VIP /
-        // special-role members are never disturbed.
-        let cutoff = match last_reconciled_at {
+        // joined during the downtime window (or recent first-boot lookback), bounded by any
+        // grandfathering cutoff so pre-existing members are never swept.
+        let window_cutoff = match last_reconciled_at {
             Some(watermark) => watermark - chrono::Duration::seconds(WATERMARK_OVERLAP_SECS),
             None => now - chrono::Duration::hours(FIRST_BOOT_RECENT_JOIN_HOURS),
         };
-        joined >= cutoff
+        let effective_cutoff = match grandfather_cutoff {
+            Some(gf) => window_cutoff.max(gf),
+            None => window_cutoff,
+        };
+        joined >= effective_cutoff
     } else {
         false
     };
@@ -214,6 +496,25 @@ pub fn classify_member_for_reconciliation(
     } else {
         MissedJoinAction::AssignUnapproved
     }
+}
+
+/// Legacy 4-argument reconciliation classifier wrapper (equivalent to `EnforceAll` with no
+/// grandfather cutoff). Production callers should always use
+/// [`classify_member_for_reconciliation_with_policy`].
+pub fn classify_member_for_reconciliation(
+    input: &MemberOnboardingInput<'_>,
+    pronoun_re: &Regex,
+    last_reconciled_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> MissedJoinAction {
+    classify_member_for_reconciliation_with_policy(
+        input,
+        pronoun_re,
+        last_reconciled_at,
+        now,
+        ExistingMemberPolicy::EnforceAll,
+        None,
+    )
 }
 
 /// Lightweight background task that runs missed-join onboarding reconciliation shortly after boot
@@ -417,9 +718,11 @@ impl<'a> ReconcileContext<'a> {
         );
         let member_rank = member_top_role_rank(roles, self.role_positions);
         let has_restricted_role_name = roles.iter().any(|rid| {
-            self.role_names
-                .get(rid)
-                .is_some_and(|name| is_restricted_role_name(name))
+            is_restricted_role(
+                rid.get(),
+                self.role_names.get(rid).map(String::as_str),
+                self.gcfg,
+            )
         });
 
         MemberOnboardingInput {
@@ -613,6 +916,8 @@ pub async fn reconcile_missed_joins_once(
         .await
         .ok()
         .flatten();
+    let policy = ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy);
+    let grandfather_cutoff = resolve_effective_grandfather_cutoff(&state.pool, gid, &gcfg).await;
     let now = Utc::now();
 
     let reconcile_ctx = ReconcileContext {
@@ -633,8 +938,14 @@ pub async fn reconcile_missed_joins_once(
         .iter()
         .filter_map(|m| {
             let input = reconcile_ctx.build_input_from_projection(m);
-            let action =
-                classify_member_for_reconciliation(&input, &pronoun_re, last_reconciled_at, now);
+            let action = classify_member_for_reconciliation_with_policy(
+                &input,
+                &pronoun_re,
+                last_reconciled_at,
+                now,
+                policy,
+                grandfather_cutoff,
+            );
             (action != MissedJoinAction::Skip).then_some((m.user_id, input.joined_at, action))
         })
         .collect();
@@ -647,13 +958,129 @@ pub async fn reconcile_missed_joins_once(
         )
     });
 
+    let plan =
+        evaluate_reconcile_sweep_plan(policy, candidates.len(), last_reconciled_at.is_none());
+    let (batch_limit, truncated) = match plan {
+        ReconcileSweepPlan::NoCandidates => {
+            if !state.shutdown.is_cancelled() {
+                let _ = db::jobs::record_run(&state.pool, gid, JOB_ONBOARDING_RECONCILE).await;
+                return true;
+            }
+            return false;
+        }
+        ReconcileSweepPlan::AuditOnly { would_affect } => {
+            let would_unapprove = candidates
+                .iter()
+                .filter(|(_, _, a)| *a == MissedJoinAction::AssignUnapproved)
+                .count();
+            let would_approve = candidates
+                .iter()
+                .filter(|(_, _, a)| *a == MissedJoinAction::AutoApprove)
+                .count();
+            info!(
+                guild_id = gid,
+                trigger,
+                would_affect,
+                would_unapprove,
+                would_approve,
+                "Audit-only onboarding reconciliation sweep complete (zero mutations performed)"
+            );
+            if !state.shutdown.is_cancelled() {
+                let _ = db::jobs::record_run(&state.pool, gid, JOB_ONBOARDING_RECONCILE).await;
+                return true;
+            }
+            return false;
+        }
+        ReconcileSweepPlan::CircuitBreakerTripped {
+            would_affect,
+            reason,
+        } => {
+            warn!(
+                guild_id = gid,
+                trigger,
+                policy = policy.as_str(),
+                would_affect,
+                reason = %reason,
+                "Onboarding reconciliation circuit breaker tripped; aborting sweep without mutating members"
+            );
+            let now_inst = Instant::now();
+            let cooldown = Duration::from_secs(RECONCILE_BREAKER_ALERT_COOLDOWN_SECS);
+            let should_alert = RECONCILE_BREAKER_ALERTED
+                .get(&gid)
+                .is_none_or(|prev| now_inst.duration_since(*prev) >= cooldown);
+            if should_alert {
+                RECONCILE_BREAKER_ALERTED.insert(gid, now_inst);
+                let dashboard_note = crate::bot::dashboard_guild_url(state, gid, "configuration")
+                    .map(|u| format!("[Open Setup & Settings]({u})"))
+                    .unwrap_or_else(|| "**Staff Dashboard → Setup & Settings**".to_string());
+                let alert_summary = format!(
+                    "{reason}\nNo member roles were changed and no waiting-room messages were sent. Review your **Existing-Member Policy** (`{}`) and **Grandfathering Cutoff** in {dashboard_note} (or run `/setup`).",
+                    policy.as_str()
+                );
+                let card = ModLogCard::new(
+                    "🛑 Onboarding Reconciliation Paused (Safety Limit)",
+                    Color::RED,
+                )
+                .summary(alert_summary)
+                .field("Affected Candidates", format!("**{would_affect}** members"))
+                .field("Current Policy", format!("`{}`", policy.as_str()));
+                if gcfg.mod_log_channel_id.is_some() {
+                    send_mod_log_v2(http, state, guild_id, card).await;
+                } else if let Some(alert_cid) = gcfg.flag_alert_channel_id
+                    && crate::bot::channel_belongs_to_guild(cache, gid, alert_cid)
+                {
+                    let fallback_card = vec![container(
+                        Color::RED,
+                        vec![
+                            text("## 🛑 Onboarding Reconciliation Paused (Safety Limit)"),
+                            divider(),
+                            text(format!(
+                                "{reason}\n\nNo member roles were changed. Review **Existing-Member Policy** (`{}`) and **Grandfathering** in {dashboard_note}.",
+                                policy.as_str()
+                            )),
+                        ],
+                    )];
+                    let _ = ChannelId::new(alert_cid)
+                        .widen()
+                        .send_message(
+                            http,
+                            v2_channel_message(fallback_card, CreateAllowedMentions::new()),
+                        )
+                        .await;
+                }
+            }
+            return false;
+        }
+        ReconcileSweepPlan::Proceed {
+            batch_limit,
+            truncated,
+        } => (batch_limit, truncated),
+    };
+
+    if truncated {
+        info!(
+            guild_id = gid,
+            trigger,
+            total_candidates = candidates.len(),
+            batch_limit,
+            "Capping onboarding reconciliation pass to batch limit; remaining candidates will drain on the next tick"
+        );
+    }
+
     let mut assigned_unapproved = 0usize;
     let mut auto_approved = 0usize;
     let mut had_failures = false;
 
-    for (user_id, _, _) in candidates {
+    for (idx, (user_id, _, _)) in candidates.into_iter().take(batch_limit).enumerate() {
         if state.shutdown.is_cancelled() {
             return false;
+        }
+        if idx > 0 && !cfg!(test) {
+            tokio::select! {
+                biased;
+                _ = state.shutdown.cancelled() => return false,
+                _ = tokio::time::sleep(Duration::from_millis(RECONCILE_REST_PACING_MS)) => {}
+            }
         }
         if state.approvals_in_flight.contains(&(gid, user_id.get()))
             || state.onboarding_in_flight.contains(&(gid, user_id.get()))
@@ -684,11 +1111,13 @@ pub async fn reconcile_missed_joins_once(
         };
 
         let live_input = reconcile_ctx.build_input(&live_member);
-        let live_action = classify_member_for_reconciliation(
+        let live_action = classify_member_for_reconciliation_with_policy(
             &live_input,
             &pronoun_re,
             last_reconciled_at,
             Utc::now(),
+            policy,
+            grandfather_cutoff,
         );
 
         match live_action {
@@ -759,11 +1188,12 @@ pub async fn reconcile_missed_joins_once(
             assigned_unapproved,
             auto_approved,
             had_failures,
+            truncated,
             "Completed missed-join onboarding reconciliation sweep"
         );
     }
 
-    if !had_failures && !state.shutdown.is_cancelled() {
+    if !had_failures && !truncated && !state.shutdown.is_cancelled() {
         let _ = db::jobs::record_run(&state.pool, gid, JOB_ONBOARDING_RECONCILE).await;
         true
     } else {
@@ -1126,6 +1556,7 @@ mod tests {
             busy_mode: "balanced".into(),
             busy_exempt_channel_ids: std::collections::HashSet::new(),
             busy_exempt_category_ids: std::collections::HashSet::new(),
+            ..Default::default()
         };
 
         assert!(is_staff_member(&cfg, &gcfg, 100, &[], Permissions::empty()));
@@ -1216,5 +1647,336 @@ mod tests {
             ),
             Permissions::all()
         );
+    }
+
+    #[test]
+    fn new_joins_only_protects_preexisting_roleless_veterans_and_only_sweeps_post_cutoff_joiners() {
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::days(1);
+        let re = default_re();
+
+        // Pre-existing roleless veteran on an @everyone-based 2,500-member server MUST be skipped!
+        let roleless_veteran = MemberOnboardingInput {
+            roles_empty: true,
+            joined_at: Some(now - chrono::Duration::days(365)),
+            ..base_input()
+        };
+        assert_eq!(
+            classify_member_for_reconciliation_with_policy(
+                &roleless_veteran,
+                &re,
+                None,
+                now,
+                ExistingMemberPolicy::NewJoinsOnly,
+                Some(cutoff),
+            ),
+            MissedJoinAction::Skip
+        );
+
+        // Roleless member with unknown join_at or unset cutoff under new_joins_only fails safe -> Skip.
+        let unknown_join_veteran = MemberOnboardingInput {
+            roles_empty: true,
+            joined_at: None,
+            ..base_input()
+        };
+        assert_eq!(
+            classify_member_for_reconciliation_with_policy(
+                &unknown_join_veteran,
+                &re,
+                None,
+                now,
+                ExistingMemberPolicy::NewJoinsOnly,
+                Some(cutoff),
+            ),
+            MissedJoinAction::Skip
+        );
+        assert_eq!(
+            classify_member_for_reconciliation_with_policy(
+                &MemberOnboardingInput {
+                    roles_empty: true,
+                    joined_at: Some(now - chrono::Duration::minutes(5)),
+                    ..base_input()
+                },
+                &re,
+                None,
+                now,
+                ExistingMemberPolicy::NewJoinsOnly,
+                None,
+            ),
+            MissedJoinAction::Skip
+        );
+
+        // Post-cutoff roleless newcomer IS caught and placed in waiting room.
+        let post_cutoff_newcomer = MemberOnboardingInput {
+            roles_empty: true,
+            joined_at: Some(now - chrono::Duration::minutes(15)),
+            ..base_input()
+        };
+        assert_eq!(
+            classify_member_for_reconciliation_with_policy(
+                &post_cutoff_newcomer,
+                &re,
+                None,
+                now,
+                ExistingMemberPolicy::NewJoinsOnly,
+                Some(cutoff),
+            ),
+            MissedJoinAction::AssignUnapproved
+        );
+
+        // Pre-existing member holding Discord Onboarding role who joined 2h ago (BEFORE cutoff) is skipped!
+        let cutoff_recent = now - chrono::Duration::minutes(30);
+        let pre_bot_onboarding_member = MemberOnboardingInput {
+            roles_empty: false,
+            joined_at: Some(now - chrono::Duration::hours(2)),
+            ..base_input()
+        };
+        assert_eq!(
+            classify_member_for_reconciliation_with_policy(
+                &pre_bot_onboarding_member,
+                &re,
+                None,
+                now,
+                ExistingMemberPolicy::NewJoinsOnly,
+                Some(cutoff_recent),
+            ),
+            MissedJoinAction::Skip
+        );
+    }
+
+    #[test]
+    fn preexisting_veterans_are_never_enrolled_into_welcome_queue_or_new_in_town() {
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::days(1);
+        let bot_joined = now - chrono::Duration::hours(6);
+
+        // Joined before explicit grandfather cutoff -> preexisting veteran.
+        assert!(is_preexisting_member_for_welcome_enrollment(
+            Some(now - chrono::Duration::days(10)),
+            Some(cutoff),
+            Some(bot_joined),
+            now,
+        ));
+        // Joined before bot joined guild -> preexisting veteran.
+        assert!(is_preexisting_member_for_welcome_enrollment(
+            Some(now - chrono::Duration::hours(12)),
+            None,
+            Some(bot_joined),
+            now,
+        ));
+        // No cutoff & no bot join timestamp, joined >24h ago -> preexisting veteran.
+        assert!(is_preexisting_member_for_welcome_enrollment(
+            Some(now - chrono::Duration::hours(30)),
+            None,
+            None,
+            now,
+        ));
+        // Brand-new arrival after cutoff & after bot joined -> NOT preexisting veteran!
+        assert!(!is_preexisting_member_for_welcome_enrollment(
+            Some(now - chrono::Duration::minutes(5)),
+            Some(cutoff),
+            Some(bot_joined),
+            now,
+        ));
+    }
+
+    #[test]
+    fn stranded_roleless_check_ignores_existing_members_with_other_roles_and_grandfathered_veterans()
+     {
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::days(1);
+
+        // Existing member holding VIP/Custom roles (roles_empty == false) is NEVER stranded.
+        assert!(!is_member_stranded_roleless(
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(now - chrono::Duration::minutes(5)),
+            ExistingMemberPolicy::NewJoinsOnly,
+            Some(cutoff),
+        ));
+        // Grandfathered roleless veteran (joined before cutoff) is NEVER stranded.
+        assert!(!is_member_stranded_roleless(
+            false,
+            false,
+            true,
+            false,
+            false,
+            Some(now - chrono::Duration::days(30)),
+            ExistingMemberPolicy::NewJoinsOnly,
+            Some(cutoff),
+        ));
+        // Genuinely roleless post-cutoff newcomer IS stranded.
+        assert!(is_member_stranded_roleless(
+            false,
+            false,
+            true,
+            false,
+            false,
+            Some(now - chrono::Duration::minutes(5)),
+            ExistingMemberPolicy::NewJoinsOnly,
+            Some(cutoff),
+        ));
+    }
+
+    #[test]
+    fn reconcile_sweep_plan_enforces_audit_only_batch_cap_and_circuit_breaker() {
+        assert_eq!(
+            evaluate_reconcile_sweep_plan(ExistingMemberPolicy::AuditOnly, 500, true),
+            ReconcileSweepPlan::AuditOnly { would_affect: 500 }
+        );
+        // First boot with >25 candidates trips circuit breaker.
+        assert!(matches!(
+            evaluate_reconcile_sweep_plan(ExistingMemberPolicy::EnforceAll, 26, true),
+            ReconcileSweepPlan::CircuitBreakerTripped {
+                would_affect: 26,
+                ..
+            }
+        ));
+        // Steady state with 40 candidates caps cleanly to 25 per pass.
+        assert_eq!(
+            evaluate_reconcile_sweep_plan(ExistingMemberPolicy::NewJoinsOnly, 40, false),
+            ReconcileSweepPlan::Proceed {
+                batch_limit: RECONCILE_MAX_BATCH_PER_PASS,
+                truncated: true,
+            }
+        );
+        // Steady state with >100 candidates trips circuit breaker.
+        assert!(matches!(
+            evaluate_reconcile_sweep_plan(ExistingMemberPolicy::NewJoinsOnly, 101, false),
+            ReconcileSweepPlan::CircuitBreakerTripped {
+                would_affect: 101,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn restricted_role_ids_explicit_first_and_tightened_fallback_prevent_false_positives() {
+        // Tightened fallback avoids benign role names while keeping real moderation roles.
+        assert!(!is_restricted_role_name("Mute Pings"));
+        assert!(!is_restricted_role_name("No Mute"));
+        assert!(!is_restricted_role_name("Restricted Access"));
+        assert!(!is_restricted_role_name("Age Restricted"));
+        assert!(!is_restricted_role_name("Jailbreak"));
+        assert!(is_restricted_role_name("Muted"));
+        assert!(is_restricted_role_name("🔇 Muted"));
+        assert!(is_restricted_role_name("Quarantined"));
+        assert!(is_restricted_role_name("Jailed"));
+        assert!(is_restricted_role_name("Jail"));
+        assert!(is_restricted_role_name("Server Quarantine"));
+
+        // When explicit `restricted_role_ids` is configured, ONLY those IDs match (zero name guessing!).
+        let gcfg_explicit = ResolvedGuildConfig {
+            restricted_role_ids: [777].into_iter().collect(),
+            ..Default::default()
+        };
+        assert!(is_restricted_role(777, Some("Timeout Box"), &gcfg_explicit));
+        assert!(!is_restricted_role(888, Some("Muted"), &gcfg_explicit));
+
+        // When `restricted_role_ids` is empty, falls back to tightened name check.
+        let gcfg_empty = ResolvedGuildConfig::default();
+        assert!(is_restricted_role(888, Some("Muted"), &gcfg_empty));
+        assert!(!is_restricted_role(889, Some("Mute Pings"), &gcfg_empty));
+        assert!(!is_restricted_role(
+            890,
+            Some("Restricted Access"),
+            &gcfg_empty
+        ));
+    }
+
+    #[test]
+    fn grandfathered_for_access_honors_audit_only_explicit_cutoff_and_fails_closed() {
+        let cutoff = Utc::now() - chrono::Duration::days(1);
+        let cutoff_iso = cutoff.to_rfc3339();
+        let before_cutoff = Some(cutoff - chrono::Duration::hours(2));
+        let at_cutoff = Some(cutoff);
+        let after_cutoff = Some(cutoff + chrono::Duration::seconds(1));
+
+        // 1. `new_joins_only` with explicit `approval_grandfathered_before`:
+        let mut gcfg = ResolvedGuildConfig {
+            approval_enabled: true,
+            approval_existing_member_policy: "new_joins_only".to_string(),
+            approval_grandfathered_before: Some(cutoff_iso.clone()),
+            ..Default::default()
+        };
+        assert!(is_member_grandfathered_for_access(
+            before_cutoff,
+            false,
+            &gcfg
+        ));
+        assert!(is_member_grandfathered_for_access(at_cutoff, false, &gcfg));
+        assert!(!is_member_grandfathered_for_access(
+            after_cutoff,
+            false,
+            &gcfg
+        ));
+        // Unknown joined_at fails closed.
+        assert!(!is_member_grandfathered_for_access(None, false, &gcfg));
+        // Holding `@Unapproved` NEVER bypasses access gates, even pre-cutoff.
+        assert!(!is_member_grandfathered_for_access(
+            before_cutoff,
+            true,
+            &gcfg
+        ));
+
+        // Explicit `approval_grandfathered_before` takes precedence over a later `setup_completed_at`.
+        gcfg.setup_completed_at = Some((cutoff + chrono::Duration::days(1)).to_rfc3339());
+        assert!(!is_member_grandfathered_for_access(
+            after_cutoff,
+            false,
+            &gcfg
+        ));
+
+        // 2. `new_joins_only` falls back to `setup_completed_at` when explicit cutoff is unset.
+        gcfg.approval_grandfathered_before = None;
+        gcfg.setup_completed_at = Some(cutoff_iso.clone());
+        assert!(is_member_grandfathered_for_access(
+            before_cutoff,
+            false,
+            &gcfg
+        ));
+        assert!(is_member_grandfathered_for_access(at_cutoff, false, &gcfg));
+        assert!(!is_member_grandfathered_for_access(
+            after_cutoff,
+            false,
+            &gcfg
+        ));
+        assert!(!is_member_grandfathered_for_access(None, false, &gcfg));
+
+        // 3. `new_joins_only` with NO explicit cutoff fails CLOSED (preserves stranded-joiner invariants).
+        gcfg.setup_completed_at = None;
+        assert!(!is_member_grandfathered_for_access(
+            before_cutoff,
+            false,
+            &gcfg
+        ));
+        assert!(!is_member_grandfathered_for_access(None, false, &gcfg));
+
+        // 4. `audit_only` exempts missing `@Member` (even without cutoff / joined_at),
+        //    but NEVER bypasses `@Unapproved`.
+        gcfg.approval_existing_member_policy = "audit_only".to_string();
+        assert!(is_member_grandfathered_for_access(
+            after_cutoff,
+            false,
+            &gcfg
+        ));
+        assert!(is_member_grandfathered_for_access(None, false, &gcfg));
+        assert!(!is_member_grandfathered_for_access(
+            before_cutoff,
+            true,
+            &gcfg
+        ));
+
+        // 5. `enforce_all` NEVER exempts missing `@Member`, even with an explicit cutoff.
+        gcfg.approval_existing_member_policy = "enforce_all".to_string();
+        gcfg.approval_grandfathered_before = Some(cutoff_iso);
+        assert!(!is_member_grandfathered_for_access(
+            before_cutoff,
+            false,
+            &gcfg
+        ));
     }
 }

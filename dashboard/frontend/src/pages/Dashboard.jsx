@@ -14,7 +14,7 @@ import { useScrollSpy } from '../hooks/useScrollSpy';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
-import { formatNumber, formatUptime, pluralize } from '../utils/format';
+import { formatNumber, formatUptime, pluralize, resolveServerLabels } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TimeDisplay from '../components/TimeDisplay';
 import { OverviewSkeleton } from '../components/Skeleton';
@@ -29,7 +29,7 @@ function greetingForHour() {
   return 'Good evening';
 }
 
-function buildAttentionItems({ overview, activeGuild, caps, gid }) {
+function buildAttentionItems({ overview, activeGuild, caps, gid, labels }) {
   if (!overview) return [];
   const items = [];
   const canModerate = Boolean(caps && (caps.is_admin || caps.is_moderator));
@@ -102,8 +102,8 @@ function buildAttentionItems({ overview, activeGuild, caps, gid }) {
       tone: 'success',
       tag: 'Ready to Graduate',
       title: `${pluralize(overview.ready_for_graduation_count, 'member')} ready to graduate`,
-      detail: 'New In Town members who reached the activity milestone for full membership.',
-      cta: 'Welcome Wagon',
+      detail: `Members holding ${labels?.newcomerRole || 'Newcomer Role'} who reached the activity milestone for full membership.`,
+      cta: labels?.welcomeTeamRole || 'Welcome Team',
       to: guildPath(gid, '/welcome-wagon'),
     });
   }
@@ -123,7 +123,12 @@ const EASE_EXPO = [0.16, 1, 0.3, 1];
 
 function Dashboard({ user, activeGuild = null }) {
   const toast = useToast();
-  const { guildId } = useGuildMetadata();
+  const guildMeta = useGuildMetadata();
+  const { guildId } = guildMeta;
+  const labels = useMemo(
+    () => resolveServerLabels({ guildMeta, activeGuild }),
+    [guildMeta, activeGuild]
+  );
   const { openDossier, refreshTick } = useDossier();
   const [overview, setOverview] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -208,8 +213,8 @@ function Dashboard({ user, activeGuild = null }) {
   };
 
   const attentionItems = useMemo(
-    () => buildAttentionItems({ overview, activeGuild, caps, gid }),
-    [overview, activeGuild, caps, gid]
+    () => buildAttentionItems({ overview, activeGuild, caps, gid, labels }),
+    [overview, activeGuild, caps, gid, labels]
   );
 
   const roleShortcuts = useMemo(() => {
@@ -230,7 +235,7 @@ function Dashboard({ user, activeGuild = null }) {
     if (canWelcome) {
       list.unshift({
         id: 'ww',
-        label: 'Welcome Wagon',
+        label: labels.welcomeTeamRole,
         hint: 'Check waiting-room arrivals and graduate ready newcomers.',
         to: guildPath(gid, '/welcome-wagon'),
       });
@@ -252,7 +257,7 @@ function Dashboard({ user, activeGuild = null }) {
       });
     }
     return list.slice(0, 4);
-  }, [gid, canWelcome, canModerate, isAdmin]);
+  }, [gid, canWelcome, canModerate, isAdmin, labels.welcomeTeamRole]);
 
   const healthScore =
     overview?.avg_sam_health_score !== null && overview?.avg_sam_health_score !== undefined
@@ -548,13 +553,17 @@ function Dashboard({ user, activeGuild = null }) {
                   </div>
                   <dl className="grid grid-cols-2 divide-x divide-line border-t border-line pt-3">
                     <div className="pr-4">
-                      <dt className="text-xs text-ink-muted">New In Town</dt>
+                      <dt className="text-xs text-ink-muted truncate" title={labels.newcomerRole}>
+                        {labels.newcomerRole}
+                      </dt>
                       <dd className="font-mono text-lg font-bold text-ink mt-0.5 tabular-nums">
                         <AnimatedNumber value={overview.new_in_town_count} />
                       </dd>
                     </div>
                     <div className="pl-4">
-                      <dt className="text-xs text-ink-muted">Waiting Room</dt>
+                      <dt className="text-xs text-ink-muted truncate" title={labels.waitingRoomRole}>
+                        {labels.waitingRoomRole}
+                      </dt>
                       <dd className="font-mono text-lg font-bold text-ink mt-0.5 tabular-nums">
                         <AnimatedNumber value={overview.waiting_room_count} />
                       </dd>
@@ -577,7 +586,7 @@ function Dashboard({ user, activeGuild = null }) {
                         to={guildPath(gid, '/welcome-wagon')}
                         className="text-sage-ink hover:underline"
                       >
-                        Welcome Wagon
+                        {labels.welcomeTeamRole}
                       </Link>
                     </>
                   )}

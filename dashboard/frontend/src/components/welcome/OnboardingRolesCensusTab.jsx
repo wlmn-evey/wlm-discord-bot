@@ -16,10 +16,11 @@ import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
 import ConfirmDialog from '../ConfirmDialog';
+import { ChannelPicker, RolePicker } from '../pickers';
 
 export default function OnboardingRolesCensusTab({ isAdmin }) {
   const toast = useToast();
-  const { channels, roles } = useGuildMetadata();
+  const { roles } = useGuildMetadata();
   const [section, setSection] = useState('roles'); // 'roles' | 'census'
   const [loading, setLoading] = useState(true);
 
@@ -53,19 +54,11 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
   const [editingCensusOpt, setEditingCensusOpt] = useState(null);
   const loadGuard = useAbortableRequest();
 
-  const safeRoles = useMemo(
-    () => (roles || []).filter((r) => !r.managed && r.cosmetic_eligible !== false),
-    [roles]
-  );
   const roleNameMap = useMemo(() => {
     const map = new Map();
     for (const r of roles || []) map.set(r.id, r.name);
     return map;
   }, [roles]);
-  const textChannels = useMemo(
-    () => (channels || []).filter((c) => c.kind === 'text' || c.kind === 'news'),
-    [channels]
-  );
 
   const loadAll = useCallback(async () => {
     const { signal, isCurrent } = loadGuard.begin();
@@ -622,19 +615,14 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                   member gets a private menu with their current roles pre-selected.
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <select
-                    aria-label="Channel for persistent role picker panel"
+                  <ChannelPicker
+                    ariaLabel="Channel for persistent role picker panel"
                     value={rolesPanelChannel}
-                    onChange={(e) => setRolesPanelChannel(e.target.value)}
-                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
-                  >
-                    <option value="">Choose channel...</option>
-                    {textChannels.map((ch) => (
-                      <option key={ch.id} value={ch.id}>
-                        #{ch.name}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setRolesPanelChannel}
+                    kind="text"
+                    preset="roles_panel"
+                    emptyLabel="Choose channel..."
+                  />
                   <input
                     type="text"
                     aria-label="Role picker panel heading"
@@ -860,24 +848,23 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                               className="sm:col-span-2 lg:col-span-3 rounded-xl bg-inset border border-accent-border p-3 space-y-2 text-xs"
                             >
                               <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                                <select
-                                  aria-label={`Edit role for ${opt.label}`}
-                                  value={editingRoleOpt.role_id}
-                                  onChange={(e) =>
-                                    setEditingRoleOpt((prev) => ({
-                                      ...prev,
-                                      role_id: e.target.value,
-                                    }))
-                                  }
-                                  className="sm:col-span-3 rounded-xl bg-card border border-line px-2.5 py-1.5 text-xs text-ink"
-                                >
-                                  <option value="">Safe role...</option>
-                                  {safeRoles.map((r) => (
-                                    <option key={r.id} value={r.id}>
-                                      @{r.name}
-                                    </option>
-                                  ))}
-                                </select>
+                                <div className="sm:col-span-3">
+                                  <RolePicker
+                                    ariaLabel={`Edit role for ${opt.label}`}
+                                    value={editingRoleOpt.role_id}
+                                    onChange={(rid) =>
+                                      setEditingRoleOpt((prev) => ({
+                                        ...prev,
+                                        role_id: rid,
+                                      }))
+                                    }
+                                    filterMode="cosmetic"
+                                    mustBeManageable
+                                    preset="self_role"
+                                    emptyLabel="Safe role..."
+                                    compact
+                                  />
+                                </div>
                                 <input
                                   type="text"
                                   aria-label={`Edit label for ${opt.label}`}
@@ -1022,29 +1009,42 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                         onSubmit={(e) => handleAddRoleOption(e, group.id)}
                         className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-3 border-t border-line"
                       >
-                        <select
-                          aria-label={`Safe role for ${group.name}`}
-                          value={draft.role_id}
-                          onChange={(e) => {
-                            const rid = e.target.value;
-                            setOptionDrafts((prev) => ({
-                              ...prev,
-                              [group.id]: {
-                                ...draft,
-                                role_id: rid,
-                                label: draft.label || roleNameMap.get(rid) || '',
-                              },
-                            }));
-                          }}
-                          className="sm:col-span-3 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
-                        >
-                          <option value="">Safe role...</option>
-                          {safeRoles.map((r) => (
-                            <option key={r.id} value={r.id}>
-                              @{r.name}
-                            </option>
-                          ))}
-                        </select>
+                        <div className="sm:col-span-3">
+                          <RolePicker
+                            ariaLabel={`Safe role for ${group.name}`}
+                            value={draft.role_id}
+                            onChange={(rid) => {
+                              setOptionDrafts((prev) => ({
+                                ...prev,
+                                [group.id]: {
+                                  ...draft,
+                                  role_id: rid,
+                                  label: draft.label || roleNameMap.get(rid) || '',
+                                },
+                              }));
+                            }}
+                            onCreated={(role) => {
+                              if (role?.name) {
+                                setOptionDrafts((prev) => {
+                                  const curr = prev[group.id] || draft;
+                                  return {
+                                    ...prev,
+                                    [group.id]: {
+                                      ...curr,
+                                      role_id: String(role.id),
+                                      label: curr.label || role.name,
+                                    },
+                                  };
+                                });
+                              }
+                            }}
+                            filterMode="cosmetic"
+                            mustBeManageable
+                            preset="self_role"
+                            emptyLabel="Safe role..."
+                            compact
+                          />
+                        </div>
                         <input
                           type="text"
                           aria-label={`Role option label for ${group.name}`}
@@ -1200,20 +1200,18 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                   className="w-full rounded-xl bg-inset border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                 />
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <select
-                      aria-label="Channel for census panel"
-                      value={censusPanelChannel}
-                      onChange={(e) => setCensusPanelChannel(e.target.value)}
-                      className="rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
-                    >
-                      <option value="">Post panel in...</option>
-                      {textChannels.map((ch) => (
-                        <option key={ch.id} value={ch.id}>
-                          #{ch.name}
-                        </option>
-                      ))}
-                    </select>
+                  <div className="flex items-center gap-2 flex-1 min-w-[220px]">
+                    <div className="flex-1 min-w-[180px]">
+                      <ChannelPicker
+                        ariaLabel="Channel for census panel"
+                        value={censusPanelChannel}
+                        onChange={setCensusPanelChannel}
+                        kind="text"
+                        preset="census_panel"
+                        emptyLabel="Post panel in..."
+                        compact
+                      />
+                    </div>
                     <button
                       type="button"
                       disabled={!censusPanelChannel || busyKey === 'post-census-panel'}
@@ -1522,24 +1520,23 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                               placeholder="Description (optional)"
                               className="sm:col-span-3 rounded-xl bg-card border border-line px-2.5 py-1.5 text-xs text-ink"
                             />
-                            <select
-                              aria-label={`Edit mapped role for ${opt.label}`}
-                              value={editingCensusOpt.role_id}
-                              onChange={(e) =>
-                                setEditingCensusOpt((prev) => ({
-                                  ...prev,
-                                  role_id: e.target.value,
-                                }))
-                              }
-                              className="sm:col-span-3 rounded-xl bg-card border border-line px-2.5 py-1.5 text-xs text-ink"
-                            >
-                              <option value="">Optional mapped role (none)</option>
-                              {safeRoles.map((r) => (
-                                <option key={r.id} value={r.id}>
-                                  @{r.name}
-                                </option>
-                              ))}
-                            </select>
+                            <div className="sm:col-span-3">
+                              <RolePicker
+                                ariaLabel={`Edit mapped role for ${opt.label}`}
+                                value={editingCensusOpt.role_id}
+                                onChange={(rid) =>
+                                  setEditingCensusOpt((prev) => ({
+                                    ...prev,
+                                    role_id: rid,
+                                  }))
+                                }
+                                filterMode="cosmetic"
+                                mustBeManageable
+                                preset="census_role"
+                                emptyLabel="Optional mapped role (none)"
+                                compact
+                              />
+                            </div>
                             <input
                               type="text"
                               aria-label={`Edit emoji for ${opt.label}`}
@@ -1686,24 +1683,23 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                       placeholder="Description (optional)"
                       className="sm:col-span-2 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
                     />
-                    <select
-                      aria-label={`Mapped role for choice in ${category.name}`}
-                      value={draft.role_id}
-                      onChange={(e) =>
-                        setCensusOptionDrafts((prev) => ({
-                          ...prev,
-                          [category.id]: { ...draft, role_id: e.target.value },
-                        }))
-                      }
-                      className="sm:col-span-3 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
-                    >
-                      <option value="">Optional mapped role (none)</option>
-                      {safeRoles.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          @{r.name}
-                        </option>
-                      ))}
-                    </select>
+                    <div className="sm:col-span-3">
+                      <RolePicker
+                        ariaLabel={`Mapped role for choice in ${category.name}`}
+                        value={draft.role_id}
+                        onChange={(rid) =>
+                          setCensusOptionDrafts((prev) => ({
+                            ...prev,
+                            [category.id]: { ...draft, role_id: rid },
+                          }))
+                        }
+                        filterMode="cosmetic"
+                        mustBeManageable
+                        preset="census_role"
+                        emptyLabel="Optional mapped role (none)"
+                        compact
+                      />
+                    </div>
                     <input
                       type="text"
                       aria-label={`Choice emoji for ${category.name}`}

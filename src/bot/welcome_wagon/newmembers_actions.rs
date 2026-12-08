@@ -15,7 +15,7 @@ use crate::serde_snowflake::truncate_chars;
 use crate::state::AppState;
 
 use super::commands::{
-    build_batch_graduation_celebration_v2, build_graduation_celebration_v2,
+    build_batch_graduation_celebration_v2_with_role, build_graduation_celebration_v2_with_role,
     resolve_celebration_channel, send_graduation_dm_v2,
 };
 use super::newmembers_render::{
@@ -201,15 +201,27 @@ pub(super) async fn execute_quick_graduate_batch(
                 configured_ch.map(|c| c.widen()).unwrap_or(fallback_channel);
             let mention_users: Vec<UserId> =
                 graduated_entries.iter().map(|(id, _, _)| *id).collect();
+            let newcomer_label =
+                crate::bot::role_display_name(cache, guild_id, Some(role_id.get()), "Newcomer");
             let card = if graduated_entries.len() == 1 {
                 let (uid, name, avatar) = &graduated_entries[0];
-                build_graduation_celebration_v2(*uid, name, avatar.clone(), clean_note.as_deref())
+                build_graduation_celebration_v2_with_role(
+                    *uid,
+                    name,
+                    avatar.clone(),
+                    clean_note.as_deref(),
+                    &newcomer_label,
+                )
             } else {
                 let pairs: Vec<(UserId, String)> = graduated_entries
                     .iter()
                     .map(|(uid, name, _)| (*uid, name.clone()))
                     .collect();
-                build_batch_graduation_celebration_v2(&pairs, clean_note.as_deref())
+                build_batch_graduation_celebration_v2_with_role(
+                    &pairs,
+                    clean_note.as_deref(),
+                    &newcomer_label,
+                )
             };
             match target_ch
                 .send_message(
@@ -237,8 +249,26 @@ pub(super) async fn execute_quick_graduate_batch(
             .guild(guild_id)
             .map(|g| g.name.to_string())
             .unwrap_or_else(|| "the server".to_string());
+        let gcfg = state.guild_config(guild_id.get()).await;
+        let newcomer_label =
+            crate::bot::role_display_name(cache, guild_id, Some(role_id.get()), "Newcomer");
+        let host_label = crate::bot::role_display_name(
+            cache,
+            guild_id,
+            gcfg.welcome_wagon_role_id,
+            "Welcome Team",
+        );
         for (uid, _, _) in &graduated_entries {
-            if send_graduation_dm_v2(http, *uid, &guild_name, clean_note.as_deref()).await {
+            if send_graduation_dm_v2(
+                http,
+                *uid,
+                &guild_name,
+                &newcomer_label,
+                &host_label,
+                clean_note.as_deref(),
+            )
+            .await
+            {
                 dm_sent += 1;
             }
         }
@@ -269,8 +299,10 @@ pub(super) async fn execute_quick_graduate_batch(
     };
 
     let reply = if graduated_names.is_empty() && failed_count > 0 {
-        "Couldn't remove the New In Town role. Check my Manage Roles permission and role position."
-            .to_string()
+        format!(
+            "Couldn't remove the <@&{}> role. Check my Manage Roles permission and role position.",
+            role_id.get()
+        )
     } else if graduated_names.is_empty() {
         "Everyone you picked was already graduated.".to_string()
     } else if failed_count > 0 {
@@ -373,11 +405,18 @@ pub async fn handle_suggest_quick_grad_interaction(
             }
 
             let default_celeb_ch = gcfg.welcome_celebration_channel_id.filter(|&id| id > 0);
+            let newcomer_label = crate::bot::role_display_name(
+                &ctx.cache,
+                guild_id,
+                Some(new_in_town_id),
+                "Newcomer",
+            );
             let modal = build_quick_graduate_modal(
                 MODAL_WW_SUGGEST_GRAD,
                 &entries,
                 threshold,
                 default_celeb_ch,
+                &newcomer_label,
             );
             if let Err(err) = comp
                 .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))

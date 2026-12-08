@@ -1,95 +1,70 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { guildPath } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
+import { RolePicker } from '../pickers';
 
-export default function SplattedRolePicker({ value, onChange, onFocus, onBeforeNavigate }) {
+const SPLATTED_EXTRA_OPTIONS = [
+  {
+    value: 'auto',
+    label: 'Auto-create temporary Splatted role on first hit',
+    group: 'Automatic Modes',
+  },
+  {
+    value: '__disabled__',
+    label: 'Disabled (show badge on bot cards only)',
+    group: 'Automatic Modes',
+  },
+];
+
+export default function SplattedRolePicker({
+  value,
+  onChange,
+  onFocus,
+  onBeforeNavigate,
+  suggestedId = null,
+  suggestedReason = '',
+}) {
   const { roles, botConnected, guildId } = useGuildMetadata();
   const rolesPermTarget = guildPath(guildId, '/roles-permissions');
-  const safeRoles = roles.filter((r) =>
-    typeof r.cosmetic_eligible === 'boolean' ? r.cosmetic_eligible : !r.managed
-  );
+
   const isCustomSaved = Boolean(value && value !== 'auto' && value !== '__disabled__');
-  const savedRoleMeta = isCustomSaved ? roles.find((r) => r.id === value) || null : null;
-  const savedRoleIneligible = Boolean(
-    botConnected && savedRoleMeta && !safeRoles.some((r) => r.id === value)
+  const savedRoleMeta = useMemo(
+    () => (isCustomSaved ? roles.find((r) => String(r.id) === String(value)) || null : null),
+    [isCustomSaved, roles, value]
   );
   const savedRoleDeleted = Boolean(botConnected && isCustomSaved && !savedRoleMeta);
-  const savedRoleOffline = Boolean(!botConnected && isCustomSaved);
-  const savedRoleEligibleMeta =
-    botConnected && savedRoleMeta && !savedRoleIneligible ? savedRoleMeta : null;
-  const higherColoredCosmeticRoles = savedRoleEligibleMeta
-    ? safeRoles.filter(
-        (r) =>
-          r.id !== savedRoleEligibleMeta.id &&
-          r.color !== 0 &&
-          (r.position > savedRoleEligibleMeta.position ||
-            (r.position === savedRoleEligibleMeta.position && BigInt(r.id) < BigInt(savedRoleEligibleMeta.id)))
-      )
-    : [];
-  const savedRoleHasNoColor = Boolean(savedRoleEligibleMeta && savedRoleEligibleMeta.color === 0);
 
   return (
     <div className="rounded-xl bg-inset/35 border border-line p-4 space-y-2.5" onFocus={onFocus}>
-      <label htmlFor="cfg-splatted-role" className="block text-sm font-semibold text-ink">
-        🍅 Tomato Game: Temporary Splatted Role
-      </label>
-      <p className="text-xs text-ink-secondary leading-relaxed">
-        When someone gets hit by a tomato, they wear this temporary role for 30 minutes (or until a
-        friend wipes them clean with <code className="font-mono text-ink">/basil</code>). Auto-created
-        &quot;🍅 Splatted&quot; is placed above other cosmetic roles (below the bot &amp; staff) so
-        its tomato-red color briefly overrides theirs.
-      </p>
-      <select
+      <RolePicker
         id="cfg-splatted-role"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="w-full rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink focus:border-accent"
-      >
-        <option value="auto">Auto-create &quot;🍅 Splatted&quot; role (Recommended)</option>
-        <option value="__disabled__">Disabled (show SPLATTED badge on bot cards only)</option>
-        {savedRoleOffline && (
-          <option value={value}>Saved role (unavailable while bot is offline)</option>
-        )}
-        {savedRoleDeleted && (
-          <option value={value}>
-            Saved role (deleted in Discord; will auto-recreate on next splat)
-          </option>
-        )}
-        {savedRoleIneligible && (
-          <option value={value}>
-            @{savedRoleMeta.name} (not currently assignable)
-          </option>
-        )}
-        {safeRoles.map((role) => (
-          <option key={role.id} value={role.id}>
-            @{role.name}
-          </option>
-        ))}
-      </select>
-      {savedRoleIneligible && (
-        <p className="text-xs text-ochre-ink">
-          {savedRoleMeta.cosmetic_ineligible_reason ||
-            'This saved role is no longer eligible as a cosmetic Splatted role. Pick another cosmetic role or switch to Auto-create.'}
-        </p>
-      )}
+        label="Tomato Game: Temporary Splatted Role"
+        value={value || 'auto'}
+        onChange={(nextVal) => onChange(nextVal || '__disabled__')}
+        filterMode="cosmetic"
+        mustBeManageable
+        showColorShadowWarning
+        allowClear={false}
+        allowCreate
+        preset="tomato_splatted"
+        extraOptions={SPLATTED_EXTRA_OPTIONS}
+        suggestedId={suggestedId}
+        suggestedReason={suggestedReason}
+        onFocusField={onFocus}
+        helperText="When someone gets hit by a tomato, they wear this temporary role for 30 minutes (or until wiped clean with /basil). Pick an existing cosmetic role, let the bot create one now, or disable role assignment."
+      />
+
       {savedRoleDeleted && (
-        <p className="text-xs text-ochre-ink">
-          The previously saved Discord role was deleted. On the next tomato hit the bot will
-          automatically re-bind or recreate &quot;🍅 Splatted&quot;, or you can pick a new role now.
+        <p className="text-xs text-ochre-ink leading-relaxed">
+          The previously saved Discord role was deleted. Pick another cosmetic role above, let the
+          bot create a new one, or switch to Disabled.
         </p>
       )}
-      {savedRoleHasNoColor && (
-        <p className="text-xs text-ochre-ink">
-          @{savedRoleEligibleMeta.name} has no role color set in Discord, so it won&apos;t change
-          splatted members&apos; username color.
-        </p>
-      )}
-      {!savedRoleHasNoColor && higherColoredCosmeticRoles.length > 0 && (
-        <p className="text-xs text-ochre-ink">
-          @{savedRoleEligibleMeta.name} currently sits below {higherColoredCosmeticRoles.length}{' '}
-          higher colored cosmetic {higherColoredCosmeticRoles.length === 1 ? 'role' : 'roles'}{' '}
-          (e.g. @{higherColoredCosmeticRoles[0].name}). Move it higher in{' '}
+
+      {isCustomSaved && savedRoleMeta && (
+        <p className="text-xs text-ink-muted leading-relaxed">
+          Need to adjust its color priority relative to other cosmetic roles? Open{' '}
           <Link
             to={rolesPermTarget}
             onClick={(e) => {
@@ -97,16 +72,11 @@ export default function SplattedRolePicker({ value, onChange, onFocus, onBeforeN
                 e.preventDefault();
               }
             }}
-            className="underline font-semibold text-ochre-ink hover:text-ink"
+            className="underline font-semibold text-accent-ink hover:text-ink"
           >
             Roles &amp; Permissions
-          </Link>{' '}
-          (still below the bot &amp; staff) if you want its color to briefly override them.
-        </p>
-      )}
-      {!botConnected && (
-        <p className="text-xs text-ochre-ink">
-          Bot is currently offline, so Discord roles can&apos;t be loaded or verified right now.
+          </Link>
+          .
         </p>
       )}
     </div>

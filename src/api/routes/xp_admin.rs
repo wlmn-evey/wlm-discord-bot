@@ -144,6 +144,44 @@ pub struct ExportXpCsvQuery {
     pub window: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct XpLevelRewardDto {
+    pub level: i64,
+    pub role_id: String,
+    pub role_name: String,
+    pub role_color: Option<String>,
+    pub bonus_coins: i64,
+    pub bot_can_manage: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct XpLevelRewardsListResponse {
+    pub rewards: Vec<XpLevelRewardDto>,
+    pub max_level: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertXpLevelRewardRequest {
+    pub level: i64,
+    pub role_id: String,
+    #[serde(default)]
+    pub bonus_coins: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UpsertXpLevelRewardResponse {
+    pub ok: bool,
+    pub reward: XpLevelRewardDto,
+    pub rewards: Vec<XpLevelRewardDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeleteXpLevelRewardResponse {
+    pub deleted: bool,
+    pub level: i64,
+}
+
 fn map_xp_error(context: &str, err: XpError) -> ApiError {
     match err {
         XpError::Validation(msg) => ApiError::new(StatusCode::BAD_REQUEST, msg),
@@ -873,4 +911,280 @@ fn escape_csv_cell(raw: &str) -> String {
     };
     let escaped = guarded.replace('"', "\"\"");
     format!("\"{escaped}\"")
+}
+
+async fn enrich_level_rewards(
+    state: &AppState,
+    guild_id: u64,
+    rows: Vec<db::levels::LevelRoleRewardRow>,
+) -> Vec<XpLevelRewardDto> {
+    let mut role_info: HashMap<u64, (String, Option<String>, bool)> = HashMap::new();
+    if let Some(handle) = state.discord_handle().await {
+        let bot_uid = handle.cache.current_user().id;
+        if let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) {
+            let roles_map: HashMap<serenity::RoleId, serenity::Role> =
+                guild.roles.iter().map(|r| (r.id, r.clone())).collect();
+            let bot_roles = guild
+                .members
+                .get(&bot_uid)
+                .map(|bm| bm.roles.to_vec())
+                .unwrap_or_default();
+            let bot_perms = super::overview::compute_guild_permissions_for_roles(
+                guild_id,
+                guild.owner_id,
+                bot_uid,
+                &bot_roles,
+                &roles_map,
+            );
+            let bot_can_manage_roles = bot_perms.administrator()
+                || bot_perms.contains(serenity::Permissions::MANAGE_ROLES);
+            let (bot_top_rank, _, _) =
+                super::overview::compute_bot_top_role(guild_id, &bot_roles, &roles_map);
+
+            for role in roles_map.values() {
+                let color = if role.colour.0 == 0 {
+                    None
+                } else {
+                    Some(format!("#{:06x}", role.colour.0))
+                };
+                let manageable = !role.managed()
+                    && role.id.get() != guild_id
+                    && bot_can_manage_roles
+                    && bot_top_rank
+                        .is_some_and(|top| (role.position, std::cmp::Reverse(role.id.get())) < top);
+                role_info.insert(role.id.get(), (role.name.to_string(), color, manageable));
+            }
+        }
+    }
+
+    rows.into_iter()
+        .map(|row| {
+            let rid = row.role_id as u64;
+            let (role_name, role_color, bot_can_manage) = role_info
+                .get(&rid)
+                .cloned()
+                .unwrap_or_else(|| (format!("Role {rid}"), None, false));
+            XpLevelRewardDto {
+                level: row.level,
+                role_id: rid.to_string(),
+                role_name,
+                role_color,
+                bonus_coins: row.bonus_coins,
+                bot_can_manage,
+                created_at: row.created_at,
+            }
+        })
+        .collect()
+}
+
+/// Admin: list all configured milestone level role rewards for this server.
+pub async fn list_xp_level_rewards_api(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<XpLevelRewardsListResponse>, ApiError> {
+    let gid = staff.require_guild_id()?;
+    let rows = db::levels::list_level_role_rewards(&state.pool, gid)
+        .await
+        .map_err(|err| internal_db_error("list_level_role_rewards", err))?;
+    let rewards = enrich_level_rewards(&state, gid, rows).await;
+    Ok(Json(XpLevelRewardsListResponse {
+        rewards,
+        max_level: db::levels::MAX_ACHIEVABLE_LEVEL,
+    }))
+}
+
+/// Admin: create or update a milestone level role reward (`PUT /api/xp/level-rewards`).
+pub async fn upsert_xp_level_reward_api(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    Json(payload): Json<UpsertXpLevelRewardRequest>,
+) -> Result<Json<UpsertXpLevelRewardResponse>, ApiError> {
+    let gid = staff.require_guild_id()?;
+    if !(2..=db::levels::MAX_ACHIEVABLE_LEVEL).contains(&payload.level) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Reward level must be between 2 and {}.",
+                db::levels::MAX_ACHIEVABLE_LEVEL
+            ),
+        ));
+    }
+    if !(0..=100_000).contains(&payload.bonus_coins) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Bonus Tomato Coins must be between 0 and 100,000.",
+        ));
+    }
+
+    let role_id = parse_snowflake(payload.role_id.trim())
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("role_id: {msg}")))?
+        .get();
+    if role_id == gid {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Level reward role cannot be the @everyone role.",
+        ));
+    }
+
+    super::config::validate_guild_role_strict(&state, gid, role_id, "Level reward role").await?;
+
+    let gcfg = state.guild_config(gid).await;
+    let fallback_supporter = gcfg
+        .is_primary
+        .then_some(state.config.supporter_role_id)
+        .flatten();
+    let supporter_role_id = db::donations::get_settings(
+        &state.pool,
+        gid,
+        &state.config.givebutter_donation_url,
+        fallback_supporter,
+    )
+    .await
+    .ok()
+    .and_then(|d| d.supporter_role_id)
+    .and_then(crate::serde_snowflake::from_db_id)
+    .map(|n| n.get())
+    .or(fallback_supporter);
+
+    if let Some(handle) = state.discord_handle().await {
+        let bot_uid = handle.cache.current_user().id;
+        let cached_snap = handle.cache.guild(GuildId::new(gid)).map(|g| {
+            let roles_map: HashMap<serenity::RoleId, serenity::Role> =
+                g.roles.iter().map(|r| (r.id, r.clone())).collect();
+            let bot_roles = g
+                .members
+                .get(&bot_uid)
+                .map(|bm| bm.roles.to_vec())
+                .unwrap_or_default();
+            (roles_map, bot_roles)
+        });
+        if let Some((mut roles_map, bot_roles)) = cached_snap {
+            if !roles_map.contains_key(&serenity::RoleId::new(role_id))
+                && let Ok(live_roles) = GuildId::new(gid).roles(&handle.http).await
+            {
+                roles_map = live_roles.into_iter().map(|r| (r.id, r)).collect();
+            }
+            if let Some(role) = roles_map.get(&serenity::RoleId::new(role_id)) {
+                let (bot_top_rank, _, _) =
+                    super::overview::compute_bot_top_role(gid, &bot_roles, &roles_map);
+                if let Err(reason) = crate::bot::levels::validate_level_reward_role_attrs(
+                    gid,
+                    role.id.get(),
+                    role.managed(),
+                    role.permissions,
+                    role.position,
+                    bot_top_rank,
+                    &gcfg,
+                    supporter_role_id,
+                ) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, reason));
+                }
+            }
+        }
+    }
+
+    db::levels::upsert_level_role_reward(
+        &state.pool,
+        gid,
+        payload.level,
+        role_id,
+        payload.bonus_coins,
+    )
+    .await
+    .map_err(|err| internal_db_error("upsert_level_role_reward", err))?;
+
+    let rows = db::levels::list_level_role_rewards(&state.pool, gid)
+        .await
+        .map_err(|err| internal_db_error("list_level_role_rewards", err))?;
+    let rewards = enrich_level_rewards(&state, gid, rows).await;
+    let reward = rewards
+        .iter()
+        .find(|r| r.level == payload.level)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Saved level reward could not be reloaded.",
+            )
+        })?;
+
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Xp,
+            "xp.level_reward_saved",
+            format!(
+                "Set Level {} reward role to @{} (bonus_coins={})",
+                payload.level, reward.role_name, payload.bonus_coins
+            ),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Role,
+            role_id,
+            format!("@{}", reward.role_name),
+        )
+        .details(serde_json::json!({
+            "level": payload.level,
+            "role_id": role_id.to_string(),
+            "bonus_coins": payload.bonus_coins,
+        })),
+    )
+    .await;
+
+    info!(
+        guild_id = gid,
+        by = %staff.username,
+        level = payload.level,
+        role_id,
+        "Saved XP milestone level reward via dashboard"
+    );
+
+    Ok(Json(UpsertXpLevelRewardResponse {
+        ok: true,
+        reward,
+        rewards,
+    }))
+}
+
+/// Admin: delete a milestone level role reward (`DELETE /api/xp/level-rewards/{level}`).
+pub async fn delete_xp_level_reward_api(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    AxumPath(level): AxumPath<i64>,
+) -> Result<Json<DeleteXpLevelRewardResponse>, ApiError> {
+    let gid = staff.require_guild_id()?;
+    let deleted = db::levels::delete_level_role_reward(&state.pool, gid, level)
+        .await
+        .map_err(|err| internal_db_error("delete_level_role_reward", err))?;
+    if !deleted {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("No level role reward is configured for Level {level}."),
+        ));
+    }
+
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Xp,
+            "xp.level_reward_deleted",
+            format!("Removed Level {level} role reward"),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Settings,
+            gid,
+            format!("Level {level} Reward"),
+        )
+        .details(serde_json::json!({ "level": level })),
+    )
+    .await;
+
+    Ok(Json(DeleteXpLevelRewardResponse {
+        deleted: true,
+        level,
+    }))
 }

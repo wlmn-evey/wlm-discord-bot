@@ -24,26 +24,37 @@ pub use census::{
     post_census_panel, setup_census_panel,
 };
 pub use commands::{approve, pronouns, setup_waiting_room};
-pub use enforcement::spawn_enforce_pronouns_task;
+pub use enforcement::{
+    ENFORCEMENT_CIRCUIT_BREAKER_MAX_COUNT, ENFORCEMENT_CIRCUIT_BREAKER_MAX_PERCENT,
+    ENFORCEMENT_CIRCUIT_BREAKER_MIN_HOLDERS, ENFORCEMENT_DIGEST_THRESHOLD, EnforcementMemberInput,
+    EnforcementSweepDecision, evaluate_enforcement_sweep_decision,
+    should_revert_member_for_pronouns, spawn_enforce_pronouns_task,
+};
 pub use events::{
-    evaluate_member_update_auto_approve_policy, on_interaction_create, on_member_join,
-    on_member_update,
+    OnboardOutcome, evaluate_member_update_auto_approve_policy, on_interaction_create,
+    on_member_join, on_member_update, onboard_unapproved_member, should_onboard_unapproved_member,
 };
 pub use pronouns::{
     build_pronoun_nickname, matches_pronoun_policy, post_waiting_room_panel, pronoun_buttons_row,
     resolve_pronoun_config,
 };
 pub use reconcile::{
-    JOB_ONBOARDING_RECONCILE, MemberOnboardingInput, MissedJoinAction,
-    classify_member_for_reconciliation, is_member_at_or_above_bot, is_restricted_role_name,
-    is_staff_member, member_top_role_rank, reconcile_missed_joins_once,
+    ExistingMemberPolicy, JOB_ONBOARDING_RECONCILE, MemberOnboardingInput, MissedJoinAction,
+    RECONCILE_CIRCUIT_BREAKER_THRESHOLD, RECONCILE_MAX_BATCH_PER_PASS, ReconcileSweepPlan,
+    classify_member_for_reconciliation, classify_member_for_reconciliation_with_policy,
+    evaluate_reconcile_sweep_plan, is_member_at_or_above_bot, is_member_grandfathered,
+    is_member_grandfathered_for_access, is_member_stranded_roleless,
+    is_preexisting_member_for_welcome_enrollment, is_restricted_role, is_restricted_role_name,
+    is_staff_member, member_joined_at_utc, member_top_role_rank, parse_rfc3339_utc,
+    reconcile_missed_joins_once, resolve_effective_grandfather_cutoff,
     spawn_onboarding_reconcile_task, trigger_missed_join_reconciliation,
 };
 pub use self_roles::{
     SelfAssignableRoleCheckInput, build_roles_panel_v2, check_member_self_service_eligible_attrs,
-    dangerous_self_role_permissions, handle_self_roles_interaction, post_roles_panel,
-    resolve_reserved_extra_roles, roles, setup_roles_panel, validate_self_assignable_role_attrs,
-    validate_self_assignable_role_in_guild, validate_self_assignable_role_name,
+    check_member_self_service_eligible_attrs_with_join, dangerous_self_role_permissions,
+    handle_self_roles_interaction, post_roles_panel, resolve_reserved_extra_roles, roles,
+    setup_roles_panel, validate_self_assignable_role_attrs, validate_self_assignable_role_in_guild,
+    validate_self_assignable_role_name,
 };
 pub use waiting_room::waitingroom;
 
@@ -281,16 +292,23 @@ pub(super) async fn approve_member_locked(
     .await
 }
 
-/// Check whether any of `roles` matches a restricted/moderation role name (`Muted`, `Quarantine`,
-/// `Jailed`, `Restricted`, etc.) in the cached guild. Fails closed (`true`) if guild cache is
-/// temporarily unavailable and the member holds roles.
+/// Check whether any of `roles` is a moderation restriction role for this guild.
+/// Uses explicit `gcfg.restricted_role_ids` FIRST (zero substring/name guessing when non-empty);
+/// falls back to the tightened `is_restricted_role_name` heuristic ONLY when `restricted_role_ids`
+/// is empty. Fails closed (`true`) in fallback mode if guild cache is temporarily unavailable.
 pub(crate) fn member_has_restricted_role(
     cache: &serenity::Cache,
     guild_id: GuildId,
     roles: &[RoleId],
+    gcfg: &crate::db::guilds::ResolvedGuildConfig,
 ) -> bool {
     if roles.is_empty() {
         return false;
+    }
+    if !gcfg.restricted_role_ids.is_empty() {
+        return roles
+            .iter()
+            .any(|rid| gcfg.restricted_role_ids.contains(&rid.get()));
     }
     cache
         .guild(guild_id)
@@ -307,12 +325,38 @@ pub(crate) fn member_has_restricted_role(
 /// Pure, unit-testable check verifying whether a member has cleared Waiting Room approval
 /// before participating in community features (`/profile`, `/qa ask`, `/suggest submit`,
 /// `/tomato`, `/caprese`, `/goose`, etc.).
+///
+/// Legacy wrapper passing `member_joined_at = None` (fails closed under `new_joins_only`).
 pub fn is_member_approved_for_community_attrs(
     is_bot: bool,
     is_pending: bool,
     is_guest: bool,
     is_staff_or_owner: bool,
     member_roles: &[RoleId],
+    gcfg: &crate::db::guilds::ResolvedGuildConfig,
+) -> Result<(), &'static str> {
+    is_member_approved_for_community_attrs_with_join(
+        is_bot,
+        is_pending,
+        is_guest,
+        is_staff_or_owner,
+        member_roles,
+        None,
+        gcfg,
+    )
+}
+
+/// Pure, unit-testable check verifying whether a member has cleared Waiting Room approval
+/// (or is grandfathered under `new_joins_only` with an explicit cutoff, or under `audit_only`)
+/// before participating in community features (`/profile`, `/qa ask`, `/suggest submit`,
+/// `/tomato`, `/caprese`, `/goose`, etc.).
+pub fn is_member_approved_for_community_attrs_with_join(
+    is_bot: bool,
+    is_pending: bool,
+    is_guest: bool,
+    is_staff_or_owner: bool,
+    member_roles: &[RoleId],
+    member_joined_at: Option<chrono::DateTime<chrono::Utc>>,
     gcfg: &crate::db::guilds::ResolvedGuildConfig,
 ) -> Result<(), &'static str> {
     if is_bot {
@@ -325,15 +369,16 @@ pub fn is_member_approved_for_community_attrs(
         return Err("Please complete server onboarding before using community features.");
     }
     if gcfg.approval_enabled {
-        if gcfg
+        let has_unapproved = gcfg
             .approval_unapproved_role_id
-            .is_some_and(|rid| member_roles.contains(&RoleId::new(rid)))
-        {
+            .is_some_and(|rid| member_roles.contains(&RoleId::new(rid)));
+        if has_unapproved {
             return Err("Please finish waiting-room approval before using community features.");
         }
-        if gcfg
-            .approval_member_role_id
-            .is_some_and(|rid| !member_roles.contains(&RoleId::new(rid)))
+        if !is_member_grandfathered_for_access(member_joined_at, has_unapproved, gcfg)
+            && gcfg
+                .approval_member_role_id
+                .is_some_and(|rid| !member_roles.contains(&RoleId::new(rid)))
         {
             return Err("Please finish waiting-room approval before using community features.");
         }
@@ -343,7 +388,8 @@ pub fn is_member_approved_for_community_attrs(
 
 /// Verify whether a live guild `Member` has completed Waiting Room approval and is allowed to use
 /// community commands (`/profile`, `/qa ask`, `/suggest submit`, `/tomato`, `/caprese`, `/goose`).
-/// Fails closed for unapproved or stranded roleless joiners when `approval_enabled` is active.
+/// Fails closed for unapproved or post-cutoff/untracked stranded roleless joiners when
+/// `approval_enabled` is active, while honoring `audit_only` and explicit grandfathering cutoffs.
 pub fn is_member_approved_for_community(
     cache: &serenity::Cache,
     guild_id: GuildId,
@@ -362,12 +408,20 @@ pub fn is_member_approved_for_community(
                     g.member_permissions(member),
                 )
         });
-    is_member_approved_for_community_attrs(
+    let joined_at = member_joined_at_utc(member).or_else(|| {
+        cache.guild(guild_id).and_then(|g| {
+            g.members
+                .get(&member.user.id)
+                .and_then(member_joined_at_utc)
+        })
+    });
+    is_member_approved_for_community_attrs_with_join(
         member.user.bot(),
         member.pending(),
         member.flags.contains(serenity::GuildMemberFlags::IS_GUEST),
         is_staff_or_owner,
         &member.roles,
+        joined_at,
         gcfg,
     )
 }
@@ -526,8 +580,9 @@ async fn approve_member_inner(
 
     // Security guards: never let self-service / auto-approval bypass Membership Screening,
     // temporary Guest accounts, or moderation quarantine/restricted roles.
-    let has_restricted =
-        !bypass_quarantine_guard && member_has_restricted_role(cache, guild_id, &member.roles);
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let has_restricted = !bypass_quarantine_guard
+        && member_has_restricted_role(cache, guild_id, &member.roles, &gcfg);
     validate_approval_eligibility(
         member.pending(),
         member.flags.contains(serenity::GuildMemberFlags::IS_GUEST),
@@ -539,9 +594,10 @@ async fn approve_member_inner(
     )
     .map_err(ApprovalInnerError::Blocked)?;
 
-    // Check prior onboarding history BEFORE recording this approval so returning veterans
-    // (or members reverted by pronoun enforcement) are NOT re-enrolled into `New In Town`,
-    // while explicit `ungraduate` or `pronoun_revert [had_new_in_town]` overrides `users.is_approved`.
+    // Check prior onboarding history AND pre-existing join timestamp BEFORE recording this
+    // approval so returning veterans AND pre-existing server members (joining before the
+    // grandfather cutoff / bot onboarding / >24h on first boot) are NEVER enrolled into
+    // `@New In Town`, `welcome_queue`, Check-In DMs, or `"🎉 Welcome!"` DMs.
     let prior_history =
         db::moderation::has_prior_onboarding_history(&state.pool, guild_id.get(), user_id.get())
             .await
@@ -555,6 +611,23 @@ async fn approve_member_inner(
             .flatten()
             .is_some_and(|u| u.is_approved),
     };
+    let member_joined_at = member
+        .joined_at
+        .and_then(|ts| chrono::DateTime::from_timestamp(ts.unix_timestamp(), 0));
+    let explicit_grandfather_cutoff =
+        parse_rfc3339_utc(gcfg.approval_grandfathered_before.as_deref());
+    let bot_joined_guild_at = db::guilds::get_guild(&state.pool, guild_id.get())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|g| parse_rfc3339_utc(Some(&g.joined_at)));
+    let is_preexisting_veteran = is_preexisting_member_for_welcome_enrollment(
+        member_joined_at,
+        explicit_grandfather_cutoff,
+        bot_joined_guild_at,
+        chrono::Utc::now(),
+    );
+    let skip_newcomer_enrollment = is_returning_veteran || is_preexisting_veteran;
     let already_has_nit = new_in_town_role.is_some_and(|r| member.roles.contains(&r));
 
     // Add Member role BEFORE removing Unapproved role so failures never strand a user roleless.
@@ -564,7 +637,7 @@ async fn approve_member_inner(
     }
 
     let granted_new_in_town = if let Some(nit_role) = new_in_town_role {
-        if !is_returning_veteran && !already_has_nit {
+        if !skip_newcomer_enrollment && !already_has_nit {
             if let Err(err) = http
                 .add_member_role(
                     guild_id,
@@ -574,7 +647,7 @@ async fn approve_member_inner(
                 )
                 .await
             {
-                warn!(guild_id = guild_id.get(), user_id = user_id.get(), error = %err, "Failed to add New In Town role during approval");
+                warn!(guild_id = guild_id.get(), user_id = user_id.get(), error = %err, "Failed to add newcomer role during approval");
                 false
             } else {
                 true
@@ -648,16 +721,20 @@ async fn approve_member_inner(
     .await;
 
     if let Some(staff_id) = approved_by {
+        let nit_mention =
+            crate::bot::role_mention_or_label(new_in_town_role.map(|r| r.get()), "Newcomer");
         let nit_status = if new_in_town_role.is_none() {
-            "Welcome Wagon disabled"
+            "Welcome Wagon disabled".to_string()
         } else if granted_new_in_town {
-            "Added to New In Town"
+            format!("Added to {nit_mention}")
         } else if already_has_nit {
-            "Already in New In Town"
+            format!("Already in {nit_mention}")
+        } else if is_preexisting_veteran {
+            "Existing server veteran (skipped)".to_string()
         } else if is_returning_veteran {
-            "Returning / already graduated"
+            "Returning / already graduated".to_string()
         } else {
-            "Could not add New In Town"
+            format!("Could not add {nit_mention}")
         };
         let approved_by_field = match (staff_id > 0, approved_by_label) {
             (true, Some(label)) => format!("{label} (<@{staff_id}>)"),
@@ -682,10 +759,10 @@ async fn approve_member_inner(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
-    // Post-approval onboarding hooks for brand-new arrivals (never re-queue or double-DM veterans).
+    // Post-approval onboarding hooks for brand-new arrivals (never re-queue, schedule check-ins,
+    // or send `"🎉 Welcome!"` DMs to returning or pre-existing server veterans).
     let mut show_census_button = false;
-    if !is_returning_veteran {
-        let gcfg = state.guild_config(guild_id.get()).await;
+    if !skip_newcomer_enrollment {
         if (gcfg.welcome_wagon_ready() || granted_new_in_town)
             && let Err(err) = db::onboarding::welcome_queue::enqueue_welcome_item(
                 &state.pool,
@@ -732,7 +809,8 @@ async fn approve_member_inner(
         }
     }
 
-    if let Ok(dm) = user_id.create_dm_channel(http).await {
+    // Never send unsolicited "🎉 Welcome!" DMs to pre-existing server veterans.
+    if !is_preexisting_veteran && let Ok(dm) = user_id.create_dm_channel(http).await {
         let heading_body = if is_returning_veteran {
             format!(
                 "## 👋 Welcome Back to {guild_name}!\nYour pronouns are updated and your full access to **{guild_name}** is restored."
@@ -767,4 +845,229 @@ async fn approve_member_inner(
     Ok(ApprovalOutcome::Approved {
         granted_new_in_town,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, Utc};
+
+    use super::*;
+    use crate::db::guilds::ResolvedGuildConfig;
+
+    fn approval_guild_config(
+        policy: &str,
+        grandfathered_before: Option<String>,
+        setup_completed_at: Option<String>,
+    ) -> ResolvedGuildConfig {
+        ResolvedGuildConfig {
+            guild_id: 100,
+            approval_enabled: true,
+            approval_waiting_room_channel_id: Some(500),
+            approval_unapproved_role_id: Some(200),
+            approval_member_role_id: Some(201),
+            approval_existing_member_policy: policy.to_string(),
+            approval_grandfathered_before: grandfathered_before,
+            setup_completed_at,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn community_gate_allows_grandfathered_and_audit_only_while_blocking_unapproved_and_post_cutoff()
+     {
+        let cutoff = Utc::now() - Duration::days(1);
+        let cutoff_iso = cutoff.to_rfc3339();
+        let veteran_joined = Some(cutoff - Duration::days(30));
+        let newcomer_joined = Some(cutoff + Duration::minutes(5));
+        let unapproved = RoleId::new(200);
+        let vip_role = RoleId::new(999);
+
+        // Instant Cutoff (`new_joins_only` + `approval_grandfathered_before`):
+        let gcfg = approval_guild_config("new_joins_only", Some(cutoff_iso.clone()), None);
+        // Pre-cutoff veteran without @Member (roleless or holding VIP role) -> allowed!
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                &[],
+                veteran_joined,
+                &gcfg,
+            )
+            .is_ok()
+        );
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                &[vip_role],
+                veteran_joined,
+                &gcfg,
+            )
+            .is_ok()
+        );
+        // Pre-cutoff veteran holding @Unapproved -> still blocked unconditionally!
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                &[unapproved],
+                veteran_joined,
+                &gcfg,
+            )
+            .is_err()
+        );
+        // Pending, guest, and bot -> still blocked unconditionally!
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                false,
+                true,
+                false,
+                false,
+                &[],
+                veteran_joined,
+                &gcfg,
+            )
+            .is_err()
+        );
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                false,
+                false,
+                true,
+                false,
+                &[],
+                veteran_joined,
+                &gcfg,
+            )
+            .is_err()
+        );
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                true,
+                false,
+                false,
+                false,
+                &[],
+                veteran_joined,
+                &gcfg,
+            )
+            .is_err()
+        );
+        // Post-cutoff newcomer without @Member -> blocked!
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                &[],
+                newcomer_joined,
+                &gcfg,
+            )
+            .is_err()
+        );
+        // Unknown joined_at without @Member -> fails closed!
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                &gcfg,
+            )
+            .is_err()
+        );
+
+        // `setup_completed_at` fallback when explicit cutoff is unset:
+        let gcfg_setup = approval_guild_config("new_joins_only", None, Some(cutoff_iso.clone()));
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                &[vip_role],
+                veteran_joined,
+                &gcfg_setup,
+            )
+            .is_ok()
+        );
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                &[],
+                newcomer_joined,
+                &gcfg_setup,
+            )
+            .is_err()
+        );
+
+        // No cutoff (`None`) -> fails closed even for old members!
+        let gcfg_no_cutoff = approval_guild_config("new_joins_only", None, None);
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                &[],
+                veteran_joined,
+                &gcfg_no_cutoff,
+            )
+            .is_err()
+        );
+
+        // `audit_only`: allows missing @Member, still blocks @Unapproved / pending / guest!
+        let gcfg_audit = approval_guild_config("audit_only", None, None);
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                &[],
+                newcomer_joined,
+                &gcfg_audit,
+            )
+            .is_ok()
+        );
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                &[unapproved],
+                veteran_joined,
+                &gcfg_audit,
+            )
+            .is_err()
+        );
+
+        // `enforce_all`: blocks pre-cutoff veterans without @Member!
+        let gcfg_enforce = approval_guild_config("enforce_all", Some(cutoff_iso), None);
+        assert!(
+            is_member_approved_for_community_attrs_with_join(
+                false,
+                false,
+                false,
+                false,
+                &[],
+                veteran_joined,
+                &gcfg_enforce,
+            )
+            .is_err()
+        );
+    }
 }

@@ -304,6 +304,13 @@ function SidebarContent({
   };
 
   const caps = activeGuild?.capabilities || user?.capabilities;
+  const needsSetup = Boolean(activeGuild && !activeGuild.setup_completed && caps?.is_admin);
+
+  useEffect(() => {
+    if (!guildId || !needsSetup) return;
+    setOpenGroups((prev) => (prev.compliance ? prev : { ...prev, compliance: true }));
+  }, [guildId, needsSetup]);
+
   const visibleGroups = useMemo(() => {
     if (!guildId) return [];
     return NAV_GROUPS.map((group) => ({
@@ -323,9 +330,9 @@ function SidebarContent({
           <BrandBadge size="md" />
           <div className="min-w-0">
             <p className="font-display text-sm font-extrabold text-ink tracking-tight truncate">
-              WLM Staff
+              Staff Console
             </p>
-            <p className="text-[11px] text-ink-muted truncate">Community Console</p>
+            <p className="text-[11px] text-ink-muted truncate">Community Workspace</p>
           </div>
         </div>
         {onNavigate && (
@@ -452,6 +459,11 @@ function SidebarContent({
                                     aria-hidden="true"
                                   />
                                   <span className="relative z-10 truncate">{item.name}</span>
+                                  {needsSetup && item.href === '/configuration' && (
+                                    <span className="relative z-10 ml-auto px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border shrink-0">
+                                      Setup
+                                    </span>
+                                  )}
                                 </>
                               )}
                             </NavLink>

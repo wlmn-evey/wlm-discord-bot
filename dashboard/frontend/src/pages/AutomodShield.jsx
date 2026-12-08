@@ -31,6 +31,7 @@ import TimeDisplay from '../components/TimeDisplay';
 import ConfirmDialog from '../components/ConfirmDialog';
 import AutomodProposalsTab from '../components/automod/AutomodProposalsTab';
 import AutomodProposalModal from '../components/automod/AutomodProposalModal';
+import { ChannelPicker, RolePicker } from '../components/pickers';
 import {
   EMPTY_RULE,
   RULE_TYPE_LABELS,
@@ -1139,61 +1140,40 @@ export default function AutomodShield({ user = null }) {
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor={`${fieldId}-exempt-ch`} className="block text-xs font-medium text-ink-secondary mb-1">
-                    Exempt Channels
-                  </label>
-                  <select
-                    id={`${fieldId}-exempt-ch`}
-                    multiple
-                    size={3}
-                    value={ruleForm.exempt_channel_ids}
-                    onChange={(e) =>
-                      setRuleForm((p) => ({
-                        ...p,
-                        exempt_channel_ids: Array.from(e.target.selectedOptions, (o) => o.value),
-                      }))
-                    }
-                    className="w-full rounded-lg bg-canvas border border-line px-2 py-1 text-xs text-ink"
-                  >
-                    {textChannels.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        #{c.name}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-[11px] text-ink-muted mt-1">
-                    Hold Ctrl/Cmd to pick multiple ({ruleForm.exempt_channel_ids.length} selected)
-                  </p>
-                </div>
-                <div>
-                  <label htmlFor={`${fieldId}-exempt-roles`} className="block text-xs font-medium text-ink-secondary mb-1">
-                    Exempt Roles
-                  </label>
-                  <select
-                    id={`${fieldId}-exempt-roles`}
-                    multiple
-                    size={3}
-                    value={ruleForm.exempt_role_ids}
-                    onChange={(e) =>
-                      setRuleForm((p) => ({
-                        ...p,
-                        exempt_role_ids: Array.from(e.target.selectedOptions, (o) => o.value),
-                      }))
-                    }
-                    className="w-full rounded-lg bg-canvas border border-line px-2 py-1 text-xs text-ink"
-                  >
-                    {roles.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        @{r.name}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-[11px] text-ink-muted mt-1">
-                    Hold Ctrl/Cmd to pick multiple ({ruleForm.exempt_role_ids.length} selected)
-                  </p>
-                </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <ChannelPicker
+                  id={`${fieldId}-exempt-ch`}
+                  label="Exempt Channels"
+                  multiple
+                  kind="text"
+                  requiredPermissions={[]}
+                  allowCreate={false}
+                  value={ruleForm.exempt_channel_ids}
+                  onChange={(vals) =>
+                    setRuleForm((p) => ({
+                      ...p,
+                      exempt_channel_ids: vals,
+                    }))
+                  }
+                  emptyLabel="Search exempt channels..."
+                  compact
+                />
+                <RolePicker
+                  id={`${fieldId}-exempt-roles`}
+                  label="Exempt Roles"
+                  multiple
+                  filterMode="default"
+                  allowCreate={false}
+                  value={ruleForm.exempt_role_ids}
+                  onChange={(vals) =>
+                    setRuleForm((p) => ({
+                      ...p,
+                      exempt_role_ids: vals,
+                    }))
+                  }
+                  emptyLabel="Search exempt roles..."
+                  compact
+                />
               </div>
 
               <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer select-none">
@@ -1479,24 +1459,17 @@ export default function AutomodShield({ user = null }) {
                     className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink font-mono tabular-nums"
                   />
                 </div>
-                <div>
-                  <label htmlFor={`${fieldId}-test-ch`} className="block text-xs font-medium text-ink-secondary mb-1">
-                    Channel (tests exemptions)
-                  </label>
-                  <select
-                    id={`${fieldId}-test-ch`}
-                    value={testChannel}
-                    onChange={(e) => setTestChannel(e.target.value)}
-                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink"
-                  >
-                    <option value="">Any non-exempt channel</option>
-                    {textChannels.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        #{c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <ChannelPicker
+                  id={`${fieldId}-test-ch`}
+                  label="Channel (tests exemptions)"
+                  kind="text"
+                  requiredPermissions={[]}
+                  allowCreate={false}
+                  value={testChannel}
+                  onChange={setTestChannel}
+                  emptyLabel="Any non-exempt channel"
+                  compact
+                />
               </div>
               <button
                 type="submit"

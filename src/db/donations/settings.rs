@@ -128,7 +128,7 @@ pub async fn upsert_settings(
             self_service_claim_enabled, auto_revoke_on_refund, send_confirmation_dm,
             code_ttl_minutes, max_verify_attempts, updated_at
         )
-        VALUES ($1, COALESCE($10, TRUE), $2, $3, $4, $5, $6, $7, $8, $9, utc_now_iso())
+        VALUES ($1, COALESCE($10, FALSE), $2, $3, $4, $5, $6, $7, $8, $9, utc_now_iso())
         ON CONFLICT (guild_id) DO UPDATE SET
             enabled                    = COALESCE($10, donation_settings.enabled),
             donation_url               = EXCLUDED.donation_url,

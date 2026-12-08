@@ -123,6 +123,14 @@ impl QaSettingsRow {
             updated_at: None,
         }
     }
+
+    /// Safe opt-in defaults for newly joined non-primary guilds until an admin configures Q&A.
+    pub fn defaults_for_new_guild(guild_id: u64) -> Self {
+        let mut row = Self::defaults_for(guild_id);
+        row.enabled = false;
+        row.public_web_enabled = false;
+        row
+    }
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]

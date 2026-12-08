@@ -70,7 +70,13 @@ export function WaitingRoomTab({ members, canModerate, onOpenDossier, onQuickApp
   );
 }
 
-export function GraduationHistoryTab({ logs, canModerate, onOpenDossier, onUngraduate }) {
+export function GraduationHistoryTab({
+  logs,
+  canModerate,
+  onOpenDossier,
+  onUngraduate,
+  newcomerRoleLabel = 'Newcomer Role',
+}) {
   return (
     <div className="wlm-ledger rounded-xl overflow-hidden overflow-x-auto bg-card">
       {(logs || []).length === 0 ? (
@@ -113,7 +119,7 @@ export function GraduationHistoryTab({ logs, canModerate, onOpenDossier, onUngra
                       className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line"
                     >
                       <ArrowUturnLeftIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                      Return to New In Town
+                      Return to {newcomerRoleLabel}
                     </button>
                   )}
                 </td>

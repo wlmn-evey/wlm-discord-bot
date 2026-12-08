@@ -1,12 +1,13 @@
-import React, { useState } from 'react';
-import { CheckCircleIcon, PlusIcon, XMarkIcon } from '@heroicons/react/24/outline';
-import { useGuildMetadata } from '../../context/GuildMetadataContext';
+import React from 'react';
+import { CheckCircleIcon } from '@heroicons/react/24/outline';
+import { CategoryPicker, ChannelPicker } from '../pickers';
 
 const BUSY_MODES = [
   {
     id: 'off',
     label: 'Off',
-    summary: 'Always post full cards in chat (solo menus like /rank and leaderboards still stay private with a Share button).',
+    summary:
+      'Always post full cards in chat (solo menus like /rank and leaderboards still stay private with a Share button).',
   },
   {
     id: 'gentle',
@@ -16,7 +17,8 @@ const BUSY_MODES = [
   {
     id: 'balanced',
     label: 'Balanced (Recommended)',
-    summary: 'Full cards when calm · compact auto-tidying toasts when lively · emoji reactions when roaring.',
+    summary:
+      'Full cards when calm · compact auto-tidying toasts when lively · emoji reactions when roaring.',
   },
   {
     id: 'strict',
@@ -26,39 +28,9 @@ const BUSY_MODES = [
 ];
 
 export default function BusyAwarenessPanel({ form, updateField, onFocus }) {
-  const { textChannels, categories, getChannel, botConnected } = useGuildMetadata();
-  const [pickChannel, setPickChannel] = useState('');
-  const [pickCategory, setPickCategory] = useState('');
-
   const busyMode = form.busy_mode || 'balanced';
   const exemptChannels = form.busy_exempt_channel_ids || [];
   const exemptCategories = form.busy_exempt_category_ids || [];
-
-  const addChannel = () => {
-    if (!pickChannel || exemptChannels.includes(pickChannel)) return;
-    updateField('busy_exempt_channel_ids', [...exemptChannels, pickChannel]);
-    setPickChannel('');
-  };
-
-  const removeChannel = (id) => {
-    updateField(
-      'busy_exempt_channel_ids',
-      exemptChannels.filter((c) => c !== id)
-    );
-  };
-
-  const addCategory = () => {
-    if (!pickCategory || exemptCategories.includes(pickCategory)) return;
-    updateField('busy_exempt_category_ids', [...exemptCategories, pickCategory]);
-    setPickCategory('');
-  };
-
-  const removeCategory = (id) => {
-    updateField(
-      'busy_exempt_category_ids',
-      exemptCategories.filter((c) => c !== id)
-    );
-  };
 
   return (
     <div className="space-y-4" onFocus={onFocus}>
@@ -90,7 +62,7 @@ export default function BusyAwarenessPanel({ form, updateField, onFocus }) {
 
       <div className="rounded-xl bg-inset/35 border border-line p-4 space-y-3.5">
         <div>
-          <p className="text-sm font-semibold text-ink">🌊 Busy-Awareness Mode</p>
+          <p className="text-sm font-semibold text-ink">Busy-Awareness Mode</p>
           <p className="text-xs text-ink-secondary mt-0.5 leading-relaxed">
             Automatically keeps lively channels readable without hiding celebrations away in a quiet
             side channel. Moderation alerts and flags always post normally.
@@ -128,129 +100,42 @@ export default function BusyAwarenessPanel({ form, updateField, onFocus }) {
 
         {busyMode !== 'off' && (
           <div className="pt-3 border-t border-line space-y-3">
-            <p className="text-xs font-semibold text-ink">
-              Always-Full Channels &amp; Categories (Optional, e.g. #bot-games)
-            </p>
-            <p className="text-[11px] text-ink-muted -mt-2">
-              Busy-awareness will never shrink or throttle games and celebrations in these channels.
-            </p>
-            {!botConnected && (
-              <p className="text-xs text-ochre-ink">
-                Bot is currently offline, so Discord channels and categories can&apos;t be loaded right now.
+            <div>
+              <p className="text-xs font-semibold text-ink">
+                Always-Full Channels &amp; Categories (Optional)
               </p>
-            )}
-
-            <div className="flex gap-2">
-              <select
-                aria-label="Choose an always-full channel"
-                value={pickChannel}
-                onChange={(e) => setPickChannel(e.target.value)}
-                className="flex-1 rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink focus:border-accent"
-              >
-                <option value="">Add a channel to keep in Full Mode...</option>
-                {textChannels
-                  .filter((c) => !exemptChannels.includes(c.id))
-                  .map((c) => (
-                    <option key={c.id} value={c.id}>
-                      #{c.name} {c.parent_name ? `(${c.parent_name})` : ''}
-                    </option>
-                  ))}
-              </select>
-              <button
-                type="button"
-                disabled={!pickChannel}
-                onClick={addChannel}
-                className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
-              >
-                <PlusIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                Add
-              </button>
+              <p className="text-[11px] text-ink-muted mt-0.5">
+                Busy-awareness will never shrink or throttle games and celebrations in these
+                channels (such as dedicated game or trivia rooms).
+              </p>
             </div>
 
-            {exemptChannels.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {exemptChannels.map((cid) => {
-                  const ch = getChannel(cid);
-                  const label = ch
-                    ? `#${ch.name}`
-                    : botConnected
-                      ? '#Removed channel'
-                      : 'Saved channel (bot offline)';
-                  return (
-                    <span
-                      key={cid}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-card border border-line text-ink"
-                    >
-                      {label}
-                      <button
-                        type="button"
-                        onClick={() => removeChannel(cid)}
-                        className="text-ink-muted hover:text-clay-ink transition-colors"
-                        aria-label={`Remove ${label}`}
-                      >
-                        <XMarkIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    </span>
-                  );
-                })}
-              </div>
-            )}
-
-            <div className="flex gap-2">
-              <select
-                aria-label="Choose an always-full category"
-                value={pickCategory}
-                onChange={(e) => setPickCategory(e.target.value)}
-                className="flex-1 rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink focus:border-accent"
-              >
-                <option value="">Add a whole category to keep in Full Mode...</option>
-                {categories
-                  .filter((c) => !exemptCategories.includes(c.id))
-                  .map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-              </select>
-              <button
-                type="button"
-                disabled={!pickCategory}
-                onClick={addCategory}
-                className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
-              >
-                <PlusIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                Add
-              </button>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <ChannelPicker
+                id="cfg-busy-exempt-channels"
+                label="Always-Full Channels"
+                multiple
+                kind="text"
+                requiredPermissions={['view']}
+                allowCreate={false}
+                value={exemptChannels}
+                onChange={(ids) => updateField('busy_exempt_channel_ids', ids)}
+                placeholder="Search channels to keep in Full Mode..."
+                onFocusField={onFocus}
+                compact
+              />
+              <CategoryPicker
+                id="cfg-busy-exempt-categories"
+                label="Always-Full Categories"
+                multiple
+                allowCreate={false}
+                value={exemptCategories}
+                onChange={(ids) => updateField('busy_exempt_category_ids', ids)}
+                placeholder="Search categories to keep in Full Mode..."
+                onFocusField={onFocus}
+                compact
+              />
             </div>
-
-            {exemptCategories.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {exemptCategories.map((cid) => {
-                  const cat = getChannel(cid);
-                  const label = cat
-                    ? cat.name
-                    : botConnected
-                      ? 'Removed category'
-                      : 'Saved category (bot offline)';
-                  return (
-                    <span
-                      key={cid}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-card border border-line text-ink"
-                    >
-                      {label}
-                      <button
-                        type="button"
-                        onClick={() => removeCategory(cid)}
-                        className="text-ink-muted hover:text-clay-ink transition-colors"
-                        aria-label={`Remove ${label}`}
-                      >
-                        <XMarkIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    </span>
-                  );
-                })}
-              </div>
-            )}
           </div>
         )}
       </div>

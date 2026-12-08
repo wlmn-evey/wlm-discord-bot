@@ -843,7 +843,7 @@ pub(super) async fn apply_pronouns_and_approve(
                 "Temporary guest accounts cannot be self-approved for the Member role.".to_string(),
             );
         }
-        if super::member_has_restricted_role(&ctx.cache, guild_id, &member.roles) {
+        if super::member_has_restricted_role(&ctx.cache, guild_id, &member.roles, &gcfg) {
             return Err(
                 "Your account currently has a moderation restriction role and cannot be self-approved. Please contact staff."
                     .to_string(),
@@ -851,8 +851,15 @@ pub(super) async fn apply_pronouns_and_approve(
         }
     }
 
+    let has_unapproved = unapproved_role.is_some_and(|ur| member.roles.contains(&ur));
+    let is_grandfathered_without_member = !already_approved
+        && super::is_member_grandfathered_for_access(
+            super::member_joined_at_utc(&member),
+            has_unapproved,
+            &gcfg,
+        );
     let is_staff_without_member = !already_approved
-        && !unapproved_role.is_some_and(|ur| member.roles.contains(&ur))
+        && !has_unapproved
         && !member.roles.is_empty()
         && ctx.cache.guild(guild_id).is_some_and(|g| {
             let perms = g.member_permissions(&member);
@@ -865,6 +872,7 @@ pub(super) async fn apply_pronouns_and_approve(
                     perms,
                 )
         });
+    let skip_role_approval = is_staff_without_member || is_grandfathered_without_member;
 
     let (final_nick, nick_unchanged) = match guild_id
         .edit_member(&ctx.http, user_id, EditMember::new().nickname(&new_nick))
@@ -878,7 +886,7 @@ pub(super) async fn apply_pronouns_and_approve(
                 .as_deref()
                 .or(member.user.global_name.as_deref());
             if !already_approved
-                && !is_staff_without_member
+                && !skip_role_approval
                 && let Some(existing) = current_display
                 && matches_pronoun_policy(existing, &re)
             {
@@ -892,7 +900,7 @@ pub(super) async fn apply_pronouns_and_approve(
         }
     };
 
-    if is_staff_without_member {
+    if skip_role_approval {
         return Ok(PronounApplyResult {
             nick: final_nick,
             outcome: ApprovalOutcome::AlreadyApproved,

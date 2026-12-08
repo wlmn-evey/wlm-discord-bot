@@ -653,14 +653,41 @@ function CommunityQa({ user }) {
           </section>
 
           {settings && !settings.enabled && (
-            <div className="bg-ochre-bg px-5 py-3 text-xs text-ochre-ink">
-              Community Q&amp;A is currently <strong>paused</strong> for members in Discord.{' '}
-              {isAdmin ? (
-                <>
-                  Re-enable it in the <strong>Settings &amp; Hub Panel</strong> tab whenever you&apos;re ready.
-                </>
-              ) : (
-                <>Ask a server admin to re-enable it in Settings &amp; Hub Panel.</>
+            <div className="bg-ochre-bg px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-ochre-ink">
+              <p>
+                Community Q&amp;A is currently <strong>paused</strong> for members in Discord.{' '}
+                {isAdmin
+                  ? 'Enable it and pick a Forum channel in Settings & Hub Panel whenever you are ready.'
+                  : 'Ask a server admin to enable it in Settings & Hub Panel.'}
+              </p>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setTab('settings')}
+                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-ochre-border"
+                >
+                  Configure Now →
+                </button>
+              )}
+            </div>
+          )}
+
+          {settings && settings.enabled && (!settings.default_forum_channel_id || categories.length === 0) && (
+            <div className="bg-ochre-bg px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-ochre-ink">
+              <p>
+                <strong>Finish Q&amp;A setup:</strong>{' '}
+                {categories.length === 0
+                  ? 'Add at least one question category so members can submit questions.'
+                  : 'Choose a Default Q&A Forum channel (or let the bot create one) so approved questions publish automatically in Discord.'}
+              </p>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setTab(categories.length === 0 ? 'taxonomy' : 'settings')}
+                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-ochre-border"
+                >
+                  {categories.length === 0 ? 'Add Categories →' : 'Configure Forum →'}
+                </button>
               )}
             </div>
           )}
