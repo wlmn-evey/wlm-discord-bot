@@ -160,6 +160,8 @@ function fallbackHttpMessage(status, statusText) {
       return 'This action could not be completed because of a state conflict.';
     case 413:
       return 'The submitted payload is too large.';
+    case 428:
+      return 'Step-up confirmation is required before completing this action.';
     case 429:
       return 'Too many requests. Please wait a moment and try again.';
     case 500:
@@ -385,6 +387,7 @@ export async function apiFetch(path, options = {}) {
         resolvedPath,
         method: rest.method || 'GET',
         body: parsedBody,
+        headers,
         signal: rest.signal,
       });
     } catch (err) {
@@ -877,6 +880,49 @@ export function clearRehearsalEvents(guildId, options = {}) {
  */
 export function executeRehearsalGoLive(payload = {}, guildId, options = {}) {
   return apiFetch('/api/rehearsal/go-live', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+// ── Slash Command Diff & Portable Guild Configuration APIs ───────────────────
+
+/**
+ * Compare compiled bot slash commands against Discord's live global registry (Bot Owner only,
+ * zero Discord writes).
+ */
+export function getOwnerCommandDiff(options = {}) {
+  return apiFetch('/api/owner/commands/diff', options);
+}
+
+/**
+ * Download a sanitized portable JSON snapshot (`wlm-guild-config-v1`) for the active server.
+ */
+export function exportGuildConfig(guildId, options = {}) {
+  return apiDownload('/api/config/export', {
+    method: 'GET',
+    filenameFallback: 'wlm-guild-config.json',
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Run a zero-write dry-run validation and diff preview for a portable guild config JSON payload.
+ */
+export function previewGuildConfigImport(payload, guildId, options = {}) {
+  return apiFetch('/api/config/import/preview', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Apply a validated portable guild config JSON payload inside a single DB transaction.
+ */
+export function applyGuildConfigImport(payload, guildId, options = {}) {
+  return apiFetch('/api/config/import', {
     method: 'POST',
     body: JSON.stringify(payload || {}),
     ...normalizeGuildOptions(guildId, options),

@@ -311,6 +311,19 @@ describe('RoleStudioTab, RoleEditorDrawer, RoleCloneModal, and RolesPermissions 
 
   it('enforces delete exact-name confirmation for bot-linked roles and handles 409 bot-usage retry', async () => {
     const user = userEvent.setup();
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path, opts) => {
+      if (path === '/api/admin/step-up/request' && opts?.method === 'POST') {
+        const parsed = JSON.parse(opts.body || '{}');
+        return {
+          confirmation_token: `step-up-${parsed.target_id}`,
+          action_type: parsed.action_type,
+          target_id: parsed.target_id,
+          expires_at: new Date(Date.now() + 300_000).toISOString(),
+          ttl_seconds: 300,
+        };
+      }
+      throw new Error(`Unexpected apiFetch: ${path}`);
+    });
     const onDeleteRole = vi
       .fn()
       .mockRejectedValueOnce(
@@ -346,7 +359,7 @@ describe('RoleStudioTab, RoleEditorDrawer, RoleCloneModal, and RolesPermissions 
     expect(confirmBtn).toBeDisabled();
 
     await user.type(within(dialog).getByLabelText(/Type Community Mod/i), 'Community Mod');
-    expect(confirmBtn).toBeEnabled();
+    await waitFor(() => expect(confirmBtn).toBeEnabled());
 
     await user.click(within(dialog).getByRole('button', { name: /^Cancel$/i }));
 
@@ -355,13 +368,16 @@ describe('RoleStudioTab, RoleEditorDrawer, RoleCloneModal, and RolesPermissions 
     await user.click(within(spareRow).getByRole('button', { name: /^Delete$/i }));
 
     const spareDialog = screen.getByRole('dialog');
-    await user.click(within(spareDialog).getByRole('button', { name: /^Delete Role$/i }));
+    const spareDeleteBtn = within(spareDialog).getByRole('button', { name: /^Delete Role$/i });
+    await waitFor(() => expect(spareDeleteBtn).toBeEnabled());
+    await user.click(spareDeleteBtn);
 
     await waitFor(() => {
       expect(within(spareDialog).getByText(/Bot usage detected by server/i)).toBeInTheDocument();
     });
     expect(onDeleteRole).toHaveBeenNthCalledWith(1, SAMPLE_ROLES[2], {
       acknowledgeBotUsage: false,
+      stepUpToken: 'step-up-100000000000000002',
     });
 
     const retryBtn = within(spareDialog).getByRole('button', {
@@ -369,18 +385,32 @@ describe('RoleStudioTab, RoleEditorDrawer, RoleCloneModal, and RolesPermissions 
     });
     expect(retryBtn).toBeDisabled();
     await user.type(within(spareDialog).getByLabelText(/Type Spare Cosmetic/i), 'Spare Cosmetic');
-    expect(retryBtn).toBeEnabled();
+    await waitFor(() => expect(retryBtn).toBeEnabled());
     await user.click(retryBtn);
 
     await waitFor(() => {
       expect(onDeleteRole).toHaveBeenNthCalledWith(2, SAMPLE_ROLES[2], {
         acknowledgeBotUsage: true,
+        stepUpToken: 'step-up-100000000000000002',
       });
     });
   });
 
   it('locks @everyone identity & Administrator, disables out-of-ceiling permissions, confirms Administrator, and guards dirty close', async () => {
     const user = userEvent.setup();
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path, opts) => {
+      if (path === '/api/admin/step-up/request' && opts?.method === 'POST') {
+        const parsed = JSON.parse(opts.body || '{}');
+        return {
+          confirmation_token: `step-up-${parsed.target_id}`,
+          action_type: parsed.action_type,
+          target_id: parsed.target_id,
+          expires_at: new Date(Date.now() + 300_000).toISOString(),
+          ttl_seconds: 300,
+        };
+      }
+      throw new Error(`Unexpected apiFetch: ${path}`);
+    });
     const onSubmit = vi.fn().mockResolvedValue({});
     const onClose = vi.fn();
 
@@ -436,17 +466,20 @@ describe('RoleStudioTab, RoleEditorDrawer, RoleCloneModal, and RolesPermissions 
     await user.click(screen.getByRole('button', { name: /Keep Editing/i }));
     expect(onClose).not.toHaveBeenCalled();
 
-    // Toggle Administrator and submit -> opens danger ConfirmDialog
+    // Toggle Administrator and submit -> opens danger StepUpConfirmModal
     await user.click(screen.getByLabelText('Administrator'));
     await user.click(screen.getByRole('button', { name: /Create Role/i }));
     expect(screen.getByText(/Grant full Administrator access\?/i)).toBeInTheDocument();
     expect(onSubmit).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole('button', { name: /Confirm & Grant Administrator/i }));
+    const grantBtn = screen.getByRole('button', { name: /Confirm & Grant Administrator/i });
+    await waitFor(() => expect(grantBtn).toBeEnabled());
+    await user.click(grantBtn);
     await waitFor(() => {
       expect(onSubmit).toHaveBeenCalledWith(
         expect.objectContaining({
           mode: 'create',
+          stepUpToken: 'step-up-create:Guild Steward',
           payload: expect.objectContaining({
             name: 'Guild Steward',
             confirm_administrator: true,

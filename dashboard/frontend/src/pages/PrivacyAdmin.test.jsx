@@ -115,9 +115,30 @@ function mockPrivacyEndpoints({
       return updated;
     }
 
+    if (path === '/api/admin/step-up/request' && method === 'POST') {
+      const parsed = JSON.parse(options?.body || '{}');
+      return {
+        confirmation_token: `step-up-privacy-${parsed.target_id}`,
+        action_type: parsed.action_type,
+        target_id: parsed.target_id,
+        expires_at: new Date(Date.now() + 300_000).toISOString(),
+        ttl_seconds: 300,
+        header_name: 'X-WLM-Step-Up-Token',
+      };
+    }
+
     const executeMatch = path.match(/^\/api\/admin\/privacy\/dsrs\/(\d+)\/execute/);
     if (executeMatch && method === 'POST') {
+      const isConfirm = path.includes('confirm=true');
+      if (isConfirm) {
+        const id = Number(executeMatch[1]);
+        const current = dsrStore.get(id);
+        if (current) {
+          dsrStore.set(id, { ...current, status: 'completed' });
+        }
+      }
       return {
+        executed: isConfirm,
         summary: {
           total_deleted: 14,
           total_anonymized: 3,
@@ -233,6 +254,28 @@ describe('PrivacyAdmin', () => {
     expect(await within(dialog).findByText(/XP & levels \(14\)/)).toBeInTheDocument();
     expect(within(dialog).getByText(/Community Q&A posts \(3\)/)).toBeInTheDocument();
     expect(within(dialog).getByText(/Safety warnings \(1\)/)).toBeInTheDocument();
+
+    // Executing permanent erasure opens StepUpConfirmModal, requests step-up token, and passes header
+    await user.click(within(dialog).getByRole('button', { name: 'Execute Permanent Erasure' }));
+    const stepUpDialog = await screen.findByRole('dialog', {
+      name: 'Execute Permanent Personal Data Erasure?',
+    });
+    expect(await within(stepUpDialog).findByText('Single-use confirmation ready')).toBeInTheDocument();
+    const executeBtn = within(stepUpDialog).getByRole('button', { name: 'Execute Erasure' });
+    expect(executeBtn).toBeEnabled();
+    await user.click(executeBtn);
+
+    await waitFor(() => {
+      expect(api.apiFetch).toHaveBeenCalledWith(
+        '/api/admin/privacy/dsrs/41/execute?confirm=true',
+        expect.objectContaining({
+          method: 'POST',
+          headers: expect.objectContaining({
+            'X-WLM-Step-Up-Token': 'step-up-privacy-41',
+          }),
+        })
+      );
+    });
   });
 
   it('renders all 21 RetentionRunReport counters and missing-secret notice after running sweep (PRIV-19)', async () => {

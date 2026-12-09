@@ -19,6 +19,22 @@ import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { safeHttpsUrl } from '../../utils/format';
 import { topicLabel } from './constants';
 
+export function AskModSlaBadge({ remindedAt }) {
+  return (
+    <span
+      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-semibold bg-clay-bg text-clay-ink border border-clay-border"
+      title={
+        remindedAt
+          ? 'This unclaimed thread exceeded the SLA target and triggered a staff reminder.'
+          : 'This unclaimed open thread has exceeded the configured SLA target.'
+      }
+    >
+      <span aria-hidden="true">⏰</span>
+      <span>Over SLA</span>
+    </span>
+  );
+}
+
 export function AskModStatusBadge({ status }) {
   const styles = {
     open: 'bg-sky-bg text-sky-ink border-sky-border',
@@ -332,6 +348,9 @@ export function AskModDetailModal({
                   Awaiting Staff Reply
                 </span>
               )}
+              {inquiry.sla_breached && (
+                <AskModSlaBadge remindedAt={inquiry.sla_reminded_at} />
+              )}
             </div>
             <h3 id="askmod-detail-title" className="font-display text-lg font-bold text-ink break-words">
               {inquiry.subject}
@@ -359,6 +378,14 @@ export function AskModDetailModal({
                   <span>·</span>
                   <span className="text-accent-ink font-medium">
                     Claimed by {inquiry.claimed_by_name}
+                  </span>
+                </>
+              )}
+              {inquiry.sla_reminded_at && (
+                <>
+                  <span>·</span>
+                  <span className="text-clay-ink font-medium">
+                    SLA alert sent <TimeDisplay value={inquiry.sla_reminded_at} />
                   </span>
                 </>
               )}

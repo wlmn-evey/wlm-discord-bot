@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serenity::builder::{CreateChannel, CreateForumTag};
@@ -23,6 +23,9 @@ use tracing::{info, warn};
 use crate::api::auth::{AdminAuth, ApiError, StaffSession};
 use crate::api::routes::config::PatchField;
 use crate::api::routes::roles_studio::strip_id_from_json_array;
+use crate::api::routes::step_up::{
+    extract_step_up_token_from_headers, require_and_consume_step_up_token,
+};
 use crate::db;
 use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::{from_db_id, parse_snowflake, truncate_chars};
@@ -4668,6 +4671,7 @@ pub async fn delete_channel_api(
     State(state): State<AppState>,
     Path(channel_id_raw): Path<String>,
     Query(query): Query<DeleteChannelQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let gid = actor.require_guild_id()?;
     let channel_id = ChannelId::new(
@@ -4738,6 +4742,18 @@ pub async fn delete_channel_api(
         });
         return Ok((StatusCode::CONFLICT, Json(body)).into_response());
     }
+
+    let step_up_token = extract_step_up_token_from_headers(&headers);
+    let target_id = channel_id.get().to_string();
+    require_and_consume_step_up_token(
+        &state,
+        &actor,
+        gid,
+        db::step_up::StepUpAction::ChannelDelete,
+        &target_id,
+        step_up_token.as_deref(),
+    )
+    .await?;
 
     let orphaned_children_count = if ch.base.kind == ChannelType::Category {
         // [STUDIO-16] Use pre-filter guild-wide child count so hidden children are counted accurately.

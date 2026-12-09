@@ -682,6 +682,59 @@ pub async fn execute_owner_network_privacy_erasure(
     }))
 }
 
+#[derive(Debug, Serialize)]
+pub struct OwnerCommandDiffResponse {
+    pub bot_connected: bool,
+    pub compiled_count: usize,
+    pub checked_at: String,
+    pub notice: Option<String>,
+    pub diff: Option<crate::bot::command_diff::CommandDiffReport>,
+}
+
+/// `GET /api/owner/commands/diff` — dry-run preview comparing compiled application commands
+/// against Discord's live global command registry (Bot Owner only, zero Discord writes).
+pub async fn get_owner_command_diff(
+    _owner: BotOwnerAuth,
+    State(state): State<AppState>,
+) -> Result<Json<OwnerCommandDiffResponse>, ApiError> {
+    let checked_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let compiled_commands = crate::bot::all_commands();
+    let compiled_specs = crate::bot::command_diff::specs_from_poise_commands(&compiled_commands);
+    let compiled_count = compiled_specs.len();
+
+    let Some(handle) = state.discord_handle().await else {
+        return Ok(Json(OwnerCommandDiffResponse {
+            bot_connected: false,
+            compiled_count,
+            checked_at,
+            notice: Some(
+                "Discord bot is currently offline. Reconnect the bot to compare compiled commands against Discord's live global registry."
+                    .to_string(),
+            ),
+            diff: None,
+        }));
+    };
+
+    let live_commands = handle.http.get_global_commands().await.map_err(|err| {
+        error!(error = %err, "Failed to fetch live global slash commands for diff preview");
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "Could not fetch live global slash commands from Discord right now.",
+        )
+    })?;
+
+    let live_specs = crate::bot::command_diff::specs_from_live_commands(&live_commands);
+    let report = crate::bot::command_diff::diff_command_specs(&compiled_specs, &live_specs);
+
+    Ok(Json(OwnerCommandDiffResponse {
+        bot_connected: true,
+        compiled_count,
+        checked_at,
+        notice: None,
+        diff: Some(report),
+    }))
+}
+
 /// `POST /api/owner/sync-commands` — push global Discord application slash commands for all servers.
 pub async fn action_owner_sync_commands(
     BotOwnerAuth(owner): BotOwnerAuth,

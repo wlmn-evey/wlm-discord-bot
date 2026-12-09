@@ -11,7 +11,7 @@ import {
   TableCellsIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
-import ConfirmDialog from '../ConfirmDialog';
+import StepUpConfirmModal from '../StepUpConfirmModal';
 import RolePriorityManager from './RolePriorityManager';
 import { ROLE_KIND_META, roleColorHex } from './permissionDefs';
 import { formatNumber } from '../../utils/format';
@@ -176,14 +176,14 @@ export default function RoleStudioTab({
     !requiresNameConfirmation ||
     (Boolean(deleteTarget) && deleteNameInput.trim() === deleteTarget.name);
 
-  const handleConfirmDelete = async () => {
+  const handleConfirmDelete = async (stepUpToken) => {
     if (!deleteTarget || !nameMatches) return;
     const acknowledgeBotUsage =
       (deleteTarget.bot_usages?.length || 0) > 0 || Boolean(deleteBotUsageConflict);
     try {
       setDeleting(true);
       setDeleteError(null);
-      await onDeleteRole?.(deleteTarget, { acknowledgeBotUsage });
+      await onDeleteRole?.(deleteTarget, { acknowledgeBotUsage, stepUpToken });
       setDeleteTarget(null);
       setDeleteNameInput('');
       setDeleteBotUsageConflict(null);
@@ -194,6 +194,9 @@ export default function RoleStudioTab({
             'This role is actively linked to bot configuration. Confirm again to acknowledge and delete it.'
         );
         setDeleteError(null);
+      } else if (err?.code === 'step_up_invalid' || err?.code === 'step_up_required') {
+        setDeleteError(null);
+        throw err;
       } else {
         setDeleteError(err?.message || 'Could not delete role.');
       }
@@ -615,12 +618,14 @@ export default function RoleStudioTab({
         </div>
       )}
 
-      {/* Delete Role ConfirmDialog */}
-      <ConfirmDialog
+      {/* Delete Role Step-Up Confirmation */}
+      <StepUpConfirmModal
         open={Boolean(deleteTarget)}
+        actionType="role_delete"
+        targetId={deleteTarget ? String(deleteTarget.id) : ''}
         variant="danger"
         title={deleteTarget ? `Delete @${deleteTarget.name}?` : 'Delete role?'}
-        description="Deleting a Discord role permanently removes it from every member and channel overwrite. This cannot be undone."
+        description="Deleting a Discord role permanently removes it from every member and channel overwrite, and cleans up linked bot references. This cannot be undone."
         confirmLabel={deleteBotUsageConflict ? 'Acknowledge & Delete Role' : 'Delete Role'}
         cancelLabel="Cancel"
         busy={deleting}
@@ -715,7 +720,7 @@ export default function RoleStudioTab({
             )}
           </div>
         )}
-      </ConfirmDialog>
+      </StepUpConfirmModal>
     </div>
   );
 }

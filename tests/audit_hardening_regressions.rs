@@ -1044,12 +1044,20 @@ async fn durable_per_guild_session_revocation_rejects_with_401_without_affecting
     );
 
     // Admin B force-revokes ADMIN_A_UID on GUILD_B via API.
+    let revoke_tok = common::request_test_step_up_token(
+        &router,
+        Some(GUILD_B),
+        &admin_b_cookie,
+        "session_revoke",
+        &ADMIN_A_UID.to_string(),
+    )
+    .await;
     let revoke_resp = send_json(
         &router,
         Method::DELETE,
         &format!("/api/guilds/{GUILD_B}/admin/sessions/user/{ADMIN_A_UID}"),
         &admin_b_cookie,
-        None,
+        Some(serde_json::json!({ "step_up_token": revoke_tok })),
     )
     .await;
     assert_eq!(revoke_resp.status(), StatusCode::OK);
@@ -1743,6 +1751,14 @@ async fn single_guild_dsr_retains_shared_network_data_and_owner_network_erasure_
         StatusCode::OK
     );
 
+    let erase_tok = common::request_test_step_up_token(
+        &router,
+        Some(GUILD_C),
+        &admin_c_cookie,
+        "privacy_erasure",
+        &dsr.id.to_string(),
+    )
+    .await;
     let single_exec = send_json(
         &router,
         Method::POST,
@@ -1751,7 +1767,7 @@ async fn single_guild_dsr_retains_shared_network_data_and_owner_network_erasure_
             dsr.id
         ),
         &admin_c_cookie,
-        None,
+        Some(serde_json::json!({ "step_up_token": erase_tok })),
     )
     .await;
     assert_eq!(single_exec.status(), StatusCode::OK);

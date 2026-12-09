@@ -144,12 +144,175 @@ pub fn select_row<'a>(menu: CreateSelectMenu<'a>) -> CreateContainerComponent<'a
     CreateContainerComponent::ActionRow(CreateActionRow::SelectMenu(menu))
 }
 
+/// Semantic state tone for Discord Components V2 cards, pairing left-edge accent color with an
+/// unmistakable non-color Unicode glyph and plain-text status label so color is never the sole
+/// indicator of meaning (WCAG 1.4.1 Use of Color).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticTone {
+    Danger,
+    Warning,
+    Success,
+    Info,
+    Neutral,
+}
+
+impl SemanticTone {
+    /// Default Discord container left-edge accent color for this semantic tone.
+    pub const fn accent_color(self) -> Color {
+        match self {
+            Self::Danger => Color::RED,
+            Self::Warning => Color::GOLD,
+            Self::Success => Color::DARK_GREEN,
+            Self::Info => Color::BLURPLE,
+            Self::Neutral => Color::DARK_GREY,
+        }
+    }
+
+    /// Unmistakable non-color Unicode glyph conveying this state without relying on color vision.
+    pub const fn glyph(self) -> &'static str {
+        match self {
+            Self::Danger => "❌",
+            Self::Warning => "⚠️",
+            Self::Success => "✅",
+            Self::Info => "ℹ️",
+            Self::Neutral => "ℹ️",
+        }
+    }
+
+    /// Short plain-text label describing the state for headings and accessible summaries.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Danger => "Alert",
+            Self::Warning => "Notice",
+            Self::Success => "Success",
+            Self::Info => "Info",
+            Self::Neutral => "Status",
+        }
+    }
+
+    /// Infer the semantic tone from a Discord container accent `Color`.
+    pub fn from_color(accent: Color) -> Self {
+        if accent == Color::RED || accent == Color::DARK_RED {
+            return Self::Danger;
+        }
+        if accent == Color::GOLD || accent == Color::ORANGE || accent == Color::DARK_ORANGE {
+            return Self::Warning;
+        }
+        if accent == Color::DARK_GREEN || accent == Color::FOOYOO {
+            return Self::Success;
+        }
+        if accent == Color::DARK_GREY
+            || accent == Color::LIGHT_GREY
+            || accent == Color::DARKER_GREY
+            || accent == Color::LIGHTER_GREY
+        {
+            return Self::Neutral;
+        }
+        if accent == Color::BLUE
+            || accent == Color::BLURPLE
+            || accent == Color::TEAL
+            || accent == Color::DARK_TEAL
+            || accent == Color::DARK_BLUE
+        {
+            return Self::Info;
+        }
+
+        let (r, g, b) = (accent.r(), accent.g(), accent.b());
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        if max_c.saturating_sub(min_c) <= 40 {
+            return Self::Neutral;
+        }
+        if r > g && r > b {
+            if g.saturating_mul(2) >= r && b < 120 {
+                Self::Warning
+            } else {
+                Self::Danger
+            }
+        } else if g >= r && g > b && b < 140 {
+            Self::Success
+        } else {
+            Self::Info
+        }
+    }
+}
+
+/// True for non-color Unicode symbols, pictographs, dingbats, and emojis commonly used as status
+/// glyphs on Discord cards (excluding plain ASCII and general punctuation like quotes/dashes).
+pub fn is_status_glyph_char(ch: char) -> bool {
+    let cp = ch as u32;
+    cp == 0x2139 || matches!(cp, 0x2190..=0x2BFF | 0x1F000..=0x1FAFF)
+}
+
+/// Returns `true` when `text` (ignoring leading Discord markdown heading/emphasis markers such as
+/// `## `, `### `, `-# `, `**`, `> `) begins with a non-color symbol or emoji glyph.
+pub fn has_leading_status_glyph(text: &str) -> bool {
+    let mut trimmed = text.trim_start();
+    loop {
+        if let Some(rest) = trimmed.strip_prefix("-#") {
+            trimmed = rest.trim_start();
+        } else if let Some(rest) = trimmed.strip_prefix('#') {
+            trimmed = rest.trim_start_matches('#').trim_start();
+        } else if let Some(rest) = trimmed.strip_prefix('>') {
+            trimmed = rest.trim_start();
+        } else if let Some(rest) = trimmed.strip_prefix("**") {
+            trimmed = rest.trim_start();
+        } else if let Some(rest) = trimmed.strip_prefix('*') {
+            trimmed = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    trimmed.chars().next().is_some_and(is_status_glyph_char)
+}
+
+/// Return the default non-color Unicode status glyph for a Discord container accent `Color`.
+pub fn semantic_glyph_for_color(accent: Color) -> &'static str {
+    SemanticTone::from_color(accent).glyph()
+}
+
+/// Ensure a Discord card heading or notice begins with a non-color status glyph matching `accent`.
+/// Leaves strings that already start with a status glyph untouched, and preserves leading markdown
+/// heading markers (such as `## ` or `### `).
+pub fn prefix_semantic_glyph(accent: Color, title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || has_leading_status_glyph(trimmed) {
+        return trimmed.to_string();
+    }
+    let glyph = semantic_glyph_for_color(accent);
+    if trimmed.starts_with('#') {
+        let hashes_len = trimmed.bytes().take_while(|&b| b == b'#').count();
+        let rest = trimmed[hashes_len..].trim_start();
+        return format!("{} {glyph} {rest}", &trimmed[..hashes_len]);
+    }
+    format!("{glyph} {trimmed}")
+}
+
 /// Wrap a `Container` with a colored left accent bar as a top-level `CreateComponent`.
 pub fn container<'a>(
     accent: Color,
     children: Vec<CreateContainerComponent<'a>>,
 ) -> CreateComponent<'a> {
     CreateComponent::Container(CreateContainer::new(children).accent_color(accent))
+}
+
+/// Build a semantic Components V2 card whose left-edge accent color is always paired with an
+/// unmistakable non-color glyph and plain-text heading.
+pub fn semantic_card<'a>(
+    tone: SemanticTone,
+    title: impl Into<String>,
+    body: impl Into<String>,
+) -> Vec<CreateComponent<'a>> {
+    let accent = tone.accent_color();
+    let heading = prefix_semantic_glyph(accent, &title.into());
+    vec![container(
+        accent,
+        vec![
+            text(format!("### {}", safe_v2_text(&heading, 250))),
+            divider(),
+            text(safe_v2_text(&body.into(), 3_500)),
+        ],
+    )]
 }
 
 /// Build a neutral closed-access V2 card used when a staff member's permissions are revoked
@@ -502,5 +665,71 @@ mod tests {
         let sec_json = serde_json::to_value(&updated_sec).unwrap();
         assert_eq!(sec_json[0]["accessory"]["custom_id"], "resolve_flag_7_done");
         assert_eq!(sec_json[0]["accessory"]["disabled"], true);
+    }
+
+    #[test]
+    fn semantic_tone_and_glyph_helpers_pair_every_accent_with_non_color_glyph() {
+        assert_eq!(SemanticTone::from_color(Color::RED), SemanticTone::Danger);
+        assert_eq!(
+            SemanticTone::from_color(Color::DARK_RED),
+            SemanticTone::Danger
+        );
+        assert_eq!(SemanticTone::from_color(Color::GOLD), SemanticTone::Warning);
+        assert_eq!(
+            SemanticTone::from_color(Color::ORANGE),
+            SemanticTone::Warning
+        );
+        assert_eq!(
+            SemanticTone::from_color(Color::from_rgb(250, 204, 21)),
+            SemanticTone::Warning
+        );
+        assert_eq!(
+            SemanticTone::from_color(Color::DARK_GREEN),
+            SemanticTone::Success
+        );
+        assert_eq!(
+            SemanticTone::from_color(Color::from_rgb(16, 185, 129)),
+            SemanticTone::Success
+        );
+        assert_eq!(SemanticTone::from_color(Color::BLURPLE), SemanticTone::Info);
+        assert_eq!(
+            SemanticTone::from_color(Color::from_rgb(15, 118, 129)),
+            SemanticTone::Info
+        );
+        assert_eq!(
+            SemanticTone::from_color(Color::DARK_GREY),
+            SemanticTone::Neutral
+        );
+
+        assert!(has_leading_status_glyph("### ✅ Saved"));
+        assert!(has_leading_status_glyph("## ℹ️ Info Notice"));
+        assert!(has_leading_status_glyph("⚠️ Warning"));
+        assert!(has_leading_status_glyph("-# 🛡️ Staff reply"));
+        assert!(!has_leading_status_glyph("### Admin Permission Required"));
+        assert!(!has_leading_status_glyph("Plain text without glyph"));
+
+        assert_eq!(
+            prefix_semantic_glyph(Color::RED, "Admin Permission Required"),
+            "❌ Admin Permission Required"
+        );
+        assert_eq!(
+            prefix_semantic_glyph(Color::DARK_GREEN, "✅ Already Prefixed"),
+            "✅ Already Prefixed"
+        );
+        assert_eq!(
+            prefix_semantic_glyph(Color::GOLD, "### Watch Out"),
+            "### ⚠️ Watch Out"
+        );
+
+        let card = semantic_card(
+            SemanticTone::Danger,
+            "Access Denied",
+            "Only server admins can run this command.",
+        );
+        let json = serde_json::to_value(&card).expect("serialize semantic card");
+        assert_eq!(json[0]["accent_color"], Color::RED.0);
+        let heading = json[0]["components"][0]["content"].as_str().unwrap();
+        assert!(heading.contains("❌"));
+        assert!(heading.contains("Access Denied"));
     }
 }

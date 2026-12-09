@@ -85,7 +85,7 @@ fn staff_role_label(state: &AppState, staff: &StaffSession, staff_uid: u64) -> &
 /// permission check (`guild.owner_id`, `ADMINISTRATOR`, or the matching `BAN_MEMBERS` /
 /// `KICK_MEMBERS` / `MODERATE_MEMBERS` permission). `MANAGE_GUILD`-only admins (`is_admin`)
 /// MUST NOT bypass this check (`SEC-02`).
-async fn verify_automod_enforce_authority(
+pub(crate) async fn verify_automod_enforce_authority(
     state: &AppState,
     gid: u64,
     staff: &StaffSession,

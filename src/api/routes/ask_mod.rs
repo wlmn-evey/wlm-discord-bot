@@ -16,7 +16,8 @@ use crate::bot::ask_mod::{
 use crate::db;
 use crate::db::ask_mod::{
     self, AskModAttachment, AskModCounts, AskModError, AskModFilter, AskModMessageRow,
-    AskModSettingsRow, AskModSettingsUpdate, AskModThreadRow, is_active_status,
+    AskModSettingsRow, AskModSettingsUpdate, AskModSlaSettingsUpdate, AskModThreadRow,
+    compute_sla_breached, is_active_status,
 };
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
@@ -47,6 +48,7 @@ pub struct AskModSettingsResponse {
     pub settings: AskModSettingsRow,
     pub ping_role_ids_list: Vec<String>,
     pub fallback_mod_role_ids: Vec<String>,
+    pub fallback_mod_log_channel_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -60,6 +62,7 @@ pub struct StaffAskModInquiryDto {
     pub closed_by_name: Option<String>,
     pub thread_url: String,
     pub awaiting_staff: bool,
+    pub sla_breached: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -106,6 +109,15 @@ pub struct AskModListQuery {
     pub offset: Option<i64>,
 }
 
+fn deserialize_optional_nullable_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UpdateAskModSettingsRequest {
     pub enabled: bool,
@@ -119,6 +131,14 @@ pub struct UpdateAskModSettingsRequest {
     pub welcome_message: Option<String>,
     #[serde(default = "default_true")]
     pub dm_on_close: bool,
+    #[serde(default)]
+    pub sla_reminder_enabled: Option<bool>,
+    #[serde(default)]
+    pub sla_minutes: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    pub sla_alert_channel_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    pub sla_alert_role_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,10 +184,12 @@ async fn to_settings_response(
         .iter()
         .map(|id| id.to_string())
         .collect();
+    let fallback_mod_log_channel_id = gcfg.mod_log_channel_id.map(|id| id.to_string());
     AskModSettingsResponse {
         settings: row,
         ping_role_ids_list,
         fallback_mod_role_ids,
+        fallback_mod_log_channel_id,
     }
 }
 
@@ -209,6 +231,10 @@ async fn enrich_inquiries_batch(
         return Vec::new();
     }
     let handle = state.discord_handle().await;
+    let settings = ask_mod::get_settings(&state.pool, guild_id)
+        .await
+        .unwrap_or_else(|_| AskModSettingsRow::defaults_for(guild_id));
+    let now = chrono::Utc::now();
     let author_uids: Vec<u64> = rows
         .iter()
         .filter_map(|r| from_db_id(r.author_id).map(|nz| nz.get()))
@@ -274,6 +300,8 @@ async fn enrich_inquiries_batch(
                 }
             };
 
+            let sla_breached = compute_sla_breached(&row, &settings, now);
+
             StaffAskModInquiryDto {
                 inquiry: row,
                 author_name,
@@ -283,6 +311,7 @@ async fn enrich_inquiries_batch(
                 closed_by_name,
                 thread_url: url,
                 awaiting_staff,
+                sla_breached,
             }
         })
         .collect()
@@ -396,6 +425,29 @@ pub async fn update_ask_mod_settings(
         .staff_alert_channel_id
         .and_then(from_db_id)
         .map(|n| n.get());
+    let prev_sla_channel = prev
+        .sla_alert_channel_id
+        .and_then(from_db_id)
+        .map(|n| n.get());
+    let prev_sla_role = prev.sla_alert_role_id.and_then(from_db_id).map(|n| n.get());
+
+    let sla_alert_channel_id = match payload.sla_alert_channel_id {
+        Some(raw) => parse_optional_snowflake(raw.as_deref(), "sla_alert_channel_id")?,
+        None => prev_sla_channel,
+    };
+    let sla_alert_role_id = match payload.sla_alert_role_id {
+        Some(raw) => parse_optional_snowflake(raw.as_deref(), "sla_alert_role_id")?,
+        None => prev_sla_role,
+    };
+    let sla = AskModSlaSettingsUpdate {
+        sla_reminder_enabled: payload
+            .sla_reminder_enabled
+            .unwrap_or(prev.sla_reminder_enabled),
+        sla_minutes: payload.sla_minutes.unwrap_or(prev.sla_minutes),
+        sla_alert_channel_id,
+        sla_alert_role_id,
+    };
+    sla.validate().map_err(map_ask_mod_error)?;
 
     if let Some(cid) = parent_channel_id
         && parent_channel_id != prev_parent
@@ -415,6 +467,37 @@ pub async fn update_ask_mod_settings(
             false,
         )
         .await?;
+    }
+    if let Some(cid) = sla_alert_channel_id
+        && sla_alert_channel_id != prev_sla_channel
+    {
+        validate_guild_channel_strict(
+            &state,
+            guild_id,
+            cid,
+            "Ask a Mod SLA alert channel",
+            AllowedChannelKinds::TextOrNews,
+            false,
+            false,
+        )
+        .await?;
+    }
+    if let Some(rid) = sla_alert_role_id {
+        if rid == guild_id {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Ask a Mod SLA alert role cannot be the @everyone role.",
+            ));
+        }
+        if sla_alert_role_id != prev_sla_role {
+            super::config::validate_guild_role_strict(
+                &state,
+                guild_id,
+                rid,
+                "Ask a Mod SLA alert role",
+            )
+            .await?;
+        }
     }
 
     let clean_ping_roles = validate_snowflake_vec(&payload.ping_role_ids, "ping_role_ids")?;
@@ -451,7 +534,7 @@ pub async fn update_ask_mod_settings(
         dm_on_close: payload.dm_on_close,
     };
 
-    let saved = ask_mod::upsert_settings(&state.pool, guild_id, &update)
+    let saved = ask_mod::upsert_settings_with_sla(&state.pool, guild_id, &update, &sla)
         .await
         .map_err(map_ask_mod_error)?;
 
@@ -483,6 +566,10 @@ pub async fn update_ask_mod_settings(
             "enabled": saved.enabled,
             "max_open_per_user": saved.max_open_per_user,
             "cooldown_minutes": saved.cooldown_minutes,
+            "sla_reminder_enabled": saved.sla_reminder_enabled,
+            "sla_minutes": saved.sla_minutes,
+            "sla_alert_channel_id": saved.sla_alert_channel_id.map(|v| v.to_string()),
+            "sla_alert_role_id": saved.sla_alert_role_id.map(|v| v.to_string()),
         })),
     )
     .await;

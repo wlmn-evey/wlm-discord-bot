@@ -358,7 +358,7 @@ pub(crate) async fn execute_tomato_throw(
         super::refund_user_cooldown(ctx);
         let card = action_card(
             Color::DARK_GREY,
-            format!("You don't have any **{item_name}** left!"),
+            format!("⚠️ You don't have any **{item_name}** left!"),
             None,
             vec![],
         );

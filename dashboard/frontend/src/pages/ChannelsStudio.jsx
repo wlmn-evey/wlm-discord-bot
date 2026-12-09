@@ -13,6 +13,7 @@ import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import ConfirmDialog from '../components/ConfirmDialog';
+import StepUpConfirmModal, { STEP_UP_HEADER_NAME } from '../components/StepUpConfirmModal';
 import ChannelTreePane from '../components/channels/ChannelTreePane';
 import ChannelInspectorPane from '../components/channels/ChannelInspectorPane';
 import BulkChannelActionBar from '../components/channels/BulkChannelActionBar';
@@ -425,7 +426,7 @@ function ChannelsStudio({ user, onDirtyChange }) {
     !deleteRequiresTypedName ||
     deleteConfirmText.trim() === (deleteTarget?.name || '');
 
-  const handleConfirmDelete = async () => {
+  const handleConfirmDelete = async (stepUpToken) => {
     if (!deleteTarget || deletingChannel || !deleteNameMatches) return;
     const ch = deleteTarget;
     const hasUsages = (ch.usages || []).length > 0;
@@ -441,7 +442,10 @@ function ChannelsStudio({ user, onDirtyChange }) {
       setDeletingChannel(true);
       const res = await apiFetch(
         `/api/channels/${encodeURIComponent(ch.id)}?${params.toString()}`,
-        { method: 'DELETE' }
+        {
+          method: 'DELETE',
+          headers: stepUpToken ? { [STEP_UP_HEADER_NAME]: stepUpToken } : {},
+        }
       );
       const orphanNote =
         res?.orphaned_children_count > 0
@@ -466,6 +470,9 @@ function ChannelsStudio({ user, onDirtyChange }) {
           setDeleteTarget(refreshedChannel);
           setDeleteConfirmText('');
         }
+      } else if (err?.code === 'step_up_invalid' || err?.code === 'step_up_required') {
+        toast.error(err?.message || 'Step-up confirmation expired. Request a fresh confirmation.');
+        throw err;
       } else {
         toast.error(err?.message || 'Could not delete channel.');
       }
@@ -946,12 +953,14 @@ function ChannelsStudio({ user, onDirtyChange }) {
         onCancel={() => setPendingReorderGuardAction(null)}
       />
 
-      {/* Delete Channel / Category Confirmation */}
-      <ConfirmDialog
+      {/* Delete Channel / Category Step-Up Confirmation */}
+      <StepUpConfirmModal
         open={Boolean(deleteTarget)}
+        actionType="channel_delete"
+        targetId={deleteTarget ? String(deleteTarget.id) : ''}
         variant="danger"
         title={`Delete ${deleteTarget?.kind === 'category' ? `category ${deleteTarget.name}` : `#${deleteTarget?.name || ''}`}?`}
-        description="Deleting a channel in Discord is permanent and cannot be undone."
+        description="Deleting a channel in Discord permanently removes the channel and its message history, and clears linked bot configuration references. This cannot be undone."
         confirmLabel={deleteTarget?.kind === 'category' ? 'Delete Category' : 'Delete Channel'}
         confirmDisabled={!deleteNameMatches}
         busy={deletingChannel}
@@ -1030,7 +1039,7 @@ function ChannelsStudio({ user, onDirtyChange }) {
             )}
           </div>
         )}
-      </ConfirmDialog>
+      </StepUpConfirmModal>
     </PageGuideLayout>
   );
 }

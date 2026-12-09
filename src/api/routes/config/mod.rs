@@ -1,4 +1,5 @@
 mod bot_nickname;
+pub mod portability;
 mod types;
 
 use axum::Json;
@@ -21,6 +22,17 @@ use super::{
 };
 pub use bot_nickname::{
     BotNicknameResponse, UpdateBotNicknameRequest, update_bot_nickname, validate_bot_nickname,
+};
+pub use portability::{
+    ConfigFieldChange, ConfigImportApplyResponse, ConfigImportPreviewResponse,
+    DiscordReferenceNames, MissingDiscordRef, MissingRefPolicy, PORTABLE_CONFIG_FORMAT,
+    PortableAskModSettings, PortableAutomodRule, PortableAutomodSection, PortableBirthdaySettings,
+    PortableCensusCategory, PortableCensusOption, PortableCensusSection, PortableCensusSettings,
+    PortableCheckinSettings, PortableEscalationTier, PortableGooseSettings, PortableGuildConfigV1,
+    PortableGuildSettings, PortableLevelReward, PortablePublicLeaderboardSettings,
+    PortableQaSettings, PortableRoleMultiplier, PortableSafetyFlagSettings, PortableSelfRoleGroup,
+    PortableSelfRoleOption, PortableSuggestionSettings, PortableXpSection, PortableXpSettings,
+    apply_guild_config_import, export_guild_config, preview_guild_config_import,
 };
 pub use types::{ConfigResponse, ConfigUpdateRequest, PatchField};
 

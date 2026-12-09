@@ -980,7 +980,7 @@ pub async fn role_organize(
         let cancelled = vec![container(
             Color::from_rgb(100, 116, 139),
             vec![
-                text("## Cancelled"),
+                text("## 🚫 Cancelled"),
                 text("No role positions were changed in Discord."),
             ],
         )];

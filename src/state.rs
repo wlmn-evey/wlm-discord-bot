@@ -471,6 +471,8 @@ pub struct AppState {
     pub scheduled_messages_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
     /// Per-guild locks serializing daily timezone-aware birthday announcement sweeps.
     pub birthday_announce_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
+    /// Per-guild locks serializing 60-second Ask a Mod SLA breach reminder sweeps.
+    pub ask_mod_sla_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
     /// Per-(member_id, action) rolling 1-hour rate limits for self-service donation claim requests & verifications.
     pub donation_claim_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
     /// Per-guild cooldown preventing repeated on-demand Givebutter API syncs during claim bursts.
@@ -486,6 +488,8 @@ pub struct AppState {
     pub invalid_webhook_signatures: Arc<DashMap<u64, VecDeque<Instant>>>,
     /// Per-guild rolling 60-second rate limit for dashboard bot nickname updates (5 / 60s).
     pub bot_nickname_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
+    /// Per-(guild_id, actor_user_id) rolling 5-minute rate limit for step-up challenge issuance (15 / 5m).
+    pub step_up_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
     /// Short-lived post-REST confirmation cache `(confirmed_at, nick)` to prevent stale-cache
     /// flicker before Discord's `GUILD_MEMBER_UPDATE` gateway event arrives.
     pub recent_bot_nicknames: Arc<DashMap<u64, (Instant, Option<String>)>>,
@@ -587,6 +591,7 @@ impl AppState {
             donation_reconcile_lock: Arc::new(Mutex::new(())),
             scheduled_messages_locks: Arc::new(DashMap::new()),
             birthday_announce_locks: Arc::new(DashMap::new()),
+            ask_mod_sla_locks: Arc::new(DashMap::new()),
             donation_claim_rate_limits: Arc::new(DashMap::new()),
             donation_live_sync_cooldowns: Arc::new(DashMap::new()),
             oauth_rate_limits: Arc::new(DashMap::new()),
@@ -594,6 +599,7 @@ impl AppState {
             rate_limit_audit_cooldowns: Arc::new(DashMap::new()),
             invalid_webhook_signatures: Arc::new(DashMap::new()),
             bot_nickname_rate_limits: Arc::new(DashMap::new()),
+            step_up_rate_limits: Arc::new(DashMap::new()),
             recent_bot_nicknames: Arc::new(DashMap::new()),
             recent_bot_nicknames_last_prune: Arc::new(AtomicU64::new(0)),
             public_qa_view_debounce: Arc::new(DashMap::new()),
@@ -653,6 +659,18 @@ impl AppState {
             &guild_id.to_string(),
             Duration::from_secs(60),
             BOT_NICKNAME_UPDATES_PER_MINUTE,
+            MAX_RATE_LIMIT_KEYS,
+        )
+    }
+
+    /// Enforce per-(guild, actor) rolling 5-minute rate limit for step-up challenge requests (15 / 5 min).
+    pub fn check_step_up_rate_limit(&self, guild_id: u64, actor_user_id: u64) -> Result<(), u64> {
+        let key = format!("{guild_id}:{actor_user_id}");
+        self.check_bounded_window_limit(
+            &self.step_up_rate_limits,
+            &key,
+            Duration::from_secs(300),
+            15,
             MAX_RATE_LIMIT_KEYS,
         )
     }
@@ -1009,6 +1027,13 @@ impl AppState {
 
     pub fn birthday_announce_lock_for(&self, guild_id: u64) -> Arc<Mutex<()>> {
         self.birthday_announce_locks
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn ask_mod_sla_lock_for(&self, guild_id: u64) -> Arc<Mutex<()>> {
+        self.ask_mod_sla_locks
             .entry(guild_id)
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
@@ -1605,9 +1630,13 @@ impl AppState {
         self.goose_lifecycle_locks.remove(&guild_id);
         self.scheduled_messages_locks.remove(&guild_id);
         self.birthday_announce_locks.remove(&guild_id);
+        self.ask_mod_sla_locks.remove(&guild_id);
         self.donation_live_sync_cooldowns.remove(&guild_id);
         self.invalid_webhook_signatures.remove(&guild_id);
         self.bot_nickname_rate_limits.remove(&guild_id.to_string());
+        let step_up_prefix = format!("{guild_id}:");
+        self.step_up_rate_limits
+            .retain(|k, _| !k.starts_with(&step_up_prefix));
         self.recent_bot_nicknames.remove(&guild_id);
         self.public_qa_view_debounce
             .retain(|(g, _, _), _| *g != guild_id);

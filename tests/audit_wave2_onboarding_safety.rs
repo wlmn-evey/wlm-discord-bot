@@ -438,6 +438,7 @@ fn pagination_clamps_out_of_range_pages_and_never_emits_duplicate_custom_ids() {
         last_message_at: "2026-12-01T12:00:00Z".into(),
         last_message_by: Some(42),
         last_staff_reply_at: None,
+        sla_reminded_at: None,
         created_at: "2026-12-01T12:00:00Z".into(),
         updated_at: "2026-12-01T12:00:00Z".into(),
     }];

@@ -549,6 +549,14 @@ async fn priv_01_audit_log_gdpr_summary_redaction_trigger_and_caller_hygiene() {
     assert_eq!(tomato_target_uid, Some(TARGET_UID as i64));
     assert_eq!(tomato_target_label, format!("User {uid_str}"));
 
+    let revoke_tok = common::request_test_step_up_token(
+        &router,
+        Some(GUILD_A),
+        &admin_a_cookie,
+        "session_revoke",
+        &TARGET_UID.to_string(),
+    )
+    .await;
     let revoke_resp = router
         .clone()
         .oneshot(
@@ -559,6 +567,10 @@ async fn priv_01_audit_log_gdpr_summary_redaction_trigger_and_caller_hygiene() {
                 ))
                 .header(header::COOKIE, &admin_a_cookie)
                 .header("x-requested-with", "fetch")
+                .header(
+                    wlm_discord_bot::api::routes::STEP_UP_TOKEN_HEADER,
+                    &revoke_tok,
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1027,6 +1039,14 @@ async fn sec_04_session_oracle_uncorrelated_revoke_bot_owner_immunity_and_dsr_is
         common::create_signed_member_session_cookie(&state, victim_portal_sid, VICTIM_UID, true)
             .await;
 
+    let probe_tok = common::request_test_step_up_token(
+        &router,
+        Some(GUILD_B),
+        &admin_b_cookie,
+        "session_revoke",
+        &VICTIM_UID.to_string(),
+    )
+    .await;
     let probe_resp = router
         .clone()
         .oneshot(
@@ -1037,6 +1057,10 @@ async fn sec_04_session_oracle_uncorrelated_revoke_bot_owner_immunity_and_dsr_is
                 ))
                 .header(header::COOKIE, &admin_b_cookie)
                 .header("x-requested-with", "fetch")
+                .header(
+                    wlm_discord_bot::api::routes::STEP_UP_TOKEN_HEADER,
+                    &probe_tok,
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1392,6 +1416,14 @@ async fn sec_04_session_oracle_uncorrelated_revoke_bot_owner_immunity_and_dsr_is
     );
 
     // Execute under Guild B must delete 0 sessions and leave all 3 unrelated sessions intact.
+    let exec_tok = common::request_test_step_up_token(
+        &router,
+        Some(GUILD_B),
+        &admin_b_cookie,
+        "privacy_erasure",
+        &erase_dsr_b.id.to_string(),
+    )
+    .await;
     let exec_resp = router
         .oneshot(
             Request::builder()
@@ -1402,6 +1434,10 @@ async fn sec_04_session_oracle_uncorrelated_revoke_bot_owner_immunity_and_dsr_is
                 ))
                 .header(header::COOKIE, &admin_b_cookie)
                 .header("x-requested-with", "fetch")
+                .header(
+                    wlm_discord_bot::api::routes::STEP_UP_TOKEN_HEADER,
+                    &exec_tok,
+                )
                 .body(Body::empty())
                 .unwrap(),
         )

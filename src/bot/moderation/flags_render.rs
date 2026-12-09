@@ -74,6 +74,16 @@ impl FlagsViewFilter {
         }
     }
 
+    pub fn glyph(self) -> &'static str {
+        match (self.active_only, self.severity) {
+            (Some(false), _) => "✅",
+            (Some(true), Some("red")) => "🚨",
+            (_, Some("yellow")) => "⚠️",
+            (Some(true), _) => "🚩",
+            _ => "📋",
+        }
+    }
+
     pub fn heading(self) -> &'static str {
         match self.key() {
             "active_red" => "Active Red Flags",
@@ -213,10 +223,15 @@ pub(super) async fn render_flags_card<'a>(
         chips.push(format!("Search: \"{}\"", truncate_chars(q, 32)));
     }
     let header_line = if chips.is_empty() {
-        format!("## 🚩 {} ({total} matching)", filter.heading())
+        format!(
+            "## {} {} ({total} matching)",
+            filter.glyph(),
+            filter.heading()
+        )
     } else {
         format!(
-            "## 🚩 {} ({total} matching)\n{}",
+            "## {} {} ({total} matching)\n{}",
+            filter.glyph(),
             filter.heading(),
             chips.join(" · ")
         )

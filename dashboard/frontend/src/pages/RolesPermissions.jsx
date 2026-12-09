@@ -13,6 +13,7 @@ import {
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import ConfirmDialog from '../components/ConfirmDialog';
+import { STEP_UP_HEADER_NAME } from '../components/StepUpConfirmModal';
 import ChannelAccessMatrix from '../components/roles/ChannelAccessMatrix';
 import ChannelOverwriteModal from '../components/roles/ChannelOverwriteModal';
 import PermissionConflictChecker from '../components/roles/PermissionConflictChecker';
@@ -347,17 +348,20 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     }
   };
 
-  const handleSubmitRoleEditor = async ({ mode, role, payload }) => {
+  const handleSubmitRoleEditor = async ({ mode, role, payload, stepUpToken }) => {
+    const stepUpHeaders = stepUpToken ? { [STEP_UP_HEADER_NAME]: stepUpToken } : {};
     try {
       if (mode === 'edit' && role) {
         const res = await apiFetch(`/api/roles/${role.id}`, {
           method: 'PATCH',
+          headers: stepUpHeaders,
           body: JSON.stringify(payload),
         });
         toast.success(`Updated @${res.role?.name || role.name} in Discord.`);
       } else {
         const res = await apiFetch('/api/roles', {
           method: 'POST',
+          headers: stepUpHeaders,
           body: JSON.stringify(payload),
         });
         if (res.position_warning) {
@@ -373,10 +377,11 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     }
   };
 
-  const handleCloneRole = async (sourceRoleId, payload) => {
+  const handleCloneRole = async (sourceRoleId, payload, { stepUpToken } = {}) => {
     try {
       const res = await apiFetch(`/api/roles/${sourceRoleId}/clone`, {
         method: 'POST',
+        headers: stepUpToken ? { [STEP_UP_HEADER_NAME]: stepUpToken } : {},
         body: JSON.stringify(payload),
       });
       if (res.position_warning || (res.overwrite_failures && res.overwrite_failures.length > 0)) {
@@ -392,7 +397,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     }
   };
 
-  const handleDeleteRole = async (role, { acknowledgeBotUsage = false } = {}) => {
+  const handleDeleteRole = async (role, { acknowledgeBotUsage = false, stepUpToken } = {}) => {
     try {
       const qs = new URLSearchParams({
         confirm: 'true',
@@ -400,6 +405,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
       });
       const res = await apiFetch(`/api/roles/${role.id}?${qs.toString()}`, {
         method: 'DELETE',
+        headers: stepUpToken ? { [STEP_UP_HEADER_NAME]: stepUpToken } : {},
       });
       toast.success(`Deleted role @${res.name || role.name} from Discord.`);
       if (focusedRoleId === role.id) {

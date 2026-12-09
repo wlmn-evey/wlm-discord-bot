@@ -240,6 +240,14 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
         .unwrap();
     assert_eq!(mod_on_admin.status(), StatusCode::FORBIDDEN);
 
+    let revoke_tok = common::request_test_step_up_token(
+        &router,
+        None,
+        &admin_cookie_1,
+        "session_revoke",
+        "5002",
+    )
+    .await;
     let force_revoke = router
         .clone()
         .oneshot(
@@ -248,6 +256,10 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
                 .uri("/api/admin/sessions/user/5002")
                 .header(header::COOKIE, &admin_cookie_1)
                 .header("x-requested-with", "fetch")
+                .header(
+                    wlm_discord_bot::api::routes::STEP_UP_TOKEN_HEADER,
+                    &revoke_tok,
+                )
                 .body(Body::empty())
                 .unwrap(),
         )

@@ -18,7 +18,7 @@ macro_rules! inquiry_select_sql {
             "staff_alert_channel_id, staff_alert_message_id, ",
             "claimed_by, claimed_at, closed_by, closed_at, close_summary, internal_note, ",
             "message_count, last_message_at, last_message_by, last_staff_reply_at, ",
-            "created_at, updated_at ",
+            "sla_reminded_at, created_at, updated_at ",
             "FROM ask_mod_threads ",
             $suffix
         )
@@ -498,7 +498,7 @@ pub async fn claim_inquiry(
                 "staff_alert_channel_id, staff_alert_message_id, ",
                 "claimed_by, claimed_at, closed_by, closed_at, close_summary, internal_note, ",
                 "message_count, last_message_at, last_message_by, last_staff_reply_at, ",
-                "created_at, updated_at"
+                "sla_reminded_at, created_at, updated_at"
             ))
             .bind(uid as i64)
             .bind(guild_id as i64)
@@ -519,7 +519,7 @@ pub async fn claim_inquiry(
                 "staff_alert_channel_id, staff_alert_message_id, ",
                 "claimed_by, claimed_at, closed_by, closed_at, close_summary, internal_note, ",
                 "message_count, last_message_at, last_message_by, last_staff_reply_at, ",
-                "created_at, updated_at"
+                "sla_reminded_at, created_at, updated_at"
             ))
             .bind(guild_id as i64)
             .bind(inquiry_id)
@@ -579,7 +579,7 @@ pub async fn close_inquiry(
         "staff_alert_channel_id, staff_alert_message_id, ",
         "claimed_by, claimed_at, closed_by, closed_at, close_summary, internal_note, ",
         "message_count, last_message_at, last_message_by, last_staff_reply_at, ",
-        "created_at, updated_at"
+        "sla_reminded_at, created_at, updated_at"
     ))
     .bind(next_status)
     .bind(actor_id as i64)
@@ -636,6 +636,7 @@ pub async fn reopen_inquiry(
         "    closed_by = NULL, ",
         "    closed_at = NULL, ",
         "    close_summary = NULL, ",
+        "    sla_reminded_at = NULL, ",
         "    updated_at = utc_now_iso() ",
         "WHERE guild_id = $2 AND id = $3 AND status IN ('resolved', 'closed') ",
         "RETURNING id, guild_id, author_id, topic, subject, initial_message, status, ",
@@ -643,7 +644,7 @@ pub async fn reopen_inquiry(
         "staff_alert_channel_id, staff_alert_message_id, ",
         "claimed_by, claimed_at, closed_by, closed_at, close_summary, internal_note, ",
         "message_count, last_message_at, last_message_by, last_staff_reply_at, ",
-        "created_at, updated_at"
+        "sla_reminded_at, created_at, updated_at"
     ))
     .bind(next_status)
     .bind(guild_id as i64)
@@ -680,7 +681,7 @@ pub async fn update_internal_note(
         "staff_alert_channel_id, staff_alert_message_id, ",
         "claimed_by, claimed_at, closed_by, closed_at, close_summary, internal_note, ",
         "message_count, last_message_at, last_message_by, last_staff_reply_at, ",
-        "created_at, updated_at"
+        "sla_reminded_at, created_at, updated_at"
     ))
     .bind(clean_note.as_deref())
     .bind(guild_id as i64)
@@ -941,4 +942,87 @@ pub async fn list_messages_paged(
     .await?;
 
     Ok((rows, total, effective_offset))
+}
+
+/// List open, unclaimed, unreminded Ask a Mod threads created at or before `cutoff_iso`
+/// (oldest first, bounded to 50 per sweep). Uses the partial index `idx_ask_mod_threads_sla_due`.
+pub async fn list_sla_overdue_unclaimed_threads(
+    pool: &PgPool,
+    guild_id: u64,
+    cutoff_iso: &str,
+) -> AskModResult<Vec<AskModThreadRow>> {
+    let rows: Vec<AskModThreadRow> = sqlx::query_as(inquiry_select_sql!(
+        "WHERE guild_id = $1 \
+           AND status = 'open' \
+           AND claimed_by IS NULL \
+           AND sla_reminded_at IS NULL \
+           AND author_id > 0 \
+           AND created_at <= $2 \
+         ORDER BY created_at ASC, id ASC \
+         LIMIT 50"
+    ))
+    .bind(guild_id as i64)
+    .bind(cutoff_iso)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Atomically claim the single-fire SLA reminder slot for an open, unclaimed, unreminded
+/// Ask a Mod thread row (`ask_mod_threads.id`). Returns `true` only when this call won
+/// the atomic transition from `sla_reminded_at IS NULL` to `now_iso`.
+pub async fn claim_sla_reminder(
+    pool: &PgPool,
+    guild_id: u64,
+    thread_id: i64,
+    now_iso: &str,
+) -> AskModResult<bool> {
+    let res = sqlx::query(
+        r#"
+        UPDATE ask_mod_threads
+        SET sla_reminded_at = $1,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $2
+          AND id = $3
+          AND status = 'open'
+          AND claimed_by IS NULL
+          AND sla_reminded_at IS NULL
+          AND author_id > 0
+        "#,
+    )
+    .bind(now_iso)
+    .bind(guild_id as i64)
+    .bind(thread_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Release a previously claimed SLA reminder slot ONLY if `sla_reminded_at` still equals
+/// `claimed_at_iso`. Intended exclusively for explicit transient pre-delivery Discord HTTP
+/// rejections (such as HTTP 429 or 5xx) so the next sweep retries without losing the alert.
+pub async fn release_sla_reminder(
+    pool: &PgPool,
+    guild_id: u64,
+    thread_id: i64,
+    claimed_at_iso: &str,
+) -> AskModResult<bool> {
+    let res = sqlx::query(
+        r#"
+        UPDATE ask_mod_threads
+        SET sla_reminded_at = NULL,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1
+          AND id = $2
+          AND status = 'open'
+          AND claimed_by IS NULL
+          AND sla_reminded_at = $3
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(thread_id)
+    .bind(claimed_at_iso)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
 }

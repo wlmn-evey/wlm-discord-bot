@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum_extra::extract::{CookieJar, SignedCookieJar};
 use futures_util::stream::{self, StreamExt};
 use serde::Serialize;
@@ -664,6 +664,8 @@ pub async fn revoke_admin_user_sessions(
     AdminAuth(admin): AdminAuth,
     State(state): State<AppState>,
     AxumPath(user_id_str): AxumPath<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Result<Json<RevokeUserSessionsResponse>, ApiError> {
     let gid = admin.require_guild_id()?;
     let is_primary = state.primary_guild_id().await == Some(gid);
@@ -676,6 +678,19 @@ pub async fn revoke_admin_user_sessions(
             "Only a Bot Owner can revoke a Bot Owner's sessions.",
         ));
     }
+
+    let step_up_token =
+        crate::api::routes::step_up::extract_step_up_token_from_headers_or_body(&headers, &body);
+    let target_id = uid_nz.get().to_string();
+    crate::api::routes::step_up::require_and_consume_step_up_token(
+        &state,
+        &admin,
+        gid,
+        db::step_up::StepUpAction::SessionRevoke,
+        &target_id,
+        step_up_token.as_deref(),
+    )
+    .await?;
     let revoked_count =
         db::sessions::revoke_guild_user_sessions(&state.pool, gid, is_primary, uid_nz.get())
             .await

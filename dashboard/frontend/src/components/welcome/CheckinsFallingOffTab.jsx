@@ -161,10 +161,10 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
       <div className="wlm-ledger rounded-xl bg-card p-5 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="font-display text-base font-bold text-ink flex items-center gap-2">
+            <h2 className="font-display text-base font-bold text-ink flex items-center gap-2">
               <EnvelopeIcon className="h-5 w-5 text-accent-ink" aria-hidden="true" />
               Automated Check-In DMs &amp; Falling-Off Detection
-            </h3>
+            </h2>
             <p className="text-xs text-ink-muted mt-0.5">
               Gently check in after approval (honoring GDPR opt-outs) and highlight quiet newcomers
               with 0 messages &amp; 0 XP.
@@ -322,7 +322,7 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
       {/* Recent Deliveries */}
       <div className="wlm-ledger rounded-xl bg-card overflow-hidden">
         <div className="px-5 py-3.5 border-b border-line flex items-center justify-between">
-          <h4 className="font-display text-sm font-bold text-ink">Recent Check-In Deliveries</h4>
+          <h3 className="font-display text-sm font-bold text-ink">Recent Check-In Deliveries</h3>
           <button
             type="button"
             onClick={loadOverview}

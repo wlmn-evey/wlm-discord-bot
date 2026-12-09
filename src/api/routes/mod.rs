@@ -37,6 +37,7 @@ mod roles_audit;
 mod roles_member;
 mod roles_studio;
 mod sam;
+pub mod step_up;
 mod suggestions;
 mod warnings;
 mod welcome_wagon;
@@ -116,8 +117,17 @@ pub use community::{
     TomatoLeaderDto, adjust_member_xp, get_community_stats,
 };
 pub use config::{
-    BotNicknameResponse, ConfigResponse, ConfigUpdateRequest, PatchField, UpdateBotNicknameRequest,
-    get_config, update_bot_nickname, update_config, validate_bot_nickname,
+    BotNicknameResponse, ConfigFieldChange, ConfigImportApplyResponse, ConfigImportPreviewResponse,
+    ConfigResponse, ConfigUpdateRequest, DiscordReferenceNames, MissingDiscordRef,
+    MissingRefPolicy, PORTABLE_CONFIG_FORMAT, PatchField, PortableAskModSettings,
+    PortableAutomodRule, PortableAutomodSection, PortableBirthdaySettings, PortableCensusCategory,
+    PortableCensusOption, PortableCensusSection, PortableCensusSettings, PortableCheckinSettings,
+    PortableEscalationTier, PortableGooseSettings, PortableGuildConfigV1, PortableGuildSettings,
+    PortableLevelReward, PortablePublicLeaderboardSettings, PortableQaSettings,
+    PortableRoleMultiplier, PortableSafetyFlagSettings, PortableSelfRoleGroup,
+    PortableSelfRoleOption, PortableSuggestionSettings, PortableXpSection, PortableXpSettings,
+    UpdateBotNicknameRequest, apply_guild_config_import, export_guild_config, get_config,
+    preview_guild_config_import, update_bot_nickname, update_config, validate_bot_nickname,
 };
 pub use config_regex::{
     SampleRegexCheck, TestPronounRegexRequest, TestPronounRegexResponse, test_pronoun_regex,
@@ -250,11 +260,12 @@ pub use overview::{
 };
 pub use owner::{
     DeleteNetworkQuery, DeleteNetworkResponse, NetworkPrivacyEraseQuery,
-    NetworkPrivacyEraseResponse, OwnerGuildDto, OwnerGuildsResponse, OwnerNetworkDto,
-    OwnerNetworksResponse, SetGuildNetworkRequest, SetGuildNetworkResponse,
+    NetworkPrivacyEraseResponse, OwnerCommandDiffResponse, OwnerGuildDto, OwnerGuildsResponse,
+    OwnerNetworkDto, OwnerNetworksResponse, SetGuildNetworkRequest, SetGuildNetworkResponse,
     SetPrimaryGuildResponse, action_owner_sync_commands, create_owner_network,
-    delete_owner_network, execute_owner_network_privacy_erasure, list_owner_guilds,
-    list_owner_networks, set_owner_guild_network, set_owner_primary_guild, update_owner_network,
+    delete_owner_network, execute_owner_network_privacy_erasure, get_owner_command_diff,
+    list_owner_guilds, list_owner_networks, set_owner_guild_network, set_owner_primary_guild,
+    update_owner_network,
 };
 pub use privacy::{
     AdminDsrArchiveResponse, AdminDsrDetailResponse, AdminDsrListItemDto, AdminDsrListQuery,
@@ -354,6 +365,12 @@ pub use sam::{
     SamChannelHistoryResponse, SamChannelReportDto, SamHistoryQuery, SamHistoryResponse,
     SamRefreshResponse, SamReportsResponse, export_sam_reports_csv, get_sam_channel_history,
     get_sam_history, get_sam_reports, refresh_sam_reports,
+};
+pub use step_up::{
+    RequestStepUpRequest, RequestStepUpResponse, STEP_UP_TOKEN_HEADER,
+    STEP_UP_TOKEN_HEADER_DISPLAY, extract_step_up_token_from_headers,
+    extract_step_up_token_from_headers_or_body, request_step_up_challenge,
+    require_and_consume_step_up_token,
 };
 pub use suggestions::{
     ModerateSuggestionRequest, SetupSuggestionPanelRequest, StaffSuggestionDto,

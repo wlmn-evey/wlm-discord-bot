@@ -20,6 +20,7 @@ import { ASK_MOD_TOPICS, topicLabel } from '../components/askmod/constants';
 import {
   AskModCloseModal,
   AskModDetailModal,
+  AskModSlaBadge,
   AskModStatusBadge,
 } from '../components/askmod/AskModModals';
 import AskModSettingsTab from '../components/askmod/AskModSettingsTab';
@@ -623,6 +624,9 @@ export default function AskAMod({ user }) {
                             <span className="text-xs px-2 py-0.5 rounded-md bg-ochre-bg text-ochre-ink border border-ochre-border font-semibold">
                               Needs Reply
                             </span>
+                          )}
+                          {item.sla_breached && (
+                            <AskModSlaBadge remindedAt={item.sla_reminded_at} />
                           )}
                         </div>
 

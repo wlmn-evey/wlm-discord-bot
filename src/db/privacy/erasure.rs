@@ -1120,6 +1120,20 @@ pub async fn preview_member_erasure_scoped(
             "Right to erasure",
         ),
         step(
+            "step_up_confirmation_tokens",
+            "Step-Up Re-Confirmation Tokens",
+            "hard_delete",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM step_up_confirmation_tokens WHERE actor_user_id = $1 OR (action_type = 'session_revoke' AND target_id = $1::text)",
+                "SELECT COUNT(*) FROM step_up_confirmation_tokens WHERE (actor_user_id = $1 OR (action_type = 'session_revoke' AND target_id = $1::text)) AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
             "activity",
             "Message Activity Counts",
             "hard_delete",
@@ -2054,6 +2068,15 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
         tx,
         "DELETE FROM xp_guild_reset_tokens WHERE requested_by = $1",
         "DELETE FROM xp_guild_reset_tokens WHERE requested_by = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let del_step_up_tokens = exec_guilds(
+        tx,
+        "DELETE FROM step_up_confirmation_tokens WHERE actor_user_id = $1 OR (action_type = 'session_revoke' AND target_id = $1::text)",
+        "DELETE FROM step_up_confirmation_tokens WHERE (actor_user_id = $1 OR (action_type = 'session_revoke' AND target_id = $1::text)) AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -3549,6 +3572,13 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
             "XP Reset Confirmation Tokens",
             "hard_delete",
             del_xp_reset_tokens,
+            "Right to erasure",
+        ),
+        step(
+            "step_up_confirmation_tokens",
+            "Step-Up Re-Confirmation Tokens",
+            "hard_delete",
+            del_step_up_tokens,
             "Right to erasure",
         ),
         step(

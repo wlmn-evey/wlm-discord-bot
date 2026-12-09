@@ -6,7 +6,7 @@ import {
   ExclamationTriangleIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import ConfirmDialog from '../ConfirmDialog';
+import StepUpConfirmModal from '../StepUpConfirmModal';
 import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
@@ -143,7 +143,7 @@ export default function RoleCloneModal({
     return payload;
   };
 
-  const executeClone = async (confirmAdministrator) => {
+  const executeClone = async (confirmAdministrator, stepUpToken = null) => {
     const payload = validateAndBuildPayload();
     if (!payload || !sourceRole) return;
     if (confirmAdministrator) {
@@ -152,7 +152,9 @@ export default function RoleCloneModal({
     try {
       setSaving(true);
       setError(null);
-      const res = await onClone?.(sourceRole.id, payload);
+      const res = stepUpToken
+        ? await onClone?.(sourceRole.id, payload, { stepUpToken })
+        : await onClone?.(sourceRole.id, payload);
       setConfirmAdminOpen(false);
       const hasWarnings =
         Boolean(res?.position_warning) ||
@@ -163,6 +165,9 @@ export default function RoleCloneModal({
         onClose?.();
       }
     } catch (err) {
+      if (err?.code === 'step_up_invalid' || err?.code === 'step_up_required') {
+        throw err;
+      }
       setConfirmAdminOpen(false);
       setError(err?.message || 'Could not clone role.');
     } finally {
@@ -469,15 +474,21 @@ export default function RoleCloneModal({
         </AnimatePresence>
       </ModalPortal>
 
-      <ConfirmDialog
+      <StepUpConfirmModal
         open={confirmAdminOpen}
+        actionType="role_grant_administrator"
+        targetId={sourceRole ? `clone:${sourceRole.id}` : ''}
         variant="danger"
         title="Clone role with Administrator?"
         description={`@${sourceRole?.name || 'This role'} holds Administrator. Cloning it creates a second role with full server control that bypasses all channel deny overwrites.`}
+        consequences={[
+          'The cloned role inherits full Discord Administrator permissions immediately.',
+          'Anyone assigned the cloned role will bypass all channel-level deny overwrites.',
+        ]}
         confirmLabel="Confirm & Clone Role"
         cancelLabel="Cancel"
         busy={saving}
-        onConfirm={() => executeClone(true)}
+        onConfirm={(token) => executeClone(true, token)}
         onCancel={() => setConfirmAdminOpen(false)}
       />
     </>
