@@ -3849,6 +3849,18 @@ async fn compute_grandfather_plan(
     plan
 }
 
+fn parse_optional_grandfather_role_id(
+    raw: Option<&str>,
+    field_name: &str,
+) -> Result<(Option<u64>, bool), ApiError> {
+    if let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty())
+        && db::rehearsal::is_staged_id(val)
+    {
+        return Ok((None, true));
+    }
+    Ok((parse_optional_snowflake(raw, field_name)?, false))
+}
+
 pub async fn preview_onboarding_grandfather_api(
     AdminAuth(staff): AdminAuth,
     State(state): State<AppState>,
@@ -3865,10 +3877,12 @@ pub async fn preview_onboarding_grandfather_api(
             ));
         }
     };
-    let target_role_override =
-        parse_optional_snowflake(payload.target_role_id.as_deref(), "target_role_id")?;
-    let unapproved_role_override =
-        parse_optional_snowflake(payload.unapproved_role_id.as_deref(), "unapproved_role_id")?;
+    let (target_role_override, _) =
+        parse_optional_grandfather_role_id(payload.target_role_id.as_deref(), "target_role_id")?;
+    let (unapproved_role_override, _) = parse_optional_grandfather_role_id(
+        payload.unapproved_role_id.as_deref(),
+        "unapproved_role_id",
+    )?;
     let (cutoff_dt, cutoff_iso) = parse_cutoff_or_now(payload.cutoff_before.as_deref())?;
 
     let gcfg = state.guild_config(gid).await;
@@ -4020,10 +4034,12 @@ pub async fn execute_onboarding_grandfather_api(
         }
     };
 
-    let target_role_override =
-        parse_optional_snowflake(payload.target_role_id.as_deref(), "target_role_id")?;
-    let unapproved_role_override =
-        parse_optional_snowflake(payload.unapproved_role_id.as_deref(), "unapproved_role_id")?;
+    let (target_role_override, target_role_is_staged) =
+        parse_optional_grandfather_role_id(payload.target_role_id.as_deref(), "target_role_id")?;
+    let (unapproved_role_override, _) = parse_optional_grandfather_role_id(
+        payload.unapproved_role_id.as_deref(),
+        "unapproved_role_id",
+    )?;
 
     if mode == "set_cutoff_only" {
         let outcome = execute_instant_grandfather_cutoff(
@@ -4049,6 +4065,13 @@ pub async fn execute_onboarding_grandfather_api(
                 marked_approved_count: outcome.marked_approved_count,
                 job: None,
             }),
+        ));
+    }
+
+    if target_role_is_staged {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Cannot start member role backfill with a staged role. Run Rehearsal Go Live to create the role in Discord first, or choose an existing live role.",
         ));
     }
 

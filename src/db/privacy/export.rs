@@ -609,6 +609,21 @@ pub async fn export_member_data_scoped_with_options(
                 FROM rehearsal_shadow_events WHERE actor_user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC, id DESC
             ) t",
         ),
+        (
+            "rehearsal_staged_actions",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, action_type, purpose, setting_key,
+                       display_name, preview_summary, status, created_at, applied_at,
+                       applied_resource_id
+                FROM rehearsal_staged_actions WHERE created_by = $1::text ORDER BY created_at DESC, id DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, action_type, purpose, setting_key,
+                       display_name, preview_summary, status, created_at, applied_at,
+                       applied_resource_id
+                FROM rehearsal_staged_actions WHERE created_by = $1::text AND guild_id = ANY($2) ORDER BY created_at DESC, id DESC
+            ) t",
+        ),
     ];
 
     for &(name, sql_all, sql_guilds) in guild_queries {
