@@ -15,6 +15,7 @@ pub mod levels;
 pub mod moderation;
 pub mod privacy;
 pub mod qa;
+pub mod rehearsal;
 pub mod sam;
 pub mod setup_cmd;
 pub mod status;
@@ -730,6 +731,7 @@ pub fn cleanup_departed_guild_state(state: &AppState, guild_id: u64, channel_ids
     flag_abuse::cleanup_guild_state(guild_id);
     levels::cleanup_guild_state(guild_id, channel_ids);
     qa::forum::cleanup_guild_state(guild_id, channel_ids);
+    rehearsal::cleanup_guild_state(guild_id);
     suggestions::cleanup_guild_state(guild_id);
 }
 

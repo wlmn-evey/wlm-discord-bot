@@ -225,16 +225,17 @@ async fn claim_level_bonus_coins_in_scope(
     Ok(true)
 }
 
-/// Same as `grant_level_rewards`, accepting raw `&Http` and `&Cache` so background tasks and
-/// cross-module bonus XP awards (e.g. Goose Blessings / Golden Goose Tomato) can trigger rewards.
-pub(crate) async fn grant_level_rewards_with_handles(
-    http: &serenity::Http,
+/// Read-only preview of milestone level role rewards (and optional Tomato Coin bonuses) crossed
+/// between `old_level` (exclusive) and `new_level` (inclusive) for Rehearsal Mode shadow logging.
+/// Performs ZERO Discord role mutations and ZERO database coin claims.
+pub async fn preview_level_rewards_with_handles(
     cache: &serenity::Cache,
     guild_id: GuildId,
     user_id: UserId,
     old_level: i64,
     new_level: i64,
     state: &AppState,
+    gcfg: &ResolvedGuildConfig,
 ) -> Vec<String> {
     let rewards = match db::levels::get_level_rewards_in_range(
         &state.pool,
@@ -249,7 +250,74 @@ pub(crate) async fn grant_level_rewards_with_handles(
     };
 
     let bot_id = cache.current_user().id;
+    let supporter_role_id = resolve_guild_supporter_role_id(state, guild_id.get(), gcfg).await;
+    let game_restricted = state
+        .is_privacy_restricted(guild_id.get(), user_id.get(), "game_participation")
+        .await;
+    let mut planned = Vec::new();
+
+    for reward in rewards {
+        if let Some(role_nz) = from_db_id(reward.role_id) {
+            let role_id = RoleId::new(role_nz.get());
+            let role_name_if_valid: Option<String> = cache.guild(guild_id).and_then(|guild| {
+                let role = guild.roles.get(&role_id)?;
+                validate_level_reward_role_in_guild(&guild, bot_id, role, gcfg, supporter_role_id)
+                    .ok()
+                    .map(|()| role.name.to_string())
+            });
+            if let Some(role_name) = role_name_if_valid {
+                planned.push(format!(
+                    "Grant Level {} milestone role @{role_name}",
+                    reward.level
+                ));
+            }
+        }
+        if reward.bonus_coins > 0 && !game_restricted {
+            let word = if reward.bonus_coins == 1 {
+                "Tomato Coin"
+            } else {
+                "Tomato Coins"
+            };
+            planned.push(format!(
+                "Award +{} {word} (Level {} milestone)",
+                format_with_commas(reward.bonus_coins),
+                reward.level
+            ));
+        }
+    }
+
+    planned
+}
+
+/// Same as `grant_level_rewards`, accepting raw `&Http` and `&Cache` so background tasks and
+/// cross-module bonus XP awards (e.g. Goose Blessings / Golden Goose Tomato) can trigger rewards.
+pub async fn grant_level_rewards_with_handles(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    user_id: UserId,
+    old_level: i64,
+    new_level: i64,
+    state: &AppState,
+) -> Vec<String> {
     let gcfg = state.guild_config(guild_id.get()).await;
+    if gcfg.rehearsal_mode {
+        return Vec::new();
+    }
+
+    let rewards = match db::levels::get_level_rewards_in_range(
+        &state.pool,
+        guild_id.get(),
+        old_level,
+        new_level,
+    )
+    .await
+    {
+        Ok(r) if !r.is_empty() => r,
+        _ => return Vec::new(),
+    };
+
+    let bot_id = cache.current_user().id;
     let supporter_role_id = resolve_guild_supporter_role_id(state, guild_id.get(), &gcfg).await;
     let game_restricted = state
         .is_privacy_restricted(guild_id.get(), user_id.get(), "game_participation")

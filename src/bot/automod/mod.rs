@@ -20,6 +20,9 @@ use crate::bot::moderation::{
     ModLogCard, clear_bot_ban_event, guild_member_is_staff_moderator, is_staff_moderator,
     mark_bot_ban_event, resolve_dm_privacy_url, send_mod_log_v2,
 };
+use crate::bot::rehearsal::{
+    DEFAULT_NOISY_DEBOUNCE_SECS, EVENT_AUTOMOD_TRIGGER, SEVERITY_WARNING, ShadowEventPayload,
+};
 use crate::bot::ui::{
     container, divider, safe_v2_text, send_v2_deferred, text, v2_channel_message,
 };
@@ -1007,61 +1010,71 @@ pub async fn evaluate_and_enforce_message_with_handles(
     // On member cache miss, fetch live member state and re-evaluate ALL rules with live roles so
     // staff / exempt-role members are never hit by mistake and higher-severity non-exempt hits
     // still enforce. Fail closed on transient REST errors or missing guild cache.
+    // In Rehearsal Mode, avoid extra REST lookups: trust gateway partial member roles when present
+    // and fail safe if neither cache nor partial member is available.
     let final_hits = if !snap.member_cached {
-        let live_member = match guild_id.member(http, msg.author.id).await {
-            Ok(member) => member,
-            Err(err) => {
+        if gcfg.rehearsal_mode {
+            if msg.member.is_none() {
+                return false;
+            }
+            initial_hits
+        } else {
+            let live_member = match guild_id.member(http, msg.author.id).await {
+                Ok(member) => member,
+                Err(err) => {
+                    warn!(
+                        guild_id = gid,
+                        user_id = uid,
+                        error = %err,
+                        "Skipping automod enforcement on member cache miss: failed to fetch live member"
+                    );
+                    return false;
+                }
+            };
+            let bot_uid = cache.current_user().id;
+            let Some((live_staff, live_roles, live_bot_above)) = cache.guild(guild_id).map(|g| {
+                let is_staff =
+                    guild_member_is_staff_moderator(&g, &live_member, &state.config, &gcfg);
+                let roles: Vec<u64> = live_member.roles.iter().map(|r| r.get()).collect();
+                let bot_top = g
+                    .members
+                    .get(&bot_uid)
+                    .and_then(|bm| top_role_rank(&g, &bm.roles));
+                let target_top = top_role_rank(&g, &live_member.roles);
+                let bot_above = g.owner_id != live_member.user.id
+                    && match (bot_top, target_top) {
+                        (Some(b), Some(t)) => b > t,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                (is_staff, roles, bot_above)
+            }) else {
                 warn!(
                     guild_id = gid,
                     user_id = uid,
-                    error = %err,
-                    "Skipping automod enforcement on member cache miss: failed to fetch live member"
+                    "Skipping automod enforcement on member cache miss: guild not cached to verify staff/hierarchy"
                 );
                 return false;
+            };
+            if live_staff {
+                return false;
             }
-        };
-        let bot_uid = cache.current_user().id;
-        let Some((live_staff, live_roles, live_bot_above)) = cache.guild(guild_id).map(|g| {
-            let is_staff = guild_member_is_staff_moderator(&g, &live_member, &state.config, &gcfg);
-            let roles: Vec<u64> = live_member.roles.iter().map(|r| r.get()).collect();
-            let bot_top = g
-                .members
-                .get(&bot_uid)
-                .and_then(|bm| top_role_rank(&g, &bm.roles));
-            let target_top = top_role_rank(&g, &live_member.roles);
-            let bot_above = g.owner_id != live_member.user.id
-                && match (bot_top, target_top) {
-                    (Some(b), Some(t)) => b > t,
-                    (Some(_), None) => true,
-                    _ => false,
-                };
-            (is_staff, roles, bot_above)
-        }) else {
-            warn!(
-                guild_id = gid,
-                user_id = uid,
-                "Skipping automod enforcement on member cache miss: guild not cached to verify staff/hierarchy"
-            );
-            return false;
-        };
-        if live_staff {
-            return false;
-        }
-        snap.role_ids = live_roles;
-        snap.bot_can_act_on_target = live_bot_above;
-        snap.member_cached = true;
+            snap.role_ids = live_roles;
+            snap.bot_can_act_on_target = live_bot_above;
+            snap.member_cached = true;
 
-        let eval_ctx = MessageEvalContext {
-            raw_content: &inspection_content,
-            mention_count,
-            channel_id: Some(msg.channel_id.get()),
-            parent_channel_id: snap.parent_channel_id,
-            category_id: snap.category_id,
-            role_ids: &snap.role_ids,
-            spam_window_counts: &spam_counter,
-        };
-        let (_norm, reeval_hits) = evaluate_rules(rules, &eval_ctx);
-        reeval_hits
+            let eval_ctx = MessageEvalContext {
+                raw_content: &inspection_content,
+                mention_count,
+                channel_id: Some(msg.channel_id.get()),
+                parent_channel_id: snap.parent_channel_id,
+                category_id: snap.category_id,
+                role_ids: &snap.role_ids,
+                spam_window_counts: &spam_counter,
+            };
+            let (_norm, reeval_hits) = evaluate_rules(rules, &eval_ctx);
+            reeval_hits
+        }
     } else {
         initial_hits
     };
@@ -1069,6 +1082,59 @@ pub async fn evaluate_and_enforce_message_with_handles(
     let Some(hit) = select_highest_severity_hit(final_hits) else {
         return false;
     };
+
+    if gcfg.rehearsal_mode {
+        let (actor_name, channel_name, mod_log_name) = cache
+            .guild(guild_id)
+            .map(|g| {
+                let actor = g
+                    .members
+                    .get(&msg.author.id)
+                    .map(|m| m.display_name().to_string())
+                    .unwrap_or_else(|| msg.author.display_name().to_string());
+                let ch = g
+                    .viewable_channels
+                    .get(&ChannelId::new(msg.channel_id.get()))
+                    .map(|c| c.base.name.to_string())
+                    .or_else(|| {
+                        g.threads
+                            .iter()
+                            .find(|t| t.id.get() == msg.channel_id.get())
+                            .map(|t| t.base.name.to_string())
+                    })
+                    .unwrap_or_else(|| format!("channel-{}", msg.channel_id.get()));
+                let ml = gcfg.mod_log_channel_id.and_then(|cid| {
+                    g.viewable_channels
+                        .get(&ChannelId::new(cid))
+                        .map(|c| c.base.name.to_string())
+                });
+                (actor, ch, ml)
+            })
+            .unwrap_or_else(|| {
+                (
+                    msg.author.display_name().to_string(),
+                    format!("channel-{}", msg.channel_id.get()),
+                    None,
+                )
+            });
+        let payload = engine::build_automod_rehearsal_shadow_event(
+            gid,
+            uid,
+            &actor_name,
+            msg.channel_id.get(),
+            &channel_name,
+            mod_log_name.as_deref(),
+            is_edit,
+            &hit,
+        );
+        crate::bot::rehearsal::record_shadow_event_with_debounce(
+            state,
+            &payload,
+            Duration::from_secs(DEFAULT_NOISY_DEBOUNCE_SECS),
+        )
+        .await;
+        return false;
+    }
 
     // Serialize enforcement per `(guild_id, user_id)` so concurrent burst messages cannot log
     // duplicate cases, multiply escalation scores, or race into 404 kick/ban panic cards (`MOD-09`).
@@ -2070,6 +2136,29 @@ pub async fn on_member_join_raid_check(ctx: &serenity::Context, member: &Member,
         return;
     }
     if !raid.alert_on_join {
+        return;
+    }
+    let gcfg = state.guild_config(gid).await;
+    if gcfg.rehearsal_mode {
+        let display_name = member.display_name().to_string();
+        let payload = ShadowEventPayload::new(
+            gid,
+            EVENT_AUTOMOD_TRIGGER,
+            SEVERITY_WARNING,
+            format!("Raid Mode join alert would post for @{display_name}"),
+        )
+        .actor(member.user.id.get(), &display_name)
+        .channel(gcfg.mod_log_channel_id)
+        .planned_actions(vec![
+            "Post Raid Mode Join Alert card in #mod-log".to_string(),
+        ])
+        .blocked_reason("Rehearsal Mode active: zero mod-log alerts posted.");
+        crate::bot::rehearsal::record_shadow_event_with_debounce(
+            state,
+            &payload,
+            Duration::from_secs(DEFAULT_NOISY_DEBOUNCE_SECS),
+        )
+        .await;
         return;
     }
     let uid = member.user.id.get();

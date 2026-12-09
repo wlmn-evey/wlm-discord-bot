@@ -18,9 +18,10 @@ use crate::db::guilds::ResolvedGuildConfig;
 use crate::state::AppState;
 
 pub use checkins::{
-    FallingOffSweepResult, JOB_CHECKIN_DMS, JOB_FALLING_OFF, handle_checkin_interaction,
-    post_welcome_escalation_card, run_falling_off_sweep_once, spawn_checkin_dm_task,
-    spawn_falling_off_task,
+    FallingOffSweepResult, JOB_CHECKIN_DMS, JOB_FALLING_OFF, build_falling_off_shadow_event,
+    build_welcome_checkin_dm_shadow_event, handle_checkin_interaction,
+    post_welcome_escalation_card, run_checkin_dm_tick_for_guild, run_falling_off_sweep_once,
+    spawn_checkin_dm_task, spawn_falling_off_task,
 };
 pub use commands::{
     build_batch_graduation_celebration_v2, build_graduation_celebration_v2, graduate, ungraduate,
@@ -28,8 +29,8 @@ pub use commands::{
 pub use newmembers::newmembers;
 pub use newmembers_actions::handle_suggest_quick_grad_interaction;
 pub use tasks::{
-    SuggestReportError, run_suggest_graduates_once, spawn_graduation_queue_task,
-    spawn_suggest_graduates_task,
+    SuggestReportError, build_welcome_graduation_shadow_event, run_suggest_graduates_once,
+    spawn_graduation_queue_task, spawn_suggest_graduates_task,
 };
 
 static GRADUATIONS_IN_FLIGHT: LazyLock<DashSet<(u64, u64)>> = LazyLock::new(DashSet::new);

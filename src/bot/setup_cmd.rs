@@ -164,6 +164,25 @@ pub async fn setup(ctx: BotContext<'_>) -> Result<(), BotError> {
         .await
         .map(|s| s.message_xp_enabled || s.voice_xp_enabled || s.reaction_xp_enabled)
         .unwrap_or(false);
+    let rehearsal_url = gcfg
+        .rehearsal_mode
+        .then(|| crate::bot::dashboard_guild_url(&state, gid, "rehearsal"))
+        .flatten();
+    let rehearsal_diag_line = if gcfg.rehearsal_mode {
+        let (staged_res, shadow_res) = tokio::join!(
+            db::rehearsal::count_pending_staged_actions(&state.pool, gid),
+            db::rehearsal::summarize_shadow_events(&state.pool, gid),
+        );
+        let staged_pending = staged_res.unwrap_or(0);
+        let shadow_total = shadow_res.map(|s| s.total_events).unwrap_or(0);
+        Some(crate::bot::rehearsal::format_rehearsal_diagnostic_line(
+            shadow_total,
+            staged_pending,
+            rehearsal_url.as_deref(),
+        ))
+    } else {
+        None
+    };
 
     struct PreflightSnapshot {
         guild_name: String,
@@ -475,9 +494,14 @@ pub async fn setup(ctx: BotContext<'_>) -> Result<(), BotError> {
         Color::GOLD
     };
 
+    let rehearsal_banner = rehearsal_diag_line
+        .as_deref()
+        .map(|line| format!("\n{line}"))
+        .unwrap_or_default();
+
     let mut children = vec![
         text(format!(
-            "## 🛠️ {bot_name} Setup Preflight — {}\n{setup_badge} · **{}** members ({} synced) · Mode: `{}`\n*{}*",
+            "## 🛠️ {bot_name} Setup Preflight — {}\n{setup_badge} · **{}** members ({} synced) · Mode: `{}`{rehearsal_banner}\n*{}*",
             snap.guild_name,
             snap.total_members,
             snap.cached_members,
@@ -505,12 +529,20 @@ pub async fn setup(ctx: BotContext<'_>) -> Result<(), BotError> {
     ];
 
     if let Some(config_url) = crate::bot::dashboard_guild_url(&state, gid, "configuration") {
-        children.push(divider());
-        children.push(button_row(vec![
+        let mut buttons = vec![
             CreateButton::new_link(config_url)
                 .label("Open Setup & Settings")
                 .emoji(unicode_emoji("⚙️")),
-        ]));
+        ];
+        if let Some(ref reh_url) = rehearsal_url {
+            buttons.push(
+                CreateButton::new_link(reh_url.clone())
+                    .label("Open Rehearsal Studio")
+                    .emoji(unicode_emoji("🧪")),
+            );
+        }
+        children.push(divider());
+        children.push(button_row(buttons));
         children.push(text(
             "-# Use the Staff Dashboard wizard to map existing roles/channels, configure grandfathering, and toggle optional modules.",
         ));

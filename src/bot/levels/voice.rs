@@ -20,7 +20,7 @@ use crate::state::{AppState, VoiceXpSession, ensure_bounded_throttled_capacity};
 
 use super::exclusions::is_channel_xp_excluded_for_config;
 use super::reactions::announce_passive_level_up;
-use super::rewards::grant_level_rewards_with_handles;
+use super::rewards::{grant_level_rewards_with_handles, preview_level_rewards_with_handles};
 
 const VOICE_XP_GUILD_CONCURRENCY: usize = 4;
 const MAX_DEPARTED_SETTLE_RETRY_ATTEMPTS: u8 = 10;
@@ -306,22 +306,36 @@ async fn settle_session_intervals(
                 && let Some((http, cache)) = discord
             {
                 let uid_obj = UserId::new(user_id);
-                let unlocked = grant_level_rewards_with_handles(
-                    http,
-                    cache,
-                    guild_id,
-                    uid_obj,
-                    outcome.old_level,
-                    outcome.new_level,
-                    state,
-                )
-                .await;
+                let unlocked = if gcfg.rehearsal_mode {
+                    preview_level_rewards_with_handles(
+                        cache,
+                        guild_id,
+                        uid_obj,
+                        outcome.old_level,
+                        outcome.new_level,
+                        state,
+                        gcfg,
+                    )
+                    .await
+                } else {
+                    grant_level_rewards_with_handles(
+                        http,
+                        cache,
+                        guild_id,
+                        uid_obj,
+                        outcome.old_level,
+                        outcome.new_level,
+                        state,
+                    )
+                    .await
+                };
                 announce_passive_level_up(
                     http,
                     cache,
                     state,
                     guild_id,
                     uid_obj,
+                    outcome.old_level,
                     outcome.new_level,
                     outcome.total_xp,
                     &unlocked,

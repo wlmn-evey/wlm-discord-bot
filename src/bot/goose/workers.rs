@@ -13,6 +13,7 @@ use crate::db::goose::{
     GOOSE_BLESSING_FALLBACK_COINS, GOOSE_BLESSING_XP_AWARD, GooseAmmoType, GooseRampageRow,
     GooseRandomActionType, GooseSettingsRow, MAX_END_RAMPAGE_FAILURES, pick_goose_action,
 };
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::from_db_id;
 use crate::state::{AppState, DiscordHandle};
 
@@ -131,11 +132,22 @@ pub async fn run_goose_rampage_tick(state: &AppState) {
         .await;
 }
 
+/// Returns `true` when automated Goose rampage worker ticks may execute for a guild.
+/// Suppressed during Rehearsal Mode to prevent unprompted public chaos actions or Gazette posts.
+pub fn should_run_goose_worker_for_guild(gcfg: &ResolvedGuildConfig) -> bool {
+    !gcfg.rehearsal_mode
+}
+
 async fn run_goose_rampage_tick_for_guild(
     state: &AppState,
     discord: &DiscordHandle,
     guild_id: u64,
 ) {
+    let gcfg = state.guild_config(guild_id).await;
+    if !should_run_goose_worker_for_guild(&gcfg) {
+        return;
+    }
+
     let lock = state.goose_lifecycle_lock_for(guild_id);
     let _guard = lock.lock().await;
     let _ = db::jobs::record_run(&state.pool, guild_id, JOB_GOOSE_RAMPAGE).await;
@@ -573,4 +585,24 @@ async fn execute_scheduled_random_action(
         total_actions = updated_rampage.total_actions,
         "Executed scheduled Goose chaos action"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot::goose::should_trigger_natural_goose_spawn;
+
+    #[test]
+    fn rehearsal_mode_suppresses_goose_workers_and_natural_spawns() {
+        let mut gcfg = ResolvedGuildConfig {
+            rehearsal_mode: false,
+            ..Default::default()
+        };
+        assert!(should_run_goose_worker_for_guild(&gcfg));
+        assert!(should_trigger_natural_goose_spawn(&gcfg, true, 0.25));
+
+        gcfg.rehearsal_mode = true;
+        assert!(!should_run_goose_worker_for_guild(&gcfg));
+        assert!(!should_trigger_natural_goose_spawn(&gcfg, true, 1.0));
+    }
 }

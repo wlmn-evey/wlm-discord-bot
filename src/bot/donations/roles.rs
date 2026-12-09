@@ -985,6 +985,35 @@ async fn resync_supporter_role_with_handle(
         return false;
     }
 
+    if gcfg.rehearsal_mode {
+        let role_name =
+            crate::bot::role_display_name(cache, guild_id_obj, Some(role_nz.get()), "Supporter");
+        let member_name = cache
+            .guild(guild_id_obj)
+            .and_then(|g| {
+                g.members
+                    .get(&user_id_obj)
+                    .map(|m| m.display_name().to_string())
+            })
+            .unwrap_or_else(|| format!("Member {uid}"));
+        let payload = crate::bot::rehearsal::ShadowEventPayload::new(
+            guild_id,
+            crate::bot::rehearsal::EVENT_SUPPORTER_GRANT,
+            crate::bot::rehearsal::SEVERITY_ACTION,
+            format!("Would grant @{role_name} to verified supporter {member_name}"),
+        )
+        .actor(uid, &member_name)
+        .planned_actions(vec![format!("Assign @{role_name} ({audit_reason})")])
+        .blocked_reason("Rehearsal Mode active: zero Discord role edits performed.");
+        crate::bot::rehearsal::record_shadow_event_with_debounce(
+            state,
+            &payload,
+            std::time::Duration::from_secs(crate::bot::rehearsal::DEFAULT_NOISY_DEBOUNCE_SECS),
+        )
+        .await;
+        return false;
+    }
+
     match http
         .add_member_role(guild_id_obj, user_id_obj, rid, Some(audit_reason))
         .await

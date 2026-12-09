@@ -14,6 +14,10 @@ use serenity::{
 use tracing::{info, warn};
 
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
+use crate::bot::rehearsal::{
+    EVENT_MISSED_JOIN_RECONCILE, MAX_SWEEP_SAMPLE_EVENTS, SEVERITY_ACTION,
+    SEVERITY_CIRCUIT_BREAKER, SEVERITY_INFO, SEVERITY_WARNING, ShadowEventPayload,
+};
 use crate::bot::ui::{container, divider, text, v2_channel_message};
 use crate::config::AppConfig;
 use crate::db;
@@ -258,6 +262,211 @@ pub fn evaluate_reconcile_sweep_plan(
         batch_limit: total_candidates.min(RECONCILE_MAX_BATCH_PER_PASS),
         truncated,
     }
+}
+
+/// Candidate metadata passed into [`build_reconcile_shadow_events`] during Rehearsal Mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileRehearsalCandidate {
+    pub user_id: u64,
+    pub display_name: String,
+    pub action: MissedJoinAction,
+}
+
+/// Resolved role and channel display labels for missed-join reconciliation shadow logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileRehearsalLabels {
+    pub member_role_name: String,
+    pub unapproved_role_name: String,
+    pub new_in_town_role_name: Option<String>,
+    pub waiting_room_name: String,
+    pub waiting_room_channel_id: Option<u64>,
+    pub mod_log_channel_id: Option<u64>,
+}
+
+/// Build the summary `missed_join_reconcile` shadow event plus up to [`MAX_SWEEP_SAMPLE_EVENTS`]
+/// per-member sample events for a Rehearsal Mode sweep (pure, zero side effects).
+pub fn build_reconcile_shadow_events(
+    guild_id: u64,
+    trigger: &str,
+    policy: ExistingMemberPolicy,
+    is_first_boot: bool,
+    candidates: &[ReconcileRehearsalCandidate],
+    labels: &ReconcileRehearsalLabels,
+) -> Vec<ShadowEventPayload> {
+    let plan = evaluate_reconcile_sweep_plan(policy, candidates.len(), is_first_boot);
+    let would_unapprove = candidates
+        .iter()
+        .filter(|c| c.action == MissedJoinAction::AssignUnapproved)
+        .count();
+    let would_approve = candidates
+        .iter()
+        .filter(|c| c.action == MissedJoinAction::AutoApprove)
+        .count();
+    let member_role = &labels.member_role_name;
+    let unapproved_role = &labels.unapproved_role_name;
+    let waiting_room = &labels.waiting_room_name;
+    let summary_channel = labels.waiting_room_channel_id.or(labels.mod_log_channel_id);
+
+    let (summary_event, sample_severity, sample_blocked) = match plan {
+        ReconcileSweepPlan::NoCandidates => (
+            ShadowEventPayload::new(
+                guild_id,
+                EVENT_MISSED_JOIN_RECONCILE,
+                SEVERITY_INFO,
+                format!(
+                    "Missed-join reconciliation dry-run ({trigger}) found 0 candidates requiring onboarding (policy: {}).",
+                    policy.as_str()
+                ),
+            )
+            .channel(summary_channel)
+            .planned_actions(vec![
+                "All evaluated members are already approved, in waiting room, or grandfathered."
+                    .to_string(),
+            ])
+            .blocked_reason(
+                "Rehearsal Mode active: zero role mutations, welcome queue inserts, or DMs sent.",
+            ),
+            SEVERITY_INFO,
+            "Rehearsal Mode active: zero role mutations, welcome queue inserts, or DMs sent.",
+        ),
+        ReconcileSweepPlan::AuditOnly { would_affect } => (
+            ShadowEventPayload::new(
+                guild_id,
+                EVENT_MISSED_JOIN_RECONCILE,
+                SEVERITY_INFO,
+                format!(
+                    "Missed-join reconciliation dry-run ({trigger}) found {would_affect} candidate(s) ({would_unapprove} waiting-room, {would_approve} auto-approve) under audit_only policy."
+                ),
+            )
+            .channel(summary_channel)
+            .planned_actions(vec![
+                format!("Audit-only policy active: would log {would_affect} candidate(s) with zero role changes"),
+                format!("Would assign @{unapproved_role} to {would_unapprove} and auto-approve {would_approve} if enforced"),
+            ])
+            .blocked_reason(
+                "Rehearsal Mode active (and audit_only policy): zero role mutations, welcome queue inserts, or DMs sent.",
+            ),
+            SEVERITY_INFO,
+            "Rehearsal Mode active (audit_only policy): zero role mutations, welcome queue inserts, or DMs sent.",
+        ),
+        ReconcileSweepPlan::CircuitBreakerTripped {
+            would_affect,
+            reason,
+        } => (
+            ShadowEventPayload::new(
+                guild_id,
+                EVENT_MISSED_JOIN_RECONCILE,
+                SEVERITY_CIRCUIT_BREAKER,
+                format!("Missed-join reconciliation circuit breaker tripped ({trigger}): {reason}"),
+            )
+            .channel(labels.mod_log_channel_id.or(labels.waiting_room_channel_id))
+            .planned_actions(vec![
+                format!(
+                    "Detected {would_affect} candidate(s): {would_unapprove} waiting-room, {would_approve} auto-approve"
+                ),
+                "Circuit breaker paused sweep; would alert staff in #mod-log".to_string(),
+                "Run Instant Grandfathering Cutoff before Go Live to protect pre-existing members."
+                    .to_string(),
+            ])
+            .blocked_reason(
+                "Safety circuit breaker tripped and Rehearsal Mode active: zero role mutations, welcome queue inserts, DMs, or alerts sent.",
+            ),
+            SEVERITY_WARNING,
+            "Safety circuit breaker tripped and Rehearsal Mode active: zero changes performed.",
+        ),
+        ReconcileSweepPlan::Proceed {
+            batch_limit,
+            truncated,
+        } => {
+            let mut actions = Vec::new();
+            if would_unapprove > 0 {
+                actions.push(format!(
+                    "Assign @{unapproved_role} and post waiting-room greeting in #{waiting_room} for {would_unapprove} member(s)"
+                ));
+            }
+            if would_approve > 0 {
+                actions.push(format!(
+                    "Auto-approve {would_approve} compliant member(s) -> @{member_role}"
+                ));
+            }
+            if truncated {
+                actions.push(format!(
+                    "Pass would cap execution at {batch_limit} of {} candidates and drain remainder on subsequent ticks",
+                    candidates.len()
+                ));
+            }
+            (
+                ShadowEventPayload::new(
+                    guild_id,
+                    EVENT_MISSED_JOIN_RECONCILE,
+                    SEVERITY_ACTION,
+                    format!(
+                        "Missed-join reconciliation dry-run ({trigger}) classified {} candidate(s): {would_unapprove} -> @{unapproved_role}, {would_approve} -> auto-approve @{member_role}.",
+                        candidates.len()
+                    ),
+                )
+                .channel(summary_channel)
+                .planned_actions(actions)
+                .blocked_reason(
+                    "Rehearsal Mode active: zero role mutations, welcome queue inserts, or DMs sent.",
+                ),
+                SEVERITY_ACTION,
+                "Rehearsal Mode active: zero role mutations, welcome queue inserts, or DMs sent.",
+            )
+        }
+    };
+
+    let mut events = Vec::with_capacity(1 + candidates.len().min(MAX_SWEEP_SAMPLE_EVENTS));
+    events.push(summary_event);
+
+    for cand in candidates.iter().take(MAX_SWEEP_SAMPLE_EVENTS) {
+        let (summary, planned) = match cand.action {
+            MissedJoinAction::AssignUnapproved => (
+                format!(
+                    "Would assign @{unapproved_role} and post greeting in #{waiting_room} for {} (missed join)",
+                    cand.display_name
+                ),
+                vec![
+                    format!("Assign @{unapproved_role}"),
+                    format!("Post waiting-room pronoun greeting in #{waiting_room}"),
+                ],
+            ),
+            MissedJoinAction::AutoApprove => {
+                let mut steps = vec![
+                    format!("Assign @{member_role}"),
+                    format!("Remove @{unapproved_role} (if held)"),
+                ];
+                if let Some(ref nit) = labels.new_in_town_role_name {
+                    steps.push(format!(
+                        "Assign @{nit} and enqueue in Welcome Wagon (if newcomer)"
+                    ));
+                }
+                steps.push("Send welcome approval DM".to_string());
+                (
+                    format!(
+                        "Would auto-approve {} -> @{member_role} (compliant nickname during missed-join sweep)",
+                        cand.display_name
+                    ),
+                    steps,
+                )
+            }
+            MissedJoinAction::Skip => continue,
+        };
+        events.push(
+            ShadowEventPayload::new(
+                guild_id,
+                EVENT_MISSED_JOIN_RECONCILE,
+                sample_severity,
+                summary,
+            )
+            .actor(cand.user_id, &cand.display_name)
+            .channel(labels.waiting_room_channel_id)
+            .planned_actions(planned)
+            .blocked_reason(sample_blocked),
+        );
+    }
+
+    events
 }
 
 /// Safety overlap before `last_reconciled_at` so joins occurring right around a crash/disconnect
@@ -596,6 +805,7 @@ pub fn trigger_missed_join_reconciliation(
 /// deep-clones full `serenity::Member` structs or re-locks Serenity's guild cache per member.
 struct ReconcileMemberProjection {
     user_id: UserId,
+    display_name: String,
     roles: Vec<RoleId>,
     server_nick: Option<String>,
     is_pending: bool,
@@ -608,6 +818,7 @@ impl ReconcileMemberProjection {
     fn from_member(member: &Member) -> Self {
         Self {
             user_id: member.user.id,
+            display_name: member.display_name().to_string(),
             roles: member.roles.to_vec(),
             server_nick: member
                 .nick
@@ -631,6 +842,7 @@ struct GuildMetaSnapshot {
     role_positions: HashMap<RoleId, i16>,
     role_names: HashMap<RoleId, String>,
     role_permissions: HashMap<RoleId, Permissions>,
+    waiting_room_name: String,
     cached_members: Vec<ReconcileMemberProjection>,
     bot_cached: bool,
     cache_incomplete: bool,
@@ -815,6 +1027,7 @@ pub async fn reconcile_missed_joins_once(
     let unapproved_role = RoleId::new(unapproved_role_raw);
     let bot_user_id = cache.current_user().id;
 
+    let effective_allow_rest = allow_rest_fallback && !gcfg.rehearsal_mode;
     let missing_tolerance = if trigger == "startup_fallback" {
         0
     } else {
@@ -827,7 +1040,7 @@ pub async fn reconcile_missed_joins_once(
         let bot_cached = guild.members.contains_key(&bot_user_id);
         let cache_incomplete = !bot_cached
             || (cached_member_count == 0 && total_member_count > 0)
-            || (allow_rest_fallback
+            || (effective_allow_rest
                 && (cached_member_count as u64).saturating_add(missing_tolerance)
                     < total_member_count);
 
@@ -840,9 +1053,14 @@ pub async fn reconcile_missed_joins_once(
             role_names.insert(r.id, r.name.to_string());
             role_permissions.insert(r.id, r.permissions);
         }
+        let waiting_room_name = gcfg
+            .approval_waiting_room_channel_id
+            .and_then(|cid| guild.viewable_channels.get(&ChannelId::new(cid)))
+            .map(|ch| ch.base.name.to_string())
+            .unwrap_or_else(|| "waiting-room".to_string());
 
         // Only project cached members when we will actually scan them locally (no full `Member` cloning).
-        let cached_members = if !(cache_incomplete && allow_rest_fallback) && bot_cached {
+        let cached_members = if !(cache_incomplete && effective_allow_rest) && bot_cached {
             guild
                 .members
                 .iter()
@@ -859,6 +1077,7 @@ pub async fn reconcile_missed_joins_once(
             role_positions,
             role_names,
             role_permissions,
+            waiting_room_name,
             cached_members,
             bot_cached,
             cache_incomplete,
@@ -868,7 +1087,7 @@ pub async fn reconcile_missed_joins_once(
     };
 
     let members: Vec<ReconcileMemberProjection> = if snapshot.cache_incomplete
-        && allow_rest_fallback
+        && effective_allow_rest
     {
         info!(
             guild_id = gid,
@@ -934,7 +1153,7 @@ pub async fn reconcile_missed_joins_once(
         gcfg: &gcfg,
     };
 
-    let mut candidates: Vec<(UserId, Option<DateTime<Utc>>, MissedJoinAction)> = members
+    let mut candidates: Vec<(UserId, String, Option<DateTime<Utc>>, MissedJoinAction)> = members
         .iter()
         .filter_map(|m| {
             let input = reconcile_ctx.build_input_from_projection(m);
@@ -946,17 +1165,99 @@ pub async fn reconcile_missed_joins_once(
                 policy,
                 grandfather_cutoff,
             );
-            (action != MissedJoinAction::Skip).then_some((m.user_id, input.joined_at, action))
+            (action != MissedJoinAction::Skip).then_some((
+                m.user_id,
+                m.display_name.clone(),
+                input.joined_at,
+                action,
+            ))
         })
         .collect();
 
     // Oldest joiners first so waiting-room greetings appear in chronological join order.
-    candidates.sort_by_key(|(uid, joined, _)| {
+    candidates.sort_by_key(|(uid, _, joined, _)| {
         (
             joined.map(|dt| dt.timestamp()).unwrap_or(i64::MAX),
             uid.get(),
         )
     });
+
+    if gcfg.rehearsal_mode {
+        // Avoid flooding the Shadow Log on 2-minute periodic ticks while always logging
+        // startup/chunk/hourly sweeps and debounced candidate snapshots.
+        let should_log = if candidates.is_empty() {
+            trigger != "periodic"
+                && crate::bot::rehearsal::try_claim_shadow_debounce(
+                    gid,
+                    EVENT_MISSED_JOIN_RECONCILE,
+                    None,
+                    Duration::from_secs(600),
+                )
+        } else {
+            let window = if trigger == "periodic" {
+                Duration::from_secs(300)
+            } else {
+                Duration::from_secs(30)
+            };
+            crate::bot::rehearsal::try_claim_shadow_debounce(
+                gid,
+                EVENT_MISSED_JOIN_RECONCILE,
+                None,
+                window,
+            )
+        };
+        if should_log {
+            let labels = ReconcileRehearsalLabels {
+                member_role_name: snapshot
+                    .role_names
+                    .get(&member_role)
+                    .cloned()
+                    .unwrap_or_else(|| "Member".to_string()),
+                unapproved_role_name: snapshot
+                    .role_names
+                    .get(&unapproved_role)
+                    .cloned()
+                    .unwrap_or_else(|| "Unapproved".to_string()),
+                new_in_town_role_name: gcfg.welcome_new_in_town_role_id.map(|rid| {
+                    snapshot
+                        .role_names
+                        .get(&RoleId::new(rid))
+                        .cloned()
+                        .unwrap_or_else(|| "New In Town".to_string())
+                }),
+                waiting_room_name: snapshot.waiting_room_name.clone(),
+                waiting_room_channel_id: gcfg.approval_waiting_room_channel_id,
+                mod_log_channel_id: gcfg.mod_log_channel_id,
+            };
+            let rehearsal_candidates: Vec<ReconcileRehearsalCandidate> = candidates
+                .iter()
+                .map(|(uid, name, _, action)| ReconcileRehearsalCandidate {
+                    user_id: uid.get(),
+                    display_name: name.clone(),
+                    action: *action,
+                })
+                .collect();
+            let events = build_reconcile_shadow_events(
+                gid,
+                trigger,
+                policy,
+                last_reconciled_at.is_none(),
+                &rehearsal_candidates,
+                &labels,
+            );
+            for ev in &events {
+                crate::bot::rehearsal::record_shadow_event(state, ev).await;
+            }
+        }
+        info!(
+            guild_id = gid,
+            trigger,
+            candidates = candidates.len(),
+            policy = policy.as_str(),
+            "Rehearsal Mode missed-join reconciliation dry-run complete (zero mutations)"
+        );
+        return true;
+    }
 
     let plan =
         evaluate_reconcile_sweep_plan(policy, candidates.len(), last_reconciled_at.is_none());
@@ -971,11 +1272,11 @@ pub async fn reconcile_missed_joins_once(
         ReconcileSweepPlan::AuditOnly { would_affect } => {
             let would_unapprove = candidates
                 .iter()
-                .filter(|(_, _, a)| *a == MissedJoinAction::AssignUnapproved)
+                .filter(|(_, _, _, a)| *a == MissedJoinAction::AssignUnapproved)
                 .count();
             let would_approve = candidates
                 .iter()
-                .filter(|(_, _, a)| *a == MissedJoinAction::AutoApprove)
+                .filter(|(_, _, _, a)| *a == MissedJoinAction::AutoApprove)
                 .count();
             info!(
                 guild_id = gid,
@@ -1071,7 +1372,7 @@ pub async fn reconcile_missed_joins_once(
     let mut auto_approved = 0usize;
     let mut had_failures = false;
 
-    for (idx, (user_id, _, _)) in candidates.into_iter().take(batch_limit).enumerate() {
+    for (idx, (user_id, _, _, _)) in candidates.into_iter().take(batch_limit).enumerate() {
         if state.shutdown.is_cancelled() {
             return false;
         }
@@ -1978,5 +2279,83 @@ mod tests {
             false,
             &gcfg
         ));
+    }
+
+    #[test]
+    fn rehearsal_reconcile_shadow_events_cover_assign_auto_approve_and_circuit_breaker() {
+        let labels = ReconcileRehearsalLabels {
+            member_role_name: "Member".to_string(),
+            unapproved_role_name: "Waiting".to_string(),
+            new_in_town_role_name: Some("Fresh Faces".to_string()),
+            waiting_room_name: "waiting-room".to_string(),
+            waiting_room_channel_id: Some(701),
+            mod_log_channel_id: Some(702),
+        };
+
+        let empty = build_reconcile_shadow_events(
+            99,
+            "startup_fallback",
+            ExistingMemberPolicy::NewJoinsOnly,
+            true,
+            &[],
+            &labels,
+        );
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].severity, SEVERITY_INFO);
+        assert_eq!(empty[0].event_type, EVENT_MISSED_JOIN_RECONCILE);
+
+        let mixed: Vec<ReconcileRehearsalCandidate> = (1..=12u64)
+            .map(|i| ReconcileRehearsalCandidate {
+                user_id: i,
+                display_name: format!("Joiner {i}"),
+                action: if i % 2 == 0 {
+                    MissedJoinAction::AutoApprove
+                } else {
+                    MissedJoinAction::AssignUnapproved
+                },
+            })
+            .collect();
+        let proceed = build_reconcile_shadow_events(
+            99,
+            "guild_members_chunk",
+            ExistingMemberPolicy::NewJoinsOnly,
+            false,
+            &mixed,
+            &labels,
+        );
+        assert_eq!(proceed.len(), 1 + MAX_SWEEP_SAMPLE_EVENTS);
+        assert_eq!(proceed[0].severity, SEVERITY_ACTION);
+        assert!(
+            proceed[1]
+                .planned_actions
+                .iter()
+                .any(|a| a.contains("Assign @Waiting"))
+        );
+        assert!(
+            proceed[2]
+                .planned_actions
+                .iter()
+                .any(|a| a.contains("Assign @Member"))
+        );
+
+        // First-boot > 25 trips safety circuit breaker
+        let huge: Vec<ReconcileRehearsalCandidate> = (1..=30u64)
+            .map(|i| ReconcileRehearsalCandidate {
+                user_id: i,
+                display_name: format!("Backlog {i}"),
+                action: MissedJoinAction::AssignUnapproved,
+            })
+            .collect();
+        let tripped = build_reconcile_shadow_events(
+            99,
+            "startup_fallback",
+            ExistingMemberPolicy::EnforceAll,
+            true,
+            &huge,
+            &labels,
+        );
+        assert_eq!(tripped.len(), 1 + MAX_SWEEP_SAMPLE_EVENTS);
+        assert_eq!(tripped[0].severity, SEVERITY_CIRCUIT_BREAKER);
+        assert_eq!(tripped[1].severity, SEVERITY_WARNING);
     }
 }

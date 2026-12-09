@@ -586,6 +586,25 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
     };
     let scope_line =
         format!("🌐 {network_label} · 🍅 Tomato: **{tomato_scope_label}**{tomato_players_part}");
+    let rehearsal_line = if gcfg.rehearsal_mode {
+        let (staged_res, shadow_res) = tokio::join!(
+            db::rehearsal::count_pending_staged_actions(&state.pool, gid),
+            db::rehearsal::summarize_shadow_events(&state.pool, gid),
+        );
+        let staged_pending = staged_res.unwrap_or(0);
+        let shadow_total = shadow_res.map(|s| s.total_events).unwrap_or(0);
+        let rehearsal_url = crate::bot::dashboard_guild_url(&state, gid, "rehearsal");
+        format!(
+            "\n{}",
+            crate::bot::rehearsal::format_rehearsal_diagnostic_line(
+                shadow_total,
+                staged_pending,
+                rehearsal_url.as_deref(),
+            )
+        )
+    } else {
+        String::new()
+    };
     let queue_line = format!(
         "🚩 {active_flags_str} open flags · 🔒 {active_locks_str} locked channels · ⏳ **{waiting_count}** waiting (+{stranded_count} roleless) · 🎓 {pending_grads_str} queued grads"
     );
@@ -599,7 +618,7 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         accent,
         vec![
             text(format!(
-                "## 🩺 {bot_name} & Server Health\n{status_headline}\n**Uptime:** `{uptime_str}` · **Ping:** `{ping_str}` · **Member Sync:** {cache_line}\n{scope_line}"
+                "## 🩺 {bot_name} & Server Health\n{status_headline}\n**Uptime:** `{uptime_str}` · **Ping:** `{ping_str}` · **Member Sync:** {cache_line}\n{scope_line}{rehearsal_line}"
             )),
             divider(),
             text(format!(

@@ -5,6 +5,9 @@ use serenity::{ChannelId, Color, CreateAllowedMentions, GuildId, RoleId, UserId}
 use tracing::{error, info, warn};
 
 use crate::bot::moderation::check_member_hierarchy_in_guild;
+use crate::bot::rehearsal::{
+    EVENT_WELCOME_GRADUATION, SEVERITY_ACTION, SEVERITY_INFO, ShadowEventPayload,
+};
 use crate::bot::ui::{
     button_row, container, divider, safe_v2_text, text, unicode_emoji, v2_channel_message,
 };
@@ -29,6 +32,56 @@ pub enum SuggestReportError {
         total_chunks: usize,
         detail: String,
     },
+}
+
+/// Build the `welcome_graduation` Quiet Observation shadow event for a Rehearsal Mode
+/// graduation suggestions sweep (pure, zero side effects).
+pub fn build_welcome_graduation_shadow_event(
+    guild_id: u64,
+    threshold: i64,
+    new_in_town_role_name: &str,
+    report_channel_id: Option<u64>,
+    report_channel_name: &str,
+    candidates: &[(u64, String, i64)],
+) -> ShadowEventPayload {
+    let total = candidates.len();
+    if total == 0 {
+        return ShadowEventPayload::new(
+            guild_id,
+            EVENT_WELCOME_GRADUATION,
+            SEVERITY_INFO,
+            format!(
+                "Daily graduation check scanned @{new_in_town_role_name}; 0 members at or above {threshold} messages."
+            ),
+        )
+        .channel(report_channel_id)
+        .planned_actions(vec![
+            "No graduation suggestions report would be posted today.".to_string(),
+        ])
+        .blocked_reason("Rehearsal Mode active: zero graduation reports posted to Discord.");
+    }
+
+    let mut actions = vec![format!(
+        "Post graduation suggestions card for {total} @{new_in_town_role_name} member(s) in #{report_channel_name}"
+    )];
+    for (_, name, count) in candidates.iter().take(5) {
+        actions.push(format!("Suggest graduating {name} ({count} messages)"));
+    }
+    if total > 5 {
+        actions.push(format!("...and {} more eligible member(s)", total - 5));
+    }
+
+    ShadowEventPayload::new(
+        guild_id,
+        EVENT_WELCOME_GRADUATION,
+        SEVERITY_ACTION,
+        format!(
+            "Daily graduation check found {total} @{new_in_town_role_name} member(s) ready to graduate ({threshold}+ messages)."
+        ),
+    )
+    .channel(report_channel_id)
+    .planned_actions(actions)
+    .blocked_reason("Rehearsal Mode active: zero graduation reports posted to Discord.")
 }
 
 /// Daily task suggesting active New In Town members ready for graduation.
@@ -132,6 +185,66 @@ pub async fn run_suggest_graduates_once(
     };
 
     let threshold = gcfg.welcome_graduation_threshold;
+
+    if gcfg.rehearsal_mode {
+        let role_id = RoleId::new(new_in_town_raw);
+        let Some((nit_role_name, report_channel_id, report_channel_name, new_members)) =
+            cache.guild(GuildId::new(guild_id)).map(|g| {
+                let nit_name = g
+                    .roles
+                    .get(&role_id)
+                    .map(|r| r.name.to_string())
+                    .unwrap_or_else(|| "New In Town".to_string());
+                let rep_cid = gcfg
+                    .welcome_wagon_report_channel_id
+                    .filter(|&cid| crate::bot::channel_belongs_to_guild(cache, guild_id, cid));
+                let rep_name = rep_cid
+                    .and_then(|cid| g.viewable_channels.get(&ChannelId::new(cid)))
+                    .map(|ch| ch.base.name.to_string())
+                    .unwrap_or_else(|| "welcome-wagon".to_string());
+                let members: Vec<(u64, String)> = g
+                    .members
+                    .iter()
+                    .filter(|m| !m.user.bot() && m.roles.contains(&role_id))
+                    .map(|m| (m.user.id.get(), m.display_name().to_string()))
+                    .collect();
+                (nit_name, rep_cid, rep_name, members)
+            })
+        else {
+            return Err(SuggestReportError::DiscordFailed(
+                "Guild is not cached yet.".into(),
+            ));
+        };
+
+        let counts = db::activity::get_all_message_counts(&state.pool, guild_id)
+            .await
+            .map_err(|err| SuggestReportError::DatabaseFailed(err.to_string()))?;
+
+        let mut suggestions: Vec<(u64, String, i64)> = new_members
+            .into_iter()
+            .filter_map(|(uid, name)| {
+                let count = counts.get(&uid).copied().unwrap_or(0);
+                (count >= threshold).then_some((uid, name, count))
+            })
+            .collect();
+        suggestions.sort_by_key(|a| std::cmp::Reverse(a.2));
+
+        let payload = build_welcome_graduation_shadow_event(
+            guild_id,
+            threshold,
+            &nit_role_name,
+            report_channel_id,
+            &report_channel_name,
+            &suggestions,
+        );
+        crate::bot::rehearsal::record_shadow_event(state, &payload).await;
+        info!(
+            guild_id,
+            suggested = suggestions.len(),
+            "Rehearsal Mode graduation suggestion dry-run recorded (zero Discord posts)"
+        );
+        return Ok(suggestions.len());
+    }
 
     let report_channel = gcfg
         .welcome_wagon_report_channel_id
@@ -329,6 +442,39 @@ async fn process_graduation_queue_once(
             return;
         }
     };
+
+    if gcfg.rehearsal_mode {
+        let nit_role_name = crate::bot::role_display_name(
+            cache,
+            GuildId::new(guild_id_raw),
+            gcfg.welcome_new_in_town_role_id,
+            "New In Town",
+        );
+        let payload = ShadowEventPayload::new(
+            guild_id_raw,
+            EVENT_WELCOME_GRADUATION,
+            SEVERITY_ACTION,
+            format!(
+                "Graduation queue has {} pending member(s); suppressed @{nit_role_name} removal in Rehearsal Mode.",
+                pending.len()
+            ),
+        )
+        .channel(gcfg.welcome_wagon_report_channel_id)
+        .planned_actions(vec![format!(
+            "Remove @{nit_role_name} and mark {} queued member(s) as graduated",
+            pending.len()
+        )])
+        .blocked_reason(
+            "Rehearsal Mode active: zero role removals, queue mutations, or audit logs performed.",
+        );
+        crate::bot::rehearsal::record_shadow_event_with_debounce(
+            state,
+            &payload,
+            Duration::from_secs(900),
+        )
+        .await;
+        return;
+    }
 
     let guild_id = GuildId::new(guild_id_raw);
     let role_id = RoleId::new(new_in_town_raw);
@@ -555,5 +701,47 @@ async fn process_graduation_queue_once(
                 warn!(guild_id = guild_id_raw, user_id = uid, error = %err, "Transient error graduating queued user; will retry next tick");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rehearsal_graduation_shadow_event_formats_empty_and_candidates() {
+        let empty = build_welcome_graduation_shadow_event(
+            10,
+            50,
+            "Fresh Faces",
+            Some(400),
+            "welcome-chat",
+            &[],
+        );
+        assert_eq!(empty.event_type, EVENT_WELCOME_GRADUATION);
+        assert_eq!(empty.severity, SEVERITY_INFO);
+        assert!(empty.summary.contains("0 members"));
+
+        let cands = vec![
+            (1, "Harper (she/they)".to_string(), 62),
+            (2, "Sam (he/him)".to_string(), 51),
+        ];
+        let ready = build_welcome_graduation_shadow_event(
+            10,
+            50,
+            "Fresh Faces",
+            Some(400),
+            "welcome-chat",
+            &cands,
+        );
+        assert_eq!(ready.severity, SEVERITY_ACTION);
+        assert!(ready.summary.contains("2 @Fresh Faces"));
+        assert!(ready.planned_actions.iter().any(|a| a.contains("Harper")));
+        assert!(
+            ready
+                .blocked_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Rehearsal Mode"))
+        );
     }
 }

@@ -27,12 +27,15 @@ pub use commands::{approve, pronouns, setup_waiting_room};
 pub use enforcement::{
     ENFORCEMENT_CIRCUIT_BREAKER_MAX_COUNT, ENFORCEMENT_CIRCUIT_BREAKER_MAX_PERCENT,
     ENFORCEMENT_CIRCUIT_BREAKER_MIN_HOLDERS, ENFORCEMENT_DIGEST_THRESHOLD, EnforcementMemberInput,
-    EnforcementSweepDecision, evaluate_enforcement_sweep_decision,
-    should_revert_member_for_pronouns, spawn_enforce_pronouns_task,
+    EnforcementRehearsalLabels, EnforcementRehearsalTarget, EnforcementSweepDecision,
+    build_pronoun_enforcement_shadow_events, evaluate_enforcement_sweep_decision,
+    run_pronoun_enforcement_once, should_revert_member_for_pronouns, spawn_enforce_pronouns_task,
 };
 pub use events::{
-    OnboardOutcome, evaluate_member_update_auto_approve_policy, on_interaction_create,
-    on_member_join, on_member_update, onboard_unapproved_member, should_onboard_unapproved_member,
+    OnboardOutcome, RehearsalJoinOutcome, RehearsalNicknameOutcome, build_member_join_shadow_event,
+    build_nickname_update_shadow_event, evaluate_member_update_auto_approve_policy,
+    on_interaction_create, on_member_join, on_member_update, onboard_unapproved_member,
+    should_onboard_unapproved_member,
 };
 pub use pronouns::{
     build_pronoun_nickname, matches_pronoun_policy, post_waiting_room_panel, pronoun_buttons_row,
@@ -40,7 +43,8 @@ pub use pronouns::{
 };
 pub use reconcile::{
     ExistingMemberPolicy, JOB_ONBOARDING_RECONCILE, MemberOnboardingInput, MissedJoinAction,
-    RECONCILE_CIRCUIT_BREAKER_THRESHOLD, RECONCILE_MAX_BATCH_PER_PASS, ReconcileSweepPlan,
+    RECONCILE_CIRCUIT_BREAKER_THRESHOLD, RECONCILE_MAX_BATCH_PER_PASS, ReconcileRehearsalCandidate,
+    ReconcileRehearsalLabels, ReconcileSweepPlan, build_reconcile_shadow_events,
     classify_member_for_reconciliation, classify_member_for_reconciliation_with_policy,
     evaluate_reconcile_sweep_plan, is_member_at_or_above_bot, is_member_grandfathered,
     is_member_grandfathered_for_access, is_member_stranded_roleless,
