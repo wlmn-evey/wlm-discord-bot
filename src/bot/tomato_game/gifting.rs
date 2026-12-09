@@ -4,7 +4,7 @@ use serenity::{Color, CreateAllowedMentions, Member};
 use crate::bot::busy::{ChannelBusyLevel, channel_busy_level, spawn_auto_delete};
 use crate::bot::levels::format_with_commas;
 use crate::bot::moderation::invoker_display_name;
-use crate::bot::ui::{container, send_v2_deferred, text};
+use crate::bot::ui::{container, prefix_semantic_glyph, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::tomato::{
@@ -138,7 +138,8 @@ async fn send_deferred_rejection(
     msg: impl Into<String>,
 ) -> Result<(), BotError> {
     super::refund_user_cooldown(ctx);
-    let card = vec![container(Color::DARK_GREY, vec![text(msg.into())])];
+    let body = prefix_semantic_glyph(Color::GOLD, &msg.into());
+    let card = vec![container(Color::DARK_GREY, vec![text(body)])];
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
 }

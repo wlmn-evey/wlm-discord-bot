@@ -38,8 +38,8 @@ pub use events::{
     should_onboard_unapproved_member,
 };
 pub use pronouns::{
-    build_pronoun_nickname, matches_pronoun_policy, post_waiting_room_panel, pronoun_buttons_row,
-    resolve_pronoun_config,
+    build_pronoun_nickname, build_waiting_room_card, matches_pronoun_policy,
+    post_waiting_room_panel, pronoun_buttons_row, resolve_pronoun_config,
 };
 pub use reconcile::{
     ExistingMemberPolicy, JOB_ONBOARDING_RECONCILE, MemberOnboardingInput, MissedJoinAction,

@@ -9,8 +9,8 @@ use serenity::{
 use tracing::warn;
 
 use crate::bot::ui::{
-    button_row, container, divider, edit_v2_deferred, safe_v2_text, send_v2_deferred,
-    spawn_ephemeral_click_notice, text, update_v2_component,
+    button_row, container, divider, edit_v2_deferred, prefix_semantic_glyph, safe_v2_text,
+    send_v2_deferred, spawn_ephemeral_click_notice, text, update_v2_component,
 };
 use crate::bot::{BotContext, BotError, audit_entry_for_user};
 use crate::db;
@@ -316,7 +316,7 @@ pub async fn delnote(
         let revoked = vec![container(
             Color::ORANGE,
             vec![text(
-                "Your moderator permissions changed, so nothing was deleted.",
+                "⚠️ **Permissions Changed**\nYour moderator permissions changed, so nothing was deleted.",
             )],
         )];
         let _ = update_v2_component(ctx.http(), &comp, revoked, CreateAllowedMentions::new()).await;
@@ -333,7 +333,9 @@ pub async fn delnote(
                 Color::BLURPLE,
                 format!("ℹ️ Staff note **#{id}** was already deleted."),
             ),
-            NoteDeleteOutcome::Forbidden(msg) => (Color::ORANGE, msg.to_string()),
+            NoteDeleteOutcome::Forbidden(msg) => {
+                (Color::ORANGE, prefix_semantic_glyph(Color::ORANGE, msg))
+            }
         };
     let done_card = vec![container(color, vec![text(result_text)])];
     let _ = update_v2_component(ctx.http(), &comp, done_card, CreateAllowedMentions::new()).await;

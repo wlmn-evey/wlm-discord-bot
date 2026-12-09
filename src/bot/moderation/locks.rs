@@ -222,8 +222,11 @@ async fn render_locks_card<'a>(
         safe_v2_text(&lines, 3_200)
     };
 
+    let heading_glyph = if count > 0 { "🔒" } else { "✅" };
     let mut children = vec![
-        text(format!("## 🔒 Locked Channels & Threads ({count})")),
+        text(format!(
+            "## {heading_glyph} Locked Channels & Threads ({count})"
+        )),
         divider(),
         text(body),
     ];

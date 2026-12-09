@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::Duration as ChronoDuration;
 use poise::serenity_prelude as serenity;
@@ -126,7 +126,15 @@ pub(super) async fn build_sam_digest_card<'a>(
     let baseline_7d = db::sam::baseline_channel_scores_days_ago(pool, guild_id.get(), 7)
         .await
         .unwrap_or_default();
+    render_sam_digest_card(reports, &baseline_7d, cadence_label)
+}
 
+/// Pure Components V2 renderer for the SAM Channel Health Digest card.
+pub fn render_sam_digest_card<'a>(
+    reports: &[SamChannelReport],
+    baseline_7d: &HashMap<u64, i64>,
+    cadence_label: &str,
+) -> (Vec<CreateComponent<'a>>, bool) {
     let total = reports.len();
     let avg = if total > 0 {
         reports.iter().map(|r| r.health_score).sum::<i64>() as f64 / total as f64
@@ -172,9 +180,14 @@ pub(super) async fn build_sam_digest_card<'a>(
         .join("\n");
 
     let ch_word = if total == 1 { "channel" } else { "channels" };
+    let status_badge = if has_alert {
+        "⚠️ Attention Needed"
+    } else {
+        "✅ All Steady"
+    };
     let mut children = vec![
         text(format!(
-            "## 📊 SAM Channel Health Digest\n**{total}** {ch_word} checked · Avg **{avg:.1}/100** · **{quiet_count}** quiet · **{missing_topics}** missing topic"
+            "## 📊 SAM Channel Health Digest\n{status_badge} · **{total}** {ch_word} checked · Avg **{avg:.1}/100** · **{quiet_count}** quiet · **{missing_topics}** missing topic"
         )),
         divider(),
     ];

@@ -11,7 +11,8 @@ use serenity::{
 };
 
 use crate::bot::ui::{
-    button_row, container, divider, pagination_row, safe_v2_text, select_row, text, unicode_emoji,
+    button_row, container, divider, pagination_row, prefix_semantic_glyph, safe_v2_text,
+    select_row, text, unicode_emoji,
 };
 use crate::db::qa::{QaAnswerRow, QaCategoryRow, QaPendingAnswerRow, QaQuestionRow, QaTagRow};
 use crate::serde_snowflake::{from_db_id, truncate_chars};
@@ -160,10 +161,11 @@ pub fn build_info_card<'a>(
     title: impl Into<String>,
     body: impl Into<String>,
 ) -> Vec<CreateComponent<'a>> {
+    let heading = prefix_semantic_glyph(accent, &title.into());
     vec![container(
         accent,
         vec![
-            text(format!("### {}", title.into())),
+            text(format!("### {heading}")),
             divider(),
             text(safe_v2_text(&body.into(), 3_500)),
         ],
@@ -1189,7 +1191,7 @@ pub fn build_mod_alert_question_resolved<'a>(
         "approved" => (Color::DARK_GREEN, "✅ Approved"),
         "rejected" => (Color::RED, "❌ Rejected"),
         "closed" => (Color::DARK_GREY, "🔒 Closed"),
-        _ => (Color::GOLD, "Updated"),
+        _ => (Color::GOLD, "⚠️ Updated"),
     };
     let reason_line = question
         .moderation_reason
@@ -1266,7 +1268,7 @@ pub fn build_mod_alert_answer_resolved<'a>(
     let (accent, verb) = match answer.status.as_str() {
         "approved" => (Color::DARK_GREEN, "✅ Approved"),
         "rejected" => (Color::RED, "❌ Rejected"),
-        _ => (Color::GOLD, "Updated"),
+        _ => (Color::GOLD, "⚠️ Updated"),
     };
     let reason_line = answer
         .moderation_reason

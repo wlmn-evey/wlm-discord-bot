@@ -21,9 +21,11 @@ pub use modals::{
     modal_text_input, modal_text_input_with_min,
 };
 pub use v2::{
-    V2_MAX_COMPONENTS, V2_MAX_TEXT_CHARS, button_row, container, disable_button_in_v2_components,
-    divider, enforce_v2_text_budget, large_divider, pagination_row, revoked_access_card,
-    safe_v2_text, section_button, section_thumb, select_row, spacer, text,
+    SemanticTone, V2_MAX_COMPONENTS, V2_MAX_TEXT_CHARS, button_row, container,
+    disable_button_in_v2_components, divider, enforce_v2_text_budget, has_leading_status_glyph,
+    is_status_glyph_char, large_divider, pagination_row, prefix_semantic_glyph,
+    revoked_access_card, safe_v2_text, section_button, section_thumb, select_row, semantic_card,
+    semantic_glyph_for_color, spacer, text,
 };
 
 /// Upper bound (14m) on interactive V2 component collector lifetime, safely under Discord's
