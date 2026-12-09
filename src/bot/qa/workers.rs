@@ -157,7 +157,7 @@ pub async fn run_qa_escalation_sweep(state: &AppState) -> usize {
     total_escalated
 }
 
-async fn run_qa_escalation_sweep_for_guild(state: &AppState, guild_id: u64) -> usize {
+pub async fn run_qa_escalation_sweep_for_guild(state: &AppState, guild_id: u64) -> usize {
     let cfg = match qa::get_settings(&state.pool, guild_id).await {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -177,6 +177,70 @@ async fn run_qa_escalation_sweep_for_guild(state: &AppState, guild_id: u64) -> u
     let Some(helper_ch) = cfg.helper_channel_id.and_then(from_db_id) else {
         return 0;
     };
+
+    let gcfg = state.guild_config(guild_id).await;
+    if gcfg.rehearsal_mode {
+        if !crate::bot::channel_belongs_to_guild(&handle.cache, guild_id, helper_ch.get()) {
+            return 0;
+        }
+        let ch_label = handle
+            .cache
+            .guild(GuildId::new(guild_id))
+            .and_then(|g| {
+                g.viewable_channels
+                    .get(&ChannelId::new(helper_ch.get()))
+                    .map(|ch| format!("#{}", ch.base.name))
+            })
+            .unwrap_or_else(|| format!("#{}", helper_ch.get()));
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut planned: Vec<String> = Vec::new();
+        for &(level, hours, _action, label) in ESCALATION_TIERS {
+            let Ok(stale) =
+                qa::find_stale_unanswered_questions(&state.pool, guild_id, hours, level, 15).await
+            else {
+                continue;
+            };
+            for q in stale {
+                if !seen_ids.insert(q.id) {
+                    continue;
+                }
+                if planned.len() < crate::bot::rehearsal::MAX_SWEEP_SAMPLE_EVENTS {
+                    planned.push(format!(
+                        "Post Level {level} Q&A escalation for #{} ({label}) in {ch_label}",
+                        q.id
+                    ));
+                }
+            }
+        }
+        if !seen_ids.is_empty() {
+            let count = seen_ids.len();
+            let q_word = if count == 1 { "question" } else { "questions" };
+            let payload = crate::bot::rehearsal::ShadowEventPayload::new(
+                guild_id,
+                "qa_escalation",
+                crate::bot::rehearsal::SEVERITY_ACTION,
+                format!("Would escalate {count} unanswered Q&A {q_word} to {ch_label}"),
+            )
+            .channel(Some(helper_ch.get()))
+            .planned_actions(planned)
+            .blocked_reason(
+                "Rehearsal Mode active: zero Discord pings posted; escalation tiers not marked in DB.",
+            );
+            crate::bot::rehearsal::record_shadow_event_with_debounce(
+                state,
+                &payload,
+                Duration::from_secs(1_800),
+            )
+            .await;
+            info!(
+                guild_id,
+                stale_count = count,
+                "Rehearsal Mode: suppressed Q&A stale escalation sweep (zero DB escalations recorded)"
+            );
+        }
+        return 0;
+    }
+
     if !crate::bot::verify_channel_belongs_to_guild(
         &handle.http,
         Some(&handle.cache),

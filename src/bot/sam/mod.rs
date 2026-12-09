@@ -16,7 +16,7 @@ pub use appraisal::{
     spawn_daily_appraisal_task,
 };
 pub use commands::sam_report;
-pub use digest::{SamDigestCadence, sam_digest};
+pub use digest::{SamDigestCadence, maybe_post_scheduled_sam_digest, sam_digest};
 pub use exclusions::sam_exclude;
 pub use history_commands::{sam_channel, sam_history};
 

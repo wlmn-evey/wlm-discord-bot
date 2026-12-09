@@ -220,6 +220,74 @@ async fn load_splatted_role_id(state: &AppState, guild_id: u64) -> Option<u64> {
         .and_then(|s| s.resolve_opt_u64(s.tomato_splatted_role_id, "tomato_splatted_role_id", None))
 }
 
+enum SupporterShadowAction {
+    Grant { send_dm: bool },
+    Revoke { send_dm: bool },
+}
+
+async fn record_supporter_shadow_event(
+    state: &AppState,
+    cache: &serenity::Cache,
+    guild_id_obj: GuildId,
+    user_id_obj: UserId,
+    role_id: u64,
+    action: SupporterShadowAction,
+    audit_reason: &str,
+) {
+    let guild_id = guild_id_obj.get();
+    let uid = user_id_obj.get();
+    let role_name = crate::bot::role_display_name(cache, guild_id_obj, Some(role_id), "Supporter");
+    let member_name = cache
+        .guild(guild_id_obj)
+        .and_then(|g| {
+            g.members
+                .get(&user_id_obj)
+                .map(|m| m.display_name().to_string())
+        })
+        .unwrap_or_else(|| format!("Member {uid}"));
+
+    let (summary, planned_actions) = match action {
+        SupporterShadowAction::Grant { send_dm } => {
+            let mut actions = vec![format!("Assign @{role_name} ({audit_reason})")];
+            if send_dm {
+                actions.push(format!("Send Supporter confirmation DM to {member_name}"));
+            }
+            (
+                format!("Would grant @{role_name} to verified supporter {member_name}"),
+                actions,
+            )
+        }
+        SupporterShadowAction::Revoke { send_dm } => {
+            let mut actions = vec![format!("Remove @{role_name} ({audit_reason})")];
+            if send_dm {
+                actions.push(format!(
+                    "Send Supporter refund revocation DM to {member_name}"
+                ));
+            }
+            (
+                format!("Would revoke @{role_name} from {member_name}"),
+                actions,
+            )
+        }
+    };
+
+    let payload = crate::bot::rehearsal::ShadowEventPayload::new(
+        guild_id,
+        crate::bot::rehearsal::EVENT_SUPPORTER_GRANT,
+        crate::bot::rehearsal::SEVERITY_ACTION,
+        summary,
+    )
+    .actor(uid, &member_name)
+    .planned_actions(planned_actions)
+    .blocked_reason("Rehearsal Mode active: zero Discord role edits or DMs performed.");
+    crate::bot::rehearsal::record_shadow_event_with_debounce(
+        state,
+        &payload,
+        std::time::Duration::from_secs(crate::bot::rehearsal::DEFAULT_NOISY_DEBOUNCE_SECS),
+    )
+    .await;
+}
+
 /// Grant the configured Discord Supporter role to `user_id`, record `role_synced_at`,
 /// and send a best-effort confirmation DM if `settings.send_confirmation_dm` is enabled.
 /// Returns `true` if the Discord role was applied.
@@ -274,6 +342,60 @@ pub async fn grant_supporter_role_with_options(
     let uid = UserId::new(user_id);
     let rid = RoleId::new(role_nz.get());
     let gcfg = state.guild_config(guild_id).await;
+    if gcfg.rehearsal_mode {
+        if gcfg.approval_ready()
+            && let Some(member) = handle
+                .cache
+                .guild(gid)
+                .and_then(|g| g.members.get(&uid).cloned())
+            && (member.user.bot()
+                || member.pending()
+                || member.flags.contains(GuildMemberFlags::IS_GUEST)
+                || is_supporter_grant_deferred_by_waiting_room_with_join(
+                    &gcfg,
+                    &member.roles,
+                    crate::bot::approval::member_joined_at_utc(&member),
+                ))
+        {
+            info!(
+                guild_id,
+                user_id,
+                role_id = role_nz.get(),
+                link_id,
+                "Rehearsal Mode: deferring Discord Supporter role grant until member completes Waiting Room approval"
+            );
+            return false;
+        }
+        let splatted_role_id = load_splatted_role_id(state, guild_id).await;
+        if let Err(reason) = supporter_role_manageable(&handle, gid, rid, &gcfg, splatted_role_id) {
+            warn!(
+                guild_id,
+                user_id,
+                role_id = role_nz.get(),
+                reason,
+                "Rehearsal Mode: refusing unsafe or unmanageable Supporter role"
+            );
+            return false;
+        }
+        record_supporter_shadow_event(
+            state,
+            &handle.cache,
+            gid,
+            uid,
+            role_nz.get(),
+            SupporterShadowAction::Grant { send_dm },
+            audit_reason,
+        )
+        .await;
+        info!(
+            guild_id,
+            user_id,
+            role_id = role_nz.get(),
+            link_id,
+            "Rehearsal Mode: suppressed Discord Supporter role grant"
+        );
+        return false;
+    }
     if gcfg.approval_ready() {
         match gid.member(&handle.http, uid).await {
             Ok(member) => {
@@ -407,6 +529,29 @@ pub async fn revoke_supporter_role_and_notify(
             role_id = role_nz.get(),
             reason,
             "Refusing to remove unsafe or unmanageable Supporter role"
+        );
+        return false;
+    }
+
+    if gcfg.rehearsal_mode {
+        record_supporter_shadow_event(
+            state,
+            &handle.cache,
+            gid,
+            uid,
+            role_nz.get(),
+            SupporterShadowAction::Revoke {
+                send_dm: is_refund && settings.send_confirmation_dm,
+            },
+            audit_reason,
+        )
+        .await;
+        info!(
+            guild_id,
+            user_id,
+            role_id = role_nz.get(),
+            is_refund,
+            "Rehearsal Mode: suppressed Discord Supporter role removal"
         );
         return false;
     }
@@ -554,6 +699,67 @@ pub async fn grant_supporter_role_across_participating_guilds(
         };
         let guild_id_obj = GuildId::new(gid);
         let rid = RoleId::new(role_nz.get());
+
+        if gcfg.rehearsal_mode {
+            let Some(member) = handle
+                .cache
+                .guild(guild_id_obj)
+                .and_then(|g| g.members.get(&uid).cloned())
+            else {
+                continue;
+            };
+            if member.roles.contains(&rid) {
+                continue;
+            }
+            if gcfg.approval_ready()
+                && (member.user.bot()
+                    || member.pending()
+                    || member.flags.contains(GuildMemberFlags::IS_GUEST)
+                    || is_supporter_grant_deferred_by_waiting_room_with_join(
+                        &gcfg,
+                        &member.roles,
+                        crate::bot::approval::member_joined_at_utc(&member),
+                    ))
+            {
+                info!(
+                    guild_id = gid,
+                    user_id = member_id,
+                    role_id = role_nz.get(),
+                    "Rehearsal Mode: deferring cross-guild Supporter role grant until member completes Waiting Room approval"
+                );
+                continue;
+            }
+            let splatted_role_id = load_splatted_role_id(state, gid).await;
+            if let Err(err_reason) =
+                supporter_role_manageable(&handle, guild_id_obj, rid, &gcfg, splatted_role_id)
+            {
+                warn!(
+                    guild_id = gid,
+                    user_id = member_id,
+                    role_id = role_nz.get(),
+                    reason = err_reason,
+                    "Rehearsal Mode: skipping cross-guild Supporter role grant: role is unsafe or unmanageable"
+                );
+                continue;
+            }
+            record_supporter_shadow_event(
+                state,
+                &handle.cache,
+                guild_id_obj,
+                uid,
+                role_nz.get(),
+                SupporterShadowAction::Grant { send_dm: false },
+                reason,
+            )
+            .await;
+            info!(
+                guild_id = gid,
+                user_id = member_id,
+                role_id = role_nz.get(),
+                "Rehearsal Mode: suppressed cross-guild Discord Supporter role grant"
+            );
+            continue;
+        }
 
         if gcfg.approval_ready() {
             match guild_id_obj.member(&handle.http, uid).await {
@@ -722,6 +928,64 @@ pub async fn revoke_supporter_role_across_participating_guilds_checked(
         };
         let guild_id_obj = GuildId::new(gid);
         let rid = RoleId::new(role_nz.get());
+
+        if gcfg.rehearsal_mode {
+            let cached_has_role = handle.cache.guild(guild_id_obj).and_then(|g| {
+                if let Some(m) = g.members.get(&uid) {
+                    Some(Some(m.roles.contains(&rid)))
+                } else if g.members.len() >= g.member_count.get() as usize {
+                    Some(None)
+                } else {
+                    None
+                }
+            });
+            match cached_has_role {
+                Some(Some(false)) | Some(None) => continue,
+                Some(Some(true)) => {
+                    let splatted_role_id = load_splatted_role_id(state, gid).await;
+                    if let Err(err_reason) = supporter_role_manageable(
+                        &handle,
+                        guild_id_obj,
+                        rid,
+                        &gcfg,
+                        splatted_role_id,
+                    ) {
+                        warn!(
+                            guild_id = gid,
+                            user_id = member_id,
+                            role_id = role_nz.get(),
+                            reason = err_reason,
+                            "Rehearsal Mode: skipping cross-guild Supporter role revocation: role is unsafe or unmanageable"
+                        );
+                    } else {
+                        record_supporter_shadow_event(
+                            state,
+                            &handle.cache,
+                            guild_id_obj,
+                            uid,
+                            role_nz.get(),
+                            SupporterShadowAction::Revoke { send_dm: false },
+                            reason,
+                        )
+                        .await;
+                        info!(
+                            guild_id = gid,
+                            user_id = member_id,
+                            role_id = role_nz.get(),
+                            "Rehearsal Mode: suppressed cross-guild Discord Supporter role revocation"
+                        );
+                    }
+                    all_guilds_confirmed = false;
+                    continue;
+                }
+                None => {
+                    // Avoid Discord REST member fetches in Rehearsal Mode and keep unconfirmed
+                    // so cleanup retries once Rehearsal Mode is turned off.
+                    all_guilds_confirmed = false;
+                    continue;
+                }
+            }
+        }
 
         match member_in_guild_has_role_checked(&handle, guild_id_obj, uid, rid).await {
             Ok(Some(true)) => {}
