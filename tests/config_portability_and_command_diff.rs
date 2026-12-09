@@ -706,8 +706,11 @@ async fn portable_config_import_preview_and_apply_validate_refs_respect_rehearsa
     let valid_text_ch: u64 = 1_430_000_000_000_010_101;
     let valid_forum_ch: u64 = 1_430_000_000_000_010_102;
     let valid_cat: u64 = 1_430_000_000_000_010_103;
+    let bot_top_role: u64 = 1_430_000_000_000_020_100;
     let valid_role_a: u64 = 1_430_000_000_000_020_101;
     let valid_role_b: u64 = 1_430_000_000_000_020_102;
+    let valid_role_xp_reward: u64 = 1_430_000_000_000_020_103;
+    let valid_role_self: u64 = 1_430_000_000_000_020_104;
 
     // Foreign/missing IDs from another server
     let missing_ch: u64 = 1_499_000_000_000_010_999;
@@ -747,6 +750,14 @@ async fn portable_config_import_preview_and_apply_validate_refs_respect_rehearsa
                 ),
                 mock_discord_role(
                     target_guild,
+                    bot_top_role,
+                    "WLM Bot",
+                    20,
+                    Permissions::MANAGE_ROLES,
+                    false,
+                ),
+                mock_discord_role(
+                    target_guild,
                     valid_role_a,
                     "Community Mod",
                     8,
@@ -761,9 +772,25 @@ async fn portable_config_import_preview_and_apply_validate_refs_respect_rehearsa
                     Permissions::empty(),
                     false,
                 ),
+                mock_discord_role(
+                    target_guild,
+                    valid_role_xp_reward,
+                    "Level 5 Regular",
+                    3,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(
+                    target_guild,
+                    valid_role_self,
+                    "Woodworking",
+                    2,
+                    Permissions::empty(),
+                    false,
+                ),
             ],
             members: vec![
-                mock_discord_member(target_guild, bot_uid, "wlm-test-bot", &[]),
+                mock_discord_member(target_guild, bot_uid, "wlm-test-bot", &[bot_top_role]),
                 mock_discord_member(target_guild, 8001, "target-owner", &[]),
             ],
             channels: vec![
@@ -939,7 +966,7 @@ async fn portable_config_import_preview_and_apply_validate_refs_respect_rehearsa
                 "excluded_role_ids": [missing_role.to_string()]
             },
             "level_rewards": [
-                { "level": 5, "role_id": valid_role_b.to_string(), "bonus_coins": 150 },
+                { "level": 5, "role_id": valid_role_xp_reward.to_string(), "bonus_coins": 150 },
                 { "level": 20, "role_id": missing_role.to_string(), "bonus_coins": 500 }
             ],
             "role_multipliers": [
@@ -1078,7 +1105,7 @@ async fn portable_config_import_preview_and_apply_validate_refs_respect_rehearsa
                 "is_enabled": true,
                 "options": [
                     {
-                        "role_id": valid_role_b.to_string(),
+                        "role_id": valid_role_self.to_string(),
                         "label": "Verified Hobby",
                         "description": "Valid role",
                         "emoji": "🎨",
@@ -1113,7 +1140,7 @@ async fn portable_config_import_preview_and_apply_validate_refs_respect_rehearsa
                             "label": "Newcomer",
                             "description": "Just starting",
                             "emoji": null,
-                            "role_id": valid_role_b.to_string(),
+                            "role_id": valid_role_self.to_string(),
                             "sort_order": 0
                         },
                         {
@@ -1273,7 +1300,7 @@ async fn portable_config_import_preview_and_apply_validate_refs_respect_rehearsa
         .unwrap();
     assert_eq!(rewards.len(), 1);
     assert_eq!(rewards[0].level, 5);
-    assert_eq!(rewards[0].role_id, valid_role_b as i64);
+    assert_eq!(rewards[0].role_id, valid_role_xp_reward as i64);
 
     let mults = db::xp_ledger::list_role_multipliers(&pool, target_guild)
         .await
@@ -1314,7 +1341,7 @@ async fn portable_config_import_preview_and_apply_validate_refs_respect_rehearsa
             .unwrap();
     assert_eq!(self_roles.len(), 1);
     assert_eq!(self_roles[0].options.len(), 1); // missing role option skipped
-    assert_eq!(self_roles[0].options[0].role_id, valid_role_b as i64);
+    assert_eq!(self_roles[0].options[0].role_id, valid_role_self as i64);
 
     let census_cats =
         db::onboarding::census::list_categories_with_options(&pool, target_guild, false)
@@ -1322,7 +1349,10 @@ async fn portable_config_import_preview_and_apply_validate_refs_respect_rehearsa
             .unwrap();
     assert_eq!(census_cats.len(), 1);
     assert_eq!(census_cats[0].options.len(), 2);
-    assert_eq!(census_cats[0].options[0].role_id, Some(valid_role_b as i64));
+    assert_eq!(
+        census_cats[0].options[0].role_id,
+        Some(valid_role_self as i64)
+    );
     assert_eq!(census_cats[0].options[1].role_id, None); // missing role cleared while keeping option
 
     // Verify Admin Audit Log entry was recorded
@@ -1374,4 +1404,668 @@ async fn portable_config_import_preview_and_apply_validate_refs_respect_rehearsa
         rt_json["changes"]
     );
     assert_eq!(rt_json["missing_discord_refs"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn portable_config_import_enforces_role_safety_automod_enforce_sec02_and_ask_mod_text_only() {
+    let pool = test_pool().await;
+    let guild_id: u64 = 1_440_000_000_000_000_003;
+    let bot_uid: u64 = 1_440_000_000_000_000_999;
+    let owner_uid: u64 = 9001;
+    let manage_guild_admin_uid: u64 = 9002;
+
+    let text_ch: u64 = 1_440_000_000_000_010_201;
+    let news_ch: u64 = 1_440_000_000_000_010_202;
+
+    let above_bot_role: u64 = 1_440_000_000_000_020_201;
+    let bot_top_role: u64 = 1_440_000_000_000_020_202;
+    let manage_guild_role: u64 = 1_440_000_000_000_020_203;
+    let admin_role: u64 = 1_440_000_000_000_020_204;
+    let managed_role: u64 = 1_440_000_000_000_020_205;
+    let muted_role: u64 = 1_440_000_000_000_020_206;
+    let xp_reward_role: u64 = 1_440_000_000_000_020_207;
+    let safe_self_role: u64 = 1_440_000_000_000_020_208;
+
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), guild_id.to_string());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-security-guardrails".into(),
+    );
+
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+
+    let mock_discord = MockDiscordServer::spawn(
+        bot_uid,
+        vec![MockDiscordGuildSpec {
+            guild_id,
+            name: "Security Test Guild".to_string(),
+            owner_id: owner_uid,
+            features: vec!["COMMUNITY".to_string()],
+            rules_channel_id: None,
+            roles: vec![
+                mock_discord_role(
+                    guild_id,
+                    guild_id,
+                    "@everyone",
+                    0,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(
+                    guild_id,
+                    above_bot_role,
+                    "Above Bot Ceiling",
+                    25,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(
+                    guild_id,
+                    bot_top_role,
+                    "WLM Bot",
+                    15,
+                    Permissions::MANAGE_ROLES,
+                    false,
+                ),
+                mock_discord_role(
+                    guild_id,
+                    manage_guild_role,
+                    "Server Manager",
+                    12,
+                    Permissions::MANAGE_GUILD,
+                    false,
+                ),
+                mock_discord_role(
+                    guild_id,
+                    admin_role,
+                    "Full Admin",
+                    10,
+                    Permissions::ADMINISTRATOR,
+                    false,
+                ),
+                mock_discord_role(
+                    guild_id,
+                    managed_role,
+                    "Server Booster",
+                    5,
+                    Permissions::empty(),
+                    true,
+                ),
+                mock_discord_role(
+                    guild_id,
+                    muted_role,
+                    "Muted",
+                    4,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(
+                    guild_id,
+                    xp_reward_role,
+                    "Level 5 Regular",
+                    3,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(
+                    guild_id,
+                    safe_self_role,
+                    "Knitting",
+                    2,
+                    Permissions::empty(),
+                    false,
+                ),
+            ],
+            members: vec![
+                mock_discord_member(guild_id, bot_uid, "wlm-test-bot", &[bot_top_role]),
+                mock_discord_member(guild_id, owner_uid, "guild-owner", &[]),
+                mock_discord_member(
+                    guild_id,
+                    manage_guild_admin_uid,
+                    "manage-guild-only",
+                    &[manage_guild_role],
+                ),
+            ],
+            channels: vec![
+                mock_discord_channel(
+                    guild_id,
+                    text_ch,
+                    ChannelType::Text,
+                    "ask-a-mod",
+                    None,
+                    0,
+                    vec![],
+                ),
+                mock_discord_channel(
+                    guild_id,
+                    news_ch,
+                    ChannelType::News,
+                    "announcements",
+                    None,
+                    1,
+                    vec![],
+                ),
+            ],
+        }],
+    )
+    .await;
+    mock_discord.attach_to(&state).await;
+
+    let owner_cookie =
+        create_signed_session_cookie(&state, "sess-sec-owner", owner_uid, true, true, true).await;
+    let mg_cookie = create_signed_session_cookie(
+        &state,
+        "sess-sec-mg-admin",
+        manage_guild_admin_uid,
+        true,
+        false,
+        false,
+    )
+    .await;
+    let router = api::build_router(state.clone());
+
+    // 1. Privilege-escalation & unsafe-role guardrails on xp.level_rewards, self_roles, and census
+    let unsafe_roles_payload = json!({
+        "format": "wlm-guild-config-v1",
+        "xp": {
+            "settings": {
+                "message_xp_enabled": true,
+                "message_xp_min": 5,
+                "message_xp_max": 10,
+                "message_cooldown_seconds": 60,
+                "message_min_length": 3,
+                "message_daily_cap": 500,
+                "voice_xp_enabled": false,
+                "voice_xp_per_interval": 10,
+                "voice_interval_minutes": 5,
+                "voice_daily_cap": 300,
+                "voice_min_channel_members": 2,
+                "reaction_xp_enabled": false,
+                "reaction_xp_min": 2,
+                "reaction_xp_max": 5,
+                "reaction_cooldown_seconds": 30,
+                "reaction_daily_cap": 100,
+                "admin_daily_award_cap": 10000,
+                "excluded_role_ids": []
+            },
+            "level_rewards": [
+                { "level": 5, "role_id": xp_reward_role.to_string(), "bonus_coins": 50 },
+                { "level": 10, "role_id": admin_role.to_string(), "bonus_coins": 100 },
+                { "level": 15, "role_id": above_bot_role.to_string(), "bonus_coins": 150 },
+                { "level": 20, "role_id": managed_role.to_string(), "bonus_coins": 200 },
+                { "level": 25, "role_id": muted_role.to_string(), "bonus_coins": 250 }
+            ],
+            "role_multipliers": []
+        },
+        "self_roles": [
+            {
+                "name": "Hobbies",
+                "description": "Choose hobbies",
+                "selection_mode": "multi",
+                "max_selections": 5,
+                "sort_order": 0,
+                "is_enabled": true,
+                "options": [
+                    { "role_id": safe_self_role.to_string(), "label": "Knitting", "description": "", "emoji": null, "sort_order": 0 },
+                    { "role_id": admin_role.to_string(), "label": "Escalate Admin", "description": "", "emoji": null, "sort_order": 1 },
+                    { "role_id": above_bot_role.to_string(), "label": "Above Bot", "description": "", "emoji": null, "sort_order": 2 },
+                    { "role_id": managed_role.to_string(), "label": "Managed Booster", "description": "", "emoji": null, "sort_order": 3 },
+                    { "role_id": muted_role.to_string(), "label": "Self Mute", "description": "", "emoji": null, "sort_order": 4 },
+                    { "role_id": xp_reward_role.to_string(), "label": "Overlap XP", "description": "", "emoji": null, "sort_order": 5 }
+                ]
+            }
+        ],
+        "census": {
+            "settings": { "enabled": true, "prompt_in_welcome_dm": false, "intro_text": "Census" },
+            "categories": [
+                {
+                    "name": "Crafts",
+                    "prompt": "Pick one",
+                    "selection_mode": "single",
+                    "max_selections": 1,
+                    "sort_order": 0,
+                    "is_enabled": true,
+                    "options": [
+                        { "label": "Safe", "description": "", "emoji": null, "role_id": safe_self_role.to_string(), "sort_order": 0 },
+                        { "label": "Unsafe Admin", "description": "", "emoji": null, "role_id": admin_role.to_string(), "sort_order": 1 },
+                        { "label": "Overlap XP", "description": "", "emoji": null, "role_id": xp_reward_role.to_string(), "sort_order": 2 }
+                    ]
+                }
+            ]
+        }
+    });
+
+    // Under `reject`, preview flags all 11 unsafe role references and blocks apply
+    let unsafe_preview_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import/preview")
+                .header(header::COOKIE, &owner_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": unsafe_roles_payload, "missing_ref_policy": "reject" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsafe_preview_resp.status(), StatusCode::OK);
+    let unsafe_preview = body_json(unsafe_preview_resp).await;
+    assert_eq!(unsafe_preview["can_apply"], false);
+    let flagged = unsafe_preview["missing_discord_refs"].as_array().unwrap();
+    assert_eq!(
+        flagged.len(),
+        11,
+        "expected 4 unsafe xp rewards + 5 unsafe self_roles + 2 unsafe census roles, got: {flagged:?}"
+    );
+    let admin_str = admin_role.to_string();
+    let xp_reward_str = xp_reward_role.to_string();
+    assert!(
+        flagged
+            .iter()
+            .any(|r| r["section"] == "xp.level_rewards" && r["id"].as_str() == Some(&admin_str))
+    );
+    assert!(
+        flagged
+            .iter()
+            .any(|r| r["section"] == "self_roles" && r["id"].as_str() == Some(&xp_reward_str))
+    );
+    assert!(
+        flagged
+            .iter()
+            .any(|r| r["section"] == "census" && r["id"].as_str() == Some(&admin_str))
+    );
+
+    let unsafe_reject_apply = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import")
+                .header(header::COOKIE, &owner_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": unsafe_roles_payload, "missing_ref_policy": "reject" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsafe_reject_apply.status(), StatusCode::BAD_REQUEST);
+
+    // Under `skip_missing`, only safe roles are persisted; zero unsafe roles slip into DB
+    let unsafe_skip_apply = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import")
+                .header(header::COOKIE, &owner_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": unsafe_roles_payload, "missing_ref_policy": "skip_missing" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsafe_skip_apply.status(), StatusCode::OK);
+    let rewards = db::levels::list_level_role_rewards(&pool, guild_id)
+        .await
+        .unwrap();
+    assert_eq!(rewards.len(), 1);
+    assert_eq!(rewards[0].role_id, xp_reward_role as i64);
+
+    let sroles = db::onboarding::self_roles::list_groups_with_options(&pool, guild_id, false)
+        .await
+        .unwrap();
+    assert_eq!(sroles[0].options.len(), 1);
+    assert_eq!(sroles[0].options[0].role_id, safe_self_role as i64);
+
+    let census = db::onboarding::census::list_categories_with_options(&pool, guild_id, false)
+        .await
+        .unwrap();
+    assert_eq!(census[0].options.len(), 3);
+    assert_eq!(census[0].options[0].role_id, Some(safe_self_role as i64));
+    assert_eq!(census[0].options[1].role_id, None);
+    assert_eq!(census[0].options[2].role_id, None);
+
+    // 2. SEC-02 enforcement on destructive `enforce`-tier automod rules
+    let enforce_ban_payload = json!({
+        "format": "wlm-guild-config-v1",
+        "automod": {
+            "rules": [
+                {
+                    "name": "Auto Ban Scammers",
+                    "rule_type": "keyword",
+                    "pattern": "evil-link.example",
+                    "config_json": {},
+                    "tier": "enforce",
+                    "action": "ban",
+                    "action_duration_minutes": null,
+                    "track": "content",
+                    "exempt_channel_ids": [],
+                    "exempt_role_ids": [],
+                    "enabled": true
+                }
+            ],
+            "escalation_tiers": []
+        }
+    });
+
+    // MANAGE_GUILD-only admin preview gets warning + can_apply: false
+    let mg_preview_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import/preview")
+                .header(header::COOKIE, &mg_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": enforce_ban_payload }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mg_preview_resp.status(), StatusCode::OK);
+    let mg_preview = body_json(mg_preview_resp).await;
+    assert_eq!(mg_preview["can_apply"], false);
+    assert!(
+        mg_preview["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("Ban Members"))
+    );
+
+    // MANAGE_GUILD-only admin apply is blocked with 403 Forbidden and writes zero rules
+    let mg_apply_ban = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import")
+                .header(header::COOKIE, &mg_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": enforce_ban_payload }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mg_apply_ban.status(), StatusCode::FORBIDDEN);
+    assert!(
+        db::automod::list_rules(&pool, guild_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Guild owner can create an enforce-tier timeout rule
+    let owner_enforce_timeout = json!({
+        "format": "wlm-guild-config-v1",
+        "automod": {
+            "rules": [
+                {
+                    "name": "Enforce Timeout Rule",
+                    "rule_type": "keyword",
+                    "pattern": "badword",
+                    "config_json": {},
+                    "tier": "enforce",
+                    "action": "timeout",
+                    "action_duration_minutes": 15,
+                    "track": "content",
+                    "exempt_channel_ids": [],
+                    "exempt_role_ids": [],
+                    "enabled": true
+                }
+            ],
+            "escalation_tiers": []
+        }
+    });
+    let owner_apply_timeout = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import")
+                .header(header::COOKIE, &owner_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": owner_enforce_timeout }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(owner_apply_timeout.status(), StatusCode::OK);
+
+    // MANAGE_GUILD-only admin CAN add a shadow rule while leaving the existing enforce rule unchanged
+    let unchanged_enforce_plus_shadow = json!({
+        "format": "wlm-guild-config-v1",
+        "automod": {
+            "rules": [
+                {
+                    "name": "Enforce Timeout Rule",
+                    "rule_type": "keyword",
+                    "pattern": "badword",
+                    "config_json": {},
+                    "tier": "enforce",
+                    "action": "timeout",
+                    "action_duration_minutes": 15,
+                    "track": "content",
+                    "exempt_channel_ids": [],
+                    "exempt_role_ids": [],
+                    "enabled": true
+                },
+                {
+                    "name": "Shadow Monitor",
+                    "rule_type": "keyword",
+                    "pattern": "watchme",
+                    "config_json": {},
+                    "tier": "shadow",
+                    "action": "warn",
+                    "action_duration_minutes": null,
+                    "track": "content",
+                    "exempt_channel_ids": [],
+                    "exempt_role_ids": [],
+                    "enabled": true
+                }
+            ],
+            "escalation_tiers": []
+        }
+    });
+    let mg_apply_shadow = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import")
+                .header(header::COOKIE, &mg_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": unchanged_enforce_plus_shadow }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mg_apply_shadow.status(), StatusCode::OK);
+
+    // MANAGE_GUILD-only admin CANNOT modify the existing enforce-tier timeout rule
+    let modify_enforce_payload = json!({
+        "format": "wlm-guild-config-v1",
+        "automod": {
+            "rules": [
+                {
+                    "name": "Enforce Timeout Rule",
+                    "rule_type": "keyword",
+                    "pattern": "changed-pattern",
+                    "config_json": {},
+                    "tier": "enforce",
+                    "action": "timeout",
+                    "action_duration_minutes": 60,
+                    "track": "content",
+                    "exempt_channel_ids": [],
+                    "exempt_role_ids": [],
+                    "enabled": true
+                }
+            ],
+            "escalation_tiers": []
+        }
+    });
+    let mg_modify_enforce = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import")
+                .header(header::COOKIE, &mg_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": modify_enforce_payload }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mg_modify_enforce.status(), StatusCode::FORBIDDEN);
+
+    // MANAGE_GUILD-only admin CANNOT delete the existing enforce-tier timeout rule via empty rules list
+    let delete_enforce_payload = json!({
+        "format": "wlm-guild-config-v1",
+        "automod": { "rules": [], "escalation_tiers": [] }
+    });
+    let mg_delete_enforce = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import")
+                .header(header::COOKIE, &mg_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": delete_enforce_payload }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mg_delete_enforce.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        db::automod::list_rules(&pool, guild_id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 3. QA-05 invariant: ask_mod.parent_channel_id rejects Announcement (News) channels (TextOnly)
+    let news_parent_payload = json!({
+        "format": "wlm-guild-config-v1",
+        "ask_mod": {
+            "enabled": true,
+            "parent_channel_id": news_ch.to_string(),
+            "staff_alert_channel_id": news_ch.to_string(),
+            "ping_role_ids": [],
+            "max_open_per_user": 2,
+            "cooldown_minutes": 10,
+            "auto_archive_minutes": 1440,
+            "welcome_message": "Welcome",
+            "dm_on_close": true
+        }
+    });
+    let news_preview_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import/preview")
+                .header(header::COOKIE, &owner_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": news_parent_payload, "missing_ref_policy": "reject" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(news_preview_resp.status(), StatusCode::OK);
+    let news_preview = body_json(news_preview_resp).await;
+    assert_eq!(news_preview["can_apply"], false);
+    let news_refs = news_preview["missing_discord_refs"].as_array().unwrap();
+    assert_eq!(
+        news_refs.len(),
+        1,
+        "only parent_channel_id should fail TextOnly; staff_alert_channel_id allows News, got: {news_refs:?}"
+    );
+    assert_eq!(news_refs[0]["section"], "ask_mod");
+    assert_eq!(news_refs[0]["field"], "parent_channel_id");
+    assert!(
+        news_refs[0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("standard Text channel")
+    );
+
+    // Standard Text channel passes ask_mod.parent_channel_id cleanly
+    let text_parent_payload = json!({
+        "format": "wlm-guild-config-v1",
+        "ask_mod": {
+            "enabled": true,
+            "parent_channel_id": text_ch.to_string(),
+            "staff_alert_channel_id": news_ch.to_string(),
+            "ping_role_ids": [],
+            "max_open_per_user": 2,
+            "cooldown_minutes": 10,
+            "auto_archive_minutes": 1440,
+            "welcome_message": "Welcome",
+            "dm_on_close": true
+        }
+    });
+    let text_apply_resp = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import")
+                .header(header::COOKIE, &owner_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": text_parent_payload, "missing_ref_policy": "reject" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text_apply_resp.status(), StatusCode::OK);
+    let saved_am = db::ask_mod::get_settings(&pool, guild_id).await.unwrap();
+    assert_eq!(saved_am.parent_channel_id, Some(text_ch as i64));
+    assert_eq!(saved_am.staff_alert_channel_id, Some(news_ch as i64));
 }

@@ -5,6 +5,7 @@
 //! `flag_notify_user_ids` and `created_by` actor snowflakes), runtime rehearsal state, and
 //! user-generated records. Never mutates Discord channels, roles, or messages directly.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::Json;
@@ -24,6 +25,11 @@ use crate::api::auth::{AdminAuth, ApiError};
 use crate::api::routes::audit_log::staff_audit_entry;
 use crate::api::routes::internal_db_error;
 use crate::api::routes::public_leaderboard::invalidate_public_leaderboard_cache_for_guild;
+use crate::bot::approval::is_restricted_role;
+use crate::bot::approval::self_roles::{
+    SelfAssignableRoleCheckInput, resolve_reserved_extra_roles, validate_self_assignable_role_attrs,
+};
+use crate::bot::levels::validate_level_reward_role_attrs;
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::announcements::{BIRTHDAY_TEMPLATE_MAX_LEN, DEFAULT_BIRTHDAY_TEMPLATE};
@@ -33,6 +39,7 @@ use crate::db::automod::{
     VALID_TRACKS, validate_and_canonicalize_rule_payload,
 };
 use crate::db::flag_abuse::SafetyFlagSettingsInput;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::db::levels::MAX_ACHIEVABLE_LEVEL;
 use crate::db::onboarding::census::{
     DEFAULT_CENSUS_INTRO, MAX_CENSUS_CATEGORIES_PER_GUILD, MAX_CENSUS_OPTIONS_PER_CATEGORY,
@@ -545,6 +552,7 @@ struct LiveRoleInfo {
     name: String,
     managed: bool,
     permissions: Permissions,
+    position: i16,
 }
 
 struct LiveGuildCacheSnapshot {
@@ -552,10 +560,12 @@ struct LiveGuildCacheSnapshot {
     channels: HashMap<u64, LiveChannelInfo>,
     obfuscated_channels: HashSet<u64>,
     roles: HashMap<u64, LiveRoleInfo>,
+    bot_top_rank: Option<(i16, Reverse<u64>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExpectedChannelKind {
+    TextOnly,
     TextOrNews,
     TextNewsOrForum,
     ForumOnly,
@@ -566,6 +576,7 @@ enum ExpectedChannelKind {
 impl ExpectedChannelKind {
     fn matches(self, kind: ChannelType) -> bool {
         match self {
+            Self::TextOnly => matches!(kind, ChannelType::Text),
             Self::TextOrNews => matches!(kind, ChannelType::Text | ChannelType::News),
             Self::TextNewsOrForum => {
                 matches!(
@@ -581,6 +592,9 @@ impl ExpectedChannelKind {
 
     fn label(self) -> &'static str {
         match self {
+            Self::TextOnly => {
+                "a standard Text channel (Announcement channels do not support private threads)"
+            }
             Self::TextOrNews => "a Text or Announcement channel",
             Self::TextNewsOrForum => "a Text, Announcement, or Forum channel",
             Self::ForumOnly => "a Forum channel",
@@ -599,6 +613,7 @@ impl ExpectedChannelKind {
 
 async fn snapshot_live_guild(state: &AppState, guild_id: u64) -> Option<LiveGuildCacheSnapshot> {
     let handle = state.discord_handle().await?;
+    let bot_uid = handle.cache.current_user().id;
     handle.cache.guild(GuildId::new(guild_id)).map(|guild| {
         let mut channels = HashMap::with_capacity(guild.viewable_channels.len());
         for ch in guild.viewable_channels.iter() {
@@ -624,15 +639,28 @@ async fn snapshot_live_guild(state: &AppState, guild_id: u64) -> Option<LiveGuil
                         name: r.name.to_string(),
                         managed: r.managed(),
                         permissions: r.permissions,
+                        position: r.position,
                     },
                 );
             }
         }
+        let bot_top_rank = guild.members.get(&bot_uid).and_then(|bm| {
+            bm.roles
+                .iter()
+                .filter_map(|r| {
+                    guild
+                        .roles
+                        .get(r)
+                        .map(|rl| (rl.position, Reverse(rl.id.get())))
+                })
+                .max()
+        });
         LiveGuildCacheSnapshot {
             guild_name: guild.name.to_string(),
             channels,
             obfuscated_channels,
             roles,
+            bot_top_rank,
         }
     })
 }
@@ -1541,6 +1569,363 @@ impl<'a> RefChecker<'a> {
         }
         Ok(out.into_iter().collect())
     }
+
+    fn flag_role_ref(
+        &mut self,
+        section: &str,
+        field: &str,
+        id_str: String,
+        expected_name: Option<String>,
+        reason: String,
+    ) -> Option<String> {
+        self.missing_refs.push(MissingDiscordRef {
+            section: section.to_string(),
+            field: field.to_string(),
+            kind: "role".to_string(),
+            id: id_str.clone(),
+            expected_name,
+            reason,
+        });
+        match self.policy {
+            MissingRefPolicy::SkipMissing => None,
+            MissingRefPolicy::Reject => Some(id_str),
+        }
+    }
+
+    /// Validate a candidate XP level reward role using the same safety guardrails as
+    /// `src/api/routes/xp_admin.rs` (`is_restricted_role` + `validate_level_reward_role_attrs`).
+    fn check_level_reward_role(
+        &mut self,
+        section: &str,
+        field: &str,
+        raw: &str,
+        effective_gcfg: &ResolvedGuildConfig,
+        supporter_role_id: Option<u64>,
+    ) -> Result<Option<String>, ApiError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(bad_req(format!("{section}.{field} cannot be empty.")));
+        }
+        let nz =
+            parse_snowflake(trimmed).map_err(|msg| bad_req(format!("{section}.{field}: {msg}")))?;
+        let id = nz.get();
+        if id == self.guild_id {
+            return Err(bad_req(format!(
+                "{section}.{field} cannot be the @everyone role."
+            )));
+        }
+        let id_str = id.to_string();
+        self.has_any_discord_refs = true;
+
+        let Some(live) = self.live else {
+            let expected_name = self.source_names.roles.get(&id_str).cloned();
+            if effective_gcfg.is_system_role(id) {
+                return Ok(self.flag_role_ref(
+                    section,
+                    field,
+                    id_str,
+                    expected_name,
+                    "Staff and onboarding system roles cannot be configured as automatic XP level rewards."
+                        .to_string(),
+                ));
+            }
+            if supporter_role_id == Some(id) {
+                return Ok(self.flag_role_ref(
+                    section,
+                    field,
+                    id_str,
+                    expected_name,
+                    "The Givebutter Supporter role cannot be configured as an automatic XP level reward."
+                        .to_string(),
+                ));
+            }
+            if effective_gcfg.tomato_splatted_role_id == Some(id) {
+                return Ok(self.flag_role_ref(
+                    section,
+                    field,
+                    id_str,
+                    expected_name,
+                    "The cosmetic Tomato Splatted role cannot be configured as an automatic XP level reward."
+                        .to_string(),
+                ));
+            }
+            if effective_gcfg.restricted_role_ids.contains(&id) {
+                return Ok(self.flag_role_ref(
+                    section,
+                    field,
+                    id_str,
+                    expected_name,
+                    "Moderation restriction roles cannot be self-assigned or granted as automatic rewards."
+                        .to_string(),
+                ));
+            }
+            return Ok(Some(id_str));
+        };
+
+        let expected_name = self.source_names.roles.get(&id_str).cloned();
+        let Some(info) = live.roles.get(&id) else {
+            return Ok(self.flag_role_ref(
+                section,
+                field,
+                id_str,
+                expected_name,
+                "Role was not found on the target Discord server.".to_string(),
+            ));
+        };
+
+        if is_restricted_role(id, Some(&info.name), effective_gcfg) {
+            return Ok(self.flag_role_ref(
+                section,
+                field,
+                id_str,
+                Some(format!("@{}", info.name)),
+                format!(
+                    "Role @{}: Moderation restriction roles (such as Muted, Quarantine, or Jailed) cannot be self-assigned or granted as automatic rewards.",
+                    info.name
+                ),
+            ));
+        }
+
+        if let Err(reason) = validate_level_reward_role_attrs(
+            self.guild_id,
+            id,
+            info.managed,
+            info.permissions,
+            info.position,
+            live.bot_top_rank,
+            effective_gcfg,
+            supporter_role_id,
+        ) {
+            return Ok(self.flag_role_ref(
+                section,
+                field,
+                id_str,
+                Some(format!("@{}", info.name)),
+                format!("Role @{}: {reason}", info.name),
+            ));
+        }
+
+        Ok(Some(id_str))
+    }
+
+    /// Validate a candidate self-assignable (`/roles`) or Onboarding Census role using the same
+    /// guardrails as `src/api/routes/onboarding.rs` (`validate_self_assignable_role_attrs`,
+    /// `is_restricted_role`, and non-overlap with XP level milestone rewards).
+    #[allow(clippy::too_many_arguments)]
+    fn check_self_assignable_role(
+        &mut self,
+        section: &str,
+        field: &str,
+        raw: &Option<String>,
+        effective_gcfg: &ResolvedGuildConfig,
+        supporter_role_id: Option<u64>,
+        effective_level_reward_role_ids: &HashSet<u64>,
+    ) -> Result<Option<String>, ApiError> {
+        let Some(trimmed) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let nz =
+            parse_snowflake(trimmed).map_err(|msg| bad_req(format!("{section}.{field}: {msg}")))?;
+        let id = nz.get();
+        if id == self.guild_id {
+            return Err(bad_req(format!(
+                "{section}.{field} cannot be the @everyone role."
+            )));
+        }
+        let id_str = id.to_string();
+        self.has_any_discord_refs = true;
+
+        let Some(live) = self.live else {
+            let expected_name = self.source_names.roles.get(&id_str).cloned();
+            if effective_level_reward_role_ids.contains(&id) {
+                return Ok(self.flag_role_ref(
+                    section,
+                    field,
+                    id_str,
+                    expected_name,
+                    "XP level milestone reward roles cannot also be configured as self-assignable or census roles."
+                        .to_string(),
+                ));
+            }
+            if effective_gcfg.is_system_role(id) {
+                return Ok(self.flag_role_ref(
+                    section,
+                    field,
+                    id_str,
+                    expected_name,
+                    "System, staff, and onboarding access roles cannot be made self-assignable."
+                        .to_string(),
+                ));
+            }
+            if effective_gcfg.restricted_role_ids.contains(&id) {
+                return Ok(self.flag_role_ref(
+                    section,
+                    field,
+                    id_str,
+                    expected_name,
+                    "Moderation restriction roles cannot be self-assigned or granted as automatic rewards."
+                        .to_string(),
+                ));
+            }
+            if supporter_role_id == Some(id) {
+                return Ok(self.flag_role_ref(
+                    section,
+                    field,
+                    id_str,
+                    expected_name,
+                    "The Givebutter Supporter role is managed automatically and cannot be self-assigned."
+                        .to_string(),
+                ));
+            }
+            if effective_gcfg.tomato_splatted_role_id == Some(id) {
+                return Ok(self.flag_role_ref(
+                    section,
+                    field,
+                    id_str,
+                    expected_name,
+                    "The cosmetic Splatted role is managed by Tomato Game and cannot be self-assigned."
+                        .to_string(),
+                ));
+            }
+            return Ok(Some(id_str));
+        };
+
+        let expected_name = self.source_names.roles.get(&id_str).cloned();
+        let Some(info) = live.roles.get(&id) else {
+            return Ok(self.flag_role_ref(
+                section,
+                field,
+                id_str,
+                expected_name,
+                "Role was not found on the target Discord server.".to_string(),
+            ));
+        };
+
+        if effective_level_reward_role_ids.contains(&id) {
+            return Ok(self.flag_role_ref(
+                section,
+                field,
+                id_str,
+                Some(format!("@{}", info.name)),
+                format!(
+                    "Role @{}: XP level milestone reward roles cannot also be configured as self-assignable or census roles.",
+                    info.name
+                ),
+            ));
+        }
+
+        if is_restricted_role(id, Some(&info.name), effective_gcfg) {
+            return Ok(self.flag_role_ref(
+                section,
+                field,
+                id_str,
+                Some(format!("@{}", info.name)),
+                format!(
+                    "Role @{}: Moderation restriction roles (such as Muted, Quarantine, or Jailed) cannot be self-assigned or granted as automatic rewards.",
+                    info.name
+                ),
+            ));
+        }
+
+        if let Err(reason) = validate_self_assignable_role_attrs(
+            &SelfAssignableRoleCheckInput {
+                guild_id: self.guild_id,
+                role_id: id,
+                managed: info.managed,
+                permissions: info.permissions,
+                role_position: info.position,
+                bot_top_rank: live.bot_top_rank,
+                supporter_role_id,
+                splatted_role_id: effective_gcfg.tomato_splatted_role_id,
+            },
+            effective_gcfg,
+        ) {
+            return Ok(self.flag_role_ref(
+                section,
+                field,
+                id_str,
+                Some(format!("@{}", info.name)),
+                format!("Role @{}: {reason}", info.name),
+            ));
+        }
+
+        Ok(Some(id_str))
+    }
+}
+
+fn opt_str_to_u64(s: &Option<String>) -> Option<u64> {
+    s.as_deref()
+        .and_then(|raw| parse_snowflake(raw.trim()).ok())
+        .map(|nz| nz.get())
+}
+
+fn parse_u64_set(list: &[String]) -> HashSet<u64> {
+    list.iter()
+        .filter_map(|raw| parse_snowflake(raw.trim()).ok().map(|nz| nz.get()))
+        .collect()
+}
+
+fn is_destructive_enforce_rule(rule: &PortableAutomodRule) -> bool {
+    rule.tier == "enforce" && matches!(rule.action.as_str(), "timeout" | "kick" | "ban")
+}
+
+/// Collect every destructive (`timeout`/`kick`/`ban`) `enforce`-tier automod action that would be
+/// added, modified, or deleted by applying `incoming_rules` over `current_rules`.
+fn collect_required_enforce_actions(
+    current_rules: &[PortableAutomodRule],
+    incoming_rules: &[PortableAutomodRule],
+) -> Vec<String> {
+    let mut cur_by_key: HashMap<(String, String), Vec<&PortableAutomodRule>> = HashMap::new();
+    for rule in current_rules {
+        cur_by_key
+            .entry((rule.name.to_ascii_lowercase(), rule.rule_type.clone()))
+            .or_default()
+            .push(rule);
+    }
+    let new_by_key: HashMap<(String, String), &PortableAutomodRule> = incoming_rules
+        .iter()
+        .map(|r| ((r.name.to_ascii_lowercase(), r.rule_type.clone()), r))
+        .collect();
+
+    let mut actions = BTreeSet::new();
+    for (key, new_rule) in &new_by_key {
+        match cur_by_key.get(key) {
+            None => {
+                if is_destructive_enforce_rule(new_rule) {
+                    actions.insert(new_rule.action.clone());
+                }
+            }
+            Some(cur_list) => {
+                // `apply_automod_in_tx` updates the first matching row and deletes any extra rows
+                // sharing the same `(lowercase_name, rule_type)` key.
+                let primary = cur_list[0];
+                if *primary != **new_rule {
+                    if is_destructive_enforce_rule(new_rule) {
+                        actions.insert(new_rule.action.clone());
+                    }
+                    if is_destructive_enforce_rule(primary) {
+                        actions.insert(primary.action.clone());
+                    }
+                }
+                for extra in cur_list.iter().skip(1) {
+                    if is_destructive_enforce_rule(extra) {
+                        actions.insert(extra.action.clone());
+                    }
+                }
+            }
+        }
+    }
+    for (key, cur_list) in &cur_by_key {
+        if !new_by_key.contains_key(key) {
+            for cur_rule in cur_list {
+                if is_destructive_enforce_rule(cur_rule) {
+                    actions.insert(cur_rule.action.clone());
+                }
+            }
+        }
+    }
+
+    actions.into_iter().collect()
 }
 
 struct PreparedImport {
@@ -1553,6 +1938,7 @@ struct PreparedImport {
     has_any_discord_refs: bool,
     rehearsal_mode: bool,
     source_guild_name: Option<String>,
+    required_automod_enforce_actions: Vec<String>,
 }
 
 fn diff_json_object_section(
@@ -1940,6 +2326,23 @@ async fn validate_and_prepare_import(
         None
     };
 
+    // Build effective GuildConfig reflecting any imported `guild_settings` role bindings so
+    // downstream XP level reward, self-role, and census role safety checks catch collisions
+    // both against existing config and within the same portable import payload.
+    let mut effective_gcfg = (*current_gcfg).clone();
+    if let Some(ref gs) = resolved_guild_settings {
+        effective_gcfg.approval_unapproved_role_id =
+            opt_str_to_u64(&gs.approval_unapproved_role_id);
+        effective_gcfg.approval_member_role_id = opt_str_to_u64(&gs.approval_member_role_id);
+        effective_gcfg.welcome_wagon_role_id = opt_str_to_u64(&gs.welcome_wagon_role_id);
+        effective_gcfg.welcome_new_in_town_role_id =
+            opt_str_to_u64(&gs.welcome_new_in_town_role_id);
+        effective_gcfg.tomato_splatted_role_id = opt_str_to_u64(&gs.tomato_splatted_role_id);
+        effective_gcfg.flag_moderator_role_ids = parse_u64_set(&gs.flag_moderator_role_ids);
+        effective_gcfg.restricted_role_ids = parse_u64_set(&gs.restricted_role_ids);
+    }
+    let (supporter_role_id, _) = resolve_reserved_extra_roles(state, gid).await;
+
     // 2. XP Settings, Level Rewards & Role Multipliers
     let resolved_xp = if let Some(mut xp) = incoming.xp {
         sections_included.push("xp".to_string());
@@ -2035,9 +2438,13 @@ async fn validate_and_prepare_import(
                 )));
             }
             let field = format!("level_{}.role_id", reward.level);
-            if let Some(valid_role) =
-                checker.check_opt_role("xp.level_rewards", &field, &Some(reward.role_id), false)?
-            {
+            if let Some(valid_role) = checker.check_level_reward_role(
+                "xp.level_rewards",
+                &field,
+                &reward.role_id,
+                &effective_gcfg,
+                supporter_role_id,
+            )? {
                 clean_rewards.push(PortableLevelReward {
                     level: reward.level,
                     role_id: valid_role,
@@ -2117,6 +2524,25 @@ async fn validate_and_prepare_import(
         Some(xp)
     } else {
         None
+    };
+
+    // Effective XP level reward role IDs after this import (used to block self-role/census overlap).
+    let effective_level_reward_role_ids: HashSet<u64> = if let Some(ref xp) = resolved_xp {
+        xp.level_rewards
+            .iter()
+            .filter_map(|r| parse_snowflake(r.role_id.trim()).ok().map(|nz| nz.get()))
+            .collect()
+    } else {
+        current
+            .xp
+            .as_ref()
+            .map(|xp| {
+                xp.level_rewards
+                    .iter()
+                    .filter_map(|r| parse_snowflake(r.role_id.trim()).ok().map(|nz| nz.get()))
+                    .collect()
+            })
+            .unwrap_or_default()
     };
 
     // 3. Q&A Settings
@@ -2249,7 +2675,7 @@ async fn validate_and_prepare_import(
             "ask_mod",
             "parent_channel_id",
             &am.parent_channel_id,
-            ExpectedChannelKind::TextOrNews,
+            ExpectedChannelKind::TextOnly,
         )?;
         am.staff_alert_channel_id = checker.check_opt_channel(
             "ask_mod",
@@ -2274,6 +2700,7 @@ async fn validate_and_prepare_import(
     };
 
     // 6. Automod Rules & Escalation Tiers
+    let mut required_automod_enforce_actions: Vec<String> = Vec::new();
     let resolved_automod = if let Some(auto) = incoming.automod {
         sections_included.push("automod".to_string());
         if auto.rules.len() as i64 > MAX_AUTOMOD_RULES_PER_GUILD {
@@ -2415,6 +2842,13 @@ async fn validate_and_prepare_import(
             rules: clean_rules,
             escalation_tiers: clean_tiers,
         };
+        let current_rules = current
+            .automod
+            .as_ref()
+            .map(|a| a.rules.as_slice())
+            .unwrap_or(&[]);
+        required_automod_enforce_actions =
+            collect_required_enforce_actions(current_rules, &resolved.rules);
         if let Some(ref cur_auto) = current.automod {
             diff_keyed_collection(
                 "automod.rules",
@@ -2736,9 +3170,14 @@ async fn validate_and_prepare_import(
                     )));
                 }
                 let field_path = format!("{name}.{label}.role_id");
-                if let Some(valid_rid) =
-                    checker.check_opt_role("self_roles", &field_path, &Some(o.role_id), false)?
-                {
+                if let Some(valid_rid) = checker.check_self_assignable_role(
+                    "self_roles",
+                    &field_path,
+                    &Some(o.role_id),
+                    &effective_gcfg,
+                    supporter_role_id,
+                    &effective_level_reward_role_ids,
+                )? {
                     clean_opts.push(PortableSelfRoleOption {
                         role_id: valid_rid,
                         label,
@@ -2842,7 +3281,14 @@ async fn validate_and_prepare_import(
                 let emoji = db::onboarding::clean_optional_emoji(opt.emoji.as_deref())
                     .map_err(|e| bad_req(format!("census.{name}.{label}: {e}")))?;
                 let field_path = format!("{name}.{label}.role_id");
-                let role_id = checker.check_opt_role("census", &field_path, &opt.role_id, false)?;
+                let role_id = checker.check_self_assignable_role(
+                    "census",
+                    &field_path,
+                    &opt.role_id,
+                    &effective_gcfg,
+                    supporter_role_id,
+                    &effective_level_reward_role_ids,
+                )?;
                 clean_opts.push(PortableCensusOption {
                     label,
                     description: opt_desc,
@@ -2975,6 +3421,7 @@ async fn validate_and_prepare_import(
         has_any_discord_refs,
         rehearsal_mode,
         source_guild_name,
+        required_automod_enforce_actions,
     })
 }
 
@@ -2992,12 +3439,26 @@ pub async fn preview_guild_config_import(
     let prepared =
         validate_and_prepare_import(&state, gid, env.config, env.missing_ref_policy).await?;
 
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let mut blocked_by_enforce_auth = false;
+    let mut warnings = prepared.warnings;
+    for action in &prepared.required_automod_enforce_actions {
+        if let Err(err) = crate::api::routes::automod::verify_automod_enforce_authority(
+            &state, gid, &staff, staff_uid, action,
+        )
+        .await
+        {
+            blocked_by_enforce_auth = true;
+            warnings.push(err.message);
+        }
+    }
+
     let blocked_by_offline = !prepared.discord_cache_available
         && prepared.has_any_discord_refs
         && state.config.discord_bot_token.is_some();
     let blocked_by_policy =
         env.missing_ref_policy == MissingRefPolicy::Reject && !prepared.missing_refs.is_empty();
-    let can_apply = !blocked_by_offline && !blocked_by_policy;
+    let can_apply = !blocked_by_offline && !blocked_by_policy && !blocked_by_enforce_auth;
 
     Ok(Json(ConfigImportPreviewResponse {
         valid: true,
@@ -3009,7 +3470,7 @@ pub async fn preview_guild_config_import(
         sections_included: prepared.sections_included,
         changes: prepared.changes,
         missing_discord_refs: prepared.missing_refs,
-        warnings: prepared.warnings,
+        warnings,
         can_apply,
     }))
 }
@@ -4130,18 +4591,25 @@ pub async fn apply_guild_config_import(
         ));
     }
 
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    for action in &prepared.required_automod_enforce_actions {
+        crate::api::routes::automod::verify_automod_enforce_authority(
+            &state, gid, &staff, staff_uid, action,
+        )
+        .await?;
+    }
+
     if env.missing_ref_policy == MissingRefPolicy::Reject && !prepared.missing_refs.is_empty() {
         return Err(ApiError::with_code(
             StatusCode::BAD_REQUEST,
             "missing_discord_refs",
             format!(
-                "Import rejected because {} referenced Discord channel, category, or role ID(s) were not found on this server. Preview the diff or switch missing_ref_policy to 'skip_missing'.",
+                "Import rejected because {} referenced Discord channel, category, or role ID(s) were missing or not permitted on this server. Preview the diff or switch missing_ref_policy to 'skip_missing'.",
                 prepared.missing_refs.len()
             ),
         ));
     }
 
-    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let resolved = &prepared.resolved;
 
     let mut tx = state
