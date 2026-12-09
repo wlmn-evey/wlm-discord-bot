@@ -2184,15 +2184,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_cow"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e7bbbec7196bfde255ab54b65e34087c0849629280028238e67ee25d6a4b7da"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "serde_derive"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2242,7 +2233,7 @@ dependencies = [
 [[package]]
 name = "serenity"
 version = "0.12.5"
-source = "git+https://github.com/serenity-rs/serenity?branch=next#f586701e3021b866204d6dbbc6b11810fd9489bf"
+source = "git+https://github.com/serenity-rs/serenity?branch=next#8498b3a9b8a995455d266c08b27caa76eebc7a57"
 dependencies = [
  "aformat",
  "arrayvec",
@@ -2256,6 +2247,8 @@ dependencies = [
  "flate2",
  "foldhash",
  "futures",
+ "hyper",
+ "hyper-util",
  "jiff",
  "mime",
  "mime_guess",
@@ -2265,7 +2258,6 @@ dependencies = [
  "ref-cast",
  "reqwest",
  "serde",
- "serde_cow",
  "serde_json",
  "small-fixed-array",
  "strum",
