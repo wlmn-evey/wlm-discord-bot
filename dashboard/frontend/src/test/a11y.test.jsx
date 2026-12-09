@@ -34,9 +34,13 @@ import ChannelsStudio from '../pages/ChannelsStudio';
 import AutomodShield from '../pages/AutomodShield';
 import WelcomeWagon from '../pages/WelcomeWagon';
 import DonationsAdmin from '../pages/DonationsAdmin';
+import AskAMod from '../pages/AskAMod';
+import RolesPermissions from '../pages/RolesPermissions';
+import OwnerNetworks from '../pages/OwnerNetworks';
 import QuickJumpModal from '../components/QuickJumpModal';
 import ConfirmDialog from '../components/ConfirmDialog';
 import MySessionsModal from '../components/MySessionsModal';
+import StepUpConfirmModal from '../components/StepUpConfirmModal';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.resolve(TEST_DIR, '..');
@@ -542,8 +546,9 @@ describe('WCAG 2.1 AA axe-core audits: Staff Console pages & QuickJumpModal', ()
     await waitFor(() => {
       expect(screen.queryByText(/loading server settings/i)).toBeNull();
       expect(container.querySelectorAll('button, input, select').length).toBeGreaterThan(5);
+      expect(screen.getByText(/Portable Server Configuration/i)).toBeInTheDocument();
     });
-    await expectNoAxeViolations(container, 'Configuration');
+    await expectNoAxeViolations(container, 'Configuration (with ConfigPortabilityCard)');
   }, AXE_TEST_TIMEOUT_MS);
 
   it('RehearsalStudio has zero WCAG 2.1 AA violations', async () => {
@@ -847,7 +852,69 @@ describe('WCAG 2.1 AA axe-core audits: Staff Console pages & QuickJumpModal', ()
     }
   }, AXE_TEST_TIMEOUT_MS);
 
-  it('QuickJumpModal, ConfirmDialog & MySessionsModal have zero WCAG 2.1 AA violations', async () => {
+  it('AskAMod (Queue & Settings tabs with SLA reminders) has zero WCAG 2.1 AA violations', async () => {
+    const user = userEvent.setup();
+    const { container } = renderStaffPage(
+      <AskAMod user={SANDBOX_USER} />,
+      `/g/${SANDBOX_GUILD_ID}/ask-a-mod`
+    );
+    await screen.findByRole('heading', { level: 1 });
+    await waitFor(() => {
+      expect(container.querySelectorAll('[role="tab"]').length).toBeGreaterThan(1);
+    });
+    await expectNoAxeViolations(container, 'AskAMod (Queue tab)');
+
+    const settingsTab = screen.queryByRole('tab', { name: /Settings/i });
+    if (settingsTab) {
+      await user.click(settingsTab);
+      await waitFor(() => expect(settingsTab).toHaveAttribute('aria-selected', 'true'));
+      await expectNoAxeViolations(container, 'AskAMod (Settings tab with SLA controls)');
+    }
+  }, AXE_TEST_TIMEOUT_MS);
+
+  it('RolesPermissions (Role Studio tab) has zero WCAG 2.1 AA violations', async () => {
+    const { container } = renderStaffPage(
+      <RolesPermissions user={SANDBOX_USER} onDirtyChange={vi.fn()} />,
+      `/g/${SANDBOX_GUILD_ID}/roles`
+    );
+    await screen.findByRole('heading', { level: 1 });
+    await waitFor(() => {
+      expect(container.querySelectorAll('[role="tab"]').length).toBeGreaterThan(1);
+    });
+    await expectNoAxeViolations(container, 'RolesPermissions (Role Studio tab)');
+  }, AXE_TEST_TIMEOUT_MS);
+
+  it('OwnerNetworks (with Slash Command Sync Preview) has zero WCAG 2.1 AA violations', async () => {
+    const realApiFetch = api.apiFetch;
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (reqPath, options) => {
+      if (reqPath === '/api/owner/guilds') {
+        return {
+          guilds: [
+            {
+              guild_id: SANDBOX_GUILD_ID,
+              name: 'Northwind Makers',
+              online: true,
+              is_primary: true,
+              member_count: 2500,
+              network_id: null,
+            },
+          ],
+          allowed_guild_ids: [],
+        };
+      }
+      if (reqPath === '/api/owner/networks') {
+        return { networks: [] };
+      }
+      return realApiFetch(reqPath, options);
+    });
+
+    const { container } = renderStaffPage(<OwnerNetworks />, '/owner/networks');
+    await screen.findByRole('heading', { level: 1 });
+    await screen.findByRole('button', { name: /Preview Diff \(Dry Run\)/i });
+    await expectNoAxeViolations(container, 'OwnerNetworks (Slash Command Sync Preview)');
+  }, AXE_TEST_TIMEOUT_MS);
+
+  it('QuickJumpModal, ConfirmDialog, MySessionsModal & StepUpConfirmModal have zero WCAG 2.1 AA violations', async () => {
     const activeGuild = buildSandboxGuildDescriptor();
     const { unmount } = renderStaffPage(
       <QuickJumpModal
@@ -886,5 +953,26 @@ describe('WCAG 2.1 AA axe-core audits: Staff Console pages & QuickJumpModal', ()
     const sessionsDlg = await screen.findByRole('dialog');
     await expectNoAxeViolations(sessionsDlg, 'MySessionsModal', { isModal: true });
     sessionsRender.unmount();
+
+    const stepUpRender = renderStaffPage(
+      <StepUpConfirmModal
+        open
+        actionType="channel_delete"
+        targetId="200000000000000010"
+        title="Delete #general-chat?"
+        description="Deleting this channel permanently removes its messages and clears bot links."
+        consequences={[
+          'Discord removes #general-chat and its history immediately.',
+          'Stored bot settings referencing this channel are cleared.',
+        ]}
+        confirmLabel="Delete Channel"
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+      />
+    );
+    const stepUpDlg = await screen.findByRole('dialog', { name: 'Delete #general-chat?' });
+    await screen.findByText('Single-use confirmation ready');
+    await expectNoAxeViolations(stepUpDlg, 'StepUpConfirmModal', { isModal: true });
+    stepUpRender.unmount();
   }, AXE_TEST_TIMEOUT_MS);
 });

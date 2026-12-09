@@ -10,13 +10,16 @@
 
 A single-binary Rust Discord bot and web **Staff Console** / **Member Hub** for the **Wanna Learn More Network (WLMN)**, powered by `poise` / `serenity`, `axum`, `sqlx` (async PostgreSQL with Rustls TLS), and a React 19 + Vite 6 + Tailwind CSS v4 frontend (**WLMN Synthesis** design system).
 
-Ships **83 slash commands**, **6 Discord context menus**, **24 background workers**, a multi-server **Staff Console**, and **6 unified Member Hub portals** (plus 2 public privacy pages).
+Ships **84 slash commands**, **6 Discord context menus**, **25 background workers**, a multi-server **Staff Console** (with **Rehearsal Mode** & a 2,500-member **Interactive Sandbox**), and **6 unified Member Hub portals** (plus 2 public privacy pages).
 
 ---
 
 ## Features & Command Overview
 
-- **Core, Help & Operations**: `/help` (permission-aware categorized command browser + autocomplete), `/ping`, `/about`, `/serverinfo`, staff `/status` (live bot health, permissions, channels, and queues), and Bot Owner `/sync` & graceful `/shutdown` (with confirmation card)
+- **Core, Help & Operations**: `/help` (permission-aware categorized command browser + autocomplete), `/ping`, `/about`, `/serverinfo`, `/setup` (interactive existing-server quick-setup wizard), staff `/status` (live bot health, permissions, channels, and queues), and Bot Owner `/sync [dry_run:true]` (with zero-write **Slash Command Diff Preview** in Discord and `/owner/networks`) & graceful `/shutdown` (with confirmation card)
+- **Existing-Server Onboarding, Rehearsal Mode & Interactive Sandbox**:
+  - Adopt the bot into established servers without disrupting existing members (`existing_server` mode with member grandfathering cutoffs, unified searchable channel/role pickers, and structured setup step explainers)
+  - **Rehearsal Mode & Quiet Observation** (`/rehearsal`): trial bot policies safely with zero live Discord side effects, a searchable Shadow Log of what would have fired, staged channel/role previews, and a client-side **2,500-Member Interactive Sandbox** for hands-on staff demos and training
 - **Onboarding, Approval, Pronouns & Self-Roles**:
   - Pronoun policy & waiting room: assigns the unapproved role on join, greets newcomers with persistent pronoun buttons (`she/her`, `he/him`, `they/them`, `she/they`, and `✨ Choose / Custom` modal), `/pronouns`, permanent `/setup-waiting-room` panel, `/waitingroom`, `/approve`, automatic approval on nickname update, and an hourly compliance sweep (skipping bots, server owner, and higher roles)
   - Self-assignable roles & Onboarding Census: `/roles` & `/setup-roles-panel` (guild-configurable single/multi-select role dropdown groups), `/census` & `/setup-census-panel` (post-approval dropdown categories mapping choices to Discord roles)
@@ -39,7 +42,7 @@ Ships **83 slash commands**, **6 Discord context menus**, **24 background worker
   - Interactive Components V2 & Modals V2 `/qa` (`ask|browse|search|mine`) with anonymous-by-default attribution, member-selected & staff-editable tags, PostgreSQL GIN full-text search, `/setup-qa-panel`, Discord Forum channel sync, staff Approve/Reject cards, optional XP rewards, and 24h/48h/72h stale-question escalation
   - Reusable **Public Member Q&A REST API** (`/api/public/qa/*`): unauthenticated privacy-safe read endpoints (`/meta`, `/categories`, `/tags`, `/questions`, `/questions/{id}`) plus authenticated write endpoints (`/my-questions`, create/edit question, answer, accept, vote) supporting both Discord Member OAuth and server-to-server `Authorization: Bearer <PUBLIC_QA_API_KEY>` + `X-WLM-User-Id`
 - **Suggestion Box**: Public voting board (`/suggest submit|browse|mine`, `/setup-suggestion-panel`) supporting Text channels (auto-created threads) and Discord Forum channels (auto-synced status tags), configurable pre-approval, anonymous-by-default submissions, live 👍/👎 buttons, public status updates (`Open`, `Under Review`, `Planned`, `Implemented`, `Declined`), and Staff Dashboard queue (`/suggestions`)
-- **Ask a Mod**: Private member-to-moderator question threads (`/ask-a-mod open|mine`, `/setup-ask-mod-panel`) creating locked-invite Discord private threads, syncing live messages/edits/attachments/soft-deletes to the Staff Dashboard (`/ask-a-mod`), with claiming, dashboard-to-Discord replies, private staff notes, and resolve/close/reopen lifecycle management
+- **Ask a Mod**: Private member-to-moderator question threads (`/ask-a-mod open|mine`, `/setup-ask-mod-panel`) creating locked-invite Discord private threads, syncing live messages/edits/attachments/soft-deletes to the Staff Dashboard (`/ask-a-mod`), with claiming, dashboard-to-Discord replies, private staff notes, resolve/close/reopen lifecycle management, and configurable **SLA Breach Reminders** (60s sweep alerting staff when open inquiries stay unclaimed past threshold, with optional scoped role ping, Rehearsal Mode shadow logging, and non-color `⏰ Over SLA` badges)
 - **SAM Channel Health Appraisal**: Daily channel health scoring persisted in PostgreSQL with 180-day appraisal history, trend deltas, sortable dashboard view (`/sam-reports`), CSV export, `/sam-report`, `/sam-update`, `/sam-channel`, `/sam-history`, `/sam-exclude` (`add|remove|list`), and `/sam-digest`
 - **Tomato Game 2.0 & Goose Chaos Events**:
   - Tomato Game 2.0: `/claim`, `/daily` (22h cooldown + 7-day bonus box), `/balance`, `/lootbox`, `/tomato-shop`, `/inventory`, `/tomato` (interactive `Dodge!` button, Perfect Catches, Throw Backs, Rotten/Golden effects), `/basil` (cozy garnish & wiping off Splatted members), `/splatted`, `/caprese` (45-second co-op Kitchen Rush), `/tomato-duel` (High-Noon Quick-Draw wagers), `/tomato-optout` (Full / Basil-Only / Opted Out), `/tomato-info`, `/tomatostats`, `/give`, `/tomatoleaderboard`, and admin `/tomato-admin` (`give|coins|lootbox|splat`)
@@ -49,15 +52,16 @@ Ships **83 slash commands**, **6 Discord context menus**, **24 background worker
 - **Discord Context Menus (6 total — 5 User + 1 Message)**:
   - *User context menus* (Right-click member -> **Apps**): `🍅 Toss Tomato`, `✨ Check Rank`, `📋 Staff Dossier`, `⚠️ Quick Warn`, `📝 Add Staff Note`
   - *Message context menu* (Right-click message -> **Apps**): `🚨 Warn & Log Message`
-- **Multi-Server Console, Admin Audit Log, Community Networks & Unified Member Portals**:
-  - Discord OAuth2 login with automatic server discovery (`/servers`), live Server Switcher (`/g/:guildId/*`), `Cmd+K` / `Ctrl+K` Quick Jump palette, editable per-server **Setup & Settings** (`/configuration`), append-only searchable **Admin Audit Log** (`/audit-log` with category/action/actor/target filters, detail drawer, GDPR summary redaction on erasure, and formula-safe CSV export), and Bot Owner **Community Networks Console** (`/owner/networks`) for opt-in sharing of Tomato economy, privacy preferences, and Givebutter Supporter perks across linked sister servers
+- **Multi-Server Console, Security Guardrails, Config Portability & Accessibility**:
+  - Discord OAuth2 login with automatic server discovery (`/servers`), live Server Switcher (`/g/:guildId/*`), `Cmd+K` / `Ctrl+K` Quick Jump palette, editable per-server **Setup & Settings** (`/configuration`), **Portable Guild JSON Config Export/Import** (`wlm-guild-config-v1` with zero-write dry-run diff preview and secret/PII scrubbing), **Step-Up Re-Confirmation** (single-use SHA-256 tokens guarding GDPR DSR erasure, user session revocation, Role Studio deletes/`ADMINISTRATOR` grants, and Channel Studio deletions), append-only searchable **Admin Audit Log** (`/audit-log` with category/action/actor/target filters, detail drawer, GDPR summary redaction on erasure, and formula-safe CSV export), and Bot Owner **Community Networks Console** (`/owner/networks`) with **Slash Command Sync Diff Preview** and opt-in cross-server sharing of Tomato economy, privacy preferences, and Givebutter Supporter perks
+  - **Accessibility by Default**: Non-color state glyphs + literal labels across semantic Discord Components V2 cards (`tests/discord_card_a11y.rs`), deterministic OKLCH WCAG 2.1 AA/AAA Light/Dark contrast verification, and automated `axe-core` WCAG 2.1 AA checks in CI (`npm run test:a11y`)
   - Unified **Member Hub** & Public Portals (unified `1320px` flat WLMN Synthesis shell, all supporting `?guild_id=`): **My Hub** (`/portal`), **Public Leaderboards** (`/leaderboard`), **Community Profile** (`/profile`), **Privacy Settings** (`/privacy`), **Moderation Appeals** (`/appeals`), **Supporter Role Claim** (`/donate`), plus public **Privacy Policy** (`/legal/privacy`) and **No-Login Data Rights Request Form** (`/privacy/request`)
 
 ---
 
 ## Documentation
 
-- [Architecture Guide](docs/ARCHITECTURE.md) — single-binary layout, multi-guild scoping & Community Networks, RBAC tiers, migrations (`0001..0029`), 24 background workers, and caches
+- [Architecture Guide](docs/ARCHITECTURE.md) — single-binary layout, multi-guild scoping & Community Networks, RBAC tiers, migrations (`0001..0033`), 25 background workers, and caches
 - [Deployment Runbook](docs/DEPLOYMENT_RUNBOOK.md) — VPS & managed PostgreSQL deployment, log rotation, `pg_dump`/restore, `/api/health` checks, and rollback with [`scripts/deploy.example.sh`](scripts/deploy.example.sh)
 - [Security Policy](SECURITY.md) — vulnerability disclosure, secret rotation checklist, HTTPS/Givebutter requirements, fail-closed allowlist, proxy CIDRs, and GDPR guarantees
 - [Contributing Guide](CONTRIBUTING.md) — local setup, verification checklist, migration conventions, and PR workflow
@@ -163,9 +167,10 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 
-# Frontend unit/component tests (Vitest + Testing Library), ESLint, audit & production build
+# Frontend unit/component tests (Vitest + Testing Library), WCAG a11y suite, ESLint, audit & production build
 cd dashboard/frontend
 npm test
+npm run test:a11y
 npm run lint
 npm audit --omit=dev --audit-level=high
 npm run build

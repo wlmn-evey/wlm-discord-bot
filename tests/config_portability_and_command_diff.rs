@@ -2049,6 +2049,7 @@ async fn portable_config_import_enforces_role_safety_automod_enforce_sec02_and_a
         }
     });
     let text_apply_resp = router
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -2068,4 +2069,152 @@ async fn portable_config_import_enforces_role_safety_automod_enforce_sec02_and_a
     let saved_am = db::ask_mod::get_settings(&pool, guild_id).await.unwrap();
     assert_eq!(saved_am.parent_channel_id, Some(text_ch as i64));
     assert_eq!(saved_am.staff_alert_channel_id, Some(news_ch as i64));
+    assert!(!saved_am.sla_reminder_enabled);
+    assert_eq!(saved_am.sla_minutes, 60);
+    assert_eq!(saved_am.sla_alert_channel_id, None);
+    assert_eq!(saved_am.sla_alert_role_id, None);
+
+    // 4. Ask-a-Mod SLA settings portability: validation + round-trip export/import
+    let bad_sla_minutes_payload = json!({
+        "format": "wlm-guild-config-v1",
+        "ask_mod": {
+            "enabled": true,
+            "parent_channel_id": text_ch.to_string(),
+            "staff_alert_channel_id": news_ch.to_string(),
+            "ping_role_ids": [],
+            "max_open_per_user": 2,
+            "cooldown_minutes": 10,
+            "auto_archive_minutes": 1440,
+            "welcome_message": "Welcome",
+            "dm_on_close": true,
+            "sla_reminder_enabled": true,
+            "sla_minutes": 2
+        }
+    });
+    let bad_sla_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import/preview")
+                .header(header::COOKIE, &owner_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": bad_sla_minutes_payload, "missing_ref_policy": "reject" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_sla_resp.status(), StatusCode::BAD_REQUEST);
+
+    let everyone_sla_role_payload = json!({
+        "format": "wlm-guild-config-v1",
+        "ask_mod": {
+            "enabled": true,
+            "parent_channel_id": text_ch.to_string(),
+            "staff_alert_channel_id": news_ch.to_string(),
+            "ping_role_ids": [],
+            "max_open_per_user": 2,
+            "cooldown_minutes": 10,
+            "auto_archive_minutes": 1440,
+            "welcome_message": "Welcome",
+            "dm_on_close": true,
+            "sla_reminder_enabled": true,
+            "sla_minutes": 45,
+            "sla_alert_channel_id": text_ch.to_string(),
+            "sla_alert_role_id": guild_id.to_string()
+        }
+    });
+    let everyone_sla_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import/preview")
+                .header(header::COOKIE, &owner_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": everyone_sla_role_payload, "missing_ref_policy": "reject" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(everyone_sla_resp.status(), StatusCode::BAD_REQUEST);
+
+    let valid_sla_payload = json!({
+        "format": "wlm-guild-config-v1",
+        "ask_mod": {
+            "enabled": true,
+            "parent_channel_id": text_ch.to_string(),
+            "staff_alert_channel_id": news_ch.to_string(),
+            "ping_role_ids": [],
+            "max_open_per_user": 2,
+            "cooldown_minutes": 10,
+            "auto_archive_minutes": 1440,
+            "welcome_message": "Welcome",
+            "dm_on_close": true,
+            "sla_reminder_enabled": true,
+            "sla_minutes": 45,
+            "sla_alert_channel_id": text_ch.to_string(),
+            "sla_alert_role_id": safe_self_role.to_string()
+        }
+    });
+    let sla_apply_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/import")
+                .header(header::COOKIE, &owner_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "config": valid_sla_payload, "missing_ref_policy": "reject" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sla_apply_resp.status(), StatusCode::OK);
+    let saved_sla = db::ask_mod::get_settings(&pool, guild_id).await.unwrap();
+    assert!(saved_sla.sla_reminder_enabled);
+    assert_eq!(saved_sla.sla_minutes, 45);
+    assert_eq!(saved_sla.sla_alert_channel_id, Some(text_ch as i64));
+    assert_eq!(saved_sla.sla_alert_role_id, Some(safe_self_role as i64));
+
+    let export_resp = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/config/export")
+                .header(header::COOKIE, &owner_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    let exported = body_json(export_resp).await;
+    assert_eq!(exported["ask_mod"]["sla_reminder_enabled"], true);
+    assert_eq!(exported["ask_mod"]["sla_minutes"], 45);
+    assert_eq!(
+        exported["ask_mod"]["sla_alert_channel_id"],
+        text_ch.to_string()
+    );
+    assert_eq!(
+        exported["ask_mod"]["sla_alert_role_id"],
+        safe_self_role.to_string()
+    );
+    assert!(
+        exported["discord_reference_names"]["roles"]
+            .get(safe_self_role.to_string())
+            .is_some()
+    );
 }

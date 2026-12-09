@@ -154,7 +154,9 @@ export function buildSandboxPortableConfigExport(state) {
   addChRef(suggestions.mod_alert_channel_id);
   addChRef(askMod.parent_channel_id);
   addChRef(askMod.staff_alert_channel_id);
+  addChRef(askMod.sla_alert_channel_id);
   (askMod.ping_role_ids || []).forEach(addRoleRef);
+  addRoleRef(askMod.sla_alert_role_id);
 
   return {
     format: SANDBOX_PORTABLE_CONFIG_FORMAT,
@@ -355,10 +357,20 @@ function evaluateSandboxImport(state, body, HttpErrorClass) {
       'staff_alert_channel_id',
       nextAm.staff_alert_channel_id
     );
+    nextAm.sla_alert_channel_id = checkCh(
+      'ask_mod',
+      'sla_alert_channel_id',
+      nextAm.sla_alert_channel_id
+    );
     nextAm.ping_role_ids = (nextAm.ping_role_ids || [])
       .map((id) => checkRole('ask_mod', 'ping_role_ids', id))
       .filter(Boolean)
       .sort();
+    nextAm.sla_alert_role_id = checkRole(
+      'ask_mod',
+      'sla_alert_role_id',
+      nextAm.sla_alert_role_id
+    );
     resolved.ask_mod = nextAm;
     for (const key of Object.keys(nextAm).sort()) {
       if (JSON.stringify(current.ask_mod[key]) !== JSON.stringify(nextAm[key])) {

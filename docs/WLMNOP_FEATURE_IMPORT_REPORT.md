@@ -3,7 +3,7 @@
 **Prepared:** 2026-12-01  
 **Source Compared:** `WLMNOP DISCORD BOT` (TypeScript/Node.js monorepo) vs. `wlm-discord-bot` (Rust single-binary + React/Vite staff dashboard)
 
-This report catalogs every valuable capability from the previous **WLMNOP** platform imported into `wlm-discord-bot`, organized by priority. Items #1–#10 and parts of Item #11 have shipped; the remaining items in Item #11 represent the active polish backlog.
+This report catalogs every valuable capability from the previous **WLMNOP** platform imported into `wlm-discord-bot`, organized by priority. All roadmap items (**#1–#11**) — plus Ask a Mod SLA Breach Reminders — have now shipped.
 
 ---
 
@@ -21,7 +21,7 @@ This report catalogs every valuable capability from the previous **WLMNOP** plat
 | 8 | Scheduled Announcements & Member Profiles / Birthdays | Tier 2 — High Value | **Shipped (PR #27)** |
 | 9 | XP System Upgrades (Voice/Reaction XP, Multipliers, Daily Caps, Time Windows, Immutable Ledger) | Tier 3 — Targeted Polish | **Shipped** |
 | 10 | Unified Member Self-Service Portal (`/portal`) & Public Leaderboards (`/leaderboard`) | Tier 3 — Targeted Polish | **Shipped (PR #38)** |
-| 11 | Safety Flag Hardening & Dashboard Security/UX Polish (`Cmd+K`, Daily Flag Caps, Safety Flag Advanced Abuse Controls & Unified Admin Audit Log shipped; Step-Up Auth, Config Export/Import & A11y Polish remaining) | Tier 3 — Targeted Polish | **Partially Shipped** |
+| 11 | Safety Flag Hardening & Dashboard Security/UX Polish (`Cmd+K`, Daily Flag Caps, Safety Flag Abuse Controls, Unified Admin Audit Log, Step-Up Re-Confirmation, Slash Command Diff Preview, Portable JSON Config Export/Import, Non-Color Discord Glyphs & WCAG 2.1 AA CI Guardrails) | Tier 3 — Targeted Polish | **Shipped** |
 
 ---
 
@@ -120,23 +120,23 @@ This report catalogs every valuable capability from the previous **WLMNOP** plat
 - **WLMNOP Reference:** `apps/web-service/src/routes/member-portal.routes.ts`, `public-leaderboard.routes.ts`
 - **Shipped scope:** Single member hub combining own XP summary, Tomato Game 2.0 stats, Q&A submissions, moderation history/appeals, and privacy settings, plus privacy-safe public XP/Tomato leaderboards (stripping raw Discord user snowflakes and snowflake-bearing avatar URLs).
 
-### 11. Safety Flag Hardening & Dashboard Security/UX Polish *(Partially Shipped)*
+### 11. Safety Flag Hardening & Dashboard Security/UX Polish *(Shipped)*
 - **WLMNOP Reference:** `packages/moderation/src/safety-alert.service.ts`, `docs/specs/dashboard.md`, `docs/specs/bot.md`
 - **Shipped:**
   - **`Cmd+K` / `Ctrl+K` Command Palette (`QuickJumpModal.jsx`):** Keyboard-first quick jump across staff dashboard sections, servers, and tools (`dashboard/frontend/src/App.jsx`, `dashboard/frontend/src/components/QuickJumpModal.jsx`).
   - **Safety Flag Per-User Daily Caps (`src/bot/flag.rs`):** Rolling 24-hour per-member cap (guild-configurable via `safety_flag_settings`, default `5` per server; staff moderators exempt) alongside per-user/per-channel cooldowns.
   - **Safety Flag Advanced Abuse Controls (`migrations/0022`, `src/bot/flag_abuse.rs`, `src/api/routes/flag_abuse.rs`, `FlagAbuseTab.jsx`):** Anonymous channel velocity auto-escalation, repeat-pattern detection (burst, cross-channel spread, false-alarm tracking via structured `warnings.resolution_outcome`), manual (`/flag-restrict` & Moderation `Flag Controls` tab) and automatic temporary flag restrictions with 60s auto-restore expiry worker and `/ask-a-mod open` fallback, plus explicit degraded copy on `/red` cards when moderator alert delivery fails.
   - **Unified Admin Audit Log (`migrations/0023`, `src/db/admin_audit.rs`, `src/api/routes/audit_log.rs`, `AuditLog.jsx`):** Append-only, trigger-protected `admin_audit_logs` ledger covering config, roles, XP, privacy, donations, moderation, automod, onboarding, announcements, community, security, and Bot Owner actions across Discord and the dashboard, with Admin-only `/audit-log` search/detail inspection, GDPR-compliant anonymization/retention, and formula-safe CSV export.
-- **Remaining Backlog:**
-  - **Step-Up Re-Confirmation:** Generalized single-use confirmation token flow for destructive dashboard mutations (currently implemented for two-step guild XP resets).
-  - **Slash Command Dry-Run Diff Preview & JSON Config Export/Import.**
-  - **Additional Accessibility Polish:** Non-color state glyphs across every semantic-accent Discord card and automated WCAG CI guardrails.
+  - **Step-Up Re-Confirmation (`migrations/0032`, `src/db/step_up.rs`, `src/api/routes/step_up.rs`, `StepUpConfirmModal.jsx`):** Generalized single-use, 5-minute SHA-256-hashed confirmation token flow (`POST /api/admin/step-up/request`, `X-WLM-Step-Up-Token`) bound to `(guild_id, actor_user_id, action_type, target_id)` with 15/5m rate limiting, atomic single-use consumption, GDPR export/erasure/retention support, backup exclusion, and enforcement on destructive dashboard mutations (GDPR DSR erasure execution, guild session revocation, Role Studio delete & `ADMINISTRATOR` grants, and Channel Studio deletion) alongside two-step guild XP resets.
+  - **Slash Command Dry-Run Diff Preview (`src/bot/command_diff.rs`, `/sync dry_run:true`, `GET /api/owner/commands/diff`, `OwnerNetworks.jsx`):** Zero-write comparison of compiled Poise slash commands against Discord's live global registry across descriptions, permissions, and recursive options/choices, available both in Discord (`/sync dry_run:true`) and in the Bot Owner Console.
+  - **Portable Guild JSON Config Export & Import (`src/api/routes/config/portability.rs`, `ConfigPortabilityCard.jsx`, `sandboxPortability.js`):** Versioned `wlm-guild-config-v1` export (`GET /api/config/export`), zero-write dry-run validation & diff preview (`POST /api/config/import/preview`), and atomic transactional apply (`POST /api/config/import`) with secret/PII exclusion, live guild Discord reference & role-ceiling checks, `SEC-02` automod `enforce`-tier authority checks, `QA-05` text-only host validation, Ask-a-Mod SLA portability, and Rehearsal Mode zero-Discord-write safety.
+  - **Accessibility Guardrails (`src/bot/ui/v2.rs`, `tests/discord_card_a11y.rs`, `dashboard/frontend/src/test/a11y.test.jsx`, `.github/workflows/ci.yml`):** Non-color state glyphs + literal labels audited across all semantic-accent Discord Components V2 cards, deterministic OKLCH Light/Dark WCAG 2.1 AA/AAA token contrast verification, and automated `axe-core` WCAG 2.1 AA checks across public, member, and staff console views/modals wired into CI (`npm run test:a11y`).
 
 ---
 
 ## Intentionally Skipped / Superseded
 
-- **Generic Support Tickets (`/admin/tickets`):** Superseded by `wlm-discord-bot`'s **Ask a Mod** private-thread workflow. *(Tiny future idea: borrow SLA breach reminders for unclaimed Ask a Mod threads.)*
+- **Generic Support Tickets (`/admin/tickets`):** Superseded by `wlm-discord-bot`'s **Ask a Mod** private-thread workflow — and **Ask a Mod SLA Breach Reminders** (`migrations/0033`, `src/bot/ask_mod/sla.rs`, 60s background sweep with Rehearsal Mode shadow logging, optional role ping with scoped `allowed_mentions`, and non-color `⏰ Over SLA` badges) have now **shipped**.
 - **Tomato Gardening (plant/grow/harvest):** Superseded by Tomato Game 2.0 (economy, shop, lootboxes, Basil cozy mode, Caprese combo, Duels, Splatted role).
 - **Basic `/poll` Command:** Superseded by Discord's native built-in Polls (and WLMNOP's `/poll` lacked vote tallying).
 - **Multi-Service Cloud Run + Redis Architecture:** Unnecessary complexity—everything above fits cleanly in `wlm-discord-bot`'s single-binary Rust + PostgreSQL + Tokio architecture.

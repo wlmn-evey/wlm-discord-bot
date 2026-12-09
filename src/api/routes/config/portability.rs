@@ -314,6 +314,18 @@ pub struct PortableAskModSettings {
     #[serde(default)]
     pub welcome_message: Option<String>,
     pub dm_on_close: bool,
+    #[serde(default)]
+    pub sla_reminder_enabled: bool,
+    #[serde(default = "default_ask_mod_sla_minutes")]
+    pub sla_minutes: i32,
+    #[serde(default)]
+    pub sla_alert_channel_id: Option<String>,
+    #[serde(default)]
+    pub sla_alert_role_id: Option<String>,
+}
+
+fn default_ask_mod_sla_minutes() -> i32 {
+    db::ask_mod::DEFAULT_SLA_MINUTES
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -802,7 +814,9 @@ fn collect_ref_names_from_config(
     if let Some(ref am) = cfg.ask_mod {
         push_opt(&mut ch_ids, &am.parent_channel_id);
         push_opt(&mut ch_ids, &am.staff_alert_channel_id);
+        push_opt(&mut ch_ids, &am.sla_alert_channel_id);
         push_list(&mut role_ids, &am.ping_role_ids);
+        push_opt(&mut role_ids, &am.sla_alert_role_id);
     }
     if let Some(ref auto) = cfg.automod {
         for r in &auto.rules {
@@ -1040,6 +1054,10 @@ async fn build_current_portable_config(
         auto_archive_minutes: am_row.auto_archive_minutes,
         welcome_message: am_row.welcome_message,
         dm_on_close: am_row.dm_on_close,
+        sla_reminder_enabled: am_row.sla_reminder_enabled,
+        sla_minutes: am_row.sla_minutes,
+        sla_alert_channel_id: opt_db_id_str(am_row.sla_alert_channel_id),
+        sla_alert_role_id: opt_db_id_str(am_row.sla_alert_role_id),
     };
 
     let automod_rules: Vec<PortableAutomodRule> = db::automod::list_rules(&state.pool, gid)
@@ -2671,6 +2689,16 @@ async fn validate_and_prepare_import(
             .validate()
             .map_err(|e| bad_req(format!("ask_mod: {e}")))?;
 
+        let check_sla = db::ask_mod::settings::AskModSlaSettingsUpdate {
+            sla_reminder_enabled: am.sla_reminder_enabled,
+            sla_minutes: am.sla_minutes,
+            sla_alert_channel_id: None,
+            sla_alert_role_id: None,
+        };
+        check_sla
+            .validate()
+            .map_err(|e| bad_req(format!("ask_mod: {e}")))?;
+
         am.parent_channel_id = checker.check_opt_channel(
             "ask_mod",
             "parent_channel_id",
@@ -2685,6 +2713,14 @@ async fn validate_and_prepare_import(
         )?;
         am.ping_role_ids =
             checker.check_role_list("ask_mod", "ping_role_ids", &am.ping_role_ids, 20)?;
+        am.sla_alert_channel_id = checker.check_opt_channel(
+            "ask_mod",
+            "sla_alert_channel_id",
+            &am.sla_alert_channel_id,
+            ExpectedChannelKind::TextOrNews,
+        )?;
+        am.sla_alert_role_id =
+            checker.check_opt_role("ask_mod", "sla_alert_role_id", &am.sla_alert_role_id, false)?;
 
         if let Some(ref cur_am) = current.ask_mod {
             diff_json_object_section(
@@ -3885,9 +3921,11 @@ async fn apply_ask_mod_in_tx(
         INSERT INTO ask_mod_settings (
             guild_id, enabled, parent_channel_id, staff_alert_channel_id,
             ping_role_ids, max_open_per_user, cooldown_minutes,
-            auto_archive_minutes, welcome_message, dm_on_close, updated_at
+            auto_archive_minutes, welcome_message, dm_on_close,
+            sla_reminder_enabled, sla_minutes, sla_alert_channel_id,
+            sla_alert_role_id, updated_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, utc_now_iso())
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, utc_now_iso())
         ON CONFLICT (guild_id) DO UPDATE SET
             enabled = EXCLUDED.enabled,
             parent_channel_id = EXCLUDED.parent_channel_id,
@@ -3898,6 +3936,10 @@ async fn apply_ask_mod_in_tx(
             auto_archive_minutes = EXCLUDED.auto_archive_minutes,
             welcome_message = EXCLUDED.welcome_message,
             dm_on_close = EXCLUDED.dm_on_close,
+            sla_reminder_enabled = EXCLUDED.sla_reminder_enabled,
+            sla_minutes = EXCLUDED.sla_minutes,
+            sla_alert_channel_id = EXCLUDED.sla_alert_channel_id,
+            sla_alert_role_id = EXCLUDED.sla_alert_role_id,
             updated_at = utc_now_iso()
         "#,
     )
@@ -3911,6 +3953,10 @@ async fn apply_ask_mod_in_tx(
     .bind(am.auto_archive_minutes)
     .bind(am.welcome_message.as_deref())
     .bind(am.dm_on_close)
+    .bind(am.sla_reminder_enabled)
+    .bind(am.sla_minutes)
+    .bind(opt_str_to_i64(&am.sla_alert_channel_id))
+    .bind(opt_str_to_i64(&am.sla_alert_role_id))
     .execute(&mut **tx)
     .await?;
     Ok(())
