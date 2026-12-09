@@ -131,6 +131,7 @@ fn build_cors_layer(origins: Vec<String>) -> CorsLayer {
             HeaderName::from_static("x-requested-with"),
             HeaderName::from_static("x-wlm-user-id"),
             HeaderName::from_static("x-wlm-guild-id"),
+            HeaderName::from_static(routes::STEP_UP_TOKEN_HEADER),
         ])
         .expose_headers([
             header::CONTENT_DISPOSITION,
@@ -798,6 +799,10 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::action_setup_census_panel),
         )
         .route("/actions/sync-commands", post(routes::action_sync_commands))
+        .route(
+            "/admin/step-up/request",
+            post(routes::request_step_up_challenge),
+        )
         .route("/admin/sessions", get(auth::list_admin_sessions))
         .route(
             "/admin/sessions/user/{user_id}",

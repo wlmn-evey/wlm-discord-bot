@@ -515,12 +515,20 @@ async fn admin_dsr_workflow_enforces_rbac_verification_erasure_guard_and_fail_cl
     assert_eq!(status, StatusCode::OK);
 
     // Execute erasure with confirm=true completes DSR and clears XP
+    let step_up_tok = common::request_test_step_up_token(
+        &app,
+        None,
+        &admin_cookie,
+        "privacy_erasure",
+        &dsr.id.to_string(),
+    )
+    .await;
     let (status, _, exec_body) = send_req(
         &app,
         Method::POST,
         &format!("/api/admin/privacy/dsrs/{}/execute?confirm=true", dsr.id),
         Some(&admin_cookie),
-        None,
+        Some(serde_json::json!({ "step_up_token": step_up_tok })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{exec_body}");
@@ -907,12 +915,20 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
     )
     .await;
     assert_eq!(st_v, StatusCode::OK);
+    let step_up_tok = common::request_test_step_up_token(
+        &app,
+        None,
+        &admin_cookie,
+        "privacy_erasure",
+        &dsr_a.id.to_string(),
+    )
+    .await;
     let (st_e, _, _) = send_req(
         &app,
         Method::POST,
         &format!("/api/admin/privacy/dsrs/{}/execute?confirm=true", dsr_a.id),
         Some(&admin_cookie),
-        None,
+        Some(serde_json::json!({ "step_up_token": step_up_tok })),
     )
     .await;
     assert_eq!(st_e, StatusCode::OK);

@@ -1382,14 +1382,37 @@ async fn test_studio16_hidden_children_counted_in_positions_cap_and_category_del
     );
 
     // 2. Deleting CAT_A must report orphaned_children_count == 50 (49 hidden + 1 visible).
-    let (st_del, del_body) = send_req(
+    let cat_del_tok = common::request_test_step_up_token(
         &fx.app,
-        Method::DELETE,
-        &format!("/api/channels/{CAT_A}?confirm=true&acknowledge_bot_usage=true"),
-        &scoped_cookie,
         None,
+        &scoped_cookie,
+        "channel_delete",
+        &CAT_A.to_string(),
     )
     .await;
+    let del_resp = fx
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!(
+                    "/api/channels/{CAT_A}?confirm=true&acknowledge_bot_usage=true"
+                ))
+                .header(header::COOKIE, &scoped_cookie)
+                .header("x-requested-with", "fetch")
+                .header(
+                    wlm_discord_bot::api::routes::STEP_UP_TOKEN_HEADER,
+                    &cat_del_tok,
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let st_del = del_resp.status();
+    let del_bytes = del_resp.into_body().collect().await.unwrap().to_bytes();
+    let del_body: Value = serde_json::from_slice(&del_bytes).unwrap_or_else(|_| json!({}));
     assert_eq!(st_del, StatusCode::OK, "delete response: {del_body}");
     assert_eq!(del_body["orphaned_children_count"], json!(50));
 }
@@ -1643,14 +1666,35 @@ async fn test_chaos07_delete_role_and_channel_cleans_dangling_config_refs_and_in
             .await;
 
     // 1. Delete role with acknowledge_bot_usage=true -> cleans all role refs & invalidates cache.
-    let (st_role, _) = send_req(
+    let role_del_tok = common::request_test_step_up_token(
         &fx.app,
-        Method::DELETE,
-        &format!("/api/roles/{ROLE_CLEANUP_TARGET}?confirm=true&acknowledge_bot_usage=true"),
-        &admin_cookie,
         None,
+        &admin_cookie,
+        "role_delete",
+        &ROLE_CLEANUP_TARGET.to_string(),
     )
     .await;
+    let role_del_resp = fx
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!(
+                    "/api/roles/{ROLE_CLEANUP_TARGET}?confirm=true&acknowledge_bot_usage=true"
+                ))
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(
+                    wlm_discord_bot::api::routes::STEP_UP_TOKEN_HEADER,
+                    &role_del_tok,
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let st_role = role_del_resp.status();
     assert_eq!(st_role, StatusCode::OK);
 
     let after_role = fx.state.guild_config(GUILD_ID).await;
@@ -1702,14 +1746,35 @@ async fn test_chaos07_delete_role_and_channel_cleans_dangling_config_refs_and_in
     assert_eq!(supporter_role, None);
 
     // 2. Delete channel with acknowledge_bot_usage=true -> cleans all channel refs & invalidates cache.
-    let (st_ch, _) = send_req(
+    let ch_del_tok = common::request_test_step_up_token(
         &fx.app,
-        Method::DELETE,
-        &format!("/api/channels/{CH_CLEANUP_TARGET}?confirm=true&acknowledge_bot_usage=true"),
-        &admin_cookie,
         None,
+        &admin_cookie,
+        "channel_delete",
+        &CH_CLEANUP_TARGET.to_string(),
     )
     .await;
+    let ch_del_resp = fx
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!(
+                    "/api/channels/{CH_CLEANUP_TARGET}?confirm=true&acknowledge_bot_usage=true"
+                ))
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(
+                    wlm_discord_bot::api::routes::STEP_UP_TOKEN_HEADER,
+                    &ch_del_tok,
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let st_ch = ch_del_resp.status();
     assert_eq!(st_ch, StatusCode::OK);
 
     let after_ch = fx.state.guild_config(GUILD_ID).await;

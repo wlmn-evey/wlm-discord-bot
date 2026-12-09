@@ -1599,17 +1599,34 @@ async fn channels_studio_online_mutations_enforce_rbac_ceilings_conflicts_and_em
     );
 
     mock.clear_requests();
-    let (st_del, del_body) = send_json(
+    let del_tok = common::request_test_step_up_token(
         &router,
-        Method::DELETE,
-        &format!(
-            "/api/channels/{cloned_ch_id}?confirm=true&acknowledge_bot_usage=true&reason=Cleanup"
-        ),
-        Some(&admin_cookie),
-        true,
         None,
+        &admin_cookie,
+        "channel_delete",
+        &cloned_ch_id.to_string(),
     )
     .await;
+    let del_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!(
+                    "/api/channels/{cloned_ch_id}?confirm=true&acknowledge_bot_usage=true&reason=Cleanup"
+                ))
+                .header("x-requested-with", "fetch")
+                .header(header::COOKIE, &admin_cookie)
+                .header(wlm_discord_bot::api::routes::STEP_UP_TOKEN_HEADER, &del_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let st_del = del_resp.status();
+    let del_bytes = del_resp.into_body().collect().await.unwrap().to_bytes();
+    let del_body: serde_json::Value =
+        serde_json::from_slice(&del_bytes).unwrap_or_else(|_| json!({}));
     assert_eq!(st_del, StatusCode::OK, "{del_body}");
     assert_eq!(del_body["ok"], true);
     assert!(

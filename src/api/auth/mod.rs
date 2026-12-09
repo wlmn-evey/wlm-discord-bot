@@ -48,6 +48,7 @@ pub struct ApiError {
     pub code: Option<&'static str>,
     pub message: String,
     pub clear_session_cookie: Option<bool>,
+    pub extra: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl ApiError {
@@ -57,6 +58,7 @@ impl ApiError {
             code: None,
             message: message.into(),
             clear_session_cookie: None,
+            extra: None,
         }
     }
 
@@ -66,7 +68,19 @@ impl ApiError {
             code: Some(code),
             message: message.into(),
             clear_session_cookie: None,
+            extra: None,
         }
+    }
+
+    pub fn with_extra_field(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<serde_json::Value>,
+    ) -> Self {
+        self.extra
+            .get_or_insert_with(serde_json::Map::new)
+            .insert(key.into(), value.into());
+        self
     }
 
     pub fn clearing_session(mut self, secure: bool) -> Self {
@@ -77,10 +91,20 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = match self.code {
-            Some(code) => serde_json::json!({ "error": self.message, "code": code }),
-            None => serde_json::json!({ "error": self.message }),
-        };
+        let mut obj = serde_json::Map::new();
+        obj.insert("error".to_string(), serde_json::Value::String(self.message));
+        if let Some(code) = self.code {
+            obj.insert(
+                "code".to_string(),
+                serde_json::Value::String(code.to_string()),
+            );
+        }
+        if let Some(extra) = self.extra {
+            for (k, v) in extra {
+                obj.insert(k, v);
+            }
+        }
+        let body = serde_json::Value::Object(obj);
         let mut resp = (self.status, Json(body)).into_response();
         if let Some(secure) = self.clear_session_cookie {
             let cookie = removal_cookie(SESSION_COOKIE_NAME, secure);

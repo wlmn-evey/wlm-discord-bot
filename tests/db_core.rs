@@ -484,6 +484,7 @@ async fn backup_table_lists_partition_all_schema_tables_without_overlap() {
         "goose_rampage_webhooks",
         "donation_claim_challenges",
         "xp_guild_reset_tokens",
+        "step_up_confirmation_tokens",
     ] {
         assert!(
             excluded.contains(sensitive),

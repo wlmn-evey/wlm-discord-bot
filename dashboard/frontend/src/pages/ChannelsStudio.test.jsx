@@ -587,6 +587,22 @@ describe('ChannelsStudio', { timeout: 15000 }, () => {
       copied_permissions: false,
     });
     apiFetchSpy.mockResolvedValueOnce(makeStudioSnapshot());
+    // Step-up challenge issued when opening the Staff Operations category delete modal
+    apiFetchSpy.mockResolvedValueOnce({
+      confirmation_token: 'step-up-cat-delete-token',
+      action_type: 'channel_delete',
+      target_id: '300000000000000002',
+      expires_at: new Date(Date.now() + 300_000).toISOString(),
+      ttl_seconds: 300,
+    });
+    // Step-up challenge issued when opening the #mod-log delete modal
+    apiFetchSpy.mockResolvedValueOnce({
+      confirmation_token: 'step-up-modlog-delete-token',
+      action_type: 'channel_delete',
+      target_id: '200000000000000020',
+      expires_at: new Date(Date.now() + 300_000).toISOString(),
+      ttl_seconds: 300,
+    });
     apiFetchSpy.mockResolvedValueOnce({
       ok: true,
       channel_id: '200000000000000020',
@@ -655,7 +671,7 @@ describe('ChannelsStudio', { timeout: 15000 }, () => {
 
     await user.type(within(modDeleteDialog).getByLabelText(/Audit log reason/i), 'Retiring');
     await user.type(within(modDeleteDialog).getByPlaceholderText('mod-log'), 'mod-log');
-    expect(confirmBtn).not.toBeDisabled();
+    await waitFor(() => expect(confirmBtn).not.toBeDisabled());
     await user.click(confirmBtn);
 
     await waitFor(() => {
@@ -667,6 +683,7 @@ describe('ChannelsStudio', { timeout: 15000 }, () => {
       expect(delCall[0]).toContain('acknowledge_bot_usage=true');
       expect(delCall[0]).toContain('reason=Retiring');
       expect(delCall[1].body).toBeUndefined();
+      expect(delCall[1].headers?.['X-WLM-Step-Up-Token']).toBe('step-up-modlog-delete-token');
     });
   }, 15000);
 

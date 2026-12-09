@@ -597,6 +597,17 @@ pub async fn export_member_data_scoped_with_options(
             ) t",
         ),
         (
+            "step_up_confirmation_tokens",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, action_type, target_id, expires_at, used_at, created_at
+                FROM step_up_confirmation_tokens WHERE actor_user_id = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, action_type, target_id, expires_at, used_at, created_at
+                FROM step_up_confirmation_tokens WHERE actor_user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
+            ) t",
+        ),
+        (
             "rehearsal_shadow_events",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, event_type, severity, actor_username,

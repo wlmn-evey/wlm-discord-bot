@@ -1508,3 +1508,51 @@ impl MockDiscordServer {
             .clear();
     }
 }
+
+/// Request a fresh single-use step-up confirmation token via `POST /api/admin/step-up/request`
+/// (or `/api/guilds/{guild_id}/admin/step-up/request`) for integration test callers.
+#[allow(dead_code)]
+pub async fn request_test_step_up_token(
+    router: &axum::Router,
+    guild_id: Option<u64>,
+    cookie: &str,
+    action_type: &str,
+    target_id: &str,
+) -> String {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let uri = match guild_id {
+        Some(gid) => format!("/api/guilds/{gid}/admin/step-up/request"),
+        None => "/api/admin/step-up/request".to_string(),
+    };
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(&uri)
+        .header(header::COOKIE, cookie)
+        .header("x-requested-with", "fetch")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "action_type": action_type,
+                "target_id": target_id,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "request_test_step_up_token({uri}, {action_type}, {target_id}) failed: {body}"
+    );
+    body["confirmation_token"]
+        .as_str()
+        .expect("confirmation_token in step-up response")
+        .to_string()
+}

@@ -10,6 +10,7 @@ import {
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import ConfirmDialog from '../ConfirmDialog';
+import StepUpConfirmModal from '../StepUpConfirmModal';
 import ModalPortal from '../ModalPortal';
 import { useModalEscape } from '../modalStack';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
@@ -320,7 +321,7 @@ export default function RoleEditorDrawer({
     return body;
   };
 
-  const executeSubmit = async (confirmAdministrator) => {
+  const executeSubmit = async (confirmAdministrator, stepUpToken = null) => {
     const payload = validateAndBuildPayload();
     if (!payload) return;
     if (confirmAdministrator) {
@@ -329,10 +330,16 @@ export default function RoleEditorDrawer({
     try {
       setSaving(true);
       setFormError(null);
-      await onSubmit?.({ mode: isEdit ? 'edit' : 'create', role, payload });
+      const submitArg = stepUpToken
+        ? { mode: isEdit ? 'edit' : 'create', role, payload, stepUpToken }
+        : { mode: isEdit ? 'edit' : 'create', role, payload };
+      await onSubmit?.(submitArg);
       setConfirmAdminOpen(false);
       onClose?.();
     } catch (err) {
+      if (err?.code === 'step_up_invalid' || err?.code === 'step_up_required') {
+        throw err;
+      }
       setConfirmAdminOpen(false);
       setFormError(err?.message || 'Could not save role changes.');
     } finally {
@@ -878,16 +885,22 @@ export default function RoleEditorDrawer({
         </AnimatePresence>
       </ModalPortal>
 
-      {/* Newly Granting ADMINISTRATOR Confirmation */}
-      <ConfirmDialog
+      {/* Newly Granting ADMINISTRATOR Step-Up Confirmation */}
+      <StepUpConfirmModal
         open={confirmAdminOpen}
+        actionType="role_grant_administrator"
+        targetId={isEdit && role ? String(role.id) : `create:${name.trim()}`}
         variant="danger"
         title="Grant full Administrator access?"
         description={`Enabling Administrator on ${isEdit ? `@${role?.name}` : `"${name.trim()}"`} grants every Discord permission and bypasses all channel deny overwrites, including private staff channels.`}
+        consequences={[
+          'Members with this role gain unrestricted control over every channel and server setting.',
+          'All channel-level deny rules are bypassed automatically by Discord.',
+        ]}
         confirmLabel="Confirm & Grant Administrator"
         cancelLabel="Review Permissions"
         busy={saving}
-        onConfirm={() => executeSubmit(true)}
+        onConfirm={(token) => executeSubmit(true, token)}
         onCancel={() => setConfirmAdminOpen(false)}
       />
 

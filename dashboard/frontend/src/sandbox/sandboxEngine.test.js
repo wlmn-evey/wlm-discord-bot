@@ -555,4 +555,61 @@ describe('2,500-Member Interactive Sandbox Engine (Northwind Makers)', () => {
     expect(failedGoLive.steps[0].status).toBe('failed');
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
+
+  it('enforces single-use step-up tokens on destructive sandbox routes and rejects missing or replayed tokens', async () => {
+    const channelId = SANDBOX_IDS.CH_INTRODUCTIONS;
+
+    // 1. Deleting a channel without a step-up token fails with 428 step_up_required
+    await expect(
+      apiFetch(`/api/channels/${channelId}?confirm=true`, { method: 'DELETE' })
+    ).rejects.toMatchObject({
+      status: 428,
+      code: 'step_up_required',
+      data: { action_type: 'channel_delete', target_id: channelId },
+    });
+
+    // 2. Request a step-up challenge for channel_delete
+    const challenge = await apiFetch('/api/admin/step-up/request', {
+      method: 'POST',
+      body: JSON.stringify({ action_type: 'channel_delete', target_id: channelId }),
+    });
+    expect(challenge.confirmation_token).toBeTruthy();
+    expect(challenge.action_type).toBe('channel_delete');
+    expect(challenge.target_id).toBe(channelId);
+    expect(challenge.ttl_seconds).toBe(300);
+
+    // 3. Wrong action/target binding rejects with 409 step_up_invalid (without consuming)
+    await expect(
+      apiFetch('/api/admin/sessions/user/999999999999990105', {
+        method: 'DELETE',
+        headers: { 'X-WLM-Step-Up-Token': challenge.confirmation_token },
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'step_up_invalid' });
+
+    // 4. Matching DELETE succeeds and consumes the single-use token
+    const deleted = await apiFetch(`/api/channels/${channelId}?confirm=true`, {
+      method: 'DELETE',
+      headers: { 'X-WLM-Step-Up-Token': challenge.confirmation_token },
+    });
+    expect(deleted.ok).toBe(true);
+    expect(deleted.channel_id).toBe(channelId);
+
+    // 5. Replaying the same token fails with 409 step_up_invalid
+    await expect(
+      apiFetch(`/api/channels/${channelId}?confirm=true`, {
+        method: 'DELETE',
+        headers: { 'X-WLM-Step-Up-Token': challenge.confirmation_token },
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'step_up_invalid' });
+
+    // 6. Preview DSR erasure (confirm=false) works without step-up; confirm=true requires it
+    const preview = await apiFetch('/api/admin/privacy/dsrs/42/execute', { method: 'POST' });
+    expect(preview.executed).toBe(false);
+
+    await expect(
+      apiFetch('/api/admin/privacy/dsrs/42/execute?confirm=true', { method: 'POST' })
+    ).rejects.toMatchObject({ status: 428, code: 'step_up_required' });
+
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
 });

@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serenity::builder::EditRole;
@@ -18,6 +18,9 @@ use tracing::{info, warn};
 use crate::api::auth::{AdminAuth, ApiError, StaffSession};
 use crate::api::routes::audit_log::staff_audit_entry;
 use crate::api::routes::roles::compute_live_member_channel_permissions;
+use crate::api::routes::step_up::{
+    extract_step_up_token_from_headers, require_and_consume_step_up_token,
+};
 use crate::config::AppConfig;
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditTargetType};
@@ -1508,6 +1511,7 @@ async fn load_live_guild_role_context(
 pub async fn create_role(
     AdminAuth(actor): AdminAuth,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<CreateRoleRequest>,
 ) -> Result<(StatusCode, Json<CreateRoleResponse>), ApiError> {
     let gid = actor.require_guild_id()?;
@@ -1546,6 +1550,20 @@ pub async fn create_role(
         ctx.actor_access,
     )
     .map_err(|(status, msg)| ApiError::new(status, msg))?;
+
+    if validated.permissions.administrator() {
+        let step_up_token = extract_step_up_token_from_headers(&headers);
+        let target_id = format!("create:{}", validated.name);
+        require_and_consume_step_up_token(
+            &state,
+            &actor,
+            gid,
+            db::step_up::StepUpAction::RoleGrantAdministrator,
+            &target_id,
+            step_up_token.as_deref(),
+        )
+        .await?;
+    }
 
     let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
         &format!("Role created from Staff Dashboard by {}.", actor.username),
@@ -1685,6 +1703,7 @@ pub async fn update_role(
     AdminAuth(actor): AdminAuth,
     State(state): State<AppState>,
     Path(role_id_raw): Path<String>,
+    headers: HeaderMap,
     Json(payload): Json<UpdateRoleRequest>,
 ) -> Result<Json<UpdateRoleResponse>, ApiError> {
     let gid = actor.require_guild_id()?;
@@ -1784,6 +1803,20 @@ pub async fn update_role(
             role_usages,
         )
         .map_err(|(status, code, msg)| ApiError::with_code(status, code, msg))?;
+    }
+
+    if validated.added_permissions.administrator() {
+        let step_up_token = extract_step_up_token_from_headers(&headers);
+        let target_id = role_id.get().to_string();
+        require_and_consume_step_up_token(
+            &state,
+            &actor,
+            gid,
+            db::step_up::StepUpAction::RoleGrantAdministrator,
+            &target_id,
+            step_up_token.as_deref(),
+        )
+        .await?;
     }
 
     let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
@@ -1914,6 +1947,7 @@ pub async fn clone_role(
     AdminAuth(actor): AdminAuth,
     State(state): State<AppState>,
     Path(role_id_raw): Path<String>,
+    headers: HeaderMap,
     Json(payload): Json<CloneRoleRequest>,
 ) -> Result<(StatusCode, Json<CloneRoleResponse>), ApiError> {
     let gid = actor.require_guild_id()?;
@@ -1966,6 +2000,20 @@ pub async fn clone_role(
         ctx.actor_access,
     )
     .map_err(|(status, msg)| ApiError::new(status, msg))?;
+
+    if validated.permissions.administrator() {
+        let step_up_token = extract_step_up_token_from_headers(&headers);
+        let target_id = format!("clone:{}", src_role_id.get());
+        require_and_consume_step_up_token(
+            &state,
+            &actor,
+            gid,
+            db::step_up::StepUpAction::RoleGrantAdministrator,
+            &target_id,
+            step_up_token.as_deref(),
+        )
+        .await?;
+    }
 
     let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
         &format!(
@@ -2708,6 +2756,7 @@ pub async fn delete_role(
     State(state): State<AppState>,
     Path(role_id_raw): Path<String>,
     Query(query): Query<DeleteRoleQuery>,
+    headers: HeaderMap,
 ) -> Result<Json<DeleteRoleResponse>, ApiError> {
     let gid = actor.require_guild_id()?;
     let role_id = RoleId::new(
@@ -2771,6 +2820,18 @@ pub async fn delete_role(
             ),
         ));
     }
+
+    let step_up_token = extract_step_up_token_from_headers(&headers);
+    let target_id = role_id.get().to_string();
+    require_and_consume_step_up_token(
+        &state,
+        &actor,
+        gid,
+        db::step_up::StepUpAction::RoleDelete,
+        &target_id,
+        step_up_token.as_deref(),
+    )
+    .await?;
 
     let cached_member_count = ctx
         .handle

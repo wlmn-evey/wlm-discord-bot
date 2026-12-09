@@ -515,6 +515,14 @@ async fn guild_scoped_gdpr_export_and_erasure_never_leak_or_delete_other_guilds(
     assert_eq!(profiles[0]["xp"], 300);
 
     // 2. Admin B executes erasure for MEMBER_UID under GUILD_B
+    let erase_tok = common::request_test_step_up_token(
+        &router,
+        Some(GUILD_B),
+        &admin_b_cookie,
+        "privacy_erasure",
+        &dsr_id.to_string(),
+    )
+    .await;
     let erase_resp = router
         .oneshot(
             Request::builder()
@@ -524,6 +532,10 @@ async fn guild_scoped_gdpr_export_and_erasure_never_leak_or_delete_other_guilds(
                 ))
                 .header(header::COOKIE, &admin_b_cookie)
                 .header("X-Requested-With", "fetch")
+                .header(
+                    wlm_discord_bot::api::routes::STEP_UP_TOKEN_HEADER,
+                    &erase_tok,
+                )
                 .body(Body::empty())
                 .unwrap(),
         )

@@ -17,6 +17,7 @@ import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import ConfirmDialog from '../components/ConfirmDialog';
+import StepUpConfirmModal, { STEP_UP_HEADER_NAME } from '../components/StepUpConfirmModal';
 import ModalPortal from '../components/ModalPortal';
 import TimeDisplay from '../components/TimeDisplay';
 import { useModalEscape } from '../components/modalStack';
@@ -323,12 +324,13 @@ export default function PrivacyAdmin() {
     }
   };
 
-  const handleExecuteErasure = async () => {
+  const handleExecuteErasure = async (stepUpToken) => {
     if (!selectedDsr) return;
     setBusy(true);
     try {
       const res = await apiFetch(`/api/admin/privacy/dsrs/${selectedDsr.id}/execute?confirm=true`, {
         method: 'POST',
+        headers: stepUpToken ? { [STEP_UP_HEADER_NAME]: stepUpToken } : {},
       });
       setConfirmExecute(false);
       toast.success(
@@ -339,6 +341,7 @@ export default function PrivacyAdmin() {
       await Promise.all([loadDsrs(), refreshSummaryCounts()]);
     } catch (err) {
       toast.error(err.message || 'Erasure failed.');
+      throw err;
     } finally {
       setBusy(false);
     }
@@ -1322,11 +1325,22 @@ export default function PrivacyAdmin() {
         </ModalPortal>
       )}
 
-      <ConfirmDialog
+      <StepUpConfirmModal
         open={confirmExecute}
+        actionType="privacy_erasure"
+        targetId={selectedDsr ? String(selectedDsr.id) : ''}
         variant="danger"
         title="Execute Permanent Personal Data Erasure?"
-        description="This permanently deletes the member's progression, games, votes, and sessions, redacts/anonymizes their community posts, and marks this DSR completed. This cannot be undone."
+        description="This permanently deletes the member's progression, games, votes, and sessions, redacts or anonymizes their community posts, and marks this data request completed. This cannot be undone."
+        consequences={
+          erasurePreview
+            ? [
+                `${formatNumber(erasurePreview.total_deleted)} personal record(s) will be permanently deleted.`,
+                `${formatNumber(erasurePreview.total_anonymized)} community record(s) will be redacted or anonymized.`,
+                `${formatNumber(erasurePreview.total_exempt)} legal or safety record(s) will remain retained as exempt.`,
+              ]
+            : []
+        }
         confirmLabel="Execute Erasure"
         cancelLabel="Cancel"
         busy={busy}
