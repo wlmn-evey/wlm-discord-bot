@@ -25,6 +25,7 @@ import {
   ArrowPathIcon,
   ArrowRightIcon,
   ArrowTopRightOnSquareIcon,
+  BeakerIcon,
   ExclamationTriangleIcon,
 } from '@heroicons/react/24/outline';
 import BrandLogo from './components/BrandLogo';
@@ -34,6 +35,7 @@ import ConfigError from './components/ConfigError';
 import ConfirmDialog from './components/ConfirmDialog';
 import ErrorBoundary from './components/ErrorBoundary';
 import ModalPortal from './components/ModalPortal';
+import RehearsalBanner from './components/rehearsal/RehearsalBanner';
 import { hasOpenModal, useModalEscape } from './components/modalStack';
 import { useFocusTrap } from './hooks/useFocusTrap';
 import { useToast } from './context/ToastContext';
@@ -47,6 +49,7 @@ import { useDossier } from './context/DossierContext';
 import { DossierProvider } from './context/DossierProvider';
 import { PAGE_TITLES, findNavMeta } from './navigation';
 import { apiFetch, apiUrl, setActiveGuildId, setUnauthorizedHandler } from './api';
+import { SANDBOX_GUILD_ID, SANDBOX_USER, isSandboxGuildId } from './sandbox';
 
 const Sidebar = lazy(() => import('./components/Sidebar'));
 const Header = lazy(() => import('./components/Header'));
@@ -66,6 +69,7 @@ const AskAMod = lazy(() => import('./pages/AskAMod'));
 const RolesPermissions = lazy(() => import('./pages/RolesPermissions'));
 const ChannelsStudio = lazy(() => import('./pages/ChannelsStudio'));
 const Configuration = lazy(() => import('./pages/Configuration'));
+const RehearsalStudio = lazy(() => import('./pages/RehearsalStudio'));
 const PrivacyAdmin = lazy(() => import('./pages/PrivacyAdmin'));
 const AuditLog = lazy(() => import('./pages/AuditLog'));
 const DonationsAdmin = lazy(() => import('./pages/DonationsAdmin'));
@@ -152,7 +156,18 @@ const LEGACY_STAFF_SUBPATHS = [
   '/privacy-admin',
   '/audit-log',
   '/configuration',
+  '/rehearsal',
 ];
+
+function isSandboxPathname(pathname) {
+  if (!pathname) return false;
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+  return (
+    normalized === '/sandbox' ||
+    normalized === `/g/${SANDBOX_GUILD_ID}` ||
+    normalized.startsWith(`/g/${SANDBOX_GUILD_ID}/`)
+  );
+}
 
 function extractGuildSubpath(pathname, guildId) {
   const prefix = `/g/${guildId}`;
@@ -556,7 +571,15 @@ function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentS
   );
 }
 
-function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSignedOutEverywhere }) {
+function GuildScopedInner({
+  guildId,
+  status,
+  user,
+  activeGuild,
+  hasRealSession = true,
+  onLogout,
+  onSignedOutEverywhere,
+}) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
   const [sessionsOpen, setSessionsOpen] = useState(false);
@@ -567,10 +590,11 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
   const bypassGuardRef = useRef(false);
   const mainRef = useRef(null);
   const { guildName, error: metadataError, loading: metadataLoading, refreshMetadata } = useGuildMetadata();
-  const { connectedGuilds, isBotOwner } = useGuilds();
+  const { connectedGuilds, isBotOwner, isSandboxActive, exitSandbox } = useGuilds();
   const { target: dossierTarget, closeDossier } = useDossier();
   const location = useLocation();
   const navigate = useNavigate();
+  const isSandbox = Boolean(isSandboxActive || isSandboxGuildId(guildId));
 
   const toggleQuickJump = useCallback(() => setQuickJumpOpen((v) => !v), []);
   useQuickJumpShortcut(toggleQuickJump, quickJumpOpen);
@@ -627,14 +651,24 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
 
   useDirtyNavigationBlocker(isDirty, location, setPendingNav, bypassGuardRef);
 
-  const handleGuardedNavigate = (href) => {
-    if (!isDirty) return true;
-    const nextPath = resolveTargetPathname(href, location.pathname);
-    const currentPath = (location.pathname || '/').replace(/\/+$/, '') || '/';
-    if (nextPath === currentPath) return true;
-    setPendingNav({ run: () => navigate(href) });
-    return false;
-  };
+  const handleGuardedNavigate = useCallback(
+    (href) => {
+      if (!isDirty) return true;
+      const nextPath = resolveTargetPathname(href, location.pathname);
+      const currentPath = (location.pathname || '/').replace(/\/+$/, '') || '/';
+      if (nextPath === currentPath) return true;
+      setPendingNav({ run: () => navigate(href) });
+      return false;
+    },
+    [isDirty, location.pathname, navigate]
+  );
+
+  const handleExitSandbox = useCallback(() => {
+    const dest = hasRealSession ? '/servers' : '/';
+    if (!handleGuardedNavigate(dest)) return;
+    exitSandbox();
+    navigate(dest);
+  }, [hasRealSession, handleGuardedNavigate, exitSandbox, navigate]);
 
   const caps = effectiveUser?.capabilities;
   const canManageWelcomeWagon = Boolean(caps && (caps.is_admin || caps.is_welcome_wagon));
@@ -733,11 +767,17 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
             onOpenSessions={openSessions}
           />
         </Suspense>
-        {status && !status.logged_in && (
+        {!isSandbox && status && !status.logged_in && (
           <div className="bg-ochre-bg border-b border-ochre-border px-6 py-2.5 text-sm text-ochre-ink">
             The bot is currently reconnecting to Discord. Live server actions will wait until it returns online.
           </div>
         )}
+        <RehearsalBanner
+          guildId={guildId}
+          isSandbox={isSandbox}
+          currentSubPath={subPath}
+          onExitSandbox={handleExitSandbox}
+        />
         {metadataError && (
           <div
             role="alert"
@@ -756,7 +796,11 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
             </button>
           </div>
         )}
-        {activeGuild && !activeGuild.setup_completed && isAdmin && subPath !== '/configuration' && (
+        {activeGuild &&
+          !activeGuild.setup_completed &&
+          isAdmin &&
+          subPath !== '/configuration' &&
+          subPath !== '/rehearsal' && (
           <div className="bg-accent-soft border-b border-accent-border px-6 py-2.5 text-sm text-ink flex flex-wrap items-center justify-between gap-2">
             <span>
               <strong>{activeGuild.name}</strong> has not finished initial setup yet. Pick your
@@ -907,6 +951,16 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
                   )
                 }
               />
+              <Route
+                path="/rehearsal"
+                element={
+                  isAdmin ? (
+                    <RehearsalStudio user={effectiveUser} activeGuild={activeGuild} />
+                  ) : (
+                    <Navigate to={guildHome} replace />
+                  )
+                }
+              />
                 <Route path="*" element={<Navigate to={guildHome} replace />} />
                 </Routes>
               </Suspense>
@@ -982,13 +1036,36 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
 
 function GuildScopedRoute({ status, user, onLogout, onSignedOutEverywhere }) {
   const { guildId } = useParams();
-  const { connectedGuilds, guildsLoaded, loadedOnce, selectGuild } = useGuilds();
+  const {
+    connectedGuilds,
+    guildsLoaded,
+    loadedOnce,
+    selectGuild,
+    sandboxGuild,
+    enterSandbox,
+    exitSandbox,
+  } = useGuilds();
   const isGuildsReady = guildsLoaded ?? loadedOnce;
   const validSnowflake = Boolean(guildId && /^\d{15,22}$/.test(guildId));
-  const activeGuild = validSnowflake
-    ? connectedGuilds.find((g) => g.guild_id === guildId) || null
-    : null;
-  const authorized = Boolean(validSnowflake && isGuildsReady && activeGuild);
+  const isSandbox = isSandboxGuildId(guildId);
+  const activeGuild = isSandbox
+    ? sandboxGuild
+    : validSnowflake
+      ? connectedGuilds.find((g) => g.guild_id === guildId) || null
+      : null;
+  const authorized = isSandbox
+    ? Boolean(sandboxGuild)
+    : Boolean(validSnowflake && isGuildsReady && activeGuild);
+  const effectiveAuthUser = user || (isSandbox ? SANDBOX_USER : null);
+  const effectiveStatus = useMemo(() => {
+    if (!isSandbox) return status;
+    return {
+      ...(status || {}),
+      logged_in: true,
+      bot_tag: status?.bot_tag || 'Community Bot (Sandbox)',
+      auth_required: Boolean(user && status?.auth_required),
+    };
+  }, [isSandbox, status, user]);
 
   // Set module-level guild scope only after guild access is verified,
   // and clear it cleanly when leaving the guild-scoped route.
@@ -1001,16 +1078,22 @@ function GuildScopedRoute({ status, user, onLogout, onSignedOutEverywhere }) {
   }, [guildId, authorized]);
 
   useEffect(() => {
-    if (authorized) {
-      selectGuild(guildId);
+    if (!authorized) return undefined;
+    if (isSandbox) {
+      enterSandbox();
+      return () => {
+        exitSandbox();
+      };
     }
-  }, [guildId, authorized, selectGuild]);
+    selectGuild(guildId);
+    return undefined;
+  }, [guildId, authorized, isSandbox, enterSandbox, exitSandbox, selectGuild]);
 
   if (!validSnowflake) {
-    return <Navigate to="/servers" replace />;
+    return <Navigate to={user ? '/servers' : '/'} replace />;
   }
 
-  if (!isGuildsReady) {
+  if (!isSandbox && !isGuildsReady) {
     return (
       <div
         role="status"
@@ -1024,28 +1107,37 @@ function GuildScopedRoute({ status, user, onLogout, onSignedOutEverywhere }) {
   }
 
   if (!activeGuild) {
-    return <Navigate to="/servers" replace />;
+    return <Navigate to={user ? '/servers' : '/'} replace />;
   }
 
   return (
     <GuildMetadataProvider
       key={guildId}
-      enabled={Boolean(user)}
+      enabled={Boolean(effectiveAuthUser)}
       guildId={guildId}
-      botOnline={Boolean(status?.logged_in)}
+      botOnline={isSandbox ? true : Boolean(status?.logged_in)}
     >
       <DossierProvider key={guildId}>
         <GuildScopedInner
           guildId={guildId}
-          status={status}
-          user={user}
+          status={effectiveStatus}
+          user={effectiveAuthUser}
           activeGuild={activeGuild}
+          hasRealSession={Boolean(user)}
           onLogout={onLogout}
           onSignedOutEverywhere={onSignedOutEverywhere}
         />
       </DossierProvider>
     </GuildMetadataProvider>
   );
+}
+
+function SandboxLauncherRoute() {
+  const { enterSandbox } = useGuilds();
+  useLayoutEffect(() => {
+    enterSandbox();
+  }, [enterSandbox]);
+  return <Navigate to={`/g/${SANDBOX_GUILD_ID}/configuration`} replace />;
 }
 
 function LegacyGuildRedirect({ subPath = '' }) {
@@ -1075,6 +1167,7 @@ function AuthenticatedApp({ status, user, onLogout, onSignedOutEverywhere }) {
 
   return (
     <Routes>
+      <Route path="/sandbox" element={<SandboxLauncherRoute />} />
       <Route
         path="/servers"
         element={
@@ -1304,6 +1397,7 @@ function AppInner() {
   }, []);
 
   const staffLoginHref = buildStaffLoginHref(location.pathname, location.search);
+  const isSandboxRoute = isSandboxPathname(location.pathname);
 
   if (loading) {
     return (
@@ -1314,7 +1408,7 @@ function AppInner() {
     );
   }
 
-  if (error) {
+  if (error && !isSandboxRoute) {
     return (
       <div className="bg-canvas text-ink h-screen flex flex-col items-center justify-center p-6 relative">
         <div className="fixed top-4 right-4 z-30">
@@ -1347,11 +1441,11 @@ function AppInner() {
     );
   }
 
-  if (status && (status.missing_config || []).length > 0) {
+  if (status && (status.missing_config || []).length > 0 && !isSandboxRoute) {
     return <ConfigError missingKeys={status.missing_config} onRetry={loadBootstrap} />;
   }
 
-  if (status && !status.auth_required && !user) {
+  if (status && !status.auth_required && !user && !isSandboxRoute) {
     return (
       <div className="min-h-screen bg-canvas text-ink flex items-center justify-center p-4 relative">
         <div className="fixed top-4 right-4 z-30">
@@ -1385,7 +1479,7 @@ function AppInner() {
     );
   }
 
-  if (status && status.auth_required && !user) {
+  if (status && status.auth_required && !user && !isSandboxRoute) {
     const portalLinks = [
       { num: '01', to: '/portal', label: 'Member Hub', desc: '14-day XP chart, Tomato Bag & activity' },
       { num: '02', to: '/leaderboard', label: 'Leaderboards', desc: 'Public XP & 11-category Tomato rankings' },
@@ -1500,6 +1594,13 @@ function AppInner() {
                       />
                     </a>
                     <Link
+                      to="/sandbox"
+                      className="wlm-pressable inline-flex items-center justify-center gap-2 rounded-xl border border-band-lagoon-line bg-band-lagoon-surface hover:opacity-95 text-band-lagoon-ink font-semibold py-3.5 px-5 text-sm"
+                    >
+                      <BeakerIcon className="h-4 w-4" aria-hidden="true" />
+                      <span>Try 2,500-Member Sandbox</span>
+                    </Link>
+                    <Link
                       to="/portal"
                       className="wlm-pressable inline-flex items-center justify-center gap-2 rounded-xl border border-band-lagoon-line bg-band-lagoon-surface hover:opacity-95 text-band-lagoon-ink font-semibold py-3.5 px-5 text-sm"
                     >
@@ -1507,7 +1608,7 @@ function AppInner() {
                     </Link>
                   </div>
                 ) : (
-                  <div className="rounded-xl border border-band-lagoon-line bg-band-lagoon-surface p-4 text-sm text-band-lagoon-ink space-y-2">
+                  <div className="rounded-xl border border-band-lagoon-line bg-band-lagoon-surface p-4 text-sm text-band-lagoon-ink space-y-3">
                     <p className="font-semibold text-band-lagoon-warm">
                       Discord sign-in is not set up yet
                     </p>
@@ -1519,6 +1620,15 @@ function AppInner() {
                       <code className="font-mono">.env</code>, or enable local dev mode on{' '}
                       <code className="font-mono">127.0.0.1</code>.
                     </p>
+                    <div className="pt-1">
+                      <Link
+                        to="/sandbox"
+                        className="wlm-pressable inline-flex items-center justify-center gap-2 rounded-xl bg-band-lagoon-ink text-band-lagoon font-semibold py-2.5 px-4 text-xs hover:opacity-95 transition-opacity"
+                      >
+                        <BeakerIcon className="h-4 w-4" aria-hidden="true" />
+                        <span>Try 2,500-Member Sandbox</span>
+                      </Link>
+                    </div>
                   </div>
                 )}
               </div>

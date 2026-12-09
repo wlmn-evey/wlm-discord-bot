@@ -1,4 +1,5 @@
 import {
+  BeakerIcon,
   ChatBubbleLeftRightIcon,
   ClipboardDocumentListIcon,
   Cog6ToothIcon,
@@ -177,6 +178,13 @@ export const NAV_GROUPS = [
         href: '/configuration',
         icon: Cog6ToothIcon,
         keywords: 'wizard channels roles bot nickname configuration',
+        allowed: (c) => Boolean(c && c.is_admin),
+      },
+      {
+        name: 'Rehearsal Studio',
+        href: '/rehearsal',
+        icon: BeakerIcon,
+        keywords: 'rehearsal sandbox dry run simulate staged shadow log go live preview test',
         allowed: (c) => Boolean(c && c.is_admin),
       },
     ],

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   BeakerIcon,
   CheckCircleIcon,
@@ -10,6 +11,7 @@ import {
 import {
   cancelOnboardingGrandfatherJob,
   getOnboardingGrandfatherJob,
+  guildPath,
   previewOnboardingGrandfather,
   runOnboardingGrandfather,
   testPronounRegex,
@@ -344,15 +346,24 @@ export default function ExistingMemberSafetyCard({
           </div>
         </div>
 
-        <button
-          type="button"
-          disabled={checkingImpact}
-          onClick={handleRunLiveImpact}
-          className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-50 shrink-0"
-        >
-          <BeakerIcon className="h-4 w-4" aria-hidden="true" />
-          {checkingImpact ? 'Scanning Members...' : 'Check Live Member Impact'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <Link
+            to={guildPath(guildId, '/rehearsal?tab=simulator')}
+            className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-accent-ink border border-accent-border shrink-0"
+          >
+            <BeakerIcon className="h-4 w-4" aria-hidden="true" />
+            <span>Run Full Sweep &amp; Persona Simulator</span>
+          </Link>
+          <button
+            type="button"
+            disabled={checkingImpact}
+            onClick={handleRunLiveImpact}
+            className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-50 shrink-0"
+          >
+            <BeakerIcon className="h-4 w-4" aria-hidden="true" />
+            {checkingImpact ? 'Scanning Members...' : 'Check Live Member Impact'}
+          </button>
+        </div>
       </div>
 
       {/* Member Impact Counters */}

@@ -672,6 +672,170 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
     expect(completeCall).toBeTruthy();
     expect(JSON.parse(completeCall[1].body)).toEqual({ onboarding_mode: 'existing_server' });
   });
+
+  it('toggles Stage 0 Rehearsal Mode in OnboardingPreflightCard and links ExistingMemberSafetyCard to Simulator', async () => {
+    const user = userEvent.setup();
+    const setRehearsalModeLocal = vi.fn();
+
+    globalThis.fetch.mockImplementation(async (url, init) => {
+      const method = init?.method || 'GET';
+      if (url.endsWith('/config') && method === 'GET') {
+        return makeJsonResponse({ ...BASE_CONFIG, approval_enabled: true });
+      }
+      if (url.endsWith('/onboarding/discovery')) return makeJsonResponse(SAMPLE_DISCOVERY);
+      if (url.endsWith('/rehearsal/mode') && method === 'PUT') {
+        const body = JSON.parse(init.body);
+        return makeJsonResponse({
+          ok: true,
+          rehearsal_mode: body.enabled,
+          rehearsal_started_at: '2026-12-08T18:00:00Z',
+          rehearsal_ended_at: null,
+          staged_count: 0,
+          warning: null,
+        });
+      }
+      return makeJsonResponse({});
+    });
+
+    renderConfiguration({
+      metaOverrides: {
+        rehearsalMode: false,
+        stagedActionCount: 0,
+        setRehearsalModeLocal,
+      },
+    });
+
+    const toggle = await screen.findByLabelText(
+      /Start in Rehearsal Mode \(recommended for existing servers\)/i
+    );
+    expect(toggle).not.toBeChecked();
+
+    await user.click(toggle);
+
+    await waitFor(() => {
+      expect(setRehearsalModeLocal).toHaveBeenCalledWith(true, '2026-12-08T18:00:00Z');
+    });
+
+    const modeCall = globalThis.fetch.mock.calls.find(
+      ([u, opts]) => u.endsWith('/rehearsal/mode') && opts?.method === 'PUT'
+    );
+    expect(modeCall).toBeTruthy();
+    expect(JSON.parse(modeCall[1].body)).toEqual({ enabled: true });
+
+    // ExistingMemberSafetyCard links straight to the Sweep & Persona Simulator
+    const simLink = screen.getByRole('link', { name: /Run Full Sweep & Persona Simulator/i });
+    expect(simLink).toHaveAttribute('href', `/g/${GUILD_ID}/rehearsal?tab=simulator`);
+  });
+
+  it('hydrates staged:<id> bindings from GuildMetadataProvider and omits staged synthetic IDs from PUT /api/config', async () => {
+    const user = userEvent.setup();
+    let savedPayload = null;
+
+    globalThis.fetch.mockImplementation(async (url, init) => {
+      const method = init?.method || 'GET';
+      if (url.endsWith('/config') && method === 'GET') {
+        return makeJsonResponse(BASE_CONFIG);
+      }
+      if (url.endsWith('/config') && method === 'PUT') {
+        savedPayload = JSON.parse(init.body);
+        return makeJsonResponse({
+          ...BASE_CONFIG,
+          ...savedPayload,
+          updated_at: '2026-12-08T19:00:00Z',
+        });
+      }
+      if (url.endsWith('/onboarding/discovery')) return makeJsonResponse(SAMPLE_DISCOVERY);
+      return makeJsonResponse({});
+    });
+
+    const stagedRole = {
+      id: 'staged:stg-role',
+      name: 'Staged Member',
+      position: 1,
+      color: 0x2ecc71,
+      managed: false,
+      bot_can_manage: true,
+      is_staged: true,
+      staged_action_id: 'stg-role',
+    };
+    const stagedChannel = {
+      id: 'staged:stg-flag',
+      name: 'flag-alerts',
+      kind: 'text',
+      parent_name: 'Staff',
+      bot_can_view: true,
+      bot_can_send: true,
+      bot_can_embed_links: true,
+      is_staged: true,
+      staged_action_id: 'stg-flag',
+    };
+
+    const baseMeta = makeGuildMetaValue();
+    const allChannels = [...baseMeta.channels, stagedChannel];
+    const allRoles = [...baseMeta.roles, stagedRole];
+    const chMap = new Map(allChannels.map((c) => [c.id, c]));
+    const roleMap = new Map(allRoles.map((r) => [r.id, r]));
+
+    renderConfiguration({
+      metaOverrides: {
+        rehearsalMode: true,
+        stagedActionCount: 2,
+        stagedActions: [
+          { id: 'stg-role', synthetic_id: 'staged:stg-role', setting_key: 'approval_member_role_id', status: 'staged' },
+          { id: 'stg-flag', synthetic_id: 'staged:stg-flag', setting_key: 'flag_alert_channel_id', status: 'staged' },
+        ],
+        stagedBindings: {
+          approval_member_role_id: 'staged:stg-role',
+          flag_alert_channel_id: 'staged:stg-flag',
+        },
+        channels: allChannels,
+        textChannels: allChannels,
+        standardTextChannels: allChannels,
+        roles: allRoles,
+        getChannel: (id) => (id ? chMap.get(String(id)) || null : null),
+        getRole: (id) => (id ? roleMap.get(String(id)) || null : null),
+        channelPermissionStatus: (id) => (id && chMap.has(String(id)) ? 'ok' : 'unassigned'),
+      },
+    });
+
+    // Stage 0 Rehearsal active copy and Open Rehearsal Studio link are shown
+    expect(
+      await screen.findByText(
+        /All inline creations stage into your Rehearsal Plan and automated bot actions log silently without touching members/i
+      )
+    ).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Open Rehearsal Studio/i })).toHaveAttribute(
+      'href',
+      `/g/${GUILD_ID}/rehearsal`
+    );
+
+    // Staged Approved Member Role hydrated cleanly without marking the form dirty
+    const memberRolePicker = screen.getByRole('combobox', { name: /Approved Member Role/i });
+    expect(memberRolePicker).toHaveTextContent('@Staged Member');
+    expect(screen.getAllByRole('button', { name: /Save Changes/i })[0]).toBeDisabled();
+
+    // Edit a real config field and save
+    const orgInput = screen.getByLabelText(/Community \/ Organization Display Name/i);
+    await user.type(orgInput, 'Northwind Collective');
+
+    const saveButtons = screen.getAllByRole('button', { name: /Save Changes/i });
+    await user.click(saveButtons[0]);
+
+    await waitFor(() => {
+      expect(savedPayload).not.toBeNull();
+    });
+
+    // Real field saved cleanly while staged synthetic IDs were NOT sent as raw snowflakes!
+    expect(savedPayload.organization_name).toBe('Northwind Collective');
+    expect(savedPayload.approval_member_role_id).toBeNull();
+    expect(savedPayload.flag_alert_channel_id).toBeNull();
+    expect(JSON.stringify(savedPayload)).not.toContain('staged:');
+
+    // Staged binding stays hydrated in the picker after saving
+    expect(screen.getByRole('combobox', { name: /Approved Member Role/i })).toHaveTextContent(
+      '@Staged Member'
+    );
+  });
 });
 
 describe('ServerPicker first-run CTA priority and focus auto-refresh', () => {
