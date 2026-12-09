@@ -3124,8 +3124,8 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
 
     let anon_rehearsal_shadow_events = exec_guilds(
         tx,
-        "UPDATE rehearsal_shadow_events SET actor_user_id = NULL, actor_username = '[erased]', summary = '[redacted]', planned_actions_json = '[]' WHERE actor_user_id = $1",
-        "UPDATE rehearsal_shadow_events SET actor_user_id = NULL, actor_username = '[erased]', summary = '[redacted]', planned_actions_json = '[]' WHERE actor_user_id = $1 AND guild_id = ANY($2)",
+        "UPDATE rehearsal_shadow_events SET actor_user_id = NULL, actor_username = '[erased]', summary = '[redacted]', planned_actions_json = '[]', blocked_reason = NULL WHERE actor_user_id = $1",
+        "UPDATE rehearsal_shadow_events SET actor_user_id = NULL, actor_username = '[erased]', summary = '[redacted]', planned_actions_json = '[]', blocked_reason = NULL WHERE actor_user_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )

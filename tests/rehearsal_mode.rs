@@ -140,7 +140,7 @@ async fn backup_tables_retention_and_gdpr_erasure_export_cover_rehearsal_tables(
         .await
         .unwrap();
 
-    // Seed shadow events for MEMBER_UID in Guild A and Guild B.
+    // Seed shadow events for MEMBER_UID in Guild A and Guild B (including blocked_reason for #20).
     let ev_a = db::rehearsal::record_shadow_event(
         &pool,
         &NewShadowEvent {
@@ -152,7 +152,7 @@ async fn backup_tables_retention_and_gdpr_erasure_export_cover_rehearsal_tables(
             channel_id: Some(1_520_000_000_000_000_001),
             summary: "Would place jordan_member in #waiting-room",
             planned_actions: json!([{ "kind": "role_add", "role": "@Waiting" }]),
-            blocked_reason: None,
+            blocked_reason: Some("Paused by rehearsal safety guard for jordan_member"),
         },
     )
     .await
@@ -170,13 +170,13 @@ async fn backup_tables_retention_and_gdpr_erasure_export_cover_rehearsal_tables(
             channel_id: None,
             summary: "Guild B observation event",
             planned_actions: json!([]),
-            blocked_reason: None,
+            blocked_reason: Some("Guild B blocked reason"),
         },
     )
     .await
     .unwrap();
 
-    // Seed a staged action authored by MEMBER_UID in Guild A.
+    // Seed staged actions authored by MEMBER_UID in both Guild A and Guild B to verify scoped export & erasure.
     db::rehearsal::create_staged_action(
         &pool,
         &db::rehearsal::NewStagedAction {
@@ -188,6 +188,24 @@ async fn backup_tables_retention_and_gdpr_erasure_export_cover_rehearsal_tables(
             display_name: "Waiting",
             payload: &json!({ "name": "Waiting" }),
             preview_summary: "Create role @Waiting",
+            permission_summary: &["Zero elevated permissions".to_string()],
+            created_by: Some(&MEMBER_UID.to_string()),
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    db::rehearsal::create_staged_action(
+        &pool,
+        &db::rehearsal::NewStagedAction {
+            id: "stg_gdpr_creator_b",
+            guild_id: GUILD_B,
+            action_type: "create_role",
+            purpose: "approval_unapproved",
+            setting_key: Some("approval_unapproved_role_id"),
+            display_name: "Guild B Waiting",
+            payload: &json!({ "name": "Guild B Waiting" }),
+            preview_summary: "Create role @Guild B Waiting",
             permission_summary: &["Zero elevated permissions".to_string()],
             created_by: Some(&MEMBER_UID.to_string()),
         },
@@ -218,7 +236,7 @@ async fn backup_tables_retention_and_gdpr_erasure_export_cover_rehearsal_tables(
         .unwrap();
     assert_eq!(pruned, 1, "events older than 14 days must be pruned");
 
-    // GDPR Export (scoped to Guild A) includes Guild A's shadow event and excludes Guild B's.
+    // GDPR Export (scoped to Guild A) includes Guild A's shadow event & staged action and excludes Guild B's.
     let scope_a = PrivacyScope::for_guild(&pool, GUILD_A).await.unwrap();
     let export = export_member_data_scoped(&pool, MEMBER_UID, &scope_a)
         .await
@@ -230,7 +248,15 @@ async fn backup_tables_retention_and_gdpr_erasure_export_cover_rehearsal_tables(
     assert_eq!(exported_shadow[0]["guild_id"], GUILD_A.to_string());
     assert_eq!(exported_shadow[0]["actor_username"], "jordan_member");
 
-    // GDPR Erasure preview & execution (scoped to Guild A) scrubs actor_user_id/actor_username/summary
+    let exported_staged = export.sections["rehearsal_staged_actions"]
+        .as_array()
+        .expect("rehearsal_staged_actions export section");
+    assert_eq!(exported_staged.len(), 1);
+    assert_eq!(exported_staged[0]["id"], "stg_gdpr_creator");
+    assert_eq!(exported_staged[0]["guild_id"], GUILD_A.to_string());
+    assert_eq!(exported_staged[0]["display_name"], "Waiting");
+
+    // GDPR Erasure preview & execution (scoped to Guild A) scrubs actor_user_id/actor_username/summary/blocked_reason
     // in Guild A while leaving Guild B untouched.
     let preview = preview_member_erasure_scoped(&pool, MEMBER_UID, &scope_a)
         .await
@@ -252,7 +278,7 @@ async fn backup_tables_retention_and_gdpr_erasure_export_cover_rehearsal_tables(
         .expect("rehearsal_shadow_events exec step");
     assert_eq!(shadow_exec_step.row_count, 1);
 
-    // Verify Guild A row is scrubbed (actor_user_id IS NULL, actor_username='[erased]', summary='[redacted]')
+    // Verify Guild A row is scrubbed (actor_user_id IS NULL, actor_username='[erased]', summary='[redacted]', blocked_reason IS NULL)
     let (a_rows, a_total) = db::rehearsal::list_shadow_events(
         &pool,
         GUILD_A,
@@ -268,13 +294,42 @@ async fn backup_tables_retention_and_gdpr_erasure_export_cover_rehearsal_tables(
     assert_eq!(a_rows[0].actor_username.as_deref(), Some("[erased]"));
     assert_eq!(a_rows[0].summary, "[redacted]");
     assert_eq!(a_rows[0].planned_actions_json, "[]");
+    assert!(
+        a_rows[0].blocked_reason.is_none(),
+        "blocked_reason must be NULL after GDPR erasure"
+    );
 
-    // Verify staged action's created_by in Guild A was scrubbed too.
+    // Verify staged action's created_by in Guild A was scrubbed too (while Guild B stays intact).
     let stg = db::rehearsal::get_staged_action(&pool, GUILD_A, "stg_gdpr_creator")
         .await
         .unwrap()
         .unwrap();
     assert!(stg.created_by.is_none());
+    let stg_b = db::rehearsal::get_staged_action(&pool, GUILD_B, "stg_gdpr_creator_b")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stg_b.created_by.as_deref(),
+        Some(MEMBER_UID.to_string().as_str())
+    );
+
+    // Verify post-erasure Guild A export no longer contains erased shadow event or staged action.
+    let post_export = export_member_data_scoped(&pool, MEMBER_UID, &scope_a)
+        .await
+        .unwrap();
+    assert!(
+        post_export.sections["rehearsal_shadow_events"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        post_export.sections["rehearsal_staged_actions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // Verify Guild B shadow event is still intact (strict tenant isolation).
     let (b_rows, _) = db::rehearsal::list_shadow_events(
@@ -289,6 +344,10 @@ async fn backup_tables_retention_and_gdpr_erasure_export_cover_rehearsal_tables(
     .unwrap();
     assert_eq!(b_rows[0].actor_user_id, Some(MEMBER_UID as i64));
     assert_eq!(b_rows[0].actor_username.as_deref(), Some("jordan_member"));
+    assert_eq!(
+        b_rows[0].blocked_reason.as_deref(),
+        Some("Guild B blocked reason")
+    );
 }
 
 #[tokio::test]
@@ -1278,4 +1337,570 @@ async fn live_mock_rehearsal_staging_simulators_zero_writes_and_dependency_order
         Some(created_waiting_role_id)
     );
     assert_eq!(final_cfg.approval_member_role_id, Some(role_member));
+}
+
+#[tokio::test]
+async fn rehearsal_shadow_log_multi_category_filter_and_blocked_severity_alias() {
+    assert_eq!(
+        db::rehearsal::normalize_shadow_severity("blocked"),
+        "circuit_breaker"
+    );
+    assert_eq!(
+        db::rehearsal::normalize_shadow_severity(" BLOCKED "),
+        "circuit_breaker"
+    );
+    assert_eq!(
+        db::rehearsal::normalize_shadow_severity("circuit_breaker"),
+        "circuit_breaker"
+    );
+    assert_eq!(db::rehearsal::normalize_shadow_severity("action"), "action");
+    assert_eq!(
+        db::rehearsal::normalize_shadow_severity("warning"),
+        "warning"
+    );
+    assert_eq!(db::rehearsal::normalize_shadow_severity("unknown"), "info");
+
+    let pool = test_pool().await;
+    let gid = GUILD_A;
+    db::guilds::upsert_guild(&pool, gid, "Filter Guild", None, true)
+        .await
+        .unwrap();
+
+    let mut env = HashMap::new();
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+    env.insert("DISCORD_CLIENT_ID".into(), "123456789012345678".into());
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    let admin_cookie = create_admin_cookie(&state, "sess-reh-filters", ADMIN_UID, gid).await;
+    let router = api::build_router(state.clone());
+
+    for (et, sev, sum) in [
+        ("member_join", "action", "Member joined shadow log"),
+        ("nickname_update", "info", "Nickname edited shadow log"),
+        ("pronoun_enforcement", "warning", "Pronoun sweep shadow log"),
+        (
+            "missed_join_reconcile",
+            "blocked",
+            "Reconcile circuit breaker tripped",
+        ),
+        ("welcome_checkin", "info", "Welcome check-in DM shadow log"),
+        (
+            "welcome_graduation",
+            "action",
+            "Welcome graduation suggestion shadow log",
+        ),
+        ("automod_trigger", "warning", "Automod rule shadow log"),
+    ] {
+        db::rehearsal::record_shadow_event(
+            &pool,
+            &NewShadowEvent {
+                guild_id: gid,
+                event_type: et,
+                severity: sev,
+                actor_user_id: Some(MEMBER_UID),
+                actor_username: Some("sam"),
+                channel_id: None,
+                summary: sum,
+                planned_actions: json!([sum]),
+                blocked_reason: if sev == "blocked" {
+                    Some("Exceeded safety threshold")
+                } else {
+                    None
+                },
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    // Multi-category pills used by ShadowLogTab.jsx must all return matching rows.
+    for (query_val, expected_types) in [
+        (
+            "member_join,nickname_update",
+            vec!["member_join", "nickname_update"],
+        ),
+        (
+            "pronoun_enforcement,missed_join_reconcile",
+            vec!["missed_join_reconcile", "pronoun_enforcement"],
+        ),
+        (
+            " welcome_checkin , , welcome_graduation ",
+            vec!["welcome_checkin", "welcome_graduation"],
+        ),
+    ] {
+        let encoded = query_val.replace(' ', "%20");
+        let (st, body) = send_json(
+            &router,
+            Method::GET,
+            &format!("/api/rehearsal/events?event_type={encoded}&limit=20&offset=0"),
+            Some(&admin_cookie),
+            Some(gid),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "query={query_val} body={body}");
+        assert_eq!(body["total"], expected_types.len() as i64, "body={body}");
+        let mut actual_types: Vec<String> = body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["event_type"].as_str().unwrap().to_string())
+            .collect();
+        actual_types.sort();
+        assert_eq!(actual_types, expected_types);
+    }
+
+    // Event logged with severity="blocked" is stored as canonical "circuit_breaker" and matches both filters.
+    for sev_query in ["circuit_breaker", "blocked"] {
+        let (st, body) = send_json(
+            &router,
+            Method::GET,
+            &format!("/api/rehearsal/events?severity={sev_query}"),
+            Some(&admin_cookie),
+            Some(gid),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "sev={sev_query} body={body}");
+        assert_eq!(body["total"], 1, "body={body}");
+        assert_eq!(body["events"][0]["event_type"], "missed_join_reconcile");
+        assert_eq!(body["events"][0]["severity"], "circuit_breaker");
+    }
+
+    let (st_status, status_body) = send_json(
+        &router,
+        Method::GET,
+        "/api/rehearsal/status",
+        Some(&admin_cookie),
+        Some(gid),
+        None,
+    )
+    .await;
+    assert_eq!(st_status, StatusCode::OK, "body={status_body}");
+    assert_eq!(
+        status_body["shadow_summary"]["by_severity"]["circuit_breaker"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn rehearsal_private_category_staging_cutoff_clearing_welcome_days_and_staged_grandfather_roles()
+ {
+    let pool = test_pool().await;
+    let gid = GUILD_A;
+    db::guilds::upsert_guild(&pool, gid, "Edge Case Guild", None, true)
+        .await
+        .unwrap();
+
+    // Backdate guilds.joined_at to 30 days ago so clearing an explicit 1-day-ago cutoff
+    // exposes members who joined 10 days ago while still protecting 60-day veterans.
+    let joined_30d_ago = (Utc::now() - Duration::days(30))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    sqlx::query("UPDATE guilds SET joined_at = $2 WHERE guild_id = $1")
+        .bind(gid as i64)
+        .bind(&joined_30d_ago)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let bot_uid: u64 = 1_560_000_000_000_000_001;
+    let owner_uid: u64 = 1_560_000_000_000_000_002;
+    let role_bot: u64 = 1_570_000_000_000_000_050;
+    let role_admin: u64 = 1_570_000_000_000_000_060;
+    let role_mod: u64 = 1_570_000_000_000_000_020;
+    let role_member: u64 = 1_570_000_000_000_000_010;
+    let role_unapp: u64 = 1_570_000_000_000_000_011;
+    let role_nit: u64 = 1_570_000_000_000_000_012;
+
+    let vet_uid: u64 = 1_580_000_000_000_000_001;
+    let mid_uid: u64 = 1_580_000_000_000_000_002;
+    let grad_uid: u64 = 1_580_000_000_000_000_003;
+    let fall_uid: u64 = 1_580_000_000_000_000_004;
+
+    let members = vec![
+        mock_member_with_joined(gid, bot_uid, "community-bot", &[role_bot], 100),
+        mock_member_with_joined(gid, owner_uid, "server-owner", &[], 400),
+        mock_member_with_joined(gid, ADMIN_UID, "guild-admin", &[role_admin], 300),
+        mock_member_with_joined(gid, vet_uid, "AncientVet", &[role_member], 60),
+        mock_member_with_joined(gid, mid_uid, "MidJoinNoPronouns", &[role_member], 10),
+        mock_member_with_joined(
+            gid,
+            grad_uid,
+            "ActiveNewbie (he/him)",
+            &[role_member, role_nit],
+            5,
+        ),
+        mock_member_with_joined(
+            gid,
+            fall_uid,
+            "QuietNewbie (she/her)",
+            &[role_member, role_nit],
+            10,
+        ),
+    ];
+
+    sqlx::query(
+        "INSERT INTO activity (guild_id, user_id, message_count, created_at, updated_at) VALUES ($1, $2, 60, utc_now_iso(), utc_now_iso())",
+    )
+    .bind(gid as i64)
+    .bind(grad_uid as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mock = MockDiscordServer::spawn(
+        bot_uid,
+        vec![MockDiscordGuildSpec {
+            guild_id: gid,
+            name: "Edge Case Guild".to_string(),
+            owner_id: owner_uid,
+            features: vec!["COMMUNITY".to_string()],
+            rules_channel_id: None,
+            roles: vec![
+                mock_discord_role(
+                    gid,
+                    gid,
+                    "@everyone",
+                    0,
+                    Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+                    false,
+                ),
+                mock_discord_role(gid, role_member, "Member", 5, Permissions::empty(), false),
+                mock_discord_role(
+                    gid,
+                    role_unapp,
+                    "Unapproved",
+                    6,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(gid, role_nit, "New In Town", 7, Permissions::empty(), false),
+                mock_discord_role(
+                    gid,
+                    role_mod,
+                    "Moderator",
+                    15,
+                    Permissions::MODERATE_MEMBERS | Permissions::MANAGE_MESSAGES,
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_bot,
+                    "Community Bot",
+                    30,
+                    RECOMMENDED_BOT_PERMISSIONS_FLAGS,
+                    false,
+                ),
+                mock_discord_role(
+                    gid,
+                    role_admin,
+                    "Server Admin",
+                    40,
+                    Permissions::ADMINISTRATOR,
+                    false,
+                ),
+            ],
+            members,
+            channels: vec![],
+        }],
+    )
+    .await;
+
+    let mut env = HashMap::new();
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+    env.insert("DISCORD_CLIENT_ID".into(), "123456789012345678".into());
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    mock.attach_to(&state).await;
+
+    let admin_cookie = create_admin_cookie(&state, "sess-reh-edges", ADMIN_UID, gid).await;
+    let router = api::build_router(state.clone());
+
+    // ── #6 (BE): Stage a staff_only category using ONLY privacy_preset:"staff_only" ──
+    let (st_cat, cat_body) = send_json(
+        &router,
+        Method::POST,
+        "/api/rehearsal/staged",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "action_type": "create_category",
+            "purpose": "custom",
+            "payload": {
+                "name": "Staff Operations",
+                "privacy_preset": "staff_only",
+                "staff_role_ids": [role_mod.to_string()]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_cat, StatusCode::CREATED, "body={cat_body}");
+    let private_cat_id = cat_body["staged_action"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(cat_body["channel"]["is_private"], true);
+    assert_eq!(
+        cat_body["staged_action"]["payload"]["private_to_staff"],
+        true
+    );
+    assert_eq!(
+        cat_body["staged_action"]["payload"]["privacy_preset"],
+        "staff_only"
+    );
+    assert!(
+        cat_body["staged_action"]["preview_summary"]
+            .as_str()
+            .unwrap()
+            .contains("private staff category")
+    );
+    let cat_perms = cat_body["staged_action"]["permission_summary"]
+        .as_array()
+        .unwrap();
+    assert!(
+        cat_perms
+            .iter()
+            .any(|b| b.as_str().unwrap_or("").contains("Hidden from @everyone")),
+        "expected private staff category permission summary: {cat_perms:?}"
+    );
+    assert!(
+        cat_perms
+            .iter()
+            .any(|b| b.as_str().unwrap_or("").contains("@Moderator")),
+        "expected staff role label in category permission summary: {cat_perms:?}"
+    );
+
+    // ── #8 (BE): Staged role IDs in grandfather preview, set_cutoff_only, and grant_member_role ──
+    let (st_prev_cutoff, prev_cutoff_body) = send_json(
+        &router,
+        Method::POST,
+        "/api/onboarding/grandfather/preview",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "mode": "set_cutoff_only",
+            "member_role_id": "staged:stg_future_member",
+            "unapproved_role_id": "staged:stg_future_waiting"
+        })),
+    )
+    .await;
+    assert_eq!(st_prev_cutoff, StatusCode::OK, "body={prev_cutoff_body}");
+    assert_eq!(prev_cutoff_body["mode"], "set_cutoff_only");
+    assert!(prev_cutoff_body["affected_members"].as_u64().unwrap() >= 4);
+
+    let (st_prev_grant, prev_grant_body) = send_json(
+        &router,
+        Method::POST,
+        "/api/onboarding/grandfather/preview",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "mode": "grant_member_role",
+            "member_role_id": "staged:stg_future_member",
+            "unapproved_role_id": "staged:stg_future_waiting"
+        })),
+    )
+    .await;
+    assert_eq!(st_prev_grant, StatusCode::OK, "body={prev_grant_body}");
+    assert_eq!(prev_grant_body["hierarchy_ok"], false);
+
+    // grant_member_role execution with a staged role ID returns a clear friendly 400 error.
+    let (st_exec_grant, exec_grant_body) = send_json(
+        &router,
+        Method::POST,
+        "/api/onboarding/grandfather",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "mode": "grant_member_role",
+            "member_role_id": "staged:stg_future_member",
+            "unapproved_role_id": "staged:stg_future_waiting"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_exec_grant,
+        StatusCode::BAD_REQUEST,
+        "body={exec_grant_body}"
+    );
+    assert!(
+        exec_grant_body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("staged role"),
+        "expected friendly staged-role 400 error: {exec_grant_body}"
+    );
+
+    // set_cutoff_only execution cleanly ignores staged role IDs and succeeds with 200 OK.
+    let cutoff_1d_ago = (Utc::now() - Duration::days(1))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let (st_exec_cutoff, exec_cutoff_body) = send_json(
+        &router,
+        Method::POST,
+        "/api/onboarding/grandfather",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "mode": "set_cutoff_only",
+            "member_role_id": "staged:stg_future_member",
+            "unapproved_role_id": "staged:stg_future_waiting",
+            "cutoff_before": cutoff_1d_ago,
+            "policy": "new_joins_only"
+        })),
+    )
+    .await;
+    assert_eq!(st_exec_cutoff, StatusCode::OK, "body={exec_cutoff_body}");
+    assert_eq!(exec_cutoff_body["ok"], true);
+    assert_eq!(exec_cutoff_body["cutoff_before"], cutoff_1d_ago);
+
+    // ── #9 (BE) & #10 (BE): Explicit null / "" cutoff clearing + Welcome Wagon joined_days_ago ──
+    let base_sim_payload = |cutoff_field: Option<Value>| {
+        let mut obj = json!({
+            "approval_enabled": true,
+            "approval_member_role_id": role_member.to_string(),
+            "approval_unapproved_role_id": role_unapp.to_string(),
+            "approval_existing_member_policy": "new_joins_only",
+            "welcome_wagon_enabled": true,
+            "welcome_new_in_town_role_id": role_nit.to_string(),
+            "welcome_graduation_threshold": 50
+        });
+        if let Some(val) = cutoff_field {
+            obj["approval_grandfathered_before"] = val;
+        }
+        obj
+    };
+
+    // Omitting approval_grandfathered_before preserves the saved 1-day-ago cutoff (protects both 60d vet and 10d mid member).
+    let (st_keep, sim_keep) = send_json(
+        &router,
+        Method::POST,
+        "/api/rehearsal/simulate/sweeps",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(base_sim_payload(None)),
+    )
+    .await;
+    assert_eq!(st_keep, StatusCode::OK, "body={sim_keep}");
+    assert_eq!(sim_keep["pronoun_enforcement"]["grandfathered_skipped"], 2);
+    assert_eq!(sim_keep["pronoun_enforcement"]["would_revert_count"], 0);
+
+    // Verify #10 (BE): WelcomeWagonSampleDto includes joined_days_ago alongside joined_at.
+    let ww_samples = sim_keep["welcome_wagon"]["samples"].as_array().unwrap();
+    assert_eq!(ww_samples.len(), 2, "samples={ww_samples:?}");
+    let grad_sample = ww_samples
+        .iter()
+        .find(|s| s["action"] == "suggest_graduation")
+        .expect("suggest_graduation sample");
+    assert!(grad_sample["joined_at"].as_str().is_some());
+    assert_eq!(grad_sample["joined_days_ago"], 5);
+    let fall_sample = ww_samples
+        .iter()
+        .find(|s| s["action"] == "flag_falling_off")
+        .expect("flag_falling_off sample");
+    assert!(fall_sample["joined_at"].as_str().is_some());
+    assert_eq!(fall_sample["joined_days_ago"], 10);
+
+    // Explicit null AND explicit "" both clear the saved 1-day-ago cutoff during simulation
+    // (falling back to guilds.joined_at = 30d ago -> 10d mid member is no longer grandfathered).
+    for clear_val in [Value::Null, Value::String(String::new())] {
+        let (st_clear, sim_clear) = send_json(
+            &router,
+            Method::POST,
+            "/api/rehearsal/simulate/sweeps",
+            Some(&admin_cookie),
+            Some(gid),
+            Some(base_sim_payload(Some(clear_val.clone()))),
+        )
+        .await;
+        assert_eq!(
+            st_clear,
+            StatusCode::OK,
+            "clear_val={clear_val} body={sim_clear}"
+        );
+        assert_eq!(
+            sim_clear["pronoun_enforcement"]["grandfathered_skipped"], 1,
+            "clear_val={clear_val} body={sim_clear}"
+        );
+        assert_eq!(
+            sim_clear["pronoun_enforcement"]["would_revert_count"], 1,
+            "clear_val={clear_val} body={sim_clear}"
+        );
+    }
+
+    // ── #6 (BE) Go Live: private staff_only category preserves private overwrites in Discord POST ──
+    mock.clear_requests();
+    let (st_gl, gl_body) = send_json(
+        &router,
+        Method::POST,
+        "/api/rehearsal/go-live",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({
+            "apply_staged": true,
+            "staged_ids": [private_cat_id],
+            "run_instant_cutoff": false,
+            "disable_rehearsal_mode": false,
+            "complete_setup": false
+        })),
+    )
+    .await;
+    assert_eq!(st_gl, StatusCode::OK, "body={gl_body}");
+    assert_eq!(gl_body["ok"], true);
+    assert_eq!(gl_body["failed_count"], 0);
+    assert_eq!(gl_body["steps"][0]["status"], "applied");
+
+    let discord_reqs = mock.recorded_requests();
+    let cat_req = discord_reqs
+        .iter()
+        .find(|r| {
+            r.method == "POST"
+                && r.path == format!("/api/v10/guilds/{gid}/channels")
+                && r.body.get("name").and_then(|v| v.as_str()) == Some("Staff Operations")
+        })
+        .expect("private category Discord POST");
+    assert_eq!(cat_req.body["type"], 4, "expected Discord category type 4");
+    let cat_ows = cat_req.body["permission_overwrites"]
+        .as_array()
+        .expect("private category must include atomic permission_overwrites");
+    let everyone_ow = cat_ows
+        .iter()
+        .find(|ow| ow["id"].as_str() == Some(gid.to_string().as_str()))
+        .expect("@everyone deny overwrite");
+    let everyone_deny: u64 = everyone_ow["deny"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    assert_ne!(
+        everyone_deny & Permissions::VIEW_CHANNEL.bits(),
+        0,
+        "private category must deny VIEW_CHANNEL to @everyone: {cat_ows:?}"
+    );
+    assert!(
+        cat_ows
+            .iter()
+            .any(|ow| ow["id"].as_str() == Some(role_mod.to_string().as_str())),
+        "private category must grant access to staff role: {cat_ows:?}"
+    );
+    assert!(
+        cat_ows
+            .iter()
+            .any(|ow| ow["id"].as_str() == Some(bot_uid.to_string().as_str())),
+        "private category must grant access to bot user: {cat_ows:?}"
+    );
 }

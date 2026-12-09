@@ -179,6 +179,15 @@ pub struct DeleteRehearsalResponse {
 
 // ── Simulator DTOs ────────────────────────────────────────────────────────────
 
+fn deserialize_optional_nullable_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SimulateSweepsRequest {
     #[serde(default)]
@@ -191,8 +200,11 @@ pub struct SimulateSweepsRequest {
     pub pronoun_regex: Option<String>,
     #[serde(default)]
     pub approval_existing_member_policy: Option<String>,
-    #[serde(default)]
-    pub approval_grandfathered_before: Option<String>,
+    /// 3-state override: omitted (`None`) keeps the saved guild cutoff, explicit `null`
+    /// (`Some(None)`) or empty string (`Some(Some(""))`) clears it during simulation, and a
+    /// non-empty RFC3339 string overrides it.
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    pub approval_grandfathered_before: Option<Option<String>>,
     #[serde(default)]
     pub restricted_role_ids: Option<Vec<String>>,
     #[serde(default)]
@@ -219,6 +231,7 @@ pub struct WelcomeWagonSampleDto {
     pub user_id: String,
     pub display_name: String,
     pub joined_at: Option<String>,
+    pub joined_days_ago: Option<i64>,
     pub action: String,
     pub message_count: i64,
     pub reason: String,
@@ -589,7 +602,13 @@ fn build_staged_channel_preview(
                 default_privacy_preset_for_purpose(&action.purpose)
             }
         });
-    let is_private = matches!(privacy, "staff_only" | "waiting_room_gated");
+    let is_private = privacy.eq_ignore_ascii_case("staff_only")
+        || privacy.eq_ignore_ascii_case("waiting_room_gated")
+        || (action.action_type == "create_category"
+            && payload
+                .get("private_to_staff")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false));
     let parent_id = payload
         .get("parent_id")
         .and_then(|v| v.as_str())
@@ -1171,11 +1190,47 @@ pub async fn create_rehearsal_staged_api(
                 .unwrap_or("");
             let name = validate_channel_name(raw_name)
                 .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+            let privacy_preset_raw = req
+                .payload
+                .get("privacy_preset")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let private_to_staff = req
                 .payload
                 .get("private_to_staff")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+                == Some(true)
+                || privacy_preset_raw.is_some_and(|p| p.eq_ignore_ascii_case("staff_only"));
+
+            let raw_staff_roles: Vec<String> = req
+                .payload
+                .get("staff_role_ids")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    let mut ids: Vec<String> = gcfg
+                        .flag_moderator_role_ids
+                        .iter()
+                        .map(|id| id.to_string())
+                        .collect();
+                    ids.sort();
+                    ids
+                });
+            for raw in &raw_staff_roles {
+                if is_staged_id(raw) {
+                    if !staged_roles_by_id.contains_key(strip_staged_prefix(raw)) {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            format!("staff_role_ids: staged role '{raw}' was not found."),
+                        ));
+                    }
+                } else {
+                    parse_snowflake(raw).map_err(|msg| {
+                        ApiError::new(StatusCode::BAD_REQUEST, format!("staff_role_ids: {msg}"))
+                    })?;
+                }
+            }
 
             let req_slug = normalize_entity_slug(&name);
             if !allow_duplicate
@@ -1211,10 +1266,9 @@ pub async fn create_rehearsal_staged_api(
             } else {
                 "public_chat"
             };
-            let staff_labels: Vec<String> = gcfg
-                .flag_moderator_role_ids
+            let staff_labels: Vec<String> = raw_staff_roles
                 .iter()
-                .map(|id| resolve_role_label(&id.to_string(), &live_roles, &staged_roles_by_id))
+                .map(|id| resolve_role_label(id, &live_roles, &staged_roles_by_id))
                 .collect();
             let perm_summary = build_channel_permission_summary(
                 preset,
@@ -1235,6 +1289,7 @@ pub async fn create_rehearsal_staged_api(
                 "kind": "category",
                 "private_to_staff": private_to_staff,
                 "privacy_preset": preset,
+                "staff_role_ids": raw_staff_roles,
                 "allow_duplicate": allow_duplicate,
             });
             let id = new_staged_id();
@@ -2137,22 +2192,28 @@ fn apply_draft_overrides(
             }
         }
     }
-    if let Some(ref raw) = draft.approval_grandfathered_before {
-        let t = raw.trim();
-        if t.is_empty() {
+    match &draft.approval_grandfathered_before {
+        None => {}
+        Some(None) => {
             cfg.approval_grandfathered_before = None;
-        } else {
-            let dt = DateTime::parse_from_rfc3339(t).map_err(|_| {
-                ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "approval_grandfathered_before must be a valid RFC3339 timestamp.",
-                )
-            })?;
-            cfg.approval_grandfathered_before = Some(
-                dt.with_timezone(&Utc)
-                    .format("%Y-%m-%dT%H:%M:%SZ")
-                    .to_string(),
-            );
+        }
+        Some(Some(raw)) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                cfg.approval_grandfathered_before = None;
+            } else {
+                let dt = DateTime::parse_from_rfc3339(t).map_err(|_| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "approval_grandfathered_before must be a valid RFC3339 timestamp.",
+                    )
+                })?;
+                cfg.approval_grandfathered_before = Some(
+                    dt.with_timezone(&Utc)
+                        .format("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string(),
+                );
+            }
         }
     }
     if let Some(ref list) = draft.restricted_role_ids {
@@ -2632,6 +2693,9 @@ async fn run_sweep_simulation(
             let joined_iso = m
                 .joined_at
                 .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+            let joined_days_ago = m
+                .joined_at
+                .map(|dt| now.signed_duration_since(dt).num_days().max(0));
             if msg_count >= eff_cfg.welcome_graduation_threshold {
                 ww_would_suggest += 1;
                 if ww_samples.len() < MAX_SIMULATION_SAMPLES {
@@ -2639,6 +2703,7 @@ async fn run_sweep_simulation(
                         user_id: m.user_id.to_string(),
                         display_name: m.display_name.clone(),
                         joined_at: joined_iso,
+                        joined_days_ago,
                         action: "suggest_graduation".to_string(),
                         message_count: msg_count,
                         reason: format!(
@@ -2660,6 +2725,7 @@ async fn run_sweep_simulation(
                         user_id: m.user_id.to_string(),
                         display_name: m.display_name.clone(),
                         joined_at: joined_iso,
+                        joined_days_ago,
                         action: "flag_falling_off".to_string(),
                         message_count: msg_count,
                         reason: format!(
@@ -4007,10 +4073,13 @@ async fn execute_single_staged_action(
                 return fail(msg);
             }
 
-            let private_to_staff = payload
-                .get("private_to_staff")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let private_to_staff = payload.get("private_to_staff").and_then(|v| v.as_bool())
+                == Some(true)
+                || payload
+                    .get("privacy_preset")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("staff_only"));
             let preset = if private_to_staff {
                 "staff_only"
             } else {
@@ -4907,5 +4976,30 @@ mod tests {
             Some(888_000_000_000_000_002)
         );
         assert!(resolve_snowflake_or_staged(Some("staged:stg_missing"), &map).is_err());
+    }
+
+    #[test]
+    fn simulate_sweeps_request_distinguishes_omitted_null_and_empty_cutoff() {
+        let omitted: SimulateSweepsRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.approval_grandfathered_before, None);
+
+        let explicit_null: SimulateSweepsRequest =
+            serde_json::from_str(r#"{"approval_grandfathered_before":null}"#).unwrap();
+        assert_eq!(explicit_null.approval_grandfathered_before, Some(None));
+
+        let empty_str: SimulateSweepsRequest =
+            serde_json::from_str(r#"{"approval_grandfathered_before":""}"#).unwrap();
+        assert_eq!(
+            empty_str.approval_grandfathered_before,
+            Some(Some(String::new()))
+        );
+
+        let explicit_ts: SimulateSweepsRequest =
+            serde_json::from_str(r#"{"approval_grandfathered_before":"2026-06-01T00:00:00Z"}"#)
+                .unwrap();
+        assert_eq!(
+            explicit_ts.approval_grandfathered_before,
+            Some(Some("2026-06-01T00:00:00Z".to_string()))
+        );
     }
 }

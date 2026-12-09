@@ -38,7 +38,7 @@ pub fn normalize_shadow_severity(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "action" => "action",
         "warning" => "warning",
-        "circuit_breaker" => "circuit_breaker",
+        "circuit_breaker" | "blocked" => "circuit_breaker",
         _ => "info",
     }
 }
@@ -572,18 +572,25 @@ pub async fn list_shadow_events(
 ) -> sqlx::Result<(Vec<ShadowEventRow>, i64)> {
     let limit = filter.limit.clamp(1, 200);
     let offset = filter.offset.max(0);
-    let clean_type = filter
+    let clean_types: Vec<String> = filter
         .event_type
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
+        .map(|raw| {
+            raw.split(',')
+                .map(|part| part.trim().to_ascii_lowercase())
+                .filter(|part| !part.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let clean_sev = filter
         .severity
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
+        .map(|s| match s.to_ascii_lowercase().as_str() {
+            "blocked" => "circuit_breaker".to_string(),
+            other => other.to_string(),
+        });
     let clean_q = filter
         .q
         .as_deref()
@@ -594,9 +601,10 @@ pub async fn list_shadow_events(
     let mut count_qb: QueryBuilder<sqlx::Postgres> =
         QueryBuilder::new("SELECT COUNT(*) FROM rehearsal_shadow_events WHERE guild_id = ");
     count_qb.push_bind(guild_id as i64);
-    if let Some(ref et) = clean_type {
-        count_qb.push(" AND event_type = ");
-        count_qb.push_bind(et.clone());
+    if !clean_types.is_empty() {
+        count_qb.push(" AND event_type = ANY(");
+        count_qb.push_bind(clean_types.clone());
+        count_qb.push(")");
     }
     if let Some(ref sev) = clean_sev {
         count_qb.push(" AND severity = ");
@@ -623,9 +631,10 @@ pub async fn list_shadow_events(
         "#,
     );
     rows_qb.push_bind(guild_id as i64);
-    if let Some(ref et) = clean_type {
-        rows_qb.push(" AND event_type = ");
-        rows_qb.push_bind(et.clone());
+    if !clean_types.is_empty() {
+        rows_qb.push(" AND event_type = ANY(");
+        rows_qb.push_bind(clean_types);
+        rows_qb.push(")");
     }
     if let Some(ref sev) = clean_sev {
         rows_qb.push(" AND severity = ");
