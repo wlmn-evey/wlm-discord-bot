@@ -7,6 +7,7 @@ import {
   ClipboardDocumentCheckIcon,
   ExclamationTriangleIcon,
   EyeIcon,
+  InformationCircleIcon,
   QueueListIcon,
   RocketLaunchIcon,
 } from '@heroicons/react/24/outline';
@@ -31,10 +32,34 @@ import { handleRovingKeyDown } from '../utils/a11y';
 import { formatNumber } from '../utils/format';
 
 const TABS = [
-  { id: 'staged', label: 'Staged Plan', icon: QueueListIcon },
-  { id: 'simulator', label: 'Simulator', icon: BeakerIcon },
-  { id: 'shadow-log', label: 'Shadow Log', icon: EyeIcon },
-  { id: 'go-live', label: 'Go Live', icon: RocketLaunchIcon },
+  {
+    id: 'staged',
+    label: 'Staged Plan',
+    icon: QueueListIcon,
+    stepNote:
+      'Review every channel, role, category, and starter panel queued from Setup pickers. Nothing is created in Discord until you confirm Go Live.',
+  },
+  {
+    id: 'simulator',
+    label: 'Simulator',
+    icon: BeakerIcon,
+    stepNote:
+      'Dry-run full 2,500-member sweeps or test any real member or persona across joins, nickname edits, and commands with zero Discord writes.',
+  },
+  {
+    id: 'shadow-log',
+    label: 'Shadow Log',
+    icon: EyeIcon,
+    stepNote:
+      'Quiet Observation feed showing real server events and exactly what the bot would have done while Rehearsal Mode kept live changes suppressed.',
+  },
+  {
+    id: 'go-live',
+    label: 'Go Live',
+    icon: RocketLaunchIcon,
+    stepNote:
+      'Final readiness check before launch. Applying the plan creates staged items in dependency order, runs optional instant grandfathering, and turns live mode on.',
+  },
 ];
 
 const TAB_IDS = TABS.map((t) => t.id);
@@ -54,6 +79,7 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
 
   const [searchParams, setSearchParams] = useSearchParams();
   const activeTab = normalizeTabParam(searchParams.get('tab'));
+  const activeTabMeta = TABS.find((t) => t.id === activeTab) || TABS[0];
 
   const [statusData, setStatusData] = useState(null);
   const [config, setConfig] = useState(null);
@@ -453,6 +479,19 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
                 })}
               </div>
             </div>
+
+            {activeTabMeta?.stepNote && (
+              <div className="px-5 sm:px-6 py-3 bg-inset/35 flex items-start gap-2 text-xs text-ink-secondary">
+                <InformationCircleIcon
+                  className="h-4 w-4 text-accent-ink shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <span className="leading-relaxed">
+                  <strong className="text-ink">{activeTabMeta.label}:</strong>{' '}
+                  {activeTabMeta.stepNote}
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Active Tab Panel */}
