@@ -26,7 +26,10 @@ use tracing::{info, warn};
 use crate::api::auth::{
     AdminAuth, ApiError, RECOMMENDED_BOT_PERMISSIONS_FLAGS, StaffSession, build_bot_invite_url,
 };
-use crate::bot::approval::{is_staff_member, matches_pronoun_policy, post_waiting_room_panel};
+use crate::bot::approval::{
+    is_staff_member, matches_pronoun_policy, post_census_panel, post_roles_panel,
+    post_waiting_room_panel,
+};
 use crate::bot::ask_mod::commands::post_ask_mod_hub_panel;
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
 use crate::bot::qa::commands::post_qa_hub_panel;
@@ -170,6 +173,8 @@ pub struct OnboardingDiscoveryResponse {
     pub guild_name: String,
     pub setup_completed: bool,
     pub onboarding_mode: String,
+    pub rehearsal_mode: bool,
+    pub rehearsal_started_at: Option<String>,
     pub preflight: OnboardingPreflightDto,
     pub suggestions: HashMap<String, SuggestionSlot>,
     pub member_impact: MemberImpactDto,
@@ -1604,7 +1609,7 @@ pub fn build_channel_provision_overwrites(
 
 // ── Setting Binding Helpers ───────────────────────────────────────────────────
 
-async fn bind_channel_to_setting(
+pub(crate) async fn bind_channel_to_setting(
     state: &AppState,
     guild_id: u64,
     setting_key: &str,
@@ -1819,7 +1824,7 @@ async fn bind_channel_to_setting(
     }
 }
 
-async fn bind_role_to_setting(
+pub(crate) async fn bind_role_to_setting(
     state: &AppState,
     guild_id: u64,
     setting_key: &str,
@@ -1910,29 +1915,29 @@ async fn bind_role_to_setting(
 
 // ── Live Discord Guild Context Helper ─────────────────────────────────────────
 
-struct LiveOnboardingGuildContext {
-    handle: crate::state::DiscordHandle,
-    guild_id: GuildId,
-    guild_name: String,
-    owner_id: UserId,
-    has_community: bool,
-    has_news_feature: bool,
-    bot_uid: UserId,
-    bot_roles: Vec<RoleId>,
-    bot_guild_perms: Permissions,
-    bot_top_rank: Option<(i16, Reverse<u64>)>,
-    bot_top_pos: i64,
-    actor_is_local_bypass: bool,
-    actor_is_bot_owner: bool,
-    actor_is_guild_owner: bool,
-    actor_guild_perms: Option<Permissions>,
-    actor_top_rank: Option<(i16, Reverse<u64>)>,
-    channels: HashMap<ChannelId, GuildChannel>,
-    roles: HashMap<RoleId, Role>,
-    role_member_counts: HashMap<u64, u64>,
+pub(crate) struct LiveOnboardingGuildContext {
+    pub(crate) handle: crate::state::DiscordHandle,
+    pub(crate) guild_id: GuildId,
+    pub(crate) guild_name: String,
+    pub(crate) owner_id: UserId,
+    pub(crate) has_community: bool,
+    pub(crate) has_news_feature: bool,
+    pub(crate) bot_uid: UserId,
+    pub(crate) bot_roles: Vec<RoleId>,
+    pub(crate) bot_guild_perms: Permissions,
+    pub(crate) bot_top_rank: Option<(i16, Reverse<u64>)>,
+    pub(crate) bot_top_pos: i64,
+    pub(crate) actor_is_local_bypass: bool,
+    pub(crate) actor_is_bot_owner: bool,
+    pub(crate) actor_is_guild_owner: bool,
+    pub(crate) actor_guild_perms: Option<Permissions>,
+    pub(crate) actor_top_rank: Option<(i16, Reverse<u64>)>,
+    pub(crate) channels: HashMap<ChannelId, GuildChannel>,
+    pub(crate) roles: HashMap<RoleId, Role>,
+    pub(crate) role_member_counts: HashMap<u64, u64>,
 }
 
-async fn load_live_onboarding_context(
+pub(crate) async fn load_live_onboarding_context(
     state: &AppState,
     gid: u64,
     actor: &StaffSession,
@@ -2696,6 +2701,8 @@ pub async fn get_onboarding_discovery(
         guild_name,
         setup_completed: gcfg.is_setup_completed(),
         onboarding_mode: gcfg.onboarding_mode.clone(),
+        rehearsal_mode: gcfg.rehearsal_mode,
+        rehearsal_started_at: gcfg.rehearsal_started_at.clone(),
         preflight: OnboardingPreflightDto {
             guild_size_class: classify_guild_size(total_members).to_string(),
             total_members,
@@ -2726,6 +2733,87 @@ pub async fn get_onboarding_discovery(
         },
         modules,
     }))
+}
+
+pub(crate) fn verify_channel_overwrite_guards(
+    ctx: &LiveOnboardingGuildContext,
+    ows: &[PermissionOverwrite],
+    bot_err_msg: &str,
+) -> Result<(), ApiError> {
+    let diff_bits = compute_overwrite_diff_bits(&[], ows);
+    let require_manage_roles = !ows.is_empty();
+    evaluate_channel_studio_actor_access(
+        ctx.actor_is_local_bypass,
+        ctx.actor_is_bot_owner,
+        ctx.actor_is_guild_owner,
+        ctx.actor_guild_perms,
+        None,
+        require_manage_roles,
+        diff_bits,
+    )
+    .map_err(|msg| ApiError::new(StatusCode::FORBIDDEN, msg))?;
+    if require_manage_roles
+        && !(ctx.bot_guild_perms.administrator()
+            || (ctx.bot_guild_perms.contains(Permissions::MANAGE_ROLES)
+                && ctx.bot_guild_perms.contains(diff_bits)))
+    {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, bot_err_msg));
+    }
+    Ok(())
+}
+
+/// Shared starter-panel poster used by both inline onboarding provisioning and Rehearsal Go-Live.
+/// Returns `Ok(true)` when a recognized panel was posted, `Ok(false)` when `purpose` has no
+/// interactive starter panel, or `Err(reason)` if Discord rejected posting.
+pub(crate) async fn post_starter_panel_for_purpose(
+    http: &serenity::http::Http,
+    state: &AppState,
+    gid: u64,
+    guild_name: &str,
+    channel_id: ChannelId,
+    purpose: &str,
+) -> Result<bool, String> {
+    let gcfg = state.guild_config(gid).await;
+    match purpose.trim().to_ascii_lowercase().as_str() {
+        "waiting_room" | "approval_waiting_room_channel_id" => {
+            let format_hint = gcfg.pronoun_format_hint.clone();
+            post_waiting_room_panel(http, channel_id.widen(), guild_name, format_hint.as_deref())
+                .await
+                .map(|_| true)
+                .map_err(|e| e.to_string())
+        }
+        "qa_forum" | "qa_helper" | "qa_panel" | "qa_default_forum_channel_id" => {
+            post_qa_hub_panel(http, state, gid, channel_id)
+                .await
+                .map(|_| true)
+                .map_err(|e| e.to_string())
+        }
+        "suggestion_board" | "suggestion_panel" | "suggestion_board_channel_id" => {
+            post_suggestion_hub_panel(http, state, gid, channel_id)
+                .await
+                .map(|_| true)
+                .map_err(|e| e.to_string())
+        }
+        "ask_mod_parent" | "ask_mod_panel" | "ask_mod_parent_channel_id" => {
+            post_ask_mod_hub_panel(http, state, gid, channel_id)
+                .await
+                .map(|_| true)
+                .map_err(|e| e.to_string())
+        }
+        "roles_panel" | "self_roles" => {
+            post_roles_panel(http, &state.pool, gid, channel_id, guild_name, None, None)
+                .await
+                .map(|_| true)
+                .map_err(|e| e.to_string())
+        }
+        "census_panel" | "census" => {
+            post_census_panel(http, &state.pool, gid, channel_id, guild_name)
+                .await
+                .map(|_| true)
+                .map_err(|e| e.to_string())
+        }
+        _ => Ok(false),
+    }
 }
 
 // ── Route 2: POST /api/onboarding/provision/channel ───────────────────────────
@@ -3050,35 +3138,9 @@ pub async fn provision_channel_api(
         ));
     }
 
-    let verify_overwrite_guards = |ctx: &LiveOnboardingGuildContext,
-                                   ows: &[PermissionOverwrite],
-                                   bot_err_msg: &str|
-     -> Result<(), ApiError> {
-        let diff_bits = compute_overwrite_diff_bits(&[], ows);
-        let require_manage_roles = !ows.is_empty();
-        evaluate_channel_studio_actor_access(
-            ctx.actor_is_local_bypass,
-            ctx.actor_is_bot_owner,
-            ctx.actor_is_guild_owner,
-            ctx.actor_guild_perms,
-            None,
-            require_manage_roles,
-            diff_bits,
-        )
-        .map_err(|msg| ApiError::new(StatusCode::FORBIDDEN, msg))?;
-        if require_manage_roles
-            && !(ctx.bot_guild_perms.administrator()
-                || (ctx.bot_guild_perms.contains(Permissions::MANAGE_ROLES)
-                    && ctx.bot_guild_perms.contains(diff_bits)))
-        {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, bot_err_msg));
-        }
-        Ok(())
-    };
-
     // Enforce actor RBAC and bot MANAGE_ROLES + cat_diff BEFORE creating a new parent category.
     if let Some(ref pending_cat) = pending_parent_category {
-        verify_overwrite_guards(
+        verify_channel_overwrite_guards(
             &ctx,
             &pending_cat.overwrites,
             "The bot needs Manage Roles and the required channel permissions to apply privacy overwrites on the parent category.",
@@ -3108,7 +3170,7 @@ pub async fn provision_channel_api(
         ctx.bot_guild_perms,
     )
     .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
-    verify_overwrite_guards(
+    verify_channel_overwrite_guards(
         &ctx,
         &planned_overwrites,
         "The bot needs Manage Roles and the required channel permissions to apply privacy overwrites on create.",
@@ -3172,7 +3234,7 @@ pub async fn provision_channel_api(
         ctx.bot_guild_perms,
     )
     .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
-    verify_overwrite_guards(
+    verify_channel_overwrite_guards(
         &ctx,
         &overwrites,
         "The bot needs Manage Roles and the required channel permissions to apply privacy overwrites on create.",
@@ -3254,55 +3316,18 @@ pub async fn provision_channel_api(
     // Optional starter panel posting.
     let mut panel_posted = false;
     if payload.post_initial_panel && kind == ChannelType::Text {
-        let panel_res = match payload.purpose.trim().to_ascii_lowercase().as_str() {
-            "waiting_room" | "approval_waiting_room_channel_id" => {
-                let format_hint = gcfg.pronoun_format_hint.clone();
-                post_waiting_room_panel(
-                    &ctx.handle.http,
-                    created.id.widen(),
-                    &ctx.guild_name,
-                    format_hint.as_deref(),
-                )
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-            }
-            "qa_forum" | "qa_helper" | "qa_default_forum_channel_id" => {
-                post_qa_hub_panel(&ctx.handle.http, &state, gid, created.id)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            }
-            "suggestion_board" | "suggestion_board_channel_id" => {
-                post_suggestion_hub_panel(&ctx.handle.http, &state, gid, created.id)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            }
-            "ask_mod_parent" | "ask_mod_parent_channel_id" => {
-                post_ask_mod_hub_panel(&ctx.handle.http, &state, gid, created.id)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            }
-            _ => Ok(()),
-        };
-        match panel_res {
-            Ok(()) => {
-                if matches!(
-                    payload.purpose.trim().to_ascii_lowercase().as_str(),
-                    "waiting_room"
-                        | "approval_waiting_room_channel_id"
-                        | "qa_forum"
-                        | "qa_helper"
-                        | "qa_default_forum_channel_id"
-                        | "suggestion_board"
-                        | "suggestion_board_channel_id"
-                        | "ask_mod_parent"
-                        | "ask_mod_parent_channel_id"
-                ) {
-                    panel_posted = true;
-                }
+        match post_starter_panel_for_purpose(
+            &ctx.handle.http,
+            &state,
+            gid,
+            &ctx.guild_name,
+            created.id,
+            &payload.purpose,
+        )
+        .await
+        {
+            Ok(posted) => {
+                panel_posted = posted;
             }
             Err(err) => {
                 warn!(guild_id = gid, channel_id = created.id.get(), error = %err, "Failed posting starter panel in provisioned channel");
@@ -3888,6 +3913,86 @@ pub async fn preview_onboarding_grandfather_api(
     }))
 }
 
+pub(crate) struct InstantCutoffOutcome {
+    pub cutoff_before: String,
+    pub policy: String,
+    pub marked_approved_count: u64,
+}
+
+/// Shared instant grandfathering cutoff executor (`set_cutoff_only`), used by both
+/// `POST /api/onboarding/grandfather` and `POST /api/rehearsal/go-live`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_instant_grandfather_cutoff(
+    state: &AppState,
+    gid: u64,
+    staff: &StaffSession,
+    target_role_override: Option<u64>,
+    unapproved_role_override: Option<u64>,
+    cutoff_before: Option<&str>,
+    exclude_unapproved: bool,
+    policy: &str,
+) -> Result<InstantCutoffOutcome, ApiError> {
+    let (cutoff_dt, cutoff_iso) = parse_cutoff_or_now(cutoff_before)?;
+    let gcfg = state.guild_config(gid).await;
+    let plan = compute_grandfather_plan(
+        state,
+        gid,
+        &gcfg,
+        "set_cutoff_only",
+        target_role_override,
+        unapproved_role_override,
+        cutoff_dt,
+        exclude_unapproved,
+    )
+    .await;
+
+    db::settings::set_approval_grandfather_cutoff(
+        &state.pool,
+        gid,
+        Some(&cutoff_iso),
+        Some(policy),
+    )
+    .await
+    .map_err(|err| internal_db_error("set_approval_grandfather_cutoff", err))?;
+
+    let marked = db::onboarding::backfill::bulk_mark_users_approved(
+        &state.pool,
+        gid,
+        &plan.affected_user_ids,
+    )
+    .await
+    .map_err(|err| internal_db_error("bulk_mark_users_approved", err))?;
+
+    state.invalidate_guild_config(gid);
+
+    db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.grandfather_cutoff_set",
+            format!(
+                "Set existing-member grandfathering cutoff to {cutoff_iso} (policy={policy}, marked {marked} cached members approved)"
+            ),
+        )
+        .target(AuditTargetType::Settings, gid, "Onboarding Grandfathering")
+        .details(serde_json::json!({
+            "mode": "set_cutoff_only",
+            "cutoff_before": cutoff_iso,
+            "policy": policy,
+            "marked_approved_count": marked,
+        })),
+    )
+    .await;
+
+    Ok(InstantCutoffOutcome {
+        cutoff_before: cutoff_iso,
+        policy: policy.to_string(),
+        marked_approved_count: marked,
+    })
+}
+
 pub async fn execute_onboarding_grandfather_api(
     AdminAuth(staff): AdminAuth,
     State(state): State<AppState>,
@@ -3919,6 +4024,34 @@ pub async fn execute_onboarding_grandfather_api(
         parse_optional_snowflake(payload.target_role_id.as_deref(), "target_role_id")?;
     let unapproved_role_override =
         parse_optional_snowflake(payload.unapproved_role_id.as_deref(), "unapproved_role_id")?;
+
+    if mode == "set_cutoff_only" {
+        let outcome = execute_instant_grandfather_cutoff(
+            &state,
+            gid,
+            &staff,
+            target_role_override,
+            unapproved_role_override,
+            payload.cutoff_before.as_deref(),
+            payload.exclude_unapproved,
+            policy,
+        )
+        .await?;
+
+        return Ok((
+            StatusCode::OK,
+            Json(GrandfatherExecuteResponse {
+                ok: true,
+                mode: mode.to_string(),
+                strategy: mode.to_string(),
+                cutoff_before: outcome.cutoff_before,
+                policy: outcome.policy,
+                marked_approved_count: outcome.marked_approved_count,
+                job: None,
+            }),
+        ));
+    }
+
     let (cutoff_dt, cutoff_iso) = parse_cutoff_or_now(payload.cutoff_before.as_deref())?;
     let gcfg = state.guild_config(gid).await;
 
@@ -3933,61 +4066,6 @@ pub async fn execute_onboarding_grandfather_api(
         payload.exclude_unapproved,
     )
     .await;
-
-    if mode == "set_cutoff_only" {
-        db::settings::set_approval_grandfather_cutoff(
-            &state.pool,
-            gid,
-            Some(&cutoff_iso),
-            Some(policy),
-        )
-        .await
-        .map_err(|err| internal_db_error("set_approval_grandfather_cutoff", err))?;
-
-        let marked = db::onboarding::backfill::bulk_mark_users_approved(
-            &state.pool,
-            gid,
-            &plan.affected_user_ids,
-        )
-        .await
-        .map_err(|err| internal_db_error("bulk_mark_users_approved", err))?;
-
-        state.invalidate_guild_config(gid);
-
-        db::admin_audit::record(
-            &state.pool,
-            staff_audit_entry(
-                &staff,
-                gid,
-                AuditCategory::Onboarding,
-                "onboarding.grandfather_cutoff_set",
-                format!(
-                    "Set existing-member grandfathering cutoff to {cutoff_iso} (policy={policy}, marked {marked} cached members approved)"
-                ),
-            )
-            .target(AuditTargetType::Settings, gid, "Onboarding Grandfathering")
-            .details(serde_json::json!({
-                "mode": mode,
-                "cutoff_before": cutoff_iso,
-                "policy": policy,
-                "marked_approved_count": marked,
-            })),
-        )
-        .await;
-
-        return Ok((
-            StatusCode::OK,
-            Json(GrandfatherExecuteResponse {
-                ok: true,
-                mode: mode.to_string(),
-                strategy: mode.to_string(),
-                cutoff_before: cutoff_iso,
-                policy: policy.to_string(),
-                marked_approved_count: marked,
-                job: None,
-            }),
-        ));
-    }
 
     // mode == "grant_member_role"
     let Some(handle) = state.discord_handle().await else {

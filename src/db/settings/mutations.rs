@@ -644,3 +644,66 @@ pub async fn bind_guild_setting_role(
     tx.commit().await?;
     Ok(true)
 }
+
+/// Atomically enable or disable Rehearsal Mode for `guild_id`, recording `rehearsal_started_at`
+/// when turning ON (preserving the existing start timestamp if already active) and
+/// `rehearsal_ended_at` when turning OFF.
+pub async fn set_rehearsal_mode(
+    pool: &PgPool,
+    guild_id: u64,
+    enabled: bool,
+) -> sqlx::Result<GuildSettingsRow> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
+        INSERT INTO guild_settings (guild_id, updated_at)
+        VALUES ($1, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("SELECT guild_id FROM guild_settings WHERE guild_id = $1 FOR UPDATE")
+        .bind(guild_id as i64)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    if enabled {
+        sqlx::query(
+            r#"
+            UPDATE guild_settings
+            SET rehearsal_mode = TRUE,
+                rehearsal_started_at = CASE
+                    WHEN rehearsal_mode = TRUE AND rehearsal_started_at IS NOT NULL
+                    THEN rehearsal_started_at
+                    ELSE utc_now_iso()
+                END,
+                updated_at = utc_now_iso()
+            WHERE guild_id = $1
+            "#,
+        )
+        .bind(guild_id as i64)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            r#"
+            UPDATE guild_settings
+            SET rehearsal_mode = FALSE,
+                rehearsal_ended_at = utc_now_iso(),
+                updated_at = utc_now_iso()
+            WHERE guild_id = $1
+            "#,
+        )
+        .bind(guild_id as i64)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    get_guild_settings(pool, guild_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}

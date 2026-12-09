@@ -735,6 +735,35 @@ pub fn build_router(state: AppState) -> Router {
             "/onboarding/complete",
             post(routes::complete_onboarding_setup_api),
         )
+        // Rehearsal Mode (Staged Provisioning, Sweep & Member Simulators, Shadow Log & Go Live)
+        .route("/rehearsal/status", get(routes::get_rehearsal_status))
+        .route("/rehearsal/mode", put(routes::set_rehearsal_mode_api))
+        .route(
+            "/rehearsal/staged",
+            get(routes::list_rehearsal_staged_api)
+                .post(routes::create_rehearsal_staged_api)
+                .delete(routes::clear_rehearsal_staged_api),
+        )
+        .route(
+            "/rehearsal/staged/{id}",
+            delete(routes::delete_rehearsal_staged_item_api),
+        )
+        .route(
+            "/rehearsal/simulate/sweeps",
+            post(routes::simulate_rehearsal_sweeps_api),
+        )
+        .route(
+            "/rehearsal/simulate/member",
+            post(routes::simulate_rehearsal_member_api),
+        )
+        .route(
+            "/rehearsal/events",
+            get(routes::list_rehearsal_events_api).delete(routes::clear_rehearsal_events_api),
+        )
+        .route(
+            "/rehearsal/go-live",
+            post(routes::execute_rehearsal_go_live_api),
+        )
         .route(
             "/config",
             get(routes::get_config).put(routes::update_config),

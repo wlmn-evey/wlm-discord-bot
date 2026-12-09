@@ -114,6 +114,11 @@ pub struct ResolvedGuildConfig {
     pub tomato_enabled: bool,
     pub sam_enabled: bool,
     pub organization_name: Option<String>,
+
+    // Rehearsal Mode (zero-side-effect dry-run & quiet observation)
+    pub rehearsal_mode: bool,
+    pub rehearsal_started_at: Option<String>,
+    pub rehearsal_ended_at: Option<String>,
 }
 
 impl Default for ResolvedGuildConfig {
@@ -173,6 +178,9 @@ impl Default for ResolvedGuildConfig {
             tomato_enabled: false,
             sam_enabled: false,
             organization_name: None,
+            rehearsal_mode: false,
+            rehearsal_started_at: None,
+            rehearsal_ended_at: None,
         }
     }
 }
@@ -1188,6 +1196,22 @@ pub async fn load_resolved_guild_config_with_existence(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let rehearsal_mode = db_settings
+        .as_ref()
+        .map(|s| s.rehearsal_mode)
+        .unwrap_or(false);
+    let rehearsal_started_at = db_settings
+        .as_ref()
+        .and_then(|s| s.rehearsal_started_at.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let rehearsal_ended_at = db_settings
+        .as_ref()
+        .and_then(|s| s.rehearsal_ended_at.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     Ok((
         ResolvedGuildConfig {
@@ -1250,6 +1274,9 @@ pub async fn load_resolved_guild_config_with_existence(
             tomato_enabled,
             sam_enabled,
             organization_name,
+            rehearsal_mode,
+            rehearsal_started_at,
+            rehearsal_ended_at,
         },
         exists,
     ))

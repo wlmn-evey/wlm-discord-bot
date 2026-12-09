@@ -10,8 +10,8 @@ use crate::serde_snowflake;
 pub use mutations::{
     SamExclusionMutation, SamExclusionTarget, bind_guild_setting_channel, bind_guild_setting_role,
     list_bot_nicknames, mutate_sam_exclusion, mutate_xp_exclusion, set_approval_grandfather_cutoff,
-    set_bot_nickname, set_onboarding_mode, set_tomato_splatted_role_id, update_level_up_settings,
-    update_sam_digest_settings,
+    set_bot_nickname, set_onboarding_mode, set_rehearsal_mode, set_tomato_splatted_role_id,
+    update_level_up_settings, update_sam_digest_settings,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, sqlx::FromRow)]
@@ -69,6 +69,9 @@ pub struct GuildSettingsRow {
     pub tomato_enabled: Option<bool>,
     pub sam_enabled: Option<bool>,
     pub organization_name: Option<String>,
+    pub rehearsal_mode: bool,
+    pub rehearsal_started_at: Option<String>,
+    pub rehearsal_ended_at: Option<String>,
     pub cleared_fields: Option<String>,
     pub updated_at: Option<String>,
 }
@@ -215,6 +218,9 @@ pub struct UpdateGuildSettings {
     pub tomato_enabled: Option<bool>,
     pub sam_enabled: Option<bool>,
     pub organization_name: Option<Option<String>>,
+    pub rehearsal_mode: Option<bool>,
+    pub rehearsal_started_at: Option<Option<String>>,
+    pub rehearsal_ended_at: Option<Option<String>>,
     pub cleared_fields: Vec<String>,
 }
 
@@ -298,6 +304,9 @@ pub async fn get_guild_settings(
             tomato_enabled,
             sam_enabled,
             organization_name,
+            COALESCE(rehearsal_mode, FALSE) AS rehearsal_mode,
+            rehearsal_started_at,
+            rehearsal_ended_at,
             cleared_fields,
             updated_at
         FROM guild_settings
@@ -371,6 +380,15 @@ pub async fn upsert_guild_settings(
         .as_ref()
         .and_then(|v| serde_json::to_string(v).ok());
     let (should_update_org_name, org_name_val) = match &update.organization_name {
+        Some(opt) => (true, opt.as_deref()),
+        None => (false, None),
+    };
+    let (should_update_rehearsal_started, rehearsal_started_val) =
+        match &update.rehearsal_started_at {
+            Some(opt) => (true, opt.as_deref()),
+            None => (false, None),
+        };
+    let (should_update_rehearsal_ended, rehearsal_ended_val) = match &update.rehearsal_ended_at {
         Some(opt) => (true, opt.as_deref()),
         None => (false, None),
     };
@@ -456,6 +474,15 @@ pub async fn upsert_guild_settings(
                 WHEN $41 THEN $42
                 ELSE guild_settings.organization_name
             END,
+            rehearsal_mode = COALESCE($43, guild_settings.rehearsal_mode),
+            rehearsal_started_at = CASE
+                WHEN $44 THEN $45
+                ELSE guild_settings.rehearsal_started_at
+            END,
+            rehearsal_ended_at = CASE
+                WHEN $46 THEN $47
+                ELSE guild_settings.rehearsal_ended_at
+            END,
             cleared_fields = $22,
             updated_at = utc_now_iso()
         WHERE guild_id = $1
@@ -503,6 +530,11 @@ pub async fn upsert_guild_settings(
     .bind(update.sam_enabled)
     .bind(should_update_org_name)
     .bind(org_name_val)
+    .bind(update.rehearsal_mode)
+    .bind(should_update_rehearsal_started)
+    .bind(rehearsal_started_val)
+    .bind(should_update_rehearsal_ended)
+    .bind(rehearsal_ended_val)
     .execute(&mut *tx)
     .await?;
 
