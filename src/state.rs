@@ -471,6 +471,8 @@ pub struct AppState {
     pub scheduled_messages_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
     /// Per-guild locks serializing daily timezone-aware birthday announcement sweeps.
     pub birthday_announce_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
+    /// Per-guild locks serializing 60-second Ask a Mod SLA breach reminder sweeps.
+    pub ask_mod_sla_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
     /// Per-(member_id, action) rolling 1-hour rate limits for self-service donation claim requests & verifications.
     pub donation_claim_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
     /// Per-guild cooldown preventing repeated on-demand Givebutter API syncs during claim bursts.
@@ -589,6 +591,7 @@ impl AppState {
             donation_reconcile_lock: Arc::new(Mutex::new(())),
             scheduled_messages_locks: Arc::new(DashMap::new()),
             birthday_announce_locks: Arc::new(DashMap::new()),
+            ask_mod_sla_locks: Arc::new(DashMap::new()),
             donation_claim_rate_limits: Arc::new(DashMap::new()),
             donation_live_sync_cooldowns: Arc::new(DashMap::new()),
             oauth_rate_limits: Arc::new(DashMap::new()),
@@ -1024,6 +1027,13 @@ impl AppState {
 
     pub fn birthday_announce_lock_for(&self, guild_id: u64) -> Arc<Mutex<()>> {
         self.birthday_announce_locks
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn ask_mod_sla_lock_for(&self, guild_id: u64) -> Arc<Mutex<()>> {
+        self.ask_mod_sla_locks
             .entry(guild_id)
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
@@ -1620,6 +1630,7 @@ impl AppState {
         self.goose_lifecycle_locks.remove(&guild_id);
         self.scheduled_messages_locks.remove(&guild_id);
         self.birthday_announce_locks.remove(&guild_id);
+        self.ask_mod_sla_locks.remove(&guild_id);
         self.donation_live_sync_cooldowns.remove(&guild_id);
         self.invalid_webhook_signatures.remove(&guild_id);
         self.bot_nickname_rate_limits.remove(&guild_id.to_string());

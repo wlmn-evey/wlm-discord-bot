@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useState } from 'react';
-import { PaperAirplaneIcon } from '@heroicons/react/24/outline';
+import { ExclamationTriangleIcon, PaperAirplaneIcon } from '@heroicons/react/24/outline';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { ChannelPicker, RolePicker } from '../pickers';
 
@@ -33,6 +33,10 @@ export default function AskModSettingsTab({
         auto_archive_minutes: settings.auto_archive_minutes ?? 4320,
         welcome_message: settings.welcome_message || '',
         dm_on_close: settings.dm_on_close ?? true,
+        sla_reminder_enabled: Boolean(settings.sla_reminder_enabled),
+        sla_minutes: settings.sla_minutes ?? 60,
+        sla_alert_channel_id: settings.sla_alert_channel_id || '',
+        sla_alert_role_id: settings.sla_alert_role_id || '',
       });
     }
   }, [settings]);
@@ -55,8 +59,27 @@ export default function AskModSettingsTab({
       auto_archive_minutes: Number(form.auto_archive_minutes),
       welcome_message: form.welcome_message.trim() || null,
       dm_on_close: Boolean(form.dm_on_close),
+      sla_reminder_enabled: Boolean(form.sla_reminder_enabled),
+      sla_minutes: Number(form.sla_minutes),
+      sla_alert_channel_id: form.sla_alert_channel_id || null,
+      sla_alert_role_id: form.sla_alert_role_id || null,
     });
   };
+
+  const fallbackModLogChannel = settings?.fallback_mod_log_channel_id
+    ? (textChannels || []).find(
+        (ch) => String(ch.id) === String(settings.fallback_mod_log_channel_id)
+      )
+    : null;
+  const slaFallbackLabel = fallbackModLogChannel
+    ? `Use Mod Log channel (#${fallbackModLogChannel.name})`
+    : settings?.fallback_mod_log_channel_id
+      ? 'Use configured Mod Log channel'
+      : 'Use Mod Log channel (none configured)';
+  const missingSlaTargetChannel =
+    form.sla_reminder_enabled &&
+    !form.sla_alert_channel_id &&
+    !settings?.fallback_mod_log_channel_id;
 
   // Discord private threads are only supported in standard text channels, never Announcement (`news`) channels (`QA-05`).
   const legacyNonTextHost = form.parent_channel_id
@@ -246,6 +269,90 @@ export default function AskModSettingsTab({
             />
             Send a polite best-effort DM summary to the member when a thread is closed
           </label>
+        </div>
+
+        {/* Unclaimed Thread SLA Reminders */}
+        <div className="bg-card p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <h3 className="font-display text-sm font-bold text-ink">
+                Unclaimed Thread SLA Reminders
+              </h3>
+              <p className="text-xs text-ink-muted mt-0.5 leading-relaxed">
+                Alert moderators when an open Ask a Mod thread stays unclaimed past your response target. Each thread sends one reminder unless it is closed and reopened.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2 text-sm font-semibold text-ink cursor-pointer select-none">
+              <input
+                id={`${fieldId}-sla-enabled`}
+                type="checkbox"
+                checked={form.sla_reminder_enabled}
+                onChange={(e) => update('sla_reminder_enabled', e.target.checked)}
+                className="h-4 w-4 rounded border-line bg-card accent-accent"
+              />
+              Enable SLA breach reminders
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label
+                htmlFor={`${fieldId}-sla-minutes`}
+                className="block text-xs font-semibold text-ink-secondary mb-1.5"
+              >
+                SLA Response Target (minutes)
+              </label>
+              <input
+                id={`${fieldId}-sla-minutes`}
+                type="number"
+                min={5}
+                max={10080}
+                step={1}
+                value={form.sla_minutes}
+                onChange={(e) => update('sla_minutes', e.target.value)}
+                className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm font-mono tabular-nums text-ink focus-visible:ring-2 focus-visible:ring-accent"
+              />
+              <p className="text-xs text-ink-muted mt-1 leading-relaxed">
+                Between 5 and 10,080 minutes (7 days). Default is 60 minutes.
+              </p>
+            </div>
+
+            <ChannelPicker
+              id={`${fieldId}-sla-alert-channel`}
+              label="SLA Alert Channel (Optional)"
+              value={form.sla_alert_channel_id}
+              onChange={(val) => update('sla_alert_channel_id', val)}
+              kind="text"
+              preset="custom"
+              allowCreate={false}
+              emptyLabel={slaFallbackLabel}
+              helperText="Where overdue unclaimed thread alerts are posted. Leave empty to fall back to your Server Mod Log channel."
+            />
+
+            <RolePicker
+              id={`${fieldId}-sla-alert-role`}
+              label="SLA Alert Role Ping (Optional)"
+              value={form.sla_alert_role_id}
+              onChange={(val) => update('sla_alert_role_id', val)}
+              filterMode="staff"
+              preset="custom"
+              allowCreate={false}
+              emptyLabel="No role ping (card only)"
+              helperText="Optional moderator role mentioned in the SLA reminder card. Only this role is allowed to ping."
+            />
+          </div>
+
+          {missingSlaTargetChannel && (
+            <p
+              role="status"
+              className="flex items-start gap-2 rounded-lg bg-ochre-bg border border-ochre-border px-3.5 py-2.5 text-xs text-ochre-ink leading-relaxed"
+            >
+              <ExclamationTriangleIcon className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>
+                No SLA Alert Channel or Server Mod Log channel is configured yet. Select an SLA Alert Channel above or set a Mod Log channel in Setup &amp; Settings so reminders can be delivered.
+              </span>
+            </p>
+          )}
         </div>
 
         <div className="bg-inset/35 px-5 py-3.5 flex justify-end">

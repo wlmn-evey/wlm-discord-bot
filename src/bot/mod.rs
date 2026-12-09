@@ -822,6 +822,7 @@ async fn handle_event(
                 announcements::spawn_scheduled_messages_task(state.clone());
                 announcements::spawn_birthday_announcements_task(state.clone());
                 levels::spawn_voice_xp_tick_task(state.clone());
+                ask_mod::spawn_ask_mod_sla_task(state.clone());
             }
 
             for gid in state.active_guild_ids().await {

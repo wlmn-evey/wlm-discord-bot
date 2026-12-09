@@ -24,6 +24,9 @@ pub const ASK_MOD_TOPICS: &[(&str, &str)] = &[
 ];
 
 pub const VALID_AUTO_ARCHIVE_MINUTES: &[i64] = &[60, 1440, 4320, 10080];
+pub const SLA_MINUTES_MIN: i32 = 5;
+pub const SLA_MINUTES_MAX: i32 = 10_080;
+pub const DEFAULT_SLA_MINUTES: i32 = 60;
 
 pub fn is_valid_topic(topic: &str) -> bool {
     ASK_MOD_TOPICS.iter().any(|(k, _)| *k == topic)
@@ -116,6 +119,12 @@ pub struct AskModSettingsRow {
     pub auto_archive_minutes: i64,
     pub welcome_message: Option<String>,
     pub dm_on_close: bool,
+    pub sla_reminder_enabled: bool,
+    pub sla_minutes: i32,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub sla_alert_channel_id: Option<i64>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub sla_alert_role_id: Option<i64>,
     pub updated_at: Option<String>,
 }
 
@@ -132,6 +141,10 @@ impl AskModSettingsRow {
             auto_archive_minutes: 4320,
             welcome_message: None,
             dm_on_close: true,
+            sla_reminder_enabled: false,
+            sla_minutes: DEFAULT_SLA_MINUTES,
+            sla_alert_channel_id: None,
+            sla_alert_role_id: None,
             updated_at: None,
         }
     }
@@ -191,8 +204,32 @@ pub struct AskModThreadRow {
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub last_message_by: Option<i64>,
     pub last_staff_reply_at: Option<String>,
+    pub sla_reminded_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// Pure helper determining whether an Ask a Mod thread is currently breaching the guild's
+/// unclaimed-thread SLA target at `now`.
+pub fn compute_sla_breached(
+    row: &AskModThreadRow,
+    settings: &AskModSettingsRow,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if !settings.sla_reminder_enabled
+        || row.status != "open"
+        || row.claimed_by.is_some()
+        || row.author_id <= 0
+    {
+        return false;
+    }
+    let Ok(created) = chrono::DateTime::parse_from_rfc3339(&row.created_at) else {
+        return false;
+    };
+    let threshold = chrono::Duration::minutes(i64::from(
+        settings.sla_minutes.clamp(SLA_MINUTES_MIN, SLA_MINUTES_MAX),
+    ));
+    now.signed_duration_since(created.with_timezone(&chrono::Utc)) >= threshold
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,11 +306,15 @@ pub struct NewAskModMessage<'a> {
     pub attachments: Vec<AskModAttachment>,
 }
 
-pub use settings::{AskModSettingsUpdate, get_settings, upsert_settings};
+pub use settings::{
+    AskModSettingsUpdate, AskModSlaSettingsUpdate, get_settings, update_sla_settings,
+    upsert_settings, upsert_settings_with_sla,
+};
 pub use threads::{
-    check_can_open_inquiry, claim_inquiry, close_inquiry, count_inquiries, create_inquiry,
-    get_inquiry, get_inquiry_by_thread, is_latest_message_non_staff, list_inquiries, list_messages,
-    list_messages_paged, mark_recorded_messages_deleted, record_message, reopen_inquiry,
+    check_can_open_inquiry, claim_inquiry, claim_sla_reminder, close_inquiry, count_inquiries,
+    create_inquiry, get_inquiry, get_inquiry_by_thread, is_latest_message_non_staff,
+    list_inquiries, list_messages, list_messages_paged, list_sla_overdue_unclaimed_threads,
+    mark_recorded_messages_deleted, record_message, release_sla_reminder, reopen_inquiry,
     set_staff_alert_message, set_starter_message, update_internal_note, update_recorded_message,
     validate_inquiry_fields,
 };

@@ -1042,6 +1042,10 @@ export function createInitialSandboxState() {
         auto_archive_minutes: 4320,
         welcome_message: 'Thanks for reaching out to the Northwind Makers moderation team.',
         dm_on_close: true,
+        sla_reminder_enabled: false,
+        sla_minutes: 60,
+        sla_alert_channel_id: null,
+        sla_alert_role_id: null,
       },
       suggestions: {
         enabled: false,
