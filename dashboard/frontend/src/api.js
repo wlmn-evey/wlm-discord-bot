@@ -1,5 +1,9 @@
 import { isSandboxGuildId } from './sandbox/constants';
-import { SandboxHttpError, handleSandboxApiFetch } from './sandbox/sandboxEngine';
+import {
+  SandboxHttpError,
+  handleSandboxApiDownload,
+  handleSandboxApiFetch,
+} from './sandbox/sandboxEngine';
 
 export class ApiError extends Error {
   constructor(message, { status = null, code = null, retryAfter = null, data = null } = {}) {
@@ -431,6 +435,63 @@ export async function apiDownload(path, options = {}) {
   } = options;
 
   const { resolvedPath, headerGuildId } = resolveApiPath(path, { guildId, skipGuildScope });
+
+  const pathGuildMatch = resolvedPath.match(/^\/api\/guilds\/(\d{15,22})(?:\/|\?|$)/);
+  const sandboxTargetId =
+    headerGuildId ||
+    pathGuildMatch?.[1] ||
+    (isSandboxGuildId(activeGuildId) ? activeGuildId : null);
+  if (isSandboxGuildId(sandboxTargetId)) {
+    let download;
+    try {
+      download = await handleSandboxApiDownload({
+        path,
+        resolvedPath,
+        method,
+        filenameFallback,
+        signal,
+      });
+    } catch (err) {
+      if (err instanceof SandboxHttpError) {
+        throw new ApiError(err.message, {
+          status: err.status,
+          code: err.code,
+          data: err.data,
+        });
+      }
+      throw err;
+    }
+
+    if (
+      typeof URL !== 'undefined' &&
+      typeof URL.createObjectURL === 'function' &&
+      typeof document !== 'undefined'
+    ) {
+      const objectUrl = URL.createObjectURL(download.blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = download.filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    }
+
+    const simulatedHeaders = new Headers({
+      'Content-Type': download.contentType,
+      'Content-Disposition': `attachment; filename="${download.filename}"`,
+      ...(download.truncated ? { 'X-WLM-Truncated': 'true' } : {}),
+    });
+
+    if (returnMeta) {
+      return {
+        filename: download.filename,
+        headers: simulatedHeaders,
+        truncated: Boolean(download.truncated),
+      };
+    }
+    return download.filename;
+  }
 
   const response = await fetchWithNetworkGuard(apiUrl(resolvedPath), {
     method,

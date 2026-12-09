@@ -224,7 +224,7 @@ export default function InlineProvisionModal({
               action_type: 'create_role',
               purpose: rolePreset.purpose || 'custom',
               setting_key: resolveSettingKey(rolePreset.bindSetting),
-              display_name: `@${trimmedName}`,
+              display_name: trimmedName,
               payload,
             },
             meta.guildId
@@ -303,13 +303,17 @@ export default function InlineProvisionModal({
       };
 
       if (isRehearsal) {
+        const stagedPayload =
+          activeKind === 'category'
+            ? { ...payload, private_to_staff: privacyPreset === 'staff_only' }
+            : payload;
         const res = await stageRehearsalAction(
           {
             action_type: activeKind === 'category' ? 'create_category' : 'create_channel',
             purpose: isCategory ? 'custom' : channelPreset.purpose || 'custom',
             setting_key: isCategory ? null : resolveSettingKey(channelPreset.bindSetting),
-            display_name: activeKind === 'category' ? finalName : `#${finalName}`,
-            payload,
+            display_name: finalName,
+            payload: stagedPayload,
           },
           meta.guildId
         );

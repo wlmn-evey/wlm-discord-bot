@@ -14,7 +14,6 @@ import { useAbortableRequest } from '../../hooks/useAbortableRequest';
 import {
   resetSandboxState,
   simulateSandboxDragBotRoleUp,
-  subscribeSandboxChanges,
 } from '../../sandbox';
 import { formatNumber, pluralize } from '../../utils/format';
 import { REHEARSAL_UPDATED_EVENT, emitRehearsalUpdated } from './rehearsalUtils';
@@ -26,6 +25,7 @@ import { REHEARSAL_UPDATED_EVENT, emitRehearsalUpdated } from './rehearsalUtils'
 export default function RehearsalBanner({
   guildId,
   isSandbox = false,
+  isAdmin = false,
   currentSubPath = '/',
   onExitSandbox,
 }) {
@@ -58,7 +58,7 @@ export default function RehearsalBanner({
   const showDragBotRole = Boolean(isSandbox && (botCeilingCompressed || rolesAboveBotCount > 0));
 
   const fetchShadowSummary = useCallback(async () => {
-    if (!guildId || !shouldShow || isSandbox) return;
+    if (!guildId || !shouldShow || isSandbox || !isAdmin) return;
     const { signal, isCurrent } = statusGuard.begin();
     try {
       const data = await getRehearsalStatus(guildId, { signal });
@@ -69,24 +69,17 @@ export default function RehearsalBanner({
       if (isAbortError(err) || !isCurrent()) return;
       // Non-blocking: banner still displays staged count and Rehearsal status.
     }
-  }, [guildId, shouldShow, isSandbox, statusGuard]);
+  }, [guildId, shouldShow, isSandbox, isAdmin, statusGuard]);
 
   useEffect(() => {
-    if (!shouldShow || isSandbox) return undefined;
+    if (!shouldShow || isSandbox || !isAdmin) return undefined;
     fetchShadowSummary();
     const onUpdated = () => fetchShadowSummary();
     window.addEventListener(REHEARSAL_UPDATED_EVENT, onUpdated);
     return () => {
       window.removeEventListener(REHEARSAL_UPDATED_EVENT, onUpdated);
     };
-  }, [shouldShow, isSandbox, fetchShadowSummary, stagedActionCount, currentSubPath]);
-
-  useEffect(() => {
-    if (!isSandbox) return undefined;
-    return subscribeSandboxChanges(() => {
-      emitRehearsalUpdated();
-    });
-  }, [isSandbox]);
+  }, [shouldShow, isSandbox, isAdmin, fetchShadowSummary, stagedActionCount, currentSubPath]);
 
   if (!shouldShow) return null;
 
@@ -125,70 +118,84 @@ export default function RehearsalBanner({
         ) : (
           <p className="text-ink leading-snug">
             <strong className="font-semibold text-ochre-ink">Rehearsal Mode active:</strong>{' '}
-            <span>zero Discord changes, role edits, or DMs are sent</span>{' '}
-            <span className="font-mono text-[11px] text-ink-secondary tabular-nums">
-              · {formatNumber(stagedActionCount)} staged · {pluralize(shadowCount, 'shadow event')}
-            </span>
+            <span>zero Discord changes, role edits, or DMs are sent</span>
+            {isAdmin ? (
+              <>
+                {' '}
+                <span className="font-mono text-[11px] text-ink-secondary tabular-nums">
+                  · {formatNumber(stagedActionCount)} staged · {pluralize(shadowCount, 'shadow event')}
+                </span>
+              </>
+            ) : stagedActionCount > 0 ? (
+              <>
+                {' '}
+                <span className="font-mono text-[11px] text-ink-secondary tabular-nums">
+                  · {formatNumber(stagedActionCount)} staged
+                </span>
+              </>
+            ) : null}
           </p>
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-        {isSandbox ? (
-          <>
-            {showDragBotRole && (
+      {(isSandbox || isAdmin) && (
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {isSandbox ? (
+            <>
+              {showDragBotRole && (
+                <button
+                  type="button"
+                  onClick={handleDragBotRoleUp}
+                  className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-ochre-fill hover:opacity-90 text-on-accent"
+                >
+                  <ArrowUpCircleIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Simulate Drag Bot Role Up</span>
+                </button>
+              )}
+              <Link
+                to={guildPath(guildId, '/rehearsal')}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
+              >
+                <BeakerIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Open Rehearsal Studio</span>
+              </Link>
               <button
                 type="button"
-                onClick={handleDragBotRoleUp}
-                className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-ochre-fill hover:opacity-90 text-on-accent"
+                onClick={handleResetSandbox}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line"
               >
-                <ArrowUpCircleIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Simulate Drag Bot Role Up</span>
+                <ArrowPathIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Reset Sandbox</span>
               </button>
-            )}
-            <Link
-              to={guildPath(guildId, '/rehearsal')}
-              className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
-            >
-              <BeakerIcon className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Open Rehearsal Studio</span>
-            </Link>
-            <button
-              type="button"
-              onClick={handleResetSandbox}
-              className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line"
-            >
-              <ArrowPathIcon className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Reset Sandbox</span>
-            </button>
-            <button
-              type="button"
-              onClick={onExitSandbox}
-              className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink-secondary hover:text-ink border border-line"
-            >
-              <ArrowRightOnRectangleIcon className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Exit Sandbox</span>
-            </button>
-          </>
-        ) : (
-          <>
-            <Link
-              to={guildPath(guildId, '/rehearsal')}
-              className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line"
-            >
-              <BeakerIcon className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Open Rehearsal Studio</span>
-            </Link>
-            <Link
-              to={guildPath(guildId, '/rehearsal?tab=go-live')}
-              className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
-            >
-              <RocketLaunchIcon className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Review &amp; Go Live</span>
-            </Link>
-          </>
-        )}
-      </div>
+              <button
+                type="button"
+                onClick={onExitSandbox}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink-secondary hover:text-ink border border-line"
+              >
+                <ArrowRightOnRectangleIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Exit Sandbox</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <Link
+                to={guildPath(guildId, '/rehearsal')}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line"
+              >
+                <BeakerIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Open Rehearsal Studio</span>
+              </Link>
+              <Link
+                to={guildPath(guildId, '/rehearsal?tab=go-live')}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
+              >
+                <RocketLaunchIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Review &amp; Go Live</span>
+              </Link>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

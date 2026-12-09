@@ -391,7 +391,18 @@ function buildRehearsalStatusResponse(state) {
       : 0;
 
   const botHierarchyOk = hierarchy.rolesAboveBotCount === 0 && !hierarchy.botCeilingCompressed;
-  const circuitWarnings = events.filter((e) => e.severity === 'circuit_breaker').length;
+  const sweepPreview = simulateSandboxSweeps(state, {});
+  const circuitBreakerWarnings = [];
+  if (sweepPreview?.pronoun_enforcement?.circuit_breaker_reason) {
+    circuitBreakerWarnings.push(
+      `Pronoun enforcement: ${sweepPreview.pronoun_enforcement.circuit_breaker_reason}`
+    );
+  }
+  if (sweepPreview?.missed_join_reconcile?.circuit_breaker_reason) {
+    circuitBreakerWarnings.push(
+      `Missed-join reconcile: ${sweepPreview.missed_join_reconcile.circuit_breaker_reason}`
+    );
+  }
   const policy = state.config.approval_existing_member_policy || 'new_joins_only';
   const grandfathered = state.config.approval_grandfathered_before || null;
   const grandfatherSafe =
@@ -404,13 +415,13 @@ function buildRehearsalStatusResponse(state) {
     {
       key: 'bot_permissions',
       label: 'Bot Discord permissions',
-      status: 'pass',
+      status: 'ok',
       detail: 'All required Discord permissions are granted in Northwind Makers.',
     },
     {
       key: 'bot_hierarchy',
       label: 'Bot role hierarchy',
-      status: botHierarchyOk ? 'pass' : 'warning',
+      status: botHierarchyOk ? 'ok' : 'warn',
       detail: botHierarchyOk
         ? `${hierarchy.botTopRoleName} sits above all managed community roles.`
         : `${hierarchy.rolesAboveBotCount} roles sit above @${hierarchy.botTopRoleName} (${hierarchy.rolesAboveBotSample.join(', ')}). Use "Simulate dragging bot role up" to test green preflight.`,
@@ -418,7 +429,7 @@ function buildRehearsalStatusResponse(state) {
     {
       key: 'staged_plan',
       label: 'Staged setup plan',
-      status: 'pass',
+      status: 'ok',
       detail:
         activeStaged.length > 0
           ? `${activeStaged.length} staged ${activeStaged.length === 1 ? 'item' : 'items'} queued for Go Live.`
@@ -427,12 +438,14 @@ function buildRehearsalStatusResponse(state) {
     {
       key: 'existing_member_safety',
       label: 'Existing-member protection',
-      status: grandfathered ? 'pass' : grandfatherSafe ? 'warning' : 'fail',
+      status: grandfathered ? 'ok' : grandfatherSafe ? 'warn' : 'block',
       detail: grandfathered
         ? `Existing members joined before ${grandfathered} are grandfathered.`
         : 'Recommended: run the Instant Grandfathering Cutoff during Go Live so 2,469 existing members stay undisturbed.',
     },
   ];
+
+  const hasBlock = checks.some((c) => c.status === 'block');
 
   return {
     guild_id: SANDBOX_GUILD_ID,
@@ -451,13 +464,13 @@ function buildRehearsalStatusResponse(state) {
       latest_event_at: events[0]?.created_at || null,
     },
     readiness: {
-      preflight_ok: botHierarchyOk,
+      preflight_ok: botHierarchyOk && !hasBlock,
       bot_hierarchy_ok: botHierarchyOk,
       staged_pending_count: activeStaged.length,
       approval_enabled: Boolean(state.config.approval_enabled),
       approval_policy: policy,
       grandfathered_before: grandfathered,
-      circuit_breaker_warnings: circuitWarnings,
+      circuit_breaker_warnings: circuitBreakerWarnings,
       checks,
     },
   };
@@ -676,7 +689,7 @@ function handleStageAction(state, body) {
     }
 
     const id = `stg-${state.nextStagedSeq++}`;
-    const displayName = `@${name}`;
+    const displayName = name;
     const stagedAction = {
       id,
       synthetic_id: `staged:${id}`,
@@ -684,7 +697,7 @@ function handleStageAction(state, body) {
       purpose,
       setting_key: settingKey,
       display_name: displayName,
-      kind: 'role',
+      kind: null,
       color: Number(payload.color || 0),
       payload: { ...payload, name, purpose },
       preview_summary: buildStagedPreviewSummary('create_role', displayName, payload, state),
@@ -761,6 +774,25 @@ function handleStageAction(state, body) {
   }
 
   if (actionType === 'post_panel') {
+    const rawChannelId =
+      typeof payload.channel_id === 'string' ? payload.channel_id.trim() : '';
+    if (!rawChannelId) {
+      throw new SandboxHttpError('payload.channel_id is required when staging a panel.', {
+        status: 400,
+        code: 'missing_channel_id',
+      });
+    }
+    if (rawChannelId.startsWith('staged:')) {
+      const targetStaged = getActiveStagedActions(state).find(
+        (a) => a.synthetic_id === rawChannelId || `staged:${a.id}` === rawChannelId
+      );
+      if (!targetStaged) {
+        throw new SandboxHttpError(`Staged target channel '${rawChannelId}' was not found.`, {
+          status: 400,
+          code: 'staged_channel_not_found',
+        });
+      }
+    }
     const targetName = String(body?.display_name || payload.channel_name || '#channel').trim();
     const id = `stg-${state.nextStagedSeq++}`;
     const stagedAction = {
@@ -770,9 +802,9 @@ function handleStageAction(state, body) {
       purpose,
       setting_key: settingKey,
       display_name: targetName,
-      kind: 'panel',
+      kind: null,
       color: null,
-      payload,
+      payload: { ...payload, channel_id: rawChannelId },
       preview_summary: buildStagedPreviewSummary('post_panel', targetName, payload, state),
       permission_summary: buildStagedPermissionSummary('post_panel', payload, state),
       status: 'staged',
@@ -904,9 +936,14 @@ function handleStageAction(state, body) {
     kind,
     parent_id: parentId,
     create_parent_category: null,
+    post_initial_panel: Boolean(payload.post_initial_panel),
   };
   const id = `stg-${state.nextStagedSeq++}`;
-  const displayName = `#${finalName}`;
+  const displayName = finalName;
+  const permSummary = buildStagedPermissionSummary('create_channel', normalizedPayload, state);
+  if (normalizedPayload.post_initial_panel && kind === 'text') {
+    permSummary.push('Posts starter interactive panel immediately after channel creation');
+  }
   const stagedAction = {
     id,
     synthetic_id: `staged:${id}`,
@@ -918,7 +955,7 @@ function handleStageAction(state, body) {
     color: null,
     payload: normalizedPayload,
     preview_summary: buildStagedPreviewSummary('create_channel', displayName, normalizedPayload, state),
-    permission_summary: buildStagedPermissionSummary('create_channel', normalizedPayload, state),
+    permission_summary: permSummary,
     status: 'staged',
     created_by: 'sandbox_admin',
     created_at: nowIso,
@@ -927,33 +964,6 @@ function handleStageAction(state, body) {
     error_message: null,
   };
   state.stagedActions.push(stagedAction);
-
-  if (payload.post_initial_panel) {
-    const panelId = `stg-${state.nextStagedSeq++}`;
-    state.stagedActions.push({
-      id: panelId,
-      synthetic_id: `staged:${panelId}`,
-      action_type: 'post_panel',
-      purpose,
-      setting_key: null,
-      display_name: displayName,
-      kind: 'panel',
-      color: null,
-      payload: {
-        channel_id: stagedAction.synthetic_id,
-        channel_name: displayName,
-        purpose,
-      },
-      preview_summary: buildStagedPreviewSummary('post_panel', displayName, {}, state),
-      permission_summary: buildStagedPermissionSummary('post_panel', {}, state),
-      status: 'staged',
-      created_by: 'sandbox_admin',
-      created_at: nowIso,
-      applied_at: null,
-      applied_resource_id: null,
-      error_message: null,
-    });
-  }
 
   emitSandboxChange(state, 'staged_action_added');
 
@@ -969,13 +979,12 @@ function handleStageAction(state, body) {
 
 function handleGoLive(state, body = {}) {
   const applyStaged = body.apply_staged !== false;
-  const runInstantCutoff = Boolean(body.run_instant_cutoff);
+  const runInstantCutoff = body.run_instant_cutoff !== false;
   const disableRehearsal = body.disable_rehearsal_mode !== false;
-  const completeSetup = Boolean(body.complete_setup);
-  const filterIds =
-    Array.isArray(body.staged_ids) && body.staged_ids.length > 0
-      ? new Set(body.staged_ids.map(String))
-      : null;
+  const completeSetup = body.complete_setup !== false;
+  const filterIds = Array.isArray(body.staged_ids)
+    ? new Set(body.staged_ids.map((id) => String(id).replace(/^staged:/, '')))
+    : null;
 
   const nowIso = new Date().toISOString();
   const steps = [];
@@ -990,7 +999,10 @@ function handleGoLive(state, body = {}) {
 
   if (applyStaged) {
     const pending = getActiveStagedActions(state).filter(
-      (a) => !filterIds || filterIds.has(a.id) || filterIds.has(a.synthetic_id)
+      (a) =>
+        !filterIds ||
+        filterIds.has(String(a.id)) ||
+        filterIds.has(String(a.synthetic_id).replace(/^staged:/, ''))
     );
 
     const priorityOrder = {
@@ -1115,7 +1127,9 @@ function handleGoLive(state, body = {}) {
             status: 'reused_existing',
             resource_id: existing.id,
             setting_key: action.setting_key,
-            message: `Bound existing #${existing.name} instead of duplicating.`,
+            message: `Bound existing #${existing.name} instead of duplicating.${
+              resolvedSpec.post_initial_panel && kind === 'text' ? ' Posted starter panel.' : ''
+            }`,
           });
         } else {
           try {
@@ -1136,7 +1150,9 @@ function handleGoLive(state, body = {}) {
               status: 'applied',
               resource_id: channel.id,
               setting_key: action.setting_key,
-              message: `Created #${channel.name} with atomic overwrites${action.setting_key ? ` and bound ${action.setting_key}` : ''}.`,
+              message: `Created #${channel.name} with atomic overwrites${action.setting_key ? ` and bound ${action.setting_key}` : ''}.${
+                resolvedSpec.post_initial_panel && kind === 'text' ? ' Posted starter panel.' : ''
+              }`,
             });
           } catch (err) {
             failedCount += 1;
@@ -1174,7 +1190,7 @@ function handleGoLive(state, body = {}) {
   let cutoffBefore = state.config.approval_grandfathered_before || null;
   let markedApprovedCount = 0;
 
-  if (runInstantCutoff) {
+  if (runInstantCutoff && failedCount === 0) {
     cutoffBefore = nowIso;
     state.config.approval_grandfathered_before = cutoffBefore;
     state.config.approval_existing_member_policy = 'new_joins_only';
@@ -1199,16 +1215,18 @@ function handleGoLive(state, body = {}) {
     });
   }
 
-  if (disableRehearsal) {
-    state.rehearsal.rehearsal_mode = false;
-    state.rehearsal.rehearsal_ended_at = nowIso;
-    state.config.rehearsal_mode = false;
-    state.config.rehearsal_ended_at = nowIso;
-  }
+  if (failedCount === 0) {
+    if (disableRehearsal) {
+      state.rehearsal.rehearsal_mode = false;
+      state.rehearsal.rehearsal_ended_at = nowIso;
+      state.config.rehearsal_mode = false;
+      state.config.rehearsal_ended_at = nowIso;
+    }
 
-  if (completeSetup) {
-    state.config.setup_completed = true;
-    state.config.setup_completed_at = nowIso;
+    if (completeSetup) {
+      state.config.setup_completed = true;
+      state.config.setup_completed_at = nowIso;
+    }
   }
 
   state.config.updated_at = nowIso;
@@ -1277,6 +1295,7 @@ export async function handleSandboxApiFetch({
 
   if (verb === 'PUT' && pathname === '/api/config') {
     const patch = body && typeof body === 'object' ? body : {};
+    const isStagedVal = (v) => typeof v === 'string' && v.trim().startsWith('staged:');
     for (const [key, val] of Object.entries(patch)) {
       if (key === 'complete_setup') {
         if (val) {
@@ -1285,9 +1304,24 @@ export async function handleSandboxApiFetch({
         }
         continue;
       }
-      if (Object.prototype.hasOwnProperty.call(state.config, key)) {
-        state.config[key] = val === '' ? null : val;
+      if (!Object.prototype.hasOwnProperty.call(state.config, key)) {
+        continue;
       }
+      // Mirror Rust `src/api/routes/config/mod.rs`: preserve existing DB bindings when
+      // a `staged:<id>` placeholder is sent while saving other settings.
+      if (isStagedVal(val)) {
+        continue;
+      }
+      if (Array.isArray(val)) {
+        const hadStaged = val.some(isStagedVal);
+        const realOnly = val.filter((item) => !isStagedVal(item));
+        if (realOnly.length === 0 && hadStaged) {
+          continue;
+        }
+        state.config[key] = realOnly;
+        continue;
+      }
+      state.config[key] = val === '' ? null : val;
     }
     state.config.updated_at = new Date().toISOString();
     emitSandboxChange(state, 'config_updated');
@@ -1684,7 +1718,15 @@ export async function handleSandboxApiFetch({
         (e) =>
           e.summary.toLowerCase().includes(q) ||
           String(e.actor_username || '').toLowerCase().includes(q) ||
-          e.planned_actions.some((a) => a.toLowerCase().includes(q))
+          e.planned_actions.some((a) => {
+            const text =
+              typeof a === 'string'
+                ? a
+                : a && typeof a === 'object'
+                  ? a.note || a.detail || a.summary || JSON.stringify(a)
+                  : String(a ?? '');
+            return String(text).toLowerCase().includes(q);
+          })
       );
     }
 
@@ -1729,6 +1771,146 @@ export async function handleSandboxApiFetch({
     ok: true,
     sandbox: true,
     message: 'Simulated safely inside the Northwind Makers Sandbox.',
+  };
+}
+
+function escapeSandboxCsvCell(value) {
+  let str = String(value ?? '');
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function buildCsvRows(headers, rows) {
+  const lines = [headers.map(escapeSandboxCsvCell).join(',')];
+  for (const row of rows) {
+    lines.push(row.map(escapeSandboxCsvCell).join(','));
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Local download interceptor invoked by `apiDownload()` whenever a download
+ * targets `SANDBOX_GUILD_ID` so exports never touch the live backend.
+ */
+export async function handleSandboxApiDownload({
+  path,
+  resolvedPath,
+  filenameFallback = 'sandbox-export.csv',
+  signal = null,
+}) {
+  if (signal?.aborted) {
+    throw new DOMException('The operation was aborted.', 'AbortError');
+  }
+
+  const state = loadState();
+  const { pathname } = normalizeSandboxPath(resolvedPath || path);
+
+  if (pathname === '/api/members/directory.csv') {
+    const csv = buildCsvRows(
+      ['user_id', 'username', 'display_name', 'joined_at', 'message_count', 'level'],
+      state.sampleMembers.map((m) => [
+        m.user_id,
+        m.username,
+        m.display_name,
+        m.joined_at,
+        m.message_count,
+        m.level,
+      ])
+    );
+    return {
+      blob: new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+      contentType: 'text/csv;charset=utf-8',
+      filename: 'northwind-makers-members-sandbox.csv',
+      truncated: false,
+    };
+  }
+
+  if (pathname === '/api/xp/export.csv') {
+    const sorted = [...state.sampleMembers].sort((a, b) => Number(b.xp || 0) - Number(a.xp || 0));
+    const csv = buildCsvRows(
+      ['rank', 'user_id', 'display_name', 'level', 'xp'],
+      sorted.map((m, idx) => [idx + 1, m.user_id, m.display_name, m.level, m.xp])
+    );
+    return {
+      blob: new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+      contentType: 'text/csv;charset=utf-8',
+      filename: 'northwind-makers-xp-sandbox.csv',
+      truncated: false,
+    };
+  }
+
+  if (pathname === '/api/sam/reports.csv') {
+    const csv = buildCsvRows(
+      ['channel', 'kind', 'private', 'status'],
+      state.channels
+        .filter((c) => c.kind !== 'category')
+        .map((c) => [`#${c.name}`, c.kind, c.is_private ? 'yes' : 'no', 'monitored'])
+    );
+    return {
+      blob: new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+      contentType: 'text/csv;charset=utf-8',
+      filename: 'northwind-makers-sam-reports-sandbox.csv',
+      truncated: false,
+    };
+  }
+
+  if (pathname === '/api/audit-log/export.csv') {
+    const csv = buildCsvRows(
+      ['created_at', 'event_type', 'severity', 'actor', 'summary'],
+      state.shadowEvents.map((ev) => [
+        ev.created_at,
+        ev.event_type,
+        ev.severity,
+        ev.actor_username || 'system',
+        ev.summary,
+      ])
+    );
+    return {
+      blob: new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+      contentType: 'text/csv;charset=utf-8',
+      filename: 'northwind-makers-audit-log-sandbox.csv',
+      truncated: false,
+    };
+  }
+
+  if (
+    pathname === '/api/owner/backup' ||
+    pathname.includes('/privacy/export') ||
+    filenameFallback.endsWith('.json')
+  ) {
+    const payload = JSON.stringify(
+      {
+        sandbox: true,
+        guild_id: SANDBOX_GUILD_ID,
+        guild_name: state.guild.guild_name,
+        exported_at: new Date().toISOString(),
+        config: state.config,
+      },
+      null,
+      2
+    );
+    return {
+      blob: new Blob([payload], { type: 'application/json;charset=utf-8' }),
+      contentType: 'application/json;charset=utf-8',
+      filename: filenameFallback || 'northwind-makers-sandbox-export.json',
+      truncated: false,
+    };
+  }
+
+  const fallbackCsv = buildCsvRows(
+    ['guild_id', 'guild_name', 'note'],
+    [[SANDBOX_GUILD_ID, state.guild.guild_name, 'Simulated Sandbox export (zero network requests)']]
+  );
+  return {
+    blob: new Blob([fallbackCsv], { type: 'text/csv;charset=utf-8' }),
+    contentType: 'text/csv;charset=utf-8',
+    filename: filenameFallback || 'northwind-makers-sandbox-export.csv',
+    truncated: false,
   };
 }
 

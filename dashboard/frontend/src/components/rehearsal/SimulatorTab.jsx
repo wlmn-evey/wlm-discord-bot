@@ -16,7 +16,6 @@ import { isAbortError, simulateRehearsalMember, simulateRehearsalSweeps } from '
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { useAbortableRequest } from '../../hooks/useAbortableRequest';
-import { SANDBOX_IDS } from '../../sandbox';
 import { formatNumber } from '../../utils/format';
 import { MemberPicker } from '../pickers';
 import { PERSONA_PRESETS, SIMULATOR_SCENARIOS } from './rehearsalUtils';
@@ -27,13 +26,18 @@ const SWEEP_POLICIES = [
   { id: 'enforce_all', label: 'Enforce all' },
 ];
 
-const SANDBOX_PERSONA_ROLE_IDS = Object.freeze({
-  newcomer_with_pronouns: [],
-  newcomer_no_pronouns: [],
-  veteran_no_pronouns: [SANDBOX_IDS.ROLE_MEMBER],
-  staff_no_pronouns: [SANDBOX_IDS.ROLE_MODERATOR, SANDBOX_IDS.ROLE_MEMBER],
-  restricted_member: [SANDBOX_IDS.ROLE_MEMBER, SANDBOX_IDS.ROLE_TIMEOUT],
-});
+function resolveJoinedDaysAgo(entry) {
+  if (typeof entry?.joined_days_ago === 'number' && Number.isFinite(entry.joined_days_ago)) {
+    return Math.max(0, Math.floor(entry.joined_days_ago));
+  }
+  if (entry?.joined_at) {
+    const parsed = Date.parse(entry.joined_at);
+    if (Number.isFinite(parsed)) {
+      return Math.max(0, Math.floor((Date.now() - parsed) / 86_400_000));
+    }
+  }
+  return 0;
+}
 
 function sampleActionBadge(action) {
   const key = String(action || '').toLowerCase();
@@ -153,7 +157,7 @@ function SampleDiffList({ samples, mode = 'roles' }) {
             ) : (
               <p className="font-mono text-[11px] text-ink-muted tabular-nums">
                 {formatNumber(sample.message_count ?? 0)} messages · joined{' '}
-                {formatNumber(sample.joined_days_ago ?? 0)}d ago
+                {formatNumber(resolveJoinedDaysAgo(sample))}d ago
               </p>
             )}
 
@@ -219,7 +223,7 @@ export default function SimulatorTab({ guildId, isSandbox = false, config = null
   const draftConfigPayload = useMemo(() => {
     const out = {
       approval_existing_member_policy: policy,
-      approval_grandfathered_before: effectiveCutoffIso,
+      approval_grandfathered_before: effectiveCutoffIso ?? '',
     };
     if (config?.approval_enabled !== undefined) out.approval_enabled = Boolean(config.approval_enabled);
     if (config?.approval_member_role_id) out.approval_member_role_id = config.approval_member_role_id;
@@ -291,17 +295,6 @@ export default function SimulatorTab({ guildId, isSandbox = false, config = null
 
       if (mode === 'member') {
         payload.user_id = userId;
-      } else if (isSandbox && activeScenario === 'nickname_change' && trimmedNick) {
-        // In Sandbox mode, pass custom_member with the edited nickname while
-        // preserving the selected persona's tenure and roles so nickname tests
-        // reflect the edited string live.
-        const preset = PERSONA_PRESETS.find((p) => p.id === personaId) || PERSONA_PRESETS[1];
-        payload.persona = 'custom';
-        payload.custom_member = {
-          display_name: trimmedNick,
-          joined_days_ago: preset.joinedDaysAgo,
-          role_ids: SANDBOX_PERSONA_ROLE_IDS[preset.id] || [],
-        };
       } else {
         payload.persona = personaId;
       }
@@ -329,7 +322,6 @@ export default function SimulatorTab({ guildId, isSandbox = false, config = null
       selectedUserId,
       scenario,
       draftConfigPayload,
-      isSandbox,
       memberGuard,
       toast,
     ]
@@ -892,7 +884,7 @@ export default function SimulatorTab({ guildId, isSandbox = false, config = null
                       </span>
                       <span className="font-mono text-[11px] text-ink-muted tabular-nums">
                         {memberResult.subject?.is_real_member ? 'Real member' : 'Persona'} · joined{' '}
-                        {formatNumber(memberResult.subject?.joined_days_ago ?? 0)}d ago
+                        {formatNumber(resolveJoinedDaysAgo(memberResult.subject))}d ago
                       </span>
                     </div>
                     <p className="text-xs text-ink-secondary mt-1 leading-relaxed">

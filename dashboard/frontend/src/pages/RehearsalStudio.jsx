@@ -138,11 +138,12 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
       fetchStatus({ silent: true });
       fetchConfig();
     };
+    if (isSandbox) {
+      return subscribeSandboxChanges(handleExternalUpdate);
+    }
     window.addEventListener(REHEARSAL_UPDATED_EVENT, handleExternalUpdate);
-    const unsubscribe = isSandbox ? subscribeSandboxChanges(handleExternalUpdate) : null;
     return () => {
       window.removeEventListener(REHEARSAL_UPDATED_EVENT, handleExternalUpdate);
-      if (unsubscribe) unsubscribe();
     };
   }, [isSandbox, fetchStatus, fetchConfig]);
 
@@ -207,7 +208,7 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
   return (
     <PageGuideLayout
       pageKey="rehearsal"
-      topSlot={
+      topSlot={({ guideButton }) => (
         <TelescopingRibbon
           title="Rehearsal Studio"
           metrics={ribbonMetrics}
@@ -248,10 +249,11 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
                 />
                 <span>Refresh</span>
               </button>
+              {guideButton}
             </div>
           }
         />
-      }
+      )}
     >
       {loading && !statusData ? (
         <div

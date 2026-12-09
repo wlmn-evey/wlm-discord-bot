@@ -14,6 +14,14 @@ import {
   resolveRolePreset,
 } from './slotPresets';
 
+function isLowerSnowflakeId(aId, bId) {
+  try {
+    return BigInt(aId) < BigInt(bId);
+  } catch {
+    return false;
+  }
+}
+
 function filterRolesByMode(roles, { filterMode, guildId, selectedValues }) {
   const selectedSet = new Set(selectedValues.map(String));
   return roles.filter((r) => {
@@ -195,7 +203,7 @@ export default function RolePicker({
       return null;
     }
     const role = roleMap.get(String(value));
-    if (!role || !meta.botConnected) return null;
+    if (!role || role.is_staged || !meta.botConnected) return null;
     if (!role.color || role.color === 0) {
       return {
         kind: 'no_color',
@@ -204,10 +212,11 @@ export default function RolePicker({
     }
     const higherColored = filteredRoles.filter(
       (r) =>
+        !r.is_staged &&
         r.id !== role.id &&
         r.color !== 0 &&
         (r.position > role.position ||
-          (r.position === role.position && BigInt(r.id) < BigInt(role.id)))
+          (r.position === role.position && isLowerSnowflakeId(r.id, role.id)))
     );
     if (higherColored.length > 0) {
       return {

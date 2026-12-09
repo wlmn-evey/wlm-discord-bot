@@ -383,6 +383,42 @@ describe('apiFetch guild scoping, AbortSignal, and ApiError parsing', () => {
       return true;
     });
   });
+
+  it('intercepts apiDownload in Sandbox mode without calling network fetch or unauthorizedHandler', async () => {
+    resetSandboxState();
+    setActiveGuildId(SANDBOX_GUILD_ID);
+    const onUnauth = vi.fn();
+    setUnauthorizedHandler(onUnauth);
+    globalThis.fetch.mockClear();
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    try {
+      const membersFilename = await apiDownload('/api/members/directory.csv?limit=50', {
+        filenameFallback: 'members.csv',
+      });
+      expect(membersFilename).toBe('northwind-makers-members-sandbox.csv');
+
+      const auditMeta = await apiDownload('/api/audit-log/export.csv', {
+        filenameFallback: 'audit.csv',
+        returnMeta: true,
+      });
+      expect(auditMeta.filename).toBe('northwind-makers-audit-log-sandbox.csv');
+      expect(auditMeta.truncated).toBe(false);
+      expect(auditMeta.headers.get('content-type')).toContain('text/csv');
+
+      const backupFilename = await apiDownload('/api/owner/backup', {
+        method: 'POST',
+        filenameFallback: 'server-bot-backup.json',
+      });
+      expect(backupFilename).toBe('server-bot-backup.json');
+
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+      expect(onUnauth).not.toHaveBeenCalled();
+      expect(clickSpy).toHaveBeenCalledTimes(3);
+    } finally {
+      clickSpy.mockRestore();
+    }
+  });
 });
 
 describe('safeHttpsUrl', () => {

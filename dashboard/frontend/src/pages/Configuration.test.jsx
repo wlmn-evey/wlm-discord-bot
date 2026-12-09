@@ -727,24 +727,37 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
     expect(simLink).toHaveAttribute('href', `/g/${GUILD_ID}/rehearsal?tab=simulator`);
   });
 
-  it('hydrates staged:<id> bindings from GuildMetadataProvider and omits staged synthetic IDs from PUT /api/config', async () => {
+  it('hydrates staged:<id> bindings (including multi-role arrays), passes staged IDs through PUT /api/config, and guards ExistingMemberSafetyCard', async () => {
     const user = userEvent.setup();
     let savedPayload = null;
+    let grandfatherPreviewPayload = null;
 
     globalThis.fetch.mockImplementation(async (url, init) => {
       const method = init?.method || 'GET';
       if (url.endsWith('/config') && method === 'GET') {
-        return makeJsonResponse(BASE_CONFIG);
+        return makeJsonResponse({ ...BASE_CONFIG, approval_enabled: true });
       }
       if (url.endsWith('/config') && method === 'PUT') {
         savedPayload = JSON.parse(init.body);
         return makeJsonResponse({
           ...BASE_CONFIG,
-          ...savedPayload,
+          approval_enabled: true,
+          organization_name: savedPayload.organization_name,
           updated_at: '2026-12-08T19:00:00Z',
         });
       }
       if (url.endsWith('/onboarding/discovery')) return makeJsonResponse(SAMPLE_DISCOVERY);
+      if (url.endsWith('/onboarding/grandfather/preview')) {
+        grandfatherPreviewPayload = JSON.parse(init.body);
+        return makeJsonResponse({
+          strategy: grandfatherPreviewPayload.strategy,
+          affected_members: 410,
+          already_have_role: 0,
+          skipped_unapproved: 2,
+          skipped_staff: 4,
+          hierarchy_ok: true,
+        });
+      }
       return makeJsonResponse({});
     });
 
@@ -757,6 +770,26 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
       bot_can_manage: true,
       is_staged: true,
       staged_action_id: 'stg-role',
+    };
+    const stagedMod1 = {
+      id: 'staged:stg-mod-1',
+      name: 'Safety Mod',
+      position: 1,
+      color: 0x3498db,
+      managed: false,
+      bot_can_manage: true,
+      is_staged: true,
+      staged_action_id: 'stg-mod-1',
+    };
+    const stagedMod2 = {
+      id: 'staged:stg-mod-2',
+      name: 'Trust Mod',
+      position: 1,
+      color: 0x9b59b6,
+      managed: false,
+      bot_can_manage: true,
+      is_staged: true,
+      staged_action_id: 'stg-mod-2',
     };
     const stagedChannel = {
       id: 'staged:stg-flag',
@@ -772,21 +805,24 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
 
     const baseMeta = makeGuildMetaValue();
     const allChannels = [...baseMeta.channels, stagedChannel];
-    const allRoles = [...baseMeta.roles, stagedRole];
+    const allRoles = [...baseMeta.roles, stagedRole, stagedMod1, stagedMod2];
     const chMap = new Map(allChannels.map((c) => [c.id, c]));
     const roleMap = new Map(allRoles.map((r) => [r.id, r]));
 
     renderConfiguration({
       metaOverrides: {
         rehearsalMode: true,
-        stagedActionCount: 2,
+        stagedActionCount: 4,
         stagedActions: [
           { id: 'stg-role', synthetic_id: 'staged:stg-role', setting_key: 'approval_member_role_id', status: 'staged' },
           { id: 'stg-flag', synthetic_id: 'staged:stg-flag', setting_key: 'flag_alert_channel_id', status: 'staged' },
+          { id: 'stg-mod-1', synthetic_id: 'staged:stg-mod-1', setting_key: 'flag_moderator_role_ids', status: 'staged' },
+          { id: 'stg-mod-2', synthetic_id: 'staged:stg-mod-2', setting_key: 'flag_moderator_role_ids', status: 'staged' },
         ],
         stagedBindings: {
           approval_member_role_id: 'staged:stg-role',
           flag_alert_channel_id: 'staged:stg-flag',
+          flag_moderator_role_ids: ['staged:stg-mod-1', 'staged:stg-mod-2'],
         },
         channels: allChannels,
         textChannels: allChannels,
@@ -814,9 +850,24 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
     expect(memberRolePicker).toHaveTextContent('@Staged Member');
     expect(screen.getAllByRole('button', { name: /Save Changes/i })[0]).toBeDisabled();
 
+    // #8 (FE): ExistingMemberSafetyCard disables grant_member_role backfill while Member role is staged,
+    // explains plainly, and strips staged:<id> to null on Instant Cutoff preview
+    expect(
+      screen.getByText(/paced role backfill becomes available after Go Live creates the role/i)
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Preview @Staged Member Backfill/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Backfill @Staged Member Role/i })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: /Preview Instant Cutoff/i }));
+    await waitFor(() => {
+      expect(grandfatherPreviewPayload).not.toBeNull();
+    });
+    expect(grandfatherPreviewPayload.member_role_id).toBeNull();
+    expect(grandfatherPreviewPayload.strategy).toBe('set_cutoff_only');
+
     // Edit a real config field and save
     const orgInput = screen.getByLabelText(/Community \/ Organization Display Name/i);
-    await user.type(orgInput, 'Northwind Collective');
+    fireEvent.change(orgInput, { target: { value: 'Northwind Collective' } });
 
     const saveButtons = screen.getAllByRole('button', { name: /Save Changes/i });
     await user.click(saveButtons[0]);
@@ -825,11 +876,12 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
       expect(savedPayload).not.toBeNull();
     });
 
-    // Real field saved cleanly while staged synthetic IDs were NOT sent as raw snowflakes!
+    // #7 & #18: Staged synthetic IDs (including multi-role array bindings) pass straight through
+    // on PUT /api/config so the backend preserves DB bindings and exempts staged SAM channels
     expect(savedPayload.organization_name).toBe('Northwind Collective');
-    expect(savedPayload.approval_member_role_id).toBeNull();
-    expect(savedPayload.flag_alert_channel_id).toBeNull();
-    expect(JSON.stringify(savedPayload)).not.toContain('staged:');
+    expect(savedPayload.approval_member_role_id).toBe('staged:stg-role');
+    expect(savedPayload.flag_alert_channel_id).toBe('staged:stg-flag');
+    expect(savedPayload.flag_moderator_role_ids).toEqual(['staged:stg-mod-1', 'staged:stg-mod-2']);
 
     // Staged binding stays hydrated in the picker after saving
     expect(screen.getByRole('combobox', { name: /Approved Member Role/i })).toHaveTextContent(

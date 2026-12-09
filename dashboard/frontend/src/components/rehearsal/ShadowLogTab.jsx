@@ -27,6 +27,21 @@ import {
 
 const PAGE_SIZE = 20;
 
+function formatPlannedAction(act) {
+  if (typeof act === 'string') return act;
+  if (act && typeof act === 'object') {
+    if (typeof act.note === 'string' && act.note.trim()) return act.note;
+    if (typeof act.detail === 'string' && act.detail.trim()) return act.detail;
+    if (typeof act.summary === 'string' && act.summary.trim()) return act.summary;
+    try {
+      return JSON.stringify(act);
+    } catch {
+      return String(act);
+    }
+  }
+  return String(act);
+}
+
 export default function ShadowLogTab({
   guildId,
   isSandbox = false,
@@ -362,7 +377,7 @@ export default function ShadowLogTab({
                 {plannedActions.length > 0 && (
                   <ul className="space-y-1 pl-4 list-disc text-xs text-ink-secondary leading-relaxed">
                     {plannedActions.map((act, i) => (
-                      <li key={`${ev.id}-act-${i}`}>{act}</li>
+                      <li key={`${ev.id}-act-${i}`}>{formatPlannedAction(act)}</li>
                     ))}
                   </ul>
                 )}

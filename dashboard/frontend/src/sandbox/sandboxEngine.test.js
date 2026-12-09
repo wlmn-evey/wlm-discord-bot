@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
+  apiDownload,
   apiFetch,
   clearRehearsalEvents,
   clearRehearsalStaged,
@@ -347,10 +348,211 @@ describe('2,500-Member Interactive Sandbox Engine (Northwind Makers)', () => {
 
     const status = await getRehearsalStatus();
     expect(status.readiness.checks.length).toBeGreaterThanOrEqual(4);
+    expect(Array.isArray(status.readiness.circuit_breaker_warnings)).toBe(true);
 
     // Verify ZERO em dashes or en dashes in serialized sandbox snapshot & status
     const snapshotText = JSON.stringify({ snapshot: getSandboxSnapshot(), status });
     expect(snapshotText).not.toMatch(/[—–]/);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it('maintains BE parity for staged contracts, PUT /api/config staged preservation, simulators, Go Live defaults/guards, and local downloads', async () => {
+    // #17: bare display_name, kind: null for roles/panels, inline post_initial_panel, and 400 on null channel_id post_panel
+    const roleRes = await stageRehearsalAction({
+      action_type: 'create_role',
+      purpose: 'flag_moderator',
+      setting_key: 'flag_moderator_role_ids',
+      payload: { name: 'Safety Lead', color: 0x3498db },
+    });
+    expect(roleRes.staged_action.display_name).toBe('Safety Lead');
+    expect(roleRes.staged_action.kind).toBeNull();
+
+    const chRes = await stageRehearsalAction({
+      action_type: 'create_channel',
+      purpose: 'waiting_room',
+      setting_key: 'approval_waiting_room_channel_id',
+      payload: {
+        name: 'new-lobby',
+        kind: 'text',
+        privacy_preset: 'waiting_room_gated',
+        post_initial_panel: true,
+      },
+    });
+    expect(chRes.staged_action.display_name).toBe('new-lobby');
+    expect(chRes.staged_action.kind).toBe('text');
+    // post_initial_panel does NOT append a separate post_panel staged action
+    const stagedList = await getRehearsalStaged();
+    expect(stagedList.staged_actions.map((a) => a.action_type)).toEqual([
+      'create_role',
+      'create_channel',
+    ]);
+
+    // post_panel with null channel_id returns 400 ApiError
+    await expect(
+      stageRehearsalAction({
+        action_type: 'post_panel',
+        purpose: 'waiting_room',
+        payload: { channel_id: null },
+      })
+    ).rejects.toSatisfy((err) => {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.status).toBe(400);
+      return true;
+    });
+
+    // Valid post_panel returns kind: null
+    const panelRes = await stageRehearsalAction({
+      action_type: 'post_panel',
+      purpose: 'waiting_room',
+      payload: { channel_id: chRes.channel.id },
+    });
+    expect(panelRes.staged_action.kind).toBeNull();
+
+    // #7: PUT /api/config preserves existing real DB bindings when staged:* placeholders are submitted
+    await apiFetch('/api/config', {
+      method: 'PUT',
+      body: JSON.stringify({
+        approval_waiting_room_channel_id: SANDBOX_IDS.CH_WAITING_ROOM,
+        flag_moderator_role_ids: [SANDBOX_IDS.ROLE_MODERATOR],
+      }),
+    });
+    const afterStagedPut = await apiFetch('/api/config', {
+      method: 'PUT',
+      body: JSON.stringify({
+        approval_waiting_room_channel_id: chRes.channel.id,
+        flag_moderator_role_ids: [roleRes.role.id],
+      }),
+    });
+    expect(afterStagedPut.approval_waiting_room_channel_id).toBe(SANDBOX_IDS.CH_WAITING_ROOM);
+    expect(afterStagedPut.flag_moderator_role_ids).toEqual([SANDBOX_IDS.ROLE_MODERATOR]);
+
+    // #14: circuit_breaker_warnings is string[] (non-empty when policy is enforce_all without cutoff)
+    await apiFetch('/api/config', {
+      method: 'PUT',
+      body: JSON.stringify({
+        approval_existing_member_policy: 'enforce_all',
+        approval_grandfathered_before: null,
+      }),
+    });
+    const breakerStatus = await getRehearsalStatus();
+    expect(Array.isArray(breakerStatus.readiness.circuit_breaker_warnings)).toBe(true);
+    expect(breakerStatus.readiness.circuit_breaker_warnings.length).toBeGreaterThan(0);
+    expect(typeof breakerStatus.readiness.circuit_breaker_warnings[0]).toBe('string');
+
+    // #10 & #15: SweepMemberSampleDto uses before_roles, joined_at, and BE action enums; Welcome Wagon emits joined_at & joined_days_ago
+    const enforceSweep = await simulateRehearsalSweeps({
+      approval_existing_member_policy: 'enforce_all',
+      approval_grandfathered_before: '',
+    });
+    const revertSample = enforceSweep.pronoun_enforcement.samples.find((s) => s.action === 'revert');
+    expect(revertSample).toBeDefined();
+    expect(Array.isArray(revertSample.before_roles)).toBe(true);
+    expect(revertSample.current_roles).toBeUndefined();
+    expect(revertSample.joined_at).toBeTruthy();
+
+    const auditSweep = await simulateRehearsalSweeps({
+      approval_existing_member_policy: 'audit_only',
+      approval_grandfathered_before: '',
+    });
+    expect(auditSweep.pronoun_enforcement.samples.some((s) => s.action === 'audit_only')).toBe(true);
+
+    const reconcileActions = new Set(enforceSweep.missed_join_reconcile.samples.map((s) => s.action));
+    expect(
+      reconcileActions.has('assign_unapproved') ||
+        reconcileActions.has('auto_approve') ||
+        reconcileActions.has('veteran_protected')
+    ).toBe(true);
+    for (const sample of enforceSweep.missed_join_reconcile.samples) {
+      expect(Array.isArray(sample.before_roles)).toBe(true);
+      expect(sample.joined_at).toBeTruthy();
+    }
+    expect(enforceSweep.welcome_wagon.samples.length).toBeGreaterThan(0);
+    for (const wSample of enforceSweep.welcome_wagon.samples) {
+      expect(wSample.joined_at).toBeTruthy();
+      expect(typeof wSample.joined_days_ago).toBe('number');
+    }
+
+    // #11: Real member nickname_change honors payload.new_nickname in Sandbox
+    const realMemberWithPronouns = await simulateRehearsalMember({
+      user_id: '999999999999990105', // Casey (no pronouns initially)
+      scenario: 'nickname_change',
+      new_nickname: 'Casey (they/them)',
+    });
+    expect(realMemberWithPronouns.subject.is_real_member).toBe(true);
+    expect(realMemberWithPronouns.outcome_badge).toBe('Approved on Nickname Update');
+    expect(realMemberWithPronouns.summary).toContain('Casey (they/them)');
+
+    const realMemberWithoutPronouns = await simulateRehearsalMember({
+      user_id: '999999999999990105',
+      scenario: 'nickname_change',
+      new_nickname: 'PlainCasey',
+    });
+    expect(realMemberWithoutPronouns.outcome_badge).toBe('Grace Reminder');
+
+    // #16: explicit staged_ids: [] applies 0 staged items (does NOT apply all)
+    const emptySelectionGoLive = await executeRehearsalGoLive({
+      staged_ids: [],
+      run_instant_cutoff: false,
+      disable_rehearsal_mode: false,
+      complete_setup: false,
+    });
+    expect(emptySelectionGoLive.steps).toHaveLength(0);
+    expect((await getRehearsalStaged()).total).toBe(3);
+
+    // #16: empty payload {} defaults all 4 booleans to true and executes inline post_initial_panel
+    const defaultGoLive = await executeRehearsalGoLive({});
+    expect(defaultGoLive.ok).toBe(true);
+    expect(defaultGoLive.rehearsal_mode).toBe(false);
+    expect(defaultGoLive.setup_completed).toBe(true);
+    expect(defaultGoLive.cutoff_before).toBeTruthy();
+    const channelStep = defaultGoLive.steps.find((s) => s.action_type === 'create_channel');
+    expect(channelStep?.message).toContain('Posted starter panel.');
+
+    // #5: apiDownload in Sandbox never invokes globalThis.fetch
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    try {
+      const csvName = await apiDownload('/api/members/directory.csv');
+      expect(csvName).toBe('northwind-makers-members-sandbox.csv');
+    } finally {
+      clickSpy.mockRestore();
+    }
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it('guards rehearsal_mode=false and setup_completed=true when a Go Live step fails', async () => {
+    // Stage a forum channel while community mode is enabled, then persist has_community=false
+    // and reload the sandbox engine module to exercise a real Go Live step failure.
+    const forumStage = await stageRehearsalAction({
+      action_type: 'create_channel',
+      purpose: 'qa_forum',
+      payload: { name: 'community-qa', kind: 'forum' },
+    });
+    expect(forumStage.ok).toBe(true);
+
+    const raw = JSON.parse(window.sessionStorage.getItem('wlm_sandbox_state_v1'));
+    raw.guild.has_community = false;
+    window.sessionStorage.setItem('wlm_sandbox_state_v1', JSON.stringify(raw));
+
+    vi.resetModules();
+    const freshEngine = await import('./sandboxEngine');
+    const failedGoLive = await freshEngine.handleSandboxApiFetch({
+      path: '/api/rehearsal/go-live',
+      resolvedPath: `/api/guilds/${SANDBOX_GUILD_ID}/rehearsal/go-live`,
+      method: 'POST',
+      body: {
+        apply_staged: true,
+        run_instant_cutoff: true,
+        disable_rehearsal_mode: true,
+        complete_setup: true,
+      },
+    });
+
+    expect(failedGoLive.ok).toBe(false);
+    expect(failedGoLive.failed_count).toBe(1);
+    expect(failedGoLive.rehearsal_mode).toBe(true);
+    expect(failedGoLive.setup_completed).toBe(false);
+    expect(failedGoLive.cutoff_before).toBeNull();
+    expect(failedGoLive.steps[0].status).toBe('failed');
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 });

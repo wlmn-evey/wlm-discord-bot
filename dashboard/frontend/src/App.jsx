@@ -775,6 +775,7 @@ function GuildScopedInner({
         <RehearsalBanner
           guildId={guildId}
           isSandbox={isSandbox}
+          isAdmin={isAdmin}
           currentSubPath={subPath}
           onExitSandbox={handleExitSandbox}
         />

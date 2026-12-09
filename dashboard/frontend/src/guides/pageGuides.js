@@ -398,6 +398,26 @@ export const PAGE_GUIDES = {
       { cmd: '/sync', desc: 'Refresh slash commands in Discord' },
     ],
   },
+  rehearsal: {
+    title: 'How Rehearsal Studio & Go Live Work',
+    tagline:
+      'Stage categories, roles, channels, and starter panels, simulate member sweeps and individual personas, and watch live traffic quietly before touching Discord.',
+    whatYouCanDo: [
+      'Review every staged category, role, channel, and starter panel in Staged Plan, inspect its planned permission overwrites, and remove or clear items anytime.',
+      'Use Simulator to dry-run server-wide Pronoun Enforcement, Missed-Join Reconciliation, and Welcome Wagon sweeps, or test individual personas and real members across five scenarios.',
+      'Open Shadow Log to see what automated bot handlers would have done during live traffic while Rehearsal Mode kept Discord untouched.',
+      'Check preflight readiness in Go Live, choose which staged items and grandfathering options to apply, and confirm once to execute everything in dependency order.',
+    ],
+    safetyNotes: [
+      'While Rehearsal Mode is active, the bot makes zero Discord role edits, channel changes, deletions, or member DMs.',
+      'Go Live executes staged resources in strict order (categories, roles, channels, then panels), reuses matching existing channels or roles cleanly instead of duplicating them, and leaves Rehearsal Mode active if any step fails.',
+      'Turning on the Instant Grandfathering Cutoff protects all existing non-staff members in the database with zero Discord API calls.',
+    ],
+    discordCommands: [
+      { cmd: '/status', desc: 'Check live bot connection, permissions, and Rehearsal Mode state' },
+      { cmd: '/setup-waiting-room', desc: 'Post the pronoun onboarding panel after Go Live' },
+    ],
+  },
   ownerNetworks: {
     title: 'How Community Networks & Platform Servers Work',
     tagline:

@@ -76,11 +76,18 @@ const ARRAY_STAGED_FIELDS = [
   'busy_exempt_category_ids',
 ];
 
+function readStagedBindingIds(stagedBindings, key) {
+  const raw = stagedBindings?.[key];
+  if (Array.isArray(raw)) return raw.filter(Boolean);
+  return raw ? [raw] : [];
+}
+
 function hydrateFormWithStagedBindings(baseForm, stagedBindings = {}) {
   if (!baseForm || !stagedBindings || typeof stagedBindings !== 'object') return baseForm;
   const next = { ...baseForm };
   for (const key of SINGLE_STAGED_FIELDS) {
-    const stagedId = stagedBindings[key];
+    const ids = readStagedBindingIds(stagedBindings, key);
+    const stagedId = ids[ids.length - 1];
     if (!stagedId) continue;
     const cur = next[key];
     const isEmpty = key === 'tomato_splatted_role_id' ? !cur || cur === 'auto' : !cur;
@@ -89,11 +96,12 @@ function hydrateFormWithStagedBindings(baseForm, stagedBindings = {}) {
     }
   }
   for (const key of ARRAY_STAGED_FIELDS) {
-    const stagedId = stagedBindings[key];
-    if (!stagedId) continue;
+    const stagedIds = readStagedBindingIds(stagedBindings, key);
+    if (stagedIds.length === 0) continue;
     const curArr = Array.isArray(next[key]) ? next[key] : [];
-    if (!curArr.includes(stagedId)) {
-      next[key] = [...curArr, stagedId];
+    const missing = stagedIds.filter((id) => !curArr.includes(id));
+    if (missing.length > 0) {
+      next[key] = [...curArr, ...missing];
     }
   }
   return next;
@@ -275,7 +283,8 @@ function Configuration({
               : configRef.current?.[key] || '';
           changed = true;
         }
-        const bound = stagedBindings[key];
+        const boundIds = readStagedBindingIds(stagedBindings, key);
+        const bound = boundIds[boundIds.length - 1];
         if (bound) {
           const isEmpty =
             key === 'tomato_splatted_role_id' ? !next[key] || next[key] === 'auto' : !next[key];
@@ -290,8 +299,9 @@ function Configuration({
         const cleaned = curArr.filter(
           (id) => !isStagedSyntheticId(id) || activeStagedSyntheticIds.has(id)
         );
-        const bound = stagedBindings[key];
-        const withBound = bound && !cleaned.includes(bound) ? [...cleaned, bound] : cleaned;
+        const boundIds = readStagedBindingIds(stagedBindings, key);
+        const missingBound = boundIds.filter((id) => !cleaned.includes(id));
+        const withBound = missingBound.length > 0 ? [...cleaned, ...missingBound] : cleaned;
         if (
           withBound.length !== curArr.length ||
           withBound.some((v, idx) => v !== curArr[idx])
@@ -449,62 +459,55 @@ function Configuration({
       saveInFlightRef.current = true;
       try {
         setSaving(true);
-        const sanitizeSingle = (key) => {
-          const val = form[key];
-          if (isStagedSyntheticId(val)) {
-            return configRef.current?.[key] || null;
-          }
-          return val || null;
-        };
-        const sanitizeArray = (key) =>
-          (Array.isArray(form[key]) ? form[key] : []).filter((id) => !isStagedSyntheticId(id));
-        const sanitizeSplattedRole = () => {
+        // Pass `staged:...` IDs straight through so the backend preserves existing DB
+        // bindings without marking fields cleared and honors staged SAM digest channels.
+        const singleValue = (key) => form[key] || null;
+        const arrayValue = (key) => (Array.isArray(form[key]) ? form[key] : []);
+        const splattedRoleValue = () => {
           const val = form.tomato_splatted_role_id;
-          if (isStagedSyntheticId(val)) {
-            return configRef.current?.tomato_splatted_role_disabled
-              ? null
-              : configRef.current?.tomato_splatted_role_id || 'auto';
-          }
-          return val === '__disabled__' ? null : val || 'auto';
+          if (val === '__disabled__') return null;
+          return val || 'auto';
         };
 
         const payload = {
           onboarding_mode: form.onboarding_mode || 'existing_server',
           organization_name: form.organization_name?.trim() || null,
           approval_enabled: Boolean(form.approval_enabled),
-          approval_waiting_room_channel_id: sanitizeSingle('approval_waiting_room_channel_id'),
-          approval_unapproved_role_id: sanitizeSingle('approval_unapproved_role_id'),
-          approval_member_role_id: sanitizeSingle('approval_member_role_id'),
+          approval_waiting_room_channel_id: singleValue('approval_waiting_room_channel_id'),
+          approval_unapproved_role_id: singleValue('approval_unapproved_role_id'),
+          approval_member_role_id: singleValue('approval_member_role_id'),
           approval_existing_member_policy:
             form.approval_existing_member_policy || 'new_joins_only',
           approval_grandfathered_before: form.approval_grandfathered_before || null,
           welcome_wagon_enabled: Boolean(form.welcome_wagon_enabled),
-          welcome_wagon_role_id: sanitizeSingle('welcome_wagon_role_id'),
-          welcome_new_in_town_role_id: sanitizeSingle('welcome_new_in_town_role_id'),
-          flag_moderator_role_ids: sanitizeArray('flag_moderator_role_ids'),
-          restricted_role_ids: sanitizeArray('restricted_role_ids'),
-          flag_notify_user_ids: sanitizeArray('flag_notify_user_ids'),
+          welcome_wagon_role_id: singleValue('welcome_wagon_role_id'),
+          welcome_new_in_town_role_id: singleValue('welcome_new_in_town_role_id'),
+          flag_moderator_role_ids: arrayValue('flag_moderator_role_ids'),
+          restricted_role_ids: arrayValue('restricted_role_ids'),
+          flag_notify_user_ids: arrayValue('flag_notify_user_ids').filter(
+            (id) => !isStagedSyntheticId(id)
+          ),
           welcome_graduation_threshold: thresholdNum,
-          welcome_wagon_report_channel_id: sanitizeSingle('welcome_wagon_report_channel_id'),
-          welcome_celebration_channel_id: sanitizeSingle('welcome_celebration_channel_id'),
+          welcome_wagon_report_channel_id: singleValue('welcome_wagon_report_channel_id'),
+          welcome_celebration_channel_id: singleValue('welcome_celebration_channel_id'),
           pronoun_regex: form.pronoun_regex,
           pronoun_format_hint: form.pronoun_format_hint.trim() || null,
-          mod_log_channel_id: sanitizeSingle('mod_log_channel_id'),
-          flag_alert_channel_id: sanitizeSingle('flag_alert_channel_id'),
-          level_up_channel_id: sanitizeSingle('level_up_channel_id'),
+          mod_log_channel_id: singleValue('mod_log_channel_id'),
+          flag_alert_channel_id: singleValue('flag_alert_channel_id'),
+          level_up_channel_id: singleValue('level_up_channel_id'),
           level_up_announcements: Boolean(form.level_up_announcements),
           level_up_overflow_only: Boolean(form.level_up_overflow_only),
           tomato_enabled: Boolean(form.tomato_enabled),
           sam_enabled: Boolean(form.sam_enabled),
-          sam_excluded_channel_ids: sanitizeArray('sam_excluded_channel_ids'),
-          sam_excluded_category_ids: sanitizeArray('sam_excluded_category_ids'),
-          sam_report_channel_id: sanitizeSingle('sam_report_channel_id'),
+          sam_excluded_channel_ids: arrayValue('sam_excluded_channel_ids'),
+          sam_excluded_category_ids: arrayValue('sam_excluded_category_ids'),
+          sam_report_channel_id: singleValue('sam_report_channel_id'),
           sam_digest_cadence: form.sam_digest_cadence || 'off',
-          tomato_splatted_role_id: sanitizeSplattedRole(),
+          tomato_splatted_role_id: splattedRoleValue(),
           tomato_chat_drops_enabled: Boolean(form.tomato_chat_drops_enabled),
           busy_mode: form.busy_mode || 'balanced',
-          busy_exempt_channel_ids: sanitizeArray('busy_exempt_channel_ids'),
-          busy_exempt_category_ids: sanitizeArray('busy_exempt_category_ids'),
+          busy_exempt_channel_ids: arrayValue('busy_exempt_channel_ids'),
+          busy_exempt_category_ids: arrayValue('busy_exempt_category_ids'),
         };
         const updated = await apiFetch('/api/config', {
           method: 'PUT',

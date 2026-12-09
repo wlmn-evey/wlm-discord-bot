@@ -472,7 +472,7 @@ export default function GoLiveTab({
             Exit Rehearsal Mode &amp; Complete Setup:{' '}
             <strong className="text-ink">{exitAndComplete ? 'Yes' : 'Keep Rehearsing'}</strong>
           </li>
-          {blockerChecks.length > 0 && !runInstantCutoff && (
+          {blockerChecks.length > 0 && (
             <li className="text-ochre-ink font-semibold pt-1">
               Note: {formatNumber(blockerChecks.length)} readiness blocker(s) are currently flagged.
             </li>

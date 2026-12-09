@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '../../api';
 import { GuildContext, useGuilds } from '../../context/GuildContext';
 import { GuildProvider } from '../../context/GuildProvider';
-import { GuildMetadataContext } from '../../context/GuildMetadataContext';
+import { GuildMetadataContext, useGuildMetadata } from '../../context/GuildMetadataContext';
 import { GuildMetadataProvider } from '../../context/GuildMetadataProvider';
 import { ToastProvider } from '../../context/ToastProvider';
 import { PreferencesProvider } from '../../context/PreferencesProvider';
@@ -1033,5 +1033,224 @@ describe('Rehearsal Mode staged pickers, GuildProvider sandbox, and ServerPicker
     expect(launchLink).toHaveAttribute('href', `/g/${SANDBOX_GUILD_ID}/configuration`);
     expect(screen.getByText('Rehearsal')).toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/[—–]/);
+  });
+
+  it('RolePicker with showColorShadowWarning never crashes on staged:<id> roles sharing position 1', () => {
+    const stagedRoleA = {
+      id: 'staged:stg_alpha',
+      name: 'Splatted One',
+      color: 0xe74c3c,
+      position: 1,
+      managed: false,
+      bot_can_manage: true,
+      cosmetic_eligible: true,
+      is_staged: true,
+    };
+    const stagedRoleB = {
+      id: 'staged:stg_beta',
+      name: 'Splatted Two',
+      color: 0x2ecc71,
+      position: 1,
+      managed: false,
+      bot_can_manage: true,
+      cosmetic_eligible: true,
+      is_staged: true,
+    };
+    const realPos1Role = {
+      id: '555555555555555555',
+      name: 'Real Cosmetic',
+      color: 0x3498db,
+      position: 1,
+      managed: false,
+      bot_can_manage: true,
+      cosmetic_eligible: true,
+      is_staged: false,
+    };
+
+    const { rerender } = renderWithMeta(
+      <RolePicker
+        id="staged-shadow-check"
+        label="Tomato Splatted Role"
+        value="staged:stg_alpha"
+        onChange={vi.fn()}
+        showColorShadowWarning
+      />,
+      {
+        rehearsalMode: true,
+        roles: [...MOCK_ROLES, stagedRoleA, stagedRoleB, realPos1Role],
+      }
+    );
+
+    expect(screen.getByRole('combobox', { name: 'Tomato Splatted Role' })).toHaveTextContent(
+      '@Splatted One'
+    );
+
+    // Selecting a real colored role at position 1 alongside staged roles at position 1 also must not crash
+    rerender(
+      <ToastProvider>
+        <GuildMetadataContext.Provider
+          value={makeMetaValue({
+            rehearsalMode: true,
+            roles: [...MOCK_ROLES, stagedRoleA, stagedRoleB, realPos1Role],
+          })}
+        >
+          <RolePicker
+            id="staged-shadow-check"
+            label="Tomato Splatted Role"
+            value="555555555555555555"
+            onChange={vi.fn()}
+            showColorShadowWarning
+          />
+        </GuildMetadataContext.Provider>
+      </ToastProvider>
+    );
+
+    expect(screen.getByRole('combobox', { name: 'Tomato Splatted Role' })).toHaveTextContent(
+      '@Real Cosmetic'
+    );
+  });
+
+  it('InlineProvisionModal sends private_to_staff: true when staging a staff_only category', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'getGuildMetadata').mockResolvedValue({
+      bot_connected: true,
+      guild_id: '999999999999999999',
+      guild_name: 'Existing Community',
+      bot_permissions: { manage_channels: true, manage_roles: true },
+      bot_top_role_position: 15,
+      has_community: true,
+      rehearsal_mode: true,
+      staged_actions: [],
+      channels: MOCK_CHANNELS,
+      roles: MOCK_ROLES,
+    });
+    const stageSpy = vi.spyOn(api, 'stageRehearsalAction').mockResolvedValue({
+      ok: true,
+      staged_action: {
+        id: 'stg-cat-priv',
+        synthetic_id: 'staged:stg-cat-priv',
+        action_type: 'create_category',
+        purpose: 'custom',
+        setting_key: null,
+        display_name: 'Mod HQ',
+        kind: 'category',
+        payload: { name: 'Mod HQ', kind: 'category', privacy_preset: 'staff_only', private_to_staff: true },
+        status: 'staged',
+      },
+      channel: {
+        id: 'staged:stg-cat-priv',
+        name: 'Mod HQ',
+        kind: 'category',
+        is_private: true,
+        is_staged: true,
+      },
+      warnings: [],
+    });
+
+    render(
+      <ToastProvider>
+        <GuildMetadataProvider enabled guildId="999999999999999999" botOnline>
+          <CategoryPicker id="cat-priv-test" label="Staff Category" value="" onChange={vi.fn()} />
+        </GuildMetadataProvider>
+      </ToastProvider>
+    );
+
+    await waitFor(() => expect(api.getGuildMetadata).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole('combobox', { name: 'Staff Category' }));
+    await user.click(screen.getByRole('button', { name: /\+ Stage category in Rehearsal Plan/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /Stage a category in Rehearsal Plan/i });
+    const nameInput = within(dialog).getByLabelText(/Category Name/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Mod HQ');
+    await user.selectOptions(within(dialog).getByLabelText(/Category Visibility/i), 'staff_only');
+    await user.click(within(dialog).getByRole('button', { name: /Stage & Select Category/i }));
+
+    await waitFor(() => {
+      expect(stageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action_type: 'create_category',
+          display_name: 'Mod HQ',
+          payload: expect.objectContaining({
+            name: 'Mod HQ',
+            privacy_preset: 'staff_only',
+            private_to_staff: true,
+          }),
+        }),
+        '999999999999999999'
+      );
+    });
+  });
+
+  it('GuildMetadataProvider preserves multiple stagedBindings for multi-value role settings', async () => {
+    vi.spyOn(api, 'getGuildMetadata').mockResolvedValue({
+      bot_connected: true,
+      guild_id: '999999999999999999',
+      guild_name: 'Existing Community',
+      bot_permissions: { manage_channels: true, manage_roles: true },
+      bot_top_role_position: 15,
+      has_community: true,
+      rehearsal_mode: true,
+      staged_actions: [
+        {
+          id: 'stg-mod-1',
+          synthetic_id: 'staged:stg-mod-1',
+          action_type: 'create_role',
+          setting_key: 'flag_moderator_role_ids',
+          display_name: 'Trust Mod',
+          payload: { name: 'Trust Mod' },
+          status: 'staged',
+        },
+        {
+          id: 'stg-mod-2',
+          synthetic_id: 'staged:stg-mod-2',
+          action_type: 'create_role',
+          setting_key: 'flag_moderator_role_ids',
+          display_name: 'Safety Mod',
+          payload: { name: 'Safety Mod' },
+          status: 'staged',
+        },
+        {
+          id: 'stg-res-1',
+          synthetic_id: 'staged:stg-res-1',
+          action_type: 'create_role',
+          setting_key: 'restricted_role_ids',
+          display_name: 'Cooldown',
+          payload: { name: 'Cooldown' },
+          status: 'staged',
+        },
+      ],
+      channels: MOCK_CHANNELS,
+      roles: MOCK_ROLES,
+    });
+
+    function BindingProbe() {
+      const { stagedBindings, getStagedBindingIds } = useGuildMetadata();
+      return (
+        <div>
+          <div data-testid="flag-mods">{JSON.stringify(stagedBindings.flag_moderator_role_ids)}</div>
+          <div data-testid="restricted">{JSON.stringify(stagedBindings.restricted_role_ids)}</div>
+          <div data-testid="helper-mods">
+            {JSON.stringify(getStagedBindingIds('flag_moderator_role_ids'))}
+          </div>
+        </div>
+      );
+    }
+
+    render(
+      <GuildMetadataProvider enabled guildId="999999999999999999" botOnline>
+        <BindingProbe />
+      </GuildMetadataProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('flag-mods')).toHaveTextContent(
+        JSON.stringify(['staged:stg-mod-1', 'staged:stg-mod-2'])
+      );
+    });
+    expect(screen.getByTestId('restricted')).toHaveTextContent(JSON.stringify(['staged:stg-res-1']));
+    expect(screen.getByTestId('helper-mods')).toHaveTextContent(
+      JSON.stringify(['staged:stg-mod-1', 'staged:stg-mod-2'])
+    );
   });
 });

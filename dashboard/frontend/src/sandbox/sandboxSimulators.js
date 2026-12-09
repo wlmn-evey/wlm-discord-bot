@@ -134,7 +134,10 @@ export function buildStagedPermissionSummary(actionType, payload = {}, state = n
     const staged = state.stagedActions.find(
       (a) => a.synthetic_id === String(id) || `staged:${a.id}` === String(id)
     );
-    if (staged) return staged.display_name || fallback;
+    if (staged) {
+      const clean = String(staged.display_name || '').replace(/^@+/, '').trim();
+      return clean ? `@${clean}` : fallback;
+    }
     return fallback;
   };
 
@@ -176,7 +179,8 @@ export function buildStagedPermissionSummary(actionType, payload = {}, state = n
 
 export function buildStagedPreviewSummary(actionType, displayName, payload = {}, state = null) {
   if (actionType === 'create_role') {
-    return `Creates role ${displayName} below @Community Bot with zero elevated permissions.`;
+    const cleanRole = String(displayName || '').replace(/^@+/, '').trim();
+    return `Creates role @${cleanRole} below @Community Bot with zero elevated permissions.`;
   }
   if (actionType === 'create_category') {
     const priv =
@@ -214,7 +218,9 @@ export function buildStagedPreviewSummary(actionType, displayName, payload = {},
         : payload.privacy_preset === 'public_readonly'
           ? 'read-only '
           : '';
-  return `Creates ${privacyText}${kindLabel} ${displayName}${parentName}.`;
+  const cleanChannel = String(displayName || '').replace(/^#+/, '').trim();
+  const panelSuffix = payload.post_initial_panel ? ' and posts starter panel' : '';
+  return `Creates ${privacyText}${kindLabel} #${cleanChannel}${parentName}${panelSuffix}.`;
 }
 
 // ── Discovery Scoring Engine (mirrors src/api/routes/onboarding_setup.rs) ────
@@ -733,7 +739,8 @@ export function simulateSandboxSweeps(state, draft = {}) {
           user_id: m.user_id,
           display_name: m.display_name,
           username: m.username,
-          current_roles: beforeNames,
+          joined_at: m.joined_at || null,
+          before_roles: beforeNames,
           after_roles: beforeNames,
           action: 'compliant',
           reason: 'Nickname matches pronoun format.',
@@ -744,9 +751,10 @@ export function simulateSandboxSweeps(state, draft = {}) {
           user_id: m.user_id,
           display_name: m.display_name,
           username: m.username,
-          current_roles: beforeNames,
+          joined_at: m.joined_at || null,
+          before_roles: beforeNames,
           after_roles: beforeNames,
-          action: 'audit_logged',
+          action: 'audit_only',
           reason: 'Audit-only policy: logged without modifying roles.',
         };
       }
@@ -755,7 +763,8 @@ export function simulateSandboxSweeps(state, draft = {}) {
           user_id: m.user_id,
           display_name: m.display_name,
           username: m.username,
-          current_roles: beforeNames,
+          joined_at: m.joined_at || null,
+          before_roles: beforeNames,
           after_roles: beforeNames,
           action: 'grandfathered',
           reason: 'Protected as an existing community member.',
@@ -768,9 +777,10 @@ export function simulateSandboxSweeps(state, draft = {}) {
         user_id: m.user_id,
         display_name: m.display_name,
         username: m.username,
-        current_roles: beforeNames,
+        joined_at: m.joined_at || null,
+        before_roles: beforeNames,
         after_roles: afterNames,
-        action: 'would_revert',
+        action: 'revert',
         reason: `Missing pronouns in nickname; would swap @${memberRoleName} for @${waitingRoleName}.`,
       };
     });
@@ -795,7 +805,8 @@ export function simulateSandboxSweeps(state, draft = {}) {
           user_id: m.user_id,
           display_name: m.display_name,
           username: m.username,
-          current_roles: beforeNames,
+          joined_at: m.joined_at || null,
+          before_roles: beforeNames,
           after_roles: beforeNames,
           action: 'veteran_protected',
           reason: `Joined ${m.joined_days_ago} days ago; protected from missed-join gating.`,
@@ -806,9 +817,10 @@ export function simulateSandboxSweeps(state, draft = {}) {
           user_id: m.user_id,
           display_name: m.display_name,
           username: m.username,
-          current_roles: beforeNames,
+          joined_at: m.joined_at || null,
+          before_roles: beforeNames,
           after_roles: [`@${memberRoleName}`, `@${newcomerRoleName}`],
-          action: 'would_auto_approve',
+          action: 'auto_approve',
           reason: 'Recent join with valid pronouns; would auto-approve.',
         };
       }
@@ -816,9 +828,10 @@ export function simulateSandboxSweeps(state, draft = {}) {
         user_id: m.user_id,
         display_name: m.display_name,
         username: m.username,
-        current_roles: beforeNames,
+        joined_at: m.joined_at || null,
+        before_roles: beforeNames,
         after_roles: [`@${waitingRoleName}`],
-        action: 'would_assign_unapproved',
+        action: 'assign_unapproved',
         reason: `Recent join missing pronouns; would assign @${waitingRoleName}.`,
       };
     });
@@ -833,6 +846,7 @@ export function simulateSandboxSweeps(state, draft = {}) {
         user_id: m.user_id,
         display_name: m.display_name,
         username: m.username,
+        joined_at: m.joined_at || null,
         message_count: m.message_count,
         joined_days_ago: m.joined_days_ago,
         action: ready ? 'suggest_graduation' : quiet ? 'flag_falling_off' : 'active_newcomer',
@@ -992,8 +1006,14 @@ export function simulateSandboxMember(state, payload = {}) {
     subjectData = { ...preset, role_ids: [...preset.role_ids] };
   }
 
+  const rawNewNick = typeof payload.new_nickname === 'string' ? payload.new_nickname.trim() : '';
+  const evaluatedDisplayName =
+    (scenario === 'nickname_change' || scenario === 'enforcement_sweep') && rawNewNick
+      ? rawNewNick
+      : subjectData.display_name;
+
   const beforeRoles = subjectData.role_ids.map((id) => `@${resolveRoleName(state, id, id)}`);
-  const hasPronouns = matchesPronounPolicy(subjectData.display_name, regex);
+  const hasPronouns = matchesPronounPolicy(evaluatedDisplayName, regex);
   const isRestricted = subjectData.role_ids.some((id) => restrictedIds.has(String(id)));
   const isVeteran = subjectData.joined_days_ago > 7 || Boolean(cutoffIso && subjectData.joined_days_ago > 0);
 
@@ -1075,7 +1095,16 @@ export function simulateSandboxMember(state, payload = {}) {
       });
     }
   } else if (scenario === 'nickname_change') {
-    if (isRestricted) {
+    if (subjectData.is_staff) {
+      outcomeBadge = 'Exempt (Staff)';
+      summary = `${subjectData.display_name} holds a staff role and is exempt from pronoun gating.`;
+      steps.push({
+        order: 1,
+        kind: 'guard',
+        target: 'Staff exemption',
+        detail: `Evaluated nickname "${evaluatedDisplayName}"; staff roles bypass automated pronoun gating.`,
+      });
+    } else if (isRestricted) {
       outcomeBadge = 'Blocked (Restricted)';
       summary = `${subjectData.display_name} currently holds a restricted role, so automatic approval is paused.`;
       steps.push({
@@ -1086,7 +1115,7 @@ export function simulateSandboxMember(state, payload = {}) {
       });
     } else if (hasPronouns) {
       outcomeBadge = 'Approved on Nickname Update';
-      summary = `Updating nickname to "${subjectData.display_name}" satisfies pronoun policy and unlocks full membership.`;
+      summary = `Updating nickname to "${evaluatedDisplayName}" satisfies pronoun policy and unlocks full membership.`;
       afterRoles = Array.from(
         new Set([...beforeRoles.filter((r) => r !== waitingRoleName), memberRoleName, newcomerRoleName])
       );
@@ -1095,7 +1124,7 @@ export function simulateSandboxMember(state, payload = {}) {
           order: 1,
           kind: 'check',
           target: 'Pronoun regex',
-          detail: `Verified pronouns in "${subjectData.display_name}".`,
+          detail: `Verified pronouns in "${evaluatedDisplayName}".`,
         },
         {
           order: 2,
@@ -1105,18 +1134,18 @@ export function simulateSandboxMember(state, payload = {}) {
         }
       );
       discordPreviews.push({
-        destination: `DM to ${subjectData.display_name}`,
+        destination: `DM to ${evaluatedDisplayName}`,
         title: 'You are all set!',
         body: `Thanks for updating your server nickname. You now have ${memberRoleName} access in ${state.guild.guild_name}.`,
       });
     } else {
       outcomeBadge = 'Grace Reminder';
-      summary = `"${subjectData.display_name}" is still missing pronouns; grace window reminder queued.`;
+      summary = `"${evaluatedDisplayName}" is still missing pronouns; grace window reminder queued.`;
       steps.push({
         order: 1,
         kind: 'check',
         target: 'Pronoun regex',
-        detail: 'Nickname still does not contain a matching pronoun tag.',
+        detail: `Nickname "${evaluatedDisplayName}" still does not contain a matching pronoun tag.`,
       });
       steps.push({
         order: 2,

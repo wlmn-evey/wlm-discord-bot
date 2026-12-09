@@ -21,6 +21,7 @@ import { useToast } from '../../context/ToastContext';
 import { formatNumber, pluralize } from '../../utils/format';
 import ConfirmDialog from '../ConfirmDialog';
 import TimeDisplay from '../TimeDisplay';
+import { isStagedSyntheticId } from '../rehearsal/rehearsalUtils';
 
 const EXISTING_MEMBER_POLICIES = [
   {
@@ -113,6 +114,13 @@ export default function ExistingMemberSafetyCard({
     ? getRole(form.approval_member_role_id)
     : null;
   const memberRoleName = memberRoleObj?.name || 'Member';
+  const memberRoleIsStaged = isStagedSyntheticId(form.approval_member_role_id);
+  const realMemberRoleId =
+    form.approval_member_role_id && !memberRoleIsStaged ? form.approval_member_role_id : null;
+  const realUnapprovedRoleId =
+    form.approval_unapproved_role_id && !isStagedSyntheticId(form.approval_unapproved_role_id)
+      ? form.approval_unapproved_role_id
+      : null;
   const policy = form.approval_existing_member_policy || 'new_joins_only';
   const discoveryImpact = discovery?.member_impact || null;
   const grandfatheredBefore =
@@ -171,7 +179,7 @@ export default function ExistingMemberSafetyCard({
           pattern: form.pronoun_regex,
           sample_nicknames: [],
           dry_run_guild: true,
-          candidate_member_role_id: form.approval_member_role_id || null,
+          candidate_member_role_id: realMemberRoleId,
           scope: 'all_non_staff',
         },
         guildId
@@ -188,13 +196,19 @@ export default function ExistingMemberSafetyCard({
   };
 
   const handlePreviewGrandfather = async (strategy) => {
+    if (strategy === 'grant_member_role' && memberRoleIsStaged) {
+      toast.info(
+        `Role backfill becomes available after Go Live creates @${memberRoleName} in Discord.`
+      );
+      return;
+    }
     setPreviewStrategy(strategy);
     try {
       setPreviewBusy(true);
       const res = await previewOnboardingGrandfather(
         {
-          member_role_id: form.approval_member_role_id || null,
-          unapproved_role_id: form.approval_unapproved_role_id || null,
+          member_role_id: realMemberRoleId,
+          unapproved_role_id: realUnapprovedRoleId,
           strategy,
           exclude_unapproved: true,
           skip_bots: true,
@@ -226,8 +240,8 @@ export default function ExistingMemberSafetyCard({
       setRunningCutoff(true);
       const res = await runOnboardingGrandfather(
         {
-          member_role_id: form.approval_member_role_id || null,
-          unapproved_role_id: form.approval_unapproved_role_id || null,
+          member_role_id: realMemberRoleId,
+          unapproved_role_id: realUnapprovedRoleId,
           strategy: 'set_cutoff_only',
           exclude_unapproved: true,
           skip_bots: true,
@@ -252,7 +266,13 @@ export default function ExistingMemberSafetyCard({
   };
 
   const handleLaunchBackfill = async () => {
-    if (!form.approval_member_role_id) {
+    if (memberRoleIsStaged) {
+      toast.info(
+        `Role backfill becomes available after Go Live creates @${memberRoleName} in Discord.`
+      );
+      return;
+    }
+    if (!realMemberRoleId) {
       toast.error('Select an Approved Member Role before running a role backfill.');
       return;
     }
@@ -260,8 +280,8 @@ export default function ExistingMemberSafetyCard({
       setLaunchingBackfill(true);
       const res = await runOnboardingGrandfather(
         {
-          member_role_id: form.approval_member_role_id,
-          unapproved_role_id: form.approval_unapproved_role_id || null,
+          member_role_id: realMemberRoleId,
+          unapproved_role_id: realUnapprovedRoleId,
           strategy: 'grant_member_role',
           exclude_unapproved: true,
           skip_bots: true,
@@ -510,7 +530,7 @@ export default function ExistingMemberSafetyCard({
             </button>
             <button
               type="button"
-              disabled={previewBusy || !form.approval_member_role_id}
+              disabled={previewBusy || !realMemberRoleId}
               onClick={() => handlePreviewGrandfather('grant_member_role')}
               className="wlm-pressable px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-50"
             >
@@ -593,7 +613,7 @@ export default function ExistingMemberSafetyCard({
             type="button"
             disabled={
               launchingBackfill ||
-              !form.approval_member_role_id ||
+              !realMemberRoleId ||
               activeJob?.status === 'running' ||
               activeJob?.status === 'pending' ||
               grandfatherPreview?.hierarchy_ok === false
@@ -605,6 +625,14 @@ export default function ExistingMemberSafetyCard({
             Backfill @{memberRoleName} Role (Paced Job)
           </button>
         </div>
+
+        {memberRoleIsStaged && (
+          <p className="text-xs text-ink-secondary leading-relaxed">
+            @{memberRoleName} is staged in your Rehearsal Plan. Instant Cutoff works now with zero
+            Discord calls; paced role backfill becomes available after Go Live creates the role in
+            Discord.
+          </p>
+        )}
 
         {activeJob && (
           <div className="rounded-lg bg-card border border-line p-3 space-y-2 text-xs">

@@ -27,6 +27,17 @@ function humanizeSettingKey(key) {
     .join(' ');
 }
 
+function formatStagedDisplayName(action) {
+  const raw = String(action?.display_name || '').trim();
+  if (action?.action_type === 'create_channel') {
+    return raw.replace(/^#+/, '');
+  }
+  if (action?.action_type === 'create_role') {
+    return raw.replace(/^@+/, '');
+  }
+  return raw;
+}
+
 function ActionTypeIcon({ actionType }) {
   if (actionType === 'create_category') {
     return <FolderIcon className="h-4 w-4 text-accent-ink shrink-0" aria-hidden="true" />;
@@ -82,7 +93,9 @@ export default function StagedPlanTab({
       await guildMeta.refreshMetadata?.();
       await onRefresh?.();
       emitRehearsalUpdated();
-      toast.success(`Removed ${action.display_name || 'staged item'} from the Rehearsal Plan.`);
+      toast.success(
+        `Removed ${formatStagedDisplayName(action) || 'staged item'} from the Rehearsal Plan.`
+      );
     } catch (err) {
       toast.error(err?.message || 'Could not remove that staged item right now.');
     } finally {
@@ -226,6 +239,7 @@ export default function StagedPlanTab({
               ? action.permission_summary.filter(Boolean)
               : [];
             const isRemoving = removingId === action.id;
+            const displayName = formatStagedDisplayName(action);
             return (
               <div
                 key={action.id}
@@ -246,7 +260,7 @@ export default function StagedPlanTab({
                         />
                       )}
                       <span className="font-display text-sm font-bold text-ink truncate">
-                        {action.display_name}
+                        {displayName}
                       </span>
                       <span
                         className={`inline-flex items-center px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold border ${meta.badgeClass}`}
@@ -291,7 +305,7 @@ export default function StagedPlanTab({
                     type="button"
                     disabled={isRemoving}
                     onClick={() => handleRemoveOne(action)}
-                    aria-label={`Remove staged ${action.display_name}`}
+                    aria-label={`Remove staged ${displayName}`}
                     className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-clay-bg text-ink-secondary hover:text-clay-ink border border-line hover:border-clay-border disabled:opacity-50"
                   >
                     <TrashIcon className="h-3.5 w-3.5" aria-hidden="true" />

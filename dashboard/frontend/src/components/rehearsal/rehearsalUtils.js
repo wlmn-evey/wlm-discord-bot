@@ -81,7 +81,7 @@ export function normalizeReadinessStatus(status) {
       iconColor: 'text-sage-ink',
     };
   }
-  if (key === 'blocker' || key === 'fail' || key === 'error') {
+  if (key === 'block' || key === 'blocker' || key === 'fail' || key === 'error') {
     return {
       key: 'blocker',
       label: 'Blocker',

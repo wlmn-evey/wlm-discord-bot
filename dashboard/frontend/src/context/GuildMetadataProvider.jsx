@@ -528,7 +528,21 @@ export function GuildMetadataProvider({ enabled, guildId, botOnline, children })
 
     for (const action of orderedStaged) {
       if (action.setting_key) {
-        stagedBindings[action.setting_key] = action.synthetic_id;
+        const key = action.setting_key;
+        const existing = stagedBindings[key];
+        if (Array.isArray(existing)) {
+          if (!existing.includes(action.synthetic_id)) {
+            existing.push(action.synthetic_id);
+          }
+        } else if (existing) {
+          if (existing !== action.synthetic_id) {
+            stagedBindings[key] = [existing, action.synthetic_id];
+          }
+        } else if (key.endsWith('_ids')) {
+          stagedBindings[key] = [action.synthetic_id];
+        } else {
+          stagedBindings[key] = action.synthetic_id;
+        }
       }
       const preview = synthesizeStagedEntity(action, mergedChannels);
       if (!preview) continue;
@@ -551,6 +565,13 @@ export function GuildMetadataProvider({ enabled, guildId, botOnline, children })
     const forumChannels = channels.filter((c) => c.kind === 'forum');
     const voiceChannels = channels.filter((c) => c.kind === 'voice' || c.kind === 'stage');
     const categories = channels.filter((c) => c.kind === 'category');
+
+    const getStagedBindingIds = (settingKey) => {
+      if (!settingKey) return [];
+      const raw = stagedBindings[settingKey];
+      if (Array.isArray(raw)) return raw;
+      return raw ? [raw] : [];
+    };
 
     const getChannel = (id) => (id ? channelMap.get(String(id)) || null : null);
     const getRole = (id) => (id ? roleMap.get(String(id)) || null : null);
@@ -634,6 +655,7 @@ export function GuildMetadataProvider({ enabled, guildId, botOnline, children })
       stagedActions,
       stagedActionCount: stagedActions.length,
       stagedBindings,
+      getStagedBindingIds,
       channels,
       textChannels,
       standardTextChannels,

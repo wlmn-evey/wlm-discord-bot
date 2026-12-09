@@ -15,6 +15,7 @@ export {
   SandboxHttpError,
   getSandboxGuildSummary,
   getSandboxSnapshot,
+  handleSandboxApiDownload,
   handleSandboxApiFetch,
   resetSandboxState,
   simulateSandboxDragBotRoleUp,
