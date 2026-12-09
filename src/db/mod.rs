@@ -25,6 +25,7 @@ pub mod rehearsal;
 pub mod sam;
 pub mod sessions;
 pub mod settings;
+pub mod step_up;
 pub mod suggestions;
 pub mod tomato;
 pub mod warnings;
@@ -234,6 +235,7 @@ pub const BACKUP_TABLES: &[&str] = &[
 /// - `goose_rampage_webhooks`: ephemeral Discord webhook tokens for active goose rampages
 /// - `donation_claim_challenges`: short-lived 6-digit email verification challenges
 /// - `xp_guild_reset_tokens`: live plaintext confirmation tokens for two-step guild XP resets
+/// - `step_up_confirmation_tokens`: short-lived SHA-256 hashed step-up confirmation challenges for destructive admin mutations
 pub const BACKUP_EXCLUDED_TABLES: &[&str] = &[
     "sessions",
     "session_guild_access",
@@ -241,6 +243,7 @@ pub const BACKUP_EXCLUDED_TABLES: &[&str] = &[
     "goose_rampage_webhooks",
     "donation_claim_challenges",
     "xp_guild_reset_tokens",
+    "step_up_confirmation_tokens",
 ];
 
 /// Stream a consistent logical JSON backup of all [`BACKUP_TABLES`] directly to `dest_path`

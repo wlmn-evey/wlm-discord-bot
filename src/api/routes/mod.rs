@@ -37,6 +37,7 @@ mod roles_audit;
 mod roles_member;
 mod roles_studio;
 mod sam;
+pub mod step_up;
 mod suggestions;
 mod warnings;
 mod welcome_wagon;
@@ -354,6 +355,12 @@ pub use sam::{
     SamChannelHistoryResponse, SamChannelReportDto, SamHistoryQuery, SamHistoryResponse,
     SamRefreshResponse, SamReportsResponse, export_sam_reports_csv, get_sam_channel_history,
     get_sam_history, get_sam_reports, refresh_sam_reports,
+};
+pub use step_up::{
+    RequestStepUpRequest, RequestStepUpResponse, STEP_UP_TOKEN_HEADER,
+    STEP_UP_TOKEN_HEADER_DISPLAY, extract_step_up_token_from_headers,
+    extract_step_up_token_from_headers_or_body, request_step_up_challenge,
+    require_and_consume_step_up_token,
 };
 pub use suggestions::{
     ModerateSuggestionRequest, SetupSuggestionPanelRequest, StaffSuggestionDto,

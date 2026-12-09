@@ -160,6 +160,8 @@ function fallbackHttpMessage(status, statusText) {
       return 'This action could not be completed because of a state conflict.';
     case 413:
       return 'The submitted payload is too large.';
+    case 428:
+      return 'Step-up confirmation is required before completing this action.';
     case 429:
       return 'Too many requests. Please wait a moment and try again.';
     case 500:
@@ -385,6 +387,7 @@ export async function apiFetch(path, options = {}) {
         resolvedPath,
         method: rest.method || 'GET',
         body: parsedBody,
+        headers,
         signal: rest.signal,
       });
     } catch (err) {

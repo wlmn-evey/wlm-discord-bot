@@ -59,6 +59,124 @@ const PURPOSE_TO_SETTING_KEY = Object.freeze({
 
 let cachedState = null;
 const changeListeners = new Set();
+const sandboxStepUpTokens = new Map();
+let sandboxStepUpCounter = 1;
+
+const VALID_SANDBOX_STEP_UP_ACTIONS = new Set([
+  'privacy_erasure',
+  'session_revoke',
+  'role_delete',
+  'role_grant_administrator',
+  'channel_delete',
+]);
+
+function readHeaderCaseInsensitive(headers, targetName) {
+  if (!headers || typeof headers !== 'object') return null;
+  const lower = targetName.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower && typeof v === 'string' && v.trim()) {
+      return v.trim();
+    }
+  }
+  return null;
+}
+
+function issueSandboxStepUpChallenge(body) {
+  const actionType = String(body?.action_type || '').trim().toLowerCase();
+  const targetId = String(body?.target_id ?? '').trim();
+  if (!VALID_SANDBOX_STEP_UP_ACTIONS.has(actionType)) {
+    throw new SandboxHttpError('Unsupported step-up action_type.', {
+      status: 400,
+      code: 'invalid_action_type',
+    });
+  }
+  if (!targetId) {
+    throw new SandboxHttpError('target_id is required for step-up confirmation.', {
+      status: 400,
+      code: 'invalid_target_id',
+    });
+  }
+
+  const ttlSeconds = 300;
+  const expiresAtMs = Date.now() + ttlSeconds * 1000;
+  const token = `sandbox_su_${Date.now().toString(36)}_${sandboxStepUpCounter++}_${Math.random()
+    .toString(36)
+    .slice(2, 12)}`;
+  sandboxStepUpTokens.set(token, {
+    actionType,
+    targetId,
+    expiresAtMs,
+    used: false,
+  });
+
+  return {
+    confirmation_token: token,
+    action_type: actionType,
+    target_id: targetId,
+    expires_at: new Date(expiresAtMs).toISOString(),
+    ttl_seconds: ttlSeconds,
+    header_name: 'X-WLM-Step-Up-Token',
+  };
+}
+
+function consumeSandboxStepUpToken(headers, body, actionType, targetId) {
+  const cleanTarget = String(targetId).trim();
+  const provided =
+    readHeaderCaseInsensitive(headers, 'x-wlm-step-up-token') ||
+    (typeof body?.step_up_token === 'string' ? body.step_up_token.trim() : '');
+
+  if (!provided) {
+    throw new SandboxHttpError(
+      'Step-up re-confirmation is required before completing this destructive action.',
+      {
+        status: 428,
+        code: 'step_up_required',
+        data: {
+          code: 'step_up_required',
+          action_type: actionType,
+          target_id: cleanTarget,
+          ttl_seconds: 300,
+          header_name: 'X-WLM-Step-Up-Token',
+        },
+      }
+    );
+  }
+
+  const entry = sandboxStepUpTokens.get(provided);
+  if (
+    !entry ||
+    entry.used ||
+    Date.now() > entry.expiresAtMs ||
+    entry.actionType !== actionType ||
+    entry.targetId !== cleanTarget
+  ) {
+    throw new SandboxHttpError(
+      'Step-up confirmation token is invalid, expired, or has already been used. Request a fresh confirmation and try again.',
+      {
+        status: 409,
+        code: 'step_up_invalid',
+        data: {
+          code: 'step_up_invalid',
+          action_type: actionType,
+          target_id: cleanTarget,
+          ttl_seconds: 300,
+          header_name: 'X-WLM-Step-Up-Token',
+        },
+      }
+    );
+  }
+
+  entry.used = true;
+}
+
+function hasAdminBit(rawPerms) {
+  if (rawPerms === null || rawPerms === undefined || rawPerms === '') return false;
+  try {
+    return (BigInt(String(rawPerms).trim()) & 8n) !== 0n;
+  } catch {
+    return false;
+  }
+}
 
 function deepClone(obj) {
   return JSON.parse(JSON.stringify(obj));
@@ -1268,6 +1386,7 @@ export async function handleSandboxApiFetch({
   resolvedPath,
   method = 'GET',
   body = null,
+  headers = {},
   signal = null,
 }) {
   if (signal?.aborted) {
@@ -1749,6 +1868,159 @@ export async function handleSandboxApiFetch({
     return handleGoLive(state, body || {});
   }
 
+  // ── 4b. Step-Up Re-Confirmation & Guarded Destructive Sandbox Mutations ───
+  if (verb === 'POST' && pathname === '/api/admin/step-up/request') {
+    return issueSandboxStepUpChallenge(body || {});
+  }
+
+  const dsrExecuteMatch = pathname.match(/^\/api\/admin\/privacy\/dsrs\/(\d+)\/execute$/);
+  if (verb === 'POST' && dsrExecuteMatch) {
+    const dsrId = dsrExecuteMatch[1];
+    const confirm = searchParams.get('confirm') === 'true';
+    if (confirm) {
+      consumeSandboxStepUpToken(headers, body, 'privacy_erasure', dsrId);
+    }
+    return {
+      executed: confirm,
+      dsr_id: Number(dsrId),
+      summary: {
+        total_deleted: 0,
+        total_anonymized: 0,
+        total_exempt: 0,
+        steps: [],
+      },
+    };
+  }
+
+  const revokeSessionMatch = pathname.match(/^\/api\/admin\/sessions\/user\/(\d+)$/);
+  if (verb === 'DELETE' && revokeSessionMatch) {
+    consumeSandboxStepUpToken(headers, body, 'session_revoke', revokeSessionMatch[1]);
+    return { revoked_count: 1, sandbox: true };
+  }
+
+  if (verb === 'POST' && pathname === '/api/roles') {
+    const name = String(body?.name || '').trim() || 'New Sandbox Role';
+    if (hasAdminBit(body?.permissions)) {
+      consumeSandboxStepUpToken(headers, body, 'role_grant_administrator', `create:${name}`);
+    }
+    const newId = String(999999999999995000n + BigInt(state.roles.length + 1));
+    const role = {
+      id: newId,
+      name,
+      color: Number(body?.color || 0),
+      position: Number(body?.position || 3),
+      managed: false,
+      hoist: Boolean(body?.hoist),
+      mentionable: Boolean(body?.mentionable),
+      is_everyone: false,
+      is_staff: hasAdminBit(body?.permissions),
+      member_count: 0,
+      permissions: String(body?.permissions || '0'),
+    };
+    state.roles.push(role);
+    emitSandboxChange(state, 'role_created');
+    return { ok: true, role: deepClone(role), position_warning: null };
+  }
+
+  const roleCloneMatch = pathname.match(/^\/api\/roles\/(\d+)\/clone$/);
+  if (verb === 'POST' && roleCloneMatch) {
+    const srcId = roleCloneMatch[1];
+    const srcRole = state.roles.find((r) => r.id === srcId);
+    const srcPerms = srcRole?.permissions || (srcRole?.is_staff ? '8' : '104324673');
+    if (hasAdminBit(srcPerms)) {
+      consumeSandboxStepUpToken(headers, body, 'role_grant_administrator', `clone:${srcId}`);
+    }
+    const newId = String(999999999999995000n + BigInt(state.roles.length + 1));
+    const cloned = {
+      id: newId,
+      name: String(body?.name || '').trim() || `${srcRole?.name || 'Role'} (Copy)`,
+      color: Number(body?.color ?? srcRole?.color ?? 0),
+      position: Number(body?.position || 3),
+      managed: false,
+      hoist: Boolean(body?.hoist ?? srcRole?.hoist),
+      mentionable: Boolean(body?.mentionable ?? srcRole?.mentionable),
+      is_everyone: false,
+      is_staff: Boolean(srcRole?.is_staff),
+      member_count: 0,
+      permissions: srcPerms,
+    };
+    state.roles.push(cloned);
+    emitSandboxChange(state, 'role_cloned');
+    return {
+      ok: true,
+      role: deepClone(cloned),
+      overwrites_copied: 0,
+      overwrites_skipped: 0,
+      skipped_unviewable_count: 0,
+      overwrite_failures: [],
+      position_warning: null,
+    };
+  }
+
+  const roleItemMatch = pathname.match(/^\/api\/roles\/(\d+)$/);
+  if (roleItemMatch) {
+    const roleId = roleItemMatch[1];
+    const existing = state.roles.find((r) => r.id === roleId);
+    if (verb === 'DELETE') {
+      consumeSandboxStepUpToken(headers, body, 'role_delete', roleId);
+      state.roles = state.roles.filter((r) => r.id !== roleId);
+      emitSandboxChange(state, 'role_deleted');
+      return { ok: true, role_id: roleId, name: existing?.name || 'Role' };
+    }
+    if (verb === 'PATCH') {
+      const hadAdmin = existing
+        ? hasAdminBit(existing.permissions ?? (existing.is_staff ? '8' : '0'))
+        : false;
+      const addingAdmin = !hadAdmin && hasAdminBit(body?.permissions);
+      if (addingAdmin) {
+        consumeSandboxStepUpToken(headers, body, 'role_grant_administrator', roleId);
+      }
+      if (existing && body && typeof body === 'object') {
+        if (typeof body.name === 'string' && body.name.trim()) existing.name = body.name.trim();
+        if (typeof body.color === 'number') existing.color = body.color;
+        if (typeof body.hoist === 'boolean') existing.hoist = body.hoist;
+        if (typeof body.mentionable === 'boolean') existing.mentionable = body.mentionable;
+        if (typeof body.permissions === 'string') {
+          existing.permissions = body.permissions;
+          if (hasAdminBit(body.permissions)) existing.is_staff = true;
+        }
+        emitSandboxChange(state, 'role_updated');
+      }
+      return {
+        ok: true,
+        role: deepClone(existing || { id: roleId, name: body?.name || 'Role' }),
+        changed_fields: Object.keys(body || {}),
+      };
+    }
+  }
+
+  const channelDeleteMatch = pathname.match(/^\/api\/channels\/(\d+)$/);
+  if (verb === 'DELETE' && channelDeleteMatch) {
+    const channelId = channelDeleteMatch[1];
+    consumeSandboxStepUpToken(headers, body, 'channel_delete', channelId);
+    const existing = state.channels.find((c) => c.id === channelId);
+    let orphanedChildrenCount = 0;
+    if (existing?.kind === 'category') {
+      for (const ch of state.channels) {
+        if (ch.parent_id === channelId) {
+          ch.parent_id = null;
+          ch.parent_name = null;
+          orphanedChildrenCount += 1;
+        }
+      }
+    }
+    state.channels = state.channels.filter((c) => c.id !== channelId);
+    emitSandboxChange(state, 'channel_deleted');
+    return {
+      ok: true,
+      channel_id: channelId,
+      name: existing?.name || 'channel',
+      kind: existing?.kind || 'text',
+      orphaned_children_count: orphanedChildrenCount,
+      cleaned_lock: false,
+    };
+  }
+
   if (verb === 'GET' && pathname === '/api/status') {
     return {
       ok: true,
@@ -1964,6 +2236,7 @@ export function getSandboxSnapshot() {
  * Reset the Sandbox back to the initial 2,500-member Northwind Makers preset.
  */
 export function resetSandboxState() {
+  sandboxStepUpTokens.clear();
   cachedState = createInitialSandboxState();
   emitSandboxChange(cachedState, 'reset');
   return getSandboxSnapshot();

@@ -503,6 +503,14 @@ pub async fn run_retention_cleanup<'a>(
     .execute(pool)
     .await;
 
+    let _ = sqlx::query(
+        "DELETE FROM step_up_confirmation_tokens WHERE guild_id = $1 AND (used_at IS NOT NULL OR expires_at < $2)",
+    )
+    .bind(guild_id as i64)
+    .bind(&now_iso)
+    .execute(pool)
+    .await;
+
     // 10. Prune terminal onboarding check-in DMs and graduated/departed welcome queue entries
     let onboarding_cutoff = (Utc::now() - Duration::days(settings.retention_days.max(30)))
         .format("%Y-%m-%dT%H:%M:%SZ")

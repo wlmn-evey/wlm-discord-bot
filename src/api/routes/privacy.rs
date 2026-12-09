@@ -10,6 +10,9 @@ use crate::api::auth::{
     AdminAuth, ApiError, MemberAuth, RequiredGuild, ResolvedGuild, SESSION_COOKIE_NAME,
     StaffSession,
 };
+use crate::api::routes::step_up::{
+    extract_step_up_token_from_headers_or_body, require_and_consume_step_up_token,
+};
 use crate::api::{OptionalConnectInfo, extract_client_rate_limit_key};
 use crate::bot::donations::{
     revoke_supporter_role_across_participating_guilds, revoke_supporter_role_and_notify,
@@ -1058,6 +1061,8 @@ pub async fn execute_admin_dsr_erasure(
     State(state): State<AppState>,
     Path(dsr_id): Path<i64>,
     Query(query): Query<ExecuteErasureQuery>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Result<Json<ExecuteDsrErasureResponse>, ApiError> {
     let guild_id = admin.require_guild_id()?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
@@ -1111,6 +1116,18 @@ pub async fn execute_admin_dsr_erasure(
             summary: preview,
         }));
     }
+
+    let step_up_token = extract_step_up_token_from_headers_or_body(&headers, &body);
+    let target_id = dsr_id.to_string();
+    require_and_consume_step_up_token(
+        &state,
+        &admin,
+        guild_id,
+        db::step_up::StepUpAction::PrivacyErasure,
+        &target_id,
+        step_up_token.as_deref(),
+    )
+    .await?;
 
     let (_updated, outcome) = privacy::execute_dsr_erasure_with_audit_outcome_named(
         &state.pool,

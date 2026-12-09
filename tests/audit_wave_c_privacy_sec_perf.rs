@@ -775,12 +775,20 @@ async fn priv06_priv10_nit2_hyg03_donor_verify_restrictions_consents_and_dsr_act
     .await;
     assert_eq!(st_u, StatusCode::OK, "body={body_u}");
 
+    let step_up_tok = common::request_test_step_up_token(
+        &router,
+        Some(GUILD_A),
+        &admin_cookie,
+        "privacy_erasure",
+        &dsr_id.to_string(),
+    )
+    .await;
     let (st_e, body_e) = send_json(
         &router,
         Method::POST,
         &format!("/api/guilds/{GUILD_A}/admin/privacy/dsrs/{dsr_id}/execute?confirm=true"),
         Some(&admin_cookie),
-        None,
+        Some(json!({ "step_up_token": step_up_tok })),
     )
     .await;
     assert_eq!(st_e, StatusCode::OK, "body={body_e}");

@@ -12,7 +12,7 @@ import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { roleColorHex } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
-import ConfirmDialog from '../ConfirmDialog';
+import StepUpConfirmModal, { STEP_UP_HEADER_NAME } from '../StepUpConfirmModal';
 
 function ResolvedRolePill({ roleId }) {
   const { getRole } = useGuildMetadata();
@@ -108,13 +108,16 @@ function AdminOpsPanel({ config, form = null, currentUserId, isBotOwner = false 
     }
   };
 
-  const handleRevokeUserSessions = async () => {
+  const handleRevokeUserSessions = async (stepUpToken) => {
     if (!revokeTarget) return;
     try {
       setRevoking(true);
       const res = await apiFetch(
         `/api/admin/sessions/user/${encodeURIComponent(revokeTarget.user_id)}`,
-        { method: 'DELETE' }
+        {
+          method: 'DELETE',
+          headers: stepUpToken ? { [STEP_UP_HEADER_NAME]: stepUpToken } : {},
+        }
       );
       toast.success(
         `Signed out ${revokeTarget.display_name} (${res.revoked_count} active ${
@@ -125,6 +128,7 @@ function AdminOpsPanel({ config, form = null, currentUserId, isBotOwner = false 
       await loadAdminSessions();
     } catch (err) {
       toast.error(err.message);
+      throw err;
     } finally {
       setRevoking(false);
     }
@@ -375,11 +379,17 @@ function AdminOpsPanel({ config, form = null, currentUserId, isBotOwner = false 
         )}
       </div>
 
-      <ConfirmDialog
+      <StepUpConfirmModal
         open={Boolean(revokeTarget)}
+        actionType="session_revoke"
+        targetId={revokeTarget ? String(revokeTarget.user_id) : ''}
         variant="danger"
-        title={`Force sign out ${revokeTarget?.display_name}?`}
-        description="This immediately revokes all active dashboard sessions for this staff member and records the action in the moderation log."
+        title={`Force sign out ${revokeTarget?.display_name || 'this staff member'}?`}
+        description="This immediately ends every active dashboard session for this staff member in this server and records the action in the security audit and moderation logs."
+        consequences={[
+          'All signed-in browser sessions for this account in this server stop working immediately.',
+          'The staff member will have to sign in with Discord again to regain dashboard access.',
+        ]}
         confirmLabel="Force Sign Out"
         busy={revoking}
         onConfirm={handleRevokeUserSessions}
