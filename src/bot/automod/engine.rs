@@ -4,6 +4,9 @@ use dashmap::DashMap;
 use regex::Regex;
 use serde::Serialize;
 
+use crate::bot::rehearsal::{
+    EVENT_AUTOMOD_TRIGGER, SEVERITY_ACTION, SEVERITY_INFO, SEVERITY_WARNING, ShadowEventPayload,
+};
 use crate::db::automod::{AutomodRuleRow, compile_safe_automod_regex};
 
 const MAX_REGEX_CACHE_ENTRIES: usize = 256;
@@ -625,6 +628,93 @@ pub fn evaluate_rules(
     (norm, matches)
 }
 
+/// Build an `automod_trigger` Quiet Observation shadow event for a matched rule when a guild
+/// is in Rehearsal Mode (pure, zero message deletions, timeouts, warnings, or mod-log posts).
+#[allow(clippy::too_many_arguments)]
+pub fn build_automod_rehearsal_shadow_event(
+    guild_id: u64,
+    user_id: u64,
+    actor_name: &str,
+    channel_id: u64,
+    channel_name: &str,
+    mod_log_name: Option<&str>,
+    is_edit: bool,
+    hit: &RuleMatch,
+) -> ShadowEventPayload {
+    let mod_log = mod_log_name
+        .map(|n| format!("#{n}"))
+        .unwrap_or_else(|| "#mod-log".to_string());
+    let edit_tag = if is_edit { " (edited message)" } else { "" };
+
+    let (severity, action_phrase, mut planned) = match hit.tier.as_str() {
+        "shadow" => (
+            SEVERITY_INFO,
+            "log shadow hit".to_string(),
+            vec![format!(
+                "Post shadow hit card in {mod_log} (no member action)"
+            )],
+        ),
+        "soft" => (
+            SEVERITY_ACTION,
+            "delete message & send reminder DM".to_string(),
+            vec![
+                format!("Delete matched message in #{channel_name}"),
+                format!("Send gentle reminder DM to @{actor_name}"),
+                format!("Post soft-action summary card in {mod_log}"),
+            ],
+        ),
+        _ => {
+            let (phrase, step) = match hit.action.as_str() {
+                "timeout" => {
+                    let mins = hit.action_duration_minutes.unwrap_or(10).clamp(1, 40_320);
+                    (
+                        format!("delete message & timeout ({mins}m)"),
+                        format!("Timeout @{actor_name} for {mins} minute(s) & record case"),
+                    )
+                }
+                "kick" => (
+                    "delete message & kick".to_string(),
+                    format!("Send pre-removal DM, kick @{actor_name} & record case"),
+                ),
+                "ban" => (
+                    "delete message & ban".to_string(),
+                    format!("Send pre-removal DM, ban @{actor_name} & record case"),
+                ),
+                _ => (
+                    "delete message & warn".to_string(),
+                    format!("Record formal warning case & send notice DM to @{actor_name}"),
+                ),
+            };
+            (
+                SEVERITY_WARNING,
+                phrase,
+                vec![
+                    format!("Delete matched message in #{channel_name}"),
+                    step,
+                    format!("Post Automod enforcement card in {mod_log}"),
+                ],
+            )
+        }
+    };
+    planned.push(format!("Matched: {}", hit.matched_detail));
+
+    ShadowEventPayload::new(
+        guild_id,
+        EVENT_AUTOMOD_TRIGGER,
+        severity,
+        format!(
+            "Rule \"{}\" would {action_phrase} for @{actor_name} in #{channel_name}{edit_tag}",
+            hit.rule_name
+        ),
+    )
+    .actor(user_id, actor_name)
+    .channel(Some(channel_id))
+    .planned_actions(planned)
+    .blocked_reason(
+        "Rehearsal Mode active: message left untouched; zero deletions, timeouts, warnings, DMs, or mod-log alerts.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -859,5 +949,71 @@ mod tests {
             evaluate_rules(std::slice::from_ref(&rule), &normal).1.len(),
             1
         );
+    }
+
+    #[test]
+    fn rehearsal_automod_shadow_event_formats_enforce_soft_and_shadow_tiers() {
+        let enforce_timeout = RuleMatch {
+            rule_id: 7,
+            rule_name: "Invite Shield".to_string(),
+            rule_type: "link_filter".to_string(),
+            tier: "enforce".to_string(),
+            action: "timeout".to_string(),
+            action_duration_minutes: Some(15),
+            track: "spam".to_string(),
+            matched_detail: "Blocked link domain `discord.gg`".to_string(),
+        };
+        let ev = build_automod_rehearsal_shadow_event(
+            10,
+            99,
+            "devon",
+            500,
+            "general",
+            Some("mod-log"),
+            false,
+            &enforce_timeout,
+        );
+        assert_eq!(ev.event_type, EVENT_AUTOMOD_TRIGGER);
+        assert_eq!(ev.severity, SEVERITY_WARNING);
+        assert_eq!(
+            ev.summary,
+            "Rule \"Invite Shield\" would delete message & timeout (15m) for @devon in #general"
+        );
+        assert!(
+            ev.planned_actions
+                .iter()
+                .any(|a| a.contains("Delete matched message"))
+        );
+        assert!(
+            ev.planned_actions
+                .iter()
+                .any(|a| a.contains("Timeout @devon for 15 minute(s)"))
+        );
+
+        let soft_hit = RuleMatch {
+            tier: "soft".to_string(),
+            ..enforce_timeout.clone()
+        };
+        let soft_ev = build_automod_rehearsal_shadow_event(
+            10, 99, "devon", 500, "general", None, true, &soft_hit,
+        );
+        assert_eq!(soft_ev.severity, SEVERITY_ACTION);
+        assert!(soft_ev.summary.contains("(edited message)"));
+
+        let shadow_hit = RuleMatch {
+            tier: "shadow".to_string(),
+            ..enforce_timeout
+        };
+        let shadow_ev = build_automod_rehearsal_shadow_event(
+            10,
+            99,
+            "devon",
+            500,
+            "general",
+            None,
+            false,
+            &shadow_hit,
+        );
+        assert_eq!(shadow_ev.severity, SEVERITY_INFO);
     }
 }

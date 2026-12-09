@@ -9,6 +9,9 @@ use serenity::{
 use tracing::{info, warn};
 
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
+use crate::bot::rehearsal::{
+    EVENT_WELCOME_CHECKIN, SEVERITY_ACTION, SEVERITY_INFO, ShadowEventPayload,
+};
 use crate::bot::ui::{
     button_row, container, divider, safe_v2_text, send_text_followup, text, unicode_emoji,
     v2_channel_message,
@@ -117,6 +120,92 @@ pub struct FallingOffSweepResult {
     pub posted_channel_id: Option<u64>,
 }
 
+/// Build a `welcome_checkin` shadow event for a due onboarding check-in DM during Rehearsal Mode
+/// (pure, zero Discord DMs or DB timestamp mutations).
+pub fn build_welcome_checkin_dm_shadow_event(
+    guild_id: u64,
+    user_id: u64,
+    display_name: &str,
+    step_index: i32,
+    guild_name: &str,
+    body_preview: &str,
+) -> ShadowEventPayload {
+    let excerpt = truncate_chars(body_preview.trim(), 160);
+    ShadowEventPayload::new(
+        guild_id,
+        EVENT_WELCOME_CHECKIN,
+        SEVERITY_ACTION,
+        format!("Would send Welcome Wagon check-in DM #{step_index} to {display_name}"),
+    )
+    .actor(user_id, display_name)
+    .planned_actions(vec![
+        format!("Send interactive Check-In #{step_index} DM from {guild_name}"),
+        format!("Update check-in #{step_index} delivery timestamp to sent"),
+        format!("Message preview: {excerpt}"),
+    ])
+    .blocked_reason(
+        "Rehearsal Mode active: zero check-in DMs sent and delivery timestamps left untouched.",
+    )
+}
+
+/// Build a `welcome_checkin` shadow event for a falling-off quiet-newcomer sweep during Rehearsal
+/// Mode (pure, zero DB flag updates or Discord channel posts).
+pub fn build_falling_off_shadow_event(
+    guild_id: u64,
+    falling_off_days: i32,
+    target_channel_id: Option<u64>,
+    target_channel_name: &str,
+    candidates: &[(u64, String)],
+) -> ShadowEventPayload {
+    let total = candidates.len();
+    if total == 0 {
+        return ShadowEventPayload::new(
+            guild_id,
+            EVENT_WELCOME_CHECKIN,
+            SEVERITY_INFO,
+            format!(
+                "Falling-off newcomer check found 0 quiet newcomers after {falling_off_days} day(s)."
+            ),
+        )
+        .channel(target_channel_id)
+        .planned_actions(vec![
+            "No quiet-newcomer check-in alert card needed today.".to_string(),
+        ])
+        .blocked_reason(
+            "Rehearsal Mode active: zero falling-off flags updated and zero staff reports posted.",
+        );
+    }
+
+    let mut actions = vec![
+        format!(
+            "Post Quiet Newcomers Check-In card for {total} member(s) in #{target_channel_name}"
+        ),
+        format!("Mark {total} newcomer(s) as falling_off_flagged in the Welcome Queue"),
+    ];
+    for (_, name) in candidates.iter().take(5) {
+        actions.push(format!(
+            "Flag {name} (0 messages and 0 XP after {falling_off_days}d)"
+        ));
+    }
+    if total > 5 {
+        actions.push(format!("...and {} more quiet newcomer(s)", total - 5));
+    }
+
+    ShadowEventPayload::new(
+        guild_id,
+        EVENT_WELCOME_CHECKIN,
+        SEVERITY_ACTION,
+        format!(
+            "Falling-off newcomer check found {total} quiet newcomer(s) with 0 messages/XP after {falling_off_days} day(s)."
+        ),
+    )
+    .channel(target_channel_id)
+    .planned_actions(actions)
+    .blocked_reason(
+        "Rehearsal Mode active: zero falling-off flags updated and zero staff reports posted.",
+    )
+}
+
 /// Build the Components V2 check-in DM card with interactive response buttons.
 pub fn build_checkin_dm_card<'a>(
     guild_id: u64,
@@ -168,6 +257,29 @@ pub async fn post_welcome_escalation_card(
     reason: &str,
 ) {
     let gcfg = state.guild_config(guild_id.get()).await;
+    if gcfg.rehearsal_mode {
+        let target_ch = gcfg
+            .mod_log_channel_id
+            .or(gcfg.flag_alert_channel_id)
+            .or(gcfg.welcome_wagon_report_channel_id);
+        let payload = ShadowEventPayload::new(
+            guild_id.get(),
+            EVENT_WELCOME_CHECKIN,
+            SEVERITY_ACTION,
+            format!(
+                "Would post Welcome Queue escalation card for user {target_user_id} (escalated by {actor_label})"
+            ),
+        )
+        .actor(target_user_id, format!("user-{target_user_id}"))
+        .channel(target_ch)
+        .planned_actions(vec![
+            "Post Welcome Queue escalation card to staff alert channel".to_string(),
+            format!("Reason: {}", truncate_chars(reason, 200)),
+        ])
+        .blocked_reason("Rehearsal Mode active: zero Discord alert cards posted.");
+        crate::bot::rehearsal::record_shadow_event(state, &payload).await;
+        return;
+    }
     let card = ModLogCard::new("🚨 Welcome Queue Escalation", Color::ORANGE)
         .field("Member", format!("<@{target_user_id}>"))
         .field("Escalated By", actor_label.to_string())
@@ -210,6 +322,270 @@ pub async fn post_welcome_escalation_card(
     }
 }
 
+/// Run one check-in DM delivery tick for `gid`. When `gcfg.rehearsal_mode` is true, inspects
+/// pending due check-ins read-only and records `welcome_checkin` shadow events without claiming
+/// rows, updating delivery timestamps, or sending DMs.
+pub async fn run_checkin_dm_tick_for_guild(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+    gid: u64,
+) {
+    let gcfg = state.guild_config(gid).await;
+    let Ok(settings) = checkins::get_settings(&state.pool, gid).await else {
+        return;
+    };
+
+    if gcfg.rehearsal_mode {
+        if !settings.checkin_dms_enabled {
+            return;
+        }
+        let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let all_rows = match checkins::list_checkins_for_guild(&state.pool, gid, 200).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                warn!(
+                    guild_id = gid,
+                    error = %err,
+                    "Failed reading pending check-in DMs in Rehearsal Mode"
+                );
+                return;
+            }
+        };
+        let guild_id = GuildId::new(gid);
+        let guild_name = cache
+            .guild(guild_id)
+            .map(|g| g.name.to_string())
+            .unwrap_or_else(|| "the server".to_string());
+
+        let mut evaluated = 0usize;
+        for row in all_rows
+            .into_iter()
+            .filter(|r| r.status == "pending" && r.scheduled_for <= now_iso)
+            .take(25)
+        {
+            if state.shutdown.is_cancelled() {
+                break;
+            }
+            let Some(uid) = from_db_id(row.user_id).map(|nz| nz.get()) else {
+                continue;
+            };
+            if state.is_privacy_restricted(gid, uid, "checkin_dms").await {
+                continue;
+            }
+            if let Ok(Some(qitem)) = welcome_queue::get_welcome_item(&state.pool, gid, uid).await
+                && matches!(qitem.status.as_str(), "graduated" | "departed")
+            {
+                continue;
+            }
+            let cached_member_info: Option<(String, bool, bool)> =
+                cache.guild(guild_id).and_then(|g| {
+                    g.members.get(&UserId::new(uid)).map(|m| {
+                        let is_unapproved = gcfg.approval_enabled
+                            && gcfg
+                                .approval_unapproved_role_id
+                                .is_some_and(|rid| m.roles.contains(&RoleId::new(rid)));
+                        let lacks_nit = gcfg.welcome_wagon_enabled
+                            && gcfg
+                                .welcome_new_in_town_role_id
+                                .is_some_and(|rid| !m.roles.contains(&RoleId::new(rid)));
+                        (m.display_name().to_string(), is_unapproved, lacks_nit)
+                    })
+                });
+            let display_name = match cached_member_info {
+                Some((_, true, _)) | Some((_, _, true)) => continue,
+                Some((name, false, false)) => name,
+                None => format!("Member {uid}"),
+            };
+
+            let body = settings.render_template(row.step_index, &guild_name);
+            let payload = build_welcome_checkin_dm_shadow_event(
+                gid,
+                uid,
+                &display_name,
+                row.step_index,
+                &guild_name,
+                &body,
+            );
+            crate::bot::rehearsal::record_shadow_event_with_debounce(
+                state,
+                &payload,
+                Duration::from_secs(1_800),
+            )
+            .await;
+            evaluated += 1;
+        }
+        if evaluated > 0 {
+            info!(
+                guild_id = gid,
+                evaluated,
+                "Rehearsal Mode evaluated due check-in DMs (zero DMs sent, zero timestamp mutations)"
+            );
+        }
+        return;
+    }
+
+    let stale_before = (Utc::now() - chrono::Duration::minutes(STALE_CLAIM_MINUTES))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    match checkins::reap_stale_claimed_checkins(&state.pool, gid, &stale_before).await {
+        Ok(reaped) if reaped > 0 => {
+            warn!(
+                guild_id = gid,
+                reaped, "Reaped stale claimed onboarding check-in DM rows"
+            );
+        }
+        Err(err) => {
+            warn!(
+                guild_id = gid,
+                error = %err,
+                "Failed reaping stale claimed check-in DM rows"
+            );
+        }
+        _ => {}
+    }
+
+    if !settings.checkin_dms_enabled {
+        return;
+    }
+    let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let due = match checkins::claim_due_checkins(&state.pool, gid, &now_iso, 25).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            warn!(guild_id = gid, error = %err, "Failed claiming due check-in DMs");
+            return;
+        }
+    };
+    if due.is_empty() {
+        return;
+    }
+
+    let guild_id = GuildId::new(gid);
+    let guild_name = cache
+        .guild(guild_id)
+        .map(|g| g.name.to_string())
+        .unwrap_or_else(|| "the server".to_string());
+
+    for row in due {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        let Some(uid) = from_db_id(row.user_id).map(|nz| nz.get()) else {
+            let _ = checkins::mark_checkin_terminal(
+                &state.pool,
+                row.id,
+                "cancelled",
+                Some("Invalid user ID"),
+            )
+            .await;
+            continue;
+        };
+
+        if state.is_privacy_restricted(gid, uid, "checkin_dms").await {
+            let _ = checkins::mark_checkin_terminal(&state.pool, row.id, "opted_out", None).await;
+            let _ = checkins::cancel_pending_checkins_for_user(&state.pool, gid, uid, "opted_out")
+                .await;
+            continue;
+        }
+
+        // Skip & cancel if member already graduated or departed.
+        if let Ok(Some(qitem)) = welcome_queue::get_welcome_item(&state.pool, gid, uid).await
+            && matches!(qitem.status.as_str(), "graduated" | "departed")
+        {
+            let _ = checkins::mark_checkin_terminal(
+                &state.pool,
+                row.id,
+                "cancelled",
+                Some("Member already graduated or departed"),
+            )
+            .await;
+            continue;
+        }
+
+        // Verify live guild membership (and skip if they already lost New In Town after graduating).
+        let member = match guild_id.member(http, UserId::new(uid)).await {
+            Ok(m) => m,
+            Err(serenity::Error::Http(http_err))
+                if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+            {
+                let _ = welcome_queue::mark_welcome_departed(&state.pool, gid, uid).await;
+                let _ = checkins::mark_checkin_terminal(
+                    &state.pool,
+                    row.id,
+                    "cancelled",
+                    Some("Member left server"),
+                )
+                .await;
+                let _ =
+                    checkins::cancel_pending_checkins_for_user(&state.pool, gid, uid, "cancelled")
+                        .await;
+                continue;
+            }
+            Err(err) => {
+                handle_transient_or_terminal_checkin_error(&state.pool, &row, &err).await;
+                continue;
+            }
+        };
+
+        if gcfg.approval_enabled
+            && gcfg
+                .approval_unapproved_role_id
+                .is_some_and(|rid| member.roles.contains(&RoleId::new(rid)))
+        {
+            let _ = checkins::mark_checkin_terminal(
+                &state.pool,
+                row.id,
+                "cancelled",
+                Some("Member currently unapproved"),
+            )
+            .await;
+            continue;
+        }
+
+        if gcfg.welcome_wagon_enabled
+            && let Some(nit_rid) = gcfg.welcome_new_in_town_role_id
+            && !member.roles.contains(&RoleId::new(nit_rid))
+        {
+            let _ = checkins::mark_checkin_terminal(
+                &state.pool,
+                row.id,
+                "cancelled",
+                Some("Member no longer holds New In Town role"),
+            )
+            .await;
+            let _ = checkins::cancel_pending_checkins_for_user(&state.pool, gid, uid, "cancelled")
+                .await;
+            continue;
+        }
+
+        let body = settings.render_template(row.step_index, &guild_name);
+        let card = build_checkin_dm_card(gid, &guild_name, row.id, row.step_index, &body, None);
+
+        let send_res = match UserId::new(uid).create_dm_channel(http).await {
+            Ok(dm) => {
+                dm.id
+                    .widen()
+                    .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+
+        match send_res {
+            Ok(_) => {
+                let _ = checkins::mark_checkin_sent(&state.pool, row.id).await;
+            }
+            Err(err) => {
+                handle_transient_or_terminal_checkin_error(&state.pool, &row, &err).await;
+            }
+        }
+    }
+
+    if !state.shutdown.is_cancelled() {
+        let _ = db::jobs::record_run(&state.pool, gid, JOB_CHECKIN_DMS).await;
+    }
+}
+
 /// Background worker delivering scheduled onboarding check-in DMs every 5 minutes.
 pub fn spawn_checkin_dm_task(state: AppState) {
     let worker_state = state.clone();
@@ -230,211 +606,7 @@ pub fn spawn_checkin_dm_task(state: AppState) {
                     if state.shutdown.is_cancelled() {
                         break;
                     }
-                    let stale_before = (Utc::now()
-                        - chrono::Duration::minutes(STALE_CLAIM_MINUTES))
-                    .format("%Y-%m-%dT%H:%M:%SZ")
-                    .to_string();
-                    match checkins::reap_stale_claimed_checkins(&state.pool, gid, &stale_before)
-                        .await
-                    {
-                        Ok(reaped) if reaped > 0 => {
-                            warn!(
-                                guild_id = gid,
-                                reaped, "Reaped stale claimed onboarding check-in DM rows"
-                            );
-                        }
-                        Err(err) => {
-                            warn!(
-                                guild_id = gid,
-                                error = %err,
-                                "Failed reaping stale claimed check-in DM rows"
-                            );
-                        }
-                        _ => {}
-                    }
-
-                    let Ok(settings) = checkins::get_settings(&state.pool, gid).await else {
-                        continue;
-                    };
-                    if !settings.checkin_dms_enabled {
-                        continue;
-                    }
-                    let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                    let due = match checkins::claim_due_checkins(&state.pool, gid, &now_iso, 25)
-                        .await
-                    {
-                        Ok(rows) => rows,
-                        Err(err) => {
-                            warn!(guild_id = gid, error = %err, "Failed claiming due check-in DMs");
-                            continue;
-                        }
-                    };
-                    if due.is_empty() {
-                        continue;
-                    }
-
-                    let guild_id = GuildId::new(gid);
-                    let gcfg = state.guild_config(gid).await;
-                    let guild_name = handle
-                        .cache
-                        .guild(guild_id)
-                        .map(|g| g.name.to_string())
-                        .unwrap_or_else(|| "the server".to_string());
-
-                    for row in due {
-                        if state.shutdown.is_cancelled() {
-                            break;
-                        }
-                        let Some(uid) = from_db_id(row.user_id).map(|nz| nz.get()) else {
-                            let _ = checkins::mark_checkin_terminal(
-                                &state.pool,
-                                row.id,
-                                "cancelled",
-                                Some("Invalid user ID"),
-                            )
-                            .await;
-                            continue;
-                        };
-
-                        if state.is_privacy_restricted(gid, uid, "checkin_dms").await {
-                            let _ = checkins::mark_checkin_terminal(
-                                &state.pool,
-                                row.id,
-                                "opted_out",
-                                None,
-                            )
-                            .await;
-                            let _ = checkins::cancel_pending_checkins_for_user(
-                                &state.pool,
-                                gid,
-                                uid,
-                                "opted_out",
-                            )
-                            .await;
-                            continue;
-                        }
-
-                        // Skip & cancel if member already graduated or departed.
-                        if let Ok(Some(qitem)) =
-                            welcome_queue::get_welcome_item(&state.pool, gid, uid).await
-                            && matches!(qitem.status.as_str(), "graduated" | "departed")
-                        {
-                            let _ = checkins::mark_checkin_terminal(
-                                &state.pool,
-                                row.id,
-                                "cancelled",
-                                Some("Member already graduated or departed"),
-                            )
-                            .await;
-                            continue;
-                        }
-
-                        // Verify live guild membership (and skip if they already lost New In Town after graduating).
-                        let member = match guild_id.member(&handle.http, UserId::new(uid)).await {
-                            Ok(m) => m,
-                            Err(serenity::Error::Http(http_err))
-                                if http_err.status_code()
-                                    == Some(serenity::http::StatusCode::NOT_FOUND) =>
-                            {
-                                let _ = welcome_queue::mark_welcome_departed(&state.pool, gid, uid)
-                                    .await;
-                                let _ = checkins::mark_checkin_terminal(
-                                    &state.pool,
-                                    row.id,
-                                    "cancelled",
-                                    Some("Member left server"),
-                                )
-                                .await;
-                                let _ = checkins::cancel_pending_checkins_for_user(
-                                    &state.pool,
-                                    gid,
-                                    uid,
-                                    "cancelled",
-                                )
-                                .await;
-                                continue;
-                            }
-                            Err(err) => {
-                                handle_transient_or_terminal_checkin_error(&state.pool, &row, &err)
-                                    .await;
-                                continue;
-                            }
-                        };
-
-                        if gcfg.approval_enabled
-                            && gcfg
-                                .approval_unapproved_role_id
-                                .is_some_and(|rid| member.roles.contains(&RoleId::new(rid)))
-                        {
-                            let _ = checkins::mark_checkin_terminal(
-                                &state.pool,
-                                row.id,
-                                "cancelled",
-                                Some("Member currently unapproved"),
-                            )
-                            .await;
-                            continue;
-                        }
-
-                        if gcfg.welcome_wagon_enabled
-                            && let Some(nit_rid) = gcfg.welcome_new_in_town_role_id
-                            && !member.roles.contains(&RoleId::new(nit_rid))
-                        {
-                            let _ = checkins::mark_checkin_terminal(
-                                &state.pool,
-                                row.id,
-                                "cancelled",
-                                Some("Member no longer holds New In Town role"),
-                            )
-                            .await;
-                            let _ = checkins::cancel_pending_checkins_for_user(
-                                &state.pool,
-                                gid,
-                                uid,
-                                "cancelled",
-                            )
-                            .await;
-                            continue;
-                        }
-
-                        let body = settings.render_template(row.step_index, &guild_name);
-                        let card = build_checkin_dm_card(
-                            gid,
-                            &guild_name,
-                            row.id,
-                            row.step_index,
-                            &body,
-                            None,
-                        );
-
-                        let send_res = match UserId::new(uid).create_dm_channel(&handle.http).await
-                        {
-                            Ok(dm) => {
-                                dm.id
-                                    .widen()
-                                    .send_message(
-                                        &handle.http,
-                                        v2_channel_message(card, CreateAllowedMentions::new()),
-                                    )
-                                    .await
-                            }
-                            Err(err) => Err(err),
-                        };
-
-                        match send_res {
-                            Ok(_) => {
-                                let _ = checkins::mark_checkin_sent(&state.pool, row.id).await;
-                            }
-                            Err(err) => {
-                                handle_transient_or_terminal_checkin_error(&state.pool, &row, &err)
-                                    .await;
-                            }
-                        }
-                    }
-
-                    if !state.shutdown.is_cancelled() {
-                        let _ = db::jobs::record_run(&state.pool, gid, JOB_CHECKIN_DMS).await;
-                    }
+                    run_checkin_dm_tick_for_guild(&handle.http, &handle.cache, &state, gid).await;
                 }
             }
 
@@ -530,6 +702,90 @@ pub async fn run_falling_off_sweep_once(
     let cutoff = (Utc::now() - chrono::Duration::days(i64::from(settings.falling_off_days.max(1))))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
+
+    if gcfg.rehearsal_mode {
+        let candidates = welcome_queue::list_falling_off_candidates_for_scope(
+            &state.pool,
+            guild_id,
+            &gcfg.privacy_scope_key,
+            &cutoff,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let gid = GuildId::new(guild_id);
+        let mut quiet_candidates: Vec<(u64, String)> = Vec::new();
+        for cand in candidates {
+            if state.shutdown.is_cancelled() {
+                return Err("Shutdown requested during falling-off sweep".into());
+            }
+            let Some(uid) = from_db_id(cand.user_id).map(|nz| nz.get()) else {
+                continue;
+            };
+            if state
+                .is_privacy_restricted(guild_id, uid, "xp_tracking")
+                .await
+            {
+                continue;
+            }
+            let cached = cache.guild(gid).and_then(|g| {
+                g.members
+                    .get(&UserId::new(uid))
+                    .map(|m| (m.display_name().to_string(), m.roles.to_vec()))
+            });
+            let Some((display_name, roles)) = cached else {
+                continue;
+            };
+            if gcfg.approval_enabled
+                && gcfg
+                    .approval_unapproved_role_id
+                    .is_some_and(|rid| roles.contains(&RoleId::new(rid)))
+            {
+                continue;
+            }
+            if gcfg.welcome_wagon_enabled
+                && let Some(nit_rid) = gcfg.welcome_new_in_town_role_id
+                && !roles.contains(&RoleId::new(nit_rid))
+            {
+                continue;
+            }
+            quiet_candidates.push((uid, display_name));
+        }
+
+        let target_cid = settings
+            .falling_off_channel_id
+            .and_then(from_db_id)
+            .map(|nz| nz.get())
+            .or(gcfg.welcome_wagon_report_channel_id)
+            .filter(|&cid| crate::bot::channel_belongs_to_guild(cache, guild_id, cid));
+        let target_name = target_cid
+            .and_then(|cid| {
+                cache.guild(gid).and_then(|g| {
+                    g.viewable_channels
+                        .get(&ChannelId::new(cid))
+                        .map(|ch| ch.base.name.to_string())
+                })
+            })
+            .unwrap_or_else(|| "welcome-wagon".to_string());
+
+        let payload = build_falling_off_shadow_event(
+            guild_id,
+            settings.falling_off_days,
+            target_cid,
+            &target_name,
+            &quiet_candidates,
+        );
+        crate::bot::rehearsal::record_shadow_event(state, &payload).await;
+        info!(
+            guild_id,
+            candidates = quiet_candidates.len(),
+            "Rehearsal Mode falling-off sweep recorded (zero flags updated, zero Discord posts)"
+        );
+        return Ok(FallingOffSweepResult {
+            flagged_count: 0,
+            departed_cleaned: 0,
+            posted_channel_id: None,
+        });
+    }
 
     // Clear stale falling-off badges for newcomers who have resumed chatting or earning XP (`COMM-10`).
     let _ = welcome_queue::clear_stale_falling_off_flags(&state.pool, guild_id).await;
@@ -1034,4 +1290,49 @@ pub async fn handle_checkin_interaction(
         );
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rehearsal_checkin_and_falling_off_shadow_events_build_accurate_payloads() {
+        let dm = build_welcome_checkin_dm_shadow_event(
+            10,
+            77,
+            "Jamie (they/she)",
+            2,
+            "Northwind Makers",
+            "Hi again from Northwind Makers! How are you settling in?",
+        );
+        assert_eq!(dm.event_type, EVENT_WELCOME_CHECKIN);
+        assert_eq!(dm.severity, SEVERITY_ACTION);
+        assert_eq!(dm.actor_user_id, Some(77));
+        assert!(dm.summary.contains("check-in DM #2"));
+        assert!(
+            dm.blocked_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("delivery timestamps left untouched"))
+        );
+
+        let empty_fo = build_falling_off_shadow_event(10, 7, Some(300), "welcome-chat", &[]);
+        assert_eq!(empty_fo.severity, SEVERITY_INFO);
+        assert!(empty_fo.summary.contains("0 quiet newcomers"));
+
+        let fo = build_falling_off_shadow_event(
+            10,
+            7,
+            Some(300),
+            "welcome-chat",
+            &[(77, "Jamie (they/she)".to_string())],
+        );
+        assert_eq!(fo.severity, SEVERITY_ACTION);
+        assert!(fo.summary.contains("1 quiet newcomer"));
+        assert!(
+            fo.planned_actions
+                .iter()
+                .any(|a| a.contains("#welcome-chat"))
+        );
+    }
 }

@@ -34,8 +34,8 @@ pub use effects::{
 };
 pub use workers::{
     JOB_GOOSE_ARSENAL_CLEANUP, JOB_GOOSE_RAMPAGE, award_crew_ammo_drops,
-    filter_cached_guild_members, spawn_goose_arsenal_cleanup_task, spawn_goose_rampage_task,
-    sweep_orphaned_goose_webhooks,
+    filter_cached_guild_members, should_run_goose_worker_for_guild,
+    spawn_goose_arsenal_cleanup_task, spawn_goose_rampage_task, sweep_orphaned_goose_webhooks,
 };
 
 use effects::{
@@ -262,6 +262,16 @@ async fn resolve_public_spawn_channel(
     Some(target_channel.id.get())
 }
 
+/// Returns `true` when spontaneous Goose chaos spawns are permitted for a guild.
+/// Always `false` while Rehearsal Mode is active (zero public noise during Quiet Observation).
+pub fn should_trigger_natural_goose_spawn(
+    gcfg: &ResolvedGuildConfig,
+    goose_enabled: bool,
+    spawn_chance: f64,
+) -> bool {
+    !gcfg.rehearsal_mode && goose_enabled && spawn_chance > 0.0
+}
+
 /// Attempt a spontaneous Goose spawn after a successful `/tomato`, `/basil`, or `/caprese` play.
 /// Fail-open: errors are logged and return `None` so the triggering game command never fails.
 pub async fn maybe_trigger_natural_spawn(
@@ -275,8 +285,12 @@ pub async fn maybe_trigger_natural_spawn(
     if !state.is_guild_allowed(guild_id) {
         return None;
     }
+    let gcfg = state.guild_config(guild_id).await;
+    if gcfg.rehearsal_mode {
+        return None;
+    }
     let settings = state.goose_settings_cached(guild_id).await.ok()?;
-    if !settings.enabled || settings.spawn_chance <= 0.0 {
+    if !should_trigger_natural_goose_spawn(&gcfg, settings.enabled, settings.spawn_chance) {
         return None;
     }
 
@@ -892,7 +906,7 @@ pub async fn on_message_with_config(
     gcfg: &ResolvedGuildConfig,
     known_not_ask_mod_thread: bool,
 ) {
-    if message.author.bot() {
+    if message.author.bot() || gcfg.rehearsal_mode {
         return;
     }
     if !matches!(
@@ -1046,6 +1060,9 @@ pub async fn on_member_join(ctx: &serenity::Context, new_member: &Member, state:
     }
     let guild_id = new_member.guild_id.get();
     if !state.is_guild_allowed(guild_id) {
+        return;
+    }
+    if state.guild_config(guild_id).await.rehearsal_mode {
         return;
     }
     if state

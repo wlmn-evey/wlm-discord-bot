@@ -461,6 +461,12 @@ pub(super) async fn ensure_configured_guild(
     Ok(Some(gid))
 }
 
+/// Returns `true` when unprompted Tomato chat drops are allowed for a guild.
+/// Always returns `false` while `rehearsal_mode` is active to guarantee zero public noise.
+pub fn should_run_tomato_chat_drops(gcfg: &ResolvedGuildConfig) -> bool {
+    !gcfg.rehearsal_mode && gcfg.tomato_enabled && gcfg.tomato_chat_drops_enabled
+}
+
 /// Grant occasional coin or free lootbox rewards for active chatting outside `#waiting-room` (5+ words, 45s cooldown).
 pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppState) {
     let Some(guild_id) = message.guild_id else {
@@ -502,7 +508,7 @@ pub async fn on_message_with_config(
     if message.content.split_whitespace().count() < 5 {
         return;
     }
-    if !gcfg.tomato_enabled || !gcfg.tomato_chat_drops_enabled {
+    if !should_run_tomato_chat_drops(gcfg) {
         return;
     }
     if !crate::bot::goose::is_public_community_channel(
@@ -716,5 +722,18 @@ mod tests {
         assert_eq!(roll_lootbox_with_pity(14, 0.01), ("Golden Tomato", 0));
         assert_eq!(roll_lootbox_with_pity(5, 0.96), ("Golden Tomato", 0));
         assert_eq!(roll_lootbox_with_pity(5, 0.10), ("Regular Tomato", 6));
+    }
+
+    #[test]
+    fn rehearsal_mode_suppresses_unprompted_tomato_chat_drops() {
+        let mut gcfg = ResolvedGuildConfig {
+            tomato_enabled: true,
+            tomato_chat_drops_enabled: true,
+            rehearsal_mode: false,
+            ..Default::default()
+        };
+        assert!(should_run_tomato_chat_drops(&gcfg));
+        gcfg.rehearsal_mode = true;
+        assert!(!should_run_tomato_chat_drops(&gcfg));
     }
 }

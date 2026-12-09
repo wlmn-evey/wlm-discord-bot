@@ -7,10 +7,12 @@ pub mod voice;
 
 pub use admin::xp;
 pub use leaderboard::leaderboard;
-pub use reactions::{is_reaction_message_author_ineligible, on_reaction_add};
-pub(crate) use rewards::grant_level_rewards_with_handles;
+pub use reactions::{
+    announce_passive_level_up, is_reaction_message_author_ineligible, on_reaction_add,
+};
 pub use rewards::{
-    dangerous_level_reward_permissions, format_with_commas, validate_level_reward_role_attrs,
+    dangerous_level_reward_permissions, format_with_commas, grant_level_rewards_with_handles,
+    preview_level_rewards_with_handles, validate_level_reward_role_attrs,
 };
 pub use voice::{
     clear_voice_session, flush_all_sessions_on_shutdown, on_voice_state_update,
@@ -30,6 +32,9 @@ use tracing::warn;
 use crate::bot::busy::{
     BusyMode, ChannelBusyLevel, channel_busy_level_from_config, react_emoji_silent,
     send_ephemeral_with_share, spawn_auto_delete, try_claim_busy_notice_slot,
+};
+use crate::bot::rehearsal::{
+    DEFAULT_NOISY_DEBOUNCE_SECS, EVENT_LEVEL_UP, SEVERITY_ACTION, SEVERITY_INFO, ShadowEventPayload,
 };
 use crate::bot::ui::{
     button_row, container, divider, section_thumb, send_v2_deferred, text, v2_channel_message,
@@ -70,6 +75,57 @@ pub fn record_message_xp_outcome_cooldown(
         negative_xp_cooldown(configured_cooldown)
     };
     state.record_xp_cooldown(guild_id, user_id, now, dur);
+}
+
+/// Build a `level_up` Quiet Observation shadow event when a member levels up while the guild is
+/// in Rehearsal Mode (pure, zero public announcements, reactions, or role mutations).
+#[allow(clippy::too_many_arguments)]
+pub fn build_level_up_shadow_event(
+    guild_id: u64,
+    user_id: u64,
+    display_name: &str,
+    old_level: i64,
+    new_level: i64,
+    total_xp: i64,
+    announcements_enabled: bool,
+    dest_channel_id: Option<u64>,
+    dest_channel_name: Option<&str>,
+    planned_rewards: &[String],
+) -> ShadowEventPayload {
+    let mut actions = Vec::new();
+    if announcements_enabled {
+        let ch_part = dest_channel_name
+            .map(|c| format!(" in #{c}"))
+            .unwrap_or_default();
+        actions.push(format!(
+            "Post Level {new_level} celebration announcement{ch_part}"
+        ));
+    }
+    actions.extend(planned_rewards.iter().cloned());
+    let severity = if actions.is_empty() {
+        actions.push(format!(
+            "Level-up announcements disabled and no milestone rewards configured for Level {new_level}"
+        ));
+        SEVERITY_INFO
+    } else {
+        SEVERITY_ACTION
+    };
+
+    ShadowEventPayload::new(
+        guild_id,
+        EVENT_LEVEL_UP,
+        severity,
+        format!(
+            "{display_name} reached Level {new_level} (from Level {old_level}, {} XP)",
+            format_with_commas(total_xp)
+        ),
+    )
+    .actor(user_id, display_name)
+    .channel(dest_channel_id)
+    .planned_actions(actions)
+    .blocked_reason(
+        "Rehearsal Mode active: zero public level-up announcements, reactions, or reward role mutations.",
+    )
 }
 
 /// Purge module-level static XP caches (`THREAD_PARENT_CACHE`, `PENDING_DEPARTED_VOICE_SETTLEMENTS`)
@@ -273,6 +329,65 @@ pub async fn on_message_with_config(
     record_message_xp_outcome_cooldown(state, gid, uid, now_inst, cooldown_dur, outcome.awarded);
 
     if !outcome.leveled_up() {
+        return;
+    }
+
+    if gcfg.rehearsal_mode {
+        let planned_rewards = rewards::preview_level_rewards_with_handles(
+            &ctx.cache,
+            guild_id,
+            message.author.id,
+            outcome.old_level,
+            outcome.new_level,
+            state,
+            gcfg,
+        )
+        .await;
+        let dest_channel_id = gcfg
+            .level_up_channel_id
+            .filter(|&cid| crate::bot::channel_belongs_to_guild(&ctx.cache, gid, cid))
+            .unwrap_or_else(|| message.channel_id.get());
+        let (display_name, dest_channel_name) = ctx
+            .cache
+            .guild(guild_id)
+            .map(|g| {
+                let name = g
+                    .members
+                    .get(&message.author.id)
+                    .map(|m| m.display_name().to_string())
+                    .unwrap_or_else(|| message.author.display_name().to_string());
+                let ch = g
+                    .viewable_channels
+                    .get(&ChannelId::new(dest_channel_id))
+                    .map(|c| c.base.name.to_string())
+                    .or_else(|| {
+                        g.threads
+                            .iter()
+                            .find(|t| t.id.get() == dest_channel_id)
+                            .map(|t| t.base.name.to_string())
+                    });
+                (name, ch)
+            })
+            .unwrap_or_else(|| (message.author.display_name().to_string(), None));
+
+        let payload = build_level_up_shadow_event(
+            gid,
+            uid,
+            &display_name,
+            outcome.old_level,
+            outcome.new_level,
+            outcome.total_xp,
+            gcfg.level_up_announcements,
+            Some(dest_channel_id),
+            dest_channel_name.as_deref(),
+            &planned_rewards,
+        );
+        crate::bot::rehearsal::record_shadow_event_with_debounce(
+            state,
+            &payload,
+            Duration::from_secs(DEFAULT_NOISY_DEBOUNCE_SECS),
+        )
+        .await;
         return;
     }
 
@@ -828,5 +943,54 @@ mod tests {
         assert_eq!(format_with_commas(1000), "1,000");
         assert_eq!(format_with_commas(12450), "12,450");
         assert_eq!(format_with_commas(-1234567), "-1,234,567");
+    }
+
+    #[test]
+    fn rehearsal_level_up_shadow_event_includes_announcements_and_rewards() {
+        let rewards = vec![
+            "Grant Level 5 milestone role @Regular".to_string(),
+            "Award +100 Tomato Coins (Level 5 milestone)".to_string(),
+        ];
+        let action_ev = build_level_up_shadow_event(
+            10,
+            55,
+            "Riley (they/them)",
+            4,
+            5,
+            2_500,
+            true,
+            Some(800),
+            Some("level-ups"),
+            &rewards,
+        );
+        assert_eq!(action_ev.event_type, EVENT_LEVEL_UP);
+        assert_eq!(action_ev.severity, SEVERITY_ACTION);
+        assert!(action_ev.summary.contains("Level 5"));
+        assert!(
+            action_ev
+                .planned_actions
+                .iter()
+                .any(|a| a.contains("#level-ups"))
+        );
+        assert!(
+            action_ev
+                .planned_actions
+                .iter()
+                .any(|a| a.contains("@Regular"))
+        );
+
+        let quiet_ev = build_level_up_shadow_event(
+            10,
+            55,
+            "Riley (they/them)",
+            1,
+            2,
+            200,
+            false,
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(quiet_ev.severity, SEVERITY_INFO);
     }
 }
