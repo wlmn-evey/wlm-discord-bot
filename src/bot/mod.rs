@@ -3,6 +3,7 @@ pub mod approval;
 pub mod ask_mod;
 pub mod automod;
 pub mod busy;
+pub mod command_diff;
 pub mod context_menus;
 pub mod core;
 pub mod donations;

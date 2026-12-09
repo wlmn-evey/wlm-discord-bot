@@ -25,9 +25,24 @@ pub use crate::bot::help::help;
     owners_only,
     default_member_permissions = "ADMINISTRATOR"
 )]
-pub async fn sync(ctx: BotContext<'_>) -> Result<(), BotError> {
+pub async fn sync(
+    ctx: BotContext<'_>,
+    #[description = "Preview differences against live Discord commands without making any changes"]
+    dry_run: Option<bool>,
+) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let commands = &ctx.framework().options().commands;
+
+    if dry_run == Some(true) {
+        let live_commands = ctx.http().get_global_commands().await?;
+        let compiled = crate::bot::command_diff::specs_from_poise_commands(commands);
+        let live = crate::bot::command_diff::specs_from_live_commands(&live_commands);
+        let report = crate::bot::command_diff::diff_command_specs(&compiled, &live);
+        let card = crate::bot::command_diff::render_diff_v2_card(&report);
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
+
     poise::builtins::register_globally(ctx.http(), commands).await?;
 
     // Clear any legacy/stale guild-scoped commands across all active guilds so Discord never shows

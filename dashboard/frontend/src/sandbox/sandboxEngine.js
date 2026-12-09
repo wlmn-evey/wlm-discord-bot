@@ -16,6 +16,11 @@ import {
   simulateSandboxMember,
   simulateSandboxSweeps,
 } from './sandboxSimulators';
+import {
+  applySandboxConfigImport,
+  buildSandboxPortableConfigExport,
+  previewSandboxConfigImport,
+} from './sandboxPortability';
 import { handleSupportingSandboxRoute } from './sandboxSupportingRoutes';
 
 export class SandboxHttpError extends Error {
@@ -1749,6 +1754,20 @@ export async function handleSandboxApiFetch({
     return handleGoLive(state, body || {});
   }
 
+  if (verb === 'GET' && pathname === '/api/config/export') {
+    return buildSandboxPortableConfigExport(state);
+  }
+
+  if (verb === 'POST' && pathname === '/api/config/import/preview') {
+    return previewSandboxConfigImport(state, body || {}, SandboxHttpError);
+  }
+
+  if (verb === 'POST' && pathname === '/api/config/import') {
+    const applied = applySandboxConfigImport(state, body || {}, SandboxHttpError);
+    emitSandboxChange(state, 'config_portable_imported');
+    return applied;
+  }
+
   if (verb === 'GET' && pathname === '/api/status') {
     return {
       ok: true,
@@ -1886,6 +1905,16 @@ export async function handleSandboxApiDownload({
       blob: new Blob([csv], { type: 'text/csv;charset=utf-8' }),
       contentType: 'text/csv;charset=utf-8',
       filename: 'northwind-makers-audit-log-sandbox.csv',
+      truncated: false,
+    };
+  }
+
+  if (pathname === '/api/config/export') {
+    const payload = JSON.stringify(buildSandboxPortableConfigExport(state), null, 2);
+    return {
+      blob: new Blob([payload], { type: 'application/json;charset=utf-8' }),
+      contentType: 'application/json;charset=utf-8',
+      filename: 'wlm-guild-config-northwind-makers-sandbox.json',
       truncated: false,
     };
   }

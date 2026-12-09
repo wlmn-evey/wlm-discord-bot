@@ -768,6 +768,12 @@ pub fn build_router(state: AppState) -> Router {
             "/config",
             get(routes::get_config).put(routes::update_config),
         )
+        .route("/config/export", get(routes::export_guild_config))
+        .route(
+            "/config/import/preview",
+            post(routes::preview_guild_config_import),
+        )
+        .route("/config/import", post(routes::apply_guild_config_import))
         .route("/config/bot-nickname", put(routes::update_bot_nickname))
         .route(
             "/config/test-pronoun-regex",
@@ -947,6 +953,7 @@ pub fn build_router(state: AppState) -> Router {
             "/owner/networks/{network_id}/privacy/erase/{user_id}",
             post(routes::execute_owner_network_privacy_erasure),
         )
+        .route("/owner/commands/diff", get(routes::get_owner_command_diff))
         .route(
             "/owner/sync-commands",
             post(routes::action_owner_sync_commands),

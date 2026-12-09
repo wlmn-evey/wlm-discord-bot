@@ -882,3 +882,46 @@ export function executeRehearsalGoLive(payload = {}, guildId, options = {}) {
     ...normalizeGuildOptions(guildId, options),
   });
 }
+
+// ── Slash Command Diff & Portable Guild Configuration APIs ───────────────────
+
+/**
+ * Compare compiled bot slash commands against Discord's live global registry (Bot Owner only,
+ * zero Discord writes).
+ */
+export function getOwnerCommandDiff(options = {}) {
+  return apiFetch('/api/owner/commands/diff', options);
+}
+
+/**
+ * Download a sanitized portable JSON snapshot (`wlm-guild-config-v1`) for the active server.
+ */
+export function exportGuildConfig(guildId, options = {}) {
+  return apiDownload('/api/config/export', {
+    method: 'GET',
+    filenameFallback: 'wlm-guild-config.json',
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Run a zero-write dry-run validation and diff preview for a portable guild config JSON payload.
+ */
+export function previewGuildConfigImport(payload, guildId, options = {}) {
+  return apiFetch('/api/config/import/preview', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Apply a validated portable guild config JSON payload inside a single DB transaction.
+ */
+export function applyGuildConfigImport(payload, guildId, options = {}) {
+  return apiFetch('/api/config/import', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}

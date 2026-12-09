@@ -4,6 +4,7 @@ import {
   ArrowDownTrayIcon,
   ArrowPathIcon,
   CheckCircleIcon,
+  CommandLineIcon,
   ExclamationTriangleIcon,
   GlobeAltIcon,
   PencilSquareIcon,
@@ -13,7 +14,7 @@ import {
   StarIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
-import { apiDownload, apiFetch, isAbortError } from '../api';
+import { apiDownload, apiFetch, getOwnerCommandDiff, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useGuilds } from '../context/GuildContext';
 import { useToast } from '../context/ToastContext';
@@ -88,10 +89,14 @@ export default function OwnerNetworks() {
   const [confirmNetworkErase, setConfirmNetworkErase] = useState(false);
   const [eraseExecBusy, setEraseExecBusy] = useState(false);
 
-  // Platform ops
+  // Platform ops & Slash Command Sync Preview
   const [syncingCmds, setSyncingCmds] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
+  const [loadingCmdDiff, setLoadingCmdDiff] = useState(false);
+  const [cmdDiffError, setCmdDiffError] = useState(null);
+  const [cmdDiff, setCmdDiff] = useState(null);
   const loadGuard = useAbortableRequest();
+  const cmdDiffGuard = useAbortableRequest();
 
   // Synchronous in-flight submission guards (FE-11)
   const saveNetInFlightRef = useRef(false);
@@ -99,6 +104,7 @@ export default function OwnerNetworks() {
   const assignInFlightRef = useRef(false);
   const primaryInFlightRef = useRef(false);
   const syncCmdsInFlightRef = useRef(false);
+  const cmdDiffInFlightRef = useRef(false);
   const backupInFlightRef = useRef(false);
   const erasePreviewInFlightRef = useRef(false);
   const eraseExecInFlightRef = useRef(false);
@@ -335,6 +341,27 @@ export default function OwnerNetworks() {
     }
   };
 
+  const handlePreviewCommandDiff = useCallback(async () => {
+    if (cmdDiffInFlightRef.current) return;
+    cmdDiffInFlightRef.current = true;
+    const { signal, isCurrent } = cmdDiffGuard.begin();
+    try {
+      setLoadingCmdDiff(true);
+      setCmdDiffError(null);
+      const res = await getOwnerCommandDiff({ signal });
+      if (!isCurrent()) return;
+      setCmdDiff(res);
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
+      const msg = err?.message || 'Could not load slash command diff preview.';
+      setCmdDiffError(msg);
+      toast.error(msg);
+    } finally {
+      cmdDiffInFlightRef.current = false;
+      if (isCurrent()) setLoadingCmdDiff(false);
+    }
+  }, [cmdDiffGuard, toast]);
+
   const handleSyncGlobalCommands = async () => {
     if (syncCmdsInFlightRef.current) return;
     syncCmdsInFlightRef.current = true;
@@ -342,6 +369,9 @@ export default function OwnerNetworks() {
       setSyncingCmds(true);
       const res = await apiFetch('/api/owner/sync-commands', { method: 'POST' });
       toast.success(res.message || 'Global slash commands synced across all servers.');
+      if (cmdDiff) {
+        handlePreviewCommandDiff();
+      }
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -776,6 +806,255 @@ export default function OwnerNetworks() {
             </div>
           )}
         </div>
+
+        {/* Compact Slash Command Sync Preview (Dry Run) */}
+        <section
+          aria-label="Slash command sync preview"
+          className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line bg-card"
+        >
+          <div className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <CommandLineIcon
+                className="h-5 w-5 text-accent-ink shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="font-display text-sm font-bold text-ink">
+                    Slash Command Sync Preview
+                  </h2>
+                  {cmdDiff && !cmdDiff.bot_connected && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
+                      <ExclamationTriangleIcon className="h-3 w-3" aria-hidden="true" />
+                      Bot Offline
+                    </span>
+                  )}
+                  {cmdDiff?.bot_connected && cmdDiff.diff?.summary && (
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold border ${
+                        cmdDiff.diff.summary.in_sync
+                          ? 'bg-sage-bg text-sage-ink border-sage-border'
+                          : 'bg-ochre-bg text-ochre-ink border-ochre-border'
+                      }`}
+                    >
+                      {cmdDiff.diff.summary.in_sync ? (
+                        <>
+                          <CheckCircleIcon className="h-3 w-3" aria-hidden="true" />
+                          In Sync
+                        </>
+                      ) : (
+                        <>
+                          <ExclamationTriangleIcon className="h-3 w-3" aria-hidden="true" />
+                          Updates Pending
+                        </>
+                      )}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-ink-secondary mt-0.5">
+                  Compare compiled bot commands against Discord&apos;s live global registry without
+                  writing any changes.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={loadingCmdDiff}
+                onClick={handlePreviewCommandDiff}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line disabled:opacity-50"
+              >
+                <ArrowPathIcon
+                  className={`h-3.5 w-3.5 ${loadingCmdDiff ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                {loadingCmdDiff ? 'Checking Live Commands...' : 'Preview Diff (Dry Run)'}
+              </button>
+              {cmdDiff?.bot_connected && cmdDiff.diff && !cmdDiff.diff.summary.in_sync && (
+                <button
+                  type="button"
+                  disabled={syncingCmds}
+                  onClick={handleSyncGlobalCommands}
+                  className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+                >
+                  {syncingCmds ? 'Syncing...' : 'Sync Global Commands'}
+                </button>
+              )}
+              {cmdDiff && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCmdDiff(null);
+                    setCmdDiffError(null);
+                  }}
+                  className="text-xs font-semibold text-ink-muted hover:text-ink px-1.5"
+                >
+                  Hide
+                </button>
+              )}
+            </div>
+          </div>
+
+          {cmdDiffError && (
+            <div
+              role="alert"
+              className="px-5 py-3 bg-clay-bg text-xs text-clay-ink flex items-center justify-between gap-2"
+            >
+              <span>{cmdDiffError}</span>
+              <button
+                type="button"
+                onClick={handlePreviewCommandDiff}
+                className="wlm-pressable px-2.5 py-1 rounded-lg bg-clay-fill text-on-accent font-semibold"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {cmdDiff && !cmdDiff.bot_connected && (
+            <div className="px-5 py-3 bg-ochre-bg/55 text-xs text-ochre-ink flex flex-wrap items-center justify-between gap-2">
+              <span>
+                {cmdDiff.notice ||
+                  'Discord bot is currently offline. Reconnect the bot to compare compiled commands against Discord.'}
+              </span>
+              <span className="font-mono text-ink-secondary tabular-nums">
+                {formatNumber(cmdDiff.compiled_count)} compiled locally
+              </span>
+            </div>
+          )}
+
+          {cmdDiff?.bot_connected && cmdDiff.diff && (
+            <div className="divide-y divide-line">
+              <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-line bg-inset/20 text-xs">
+                <div className="px-4 py-2.5">
+                  <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-ink-muted block">
+                    + Added
+                  </span>
+                  <span
+                    className={`font-mono text-base font-bold tabular-nums ${
+                      cmdDiff.diff.summary.added_count > 0 ? 'text-sage-ink' : 'text-ink'
+                    }`}
+                  >
+                    {formatNumber(cmdDiff.diff.summary.added_count)}
+                  </span>
+                </div>
+                <div className="px-4 py-2.5">
+                  <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-ink-muted block">
+                    ~ Changed
+                  </span>
+                  <span
+                    className={`font-mono text-base font-bold tabular-nums ${
+                      cmdDiff.diff.summary.changed_count > 0 ? 'text-ochre-ink' : 'text-ink'
+                    }`}
+                  >
+                    {formatNumber(cmdDiff.diff.summary.changed_count)}
+                  </span>
+                </div>
+                <div className="px-4 py-2.5">
+                  <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-ink-muted block">
+                    - Removed
+                  </span>
+                  <span
+                    className={`font-mono text-base font-bold tabular-nums ${
+                      cmdDiff.diff.summary.removed_count > 0 ? 'text-clay-ink' : 'text-ink'
+                    }`}
+                  >
+                    {formatNumber(cmdDiff.diff.summary.removed_count)}
+                  </span>
+                </div>
+                <div className="px-4 py-2.5">
+                  <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-ink-muted block">
+                    = Unchanged
+                  </span>
+                  <span className="font-mono text-base font-bold text-ink tabular-nums">
+                    {formatNumber(cmdDiff.diff.summary.unchanged_count)}
+                  </span>
+                </div>
+              </div>
+
+              {cmdDiff.diff.summary.in_sync ? (
+                <div className="px-5 py-3 bg-sage-bg/45 text-xs text-sage-ink flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    All {formatNumber(cmdDiff.diff.summary.compiled_count)} compiled commands match
+                    Discord&apos;s live global registry.
+                  </span>
+                  <span className="text-ink-muted">
+                    Checked <TimeDisplay value={cmdDiff.checked_at} />
+                  </span>
+                </div>
+              ) : (
+                <div className="px-5 py-3.5 space-y-3 text-xs bg-card">
+                  {cmdDiff.diff.added?.length > 0 && (
+                    <div className="space-y-1">
+                      <p className="font-semibold text-sage-ink">
+                        + Added ({formatNumber(cmdDiff.diff.added.length)})
+                      </p>
+                      <ul className="space-y-1 font-mono text-[11px] text-ink-secondary">
+                        {cmdDiff.diff.added.map((entry) => (
+                          <li key={`add-${entry.kind}-${entry.name}`}>
+                            <span className="text-sage-ink font-semibold">
+                              +{entry.kind === 'chat_input' ? ` /${entry.name}` : ` ${entry.name}`}
+                            </span>
+                            {entry.description ? ` : ${entry.description}` : ''}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {cmdDiff.diff.changed?.length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="font-semibold text-ochre-ink">
+                        ~ Changed ({formatNumber(cmdDiff.diff.changed.length)})
+                      </p>
+                      <div className="divide-y divide-line border border-line rounded-lg overflow-hidden bg-canvas">
+                        {cmdDiff.diff.changed.map((entry) => (
+                          <div key={`chg-${entry.kind}-${entry.name}`} className="px-3 py-2 space-y-1">
+                            <p className="font-mono font-semibold text-ink">
+                              ~ {entry.kind === 'chat_input' ? `/${entry.name}` : entry.name}
+                            </p>
+                            <ul className="space-y-0.5 font-mono text-[11px] text-ink-secondary">
+                              {(entry.changes || []).map((chg, idx) => (
+                                <li key={`${entry.name}-${chg.field}-${idx}`}>
+                                  <span className="text-accent-ink">{chg.field}</span>:{' '}
+                                  {chg.before ?? 'none'} → {chg.after ?? 'removed'}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {cmdDiff.diff.removed?.length > 0 && (
+                    <div className="space-y-1">
+                      <p className="font-semibold text-clay-ink">
+                        - Removed ({formatNumber(cmdDiff.diff.removed.length)})
+                      </p>
+                      <ul className="space-y-1 font-mono text-[11px] text-ink-secondary">
+                        {cmdDiff.diff.removed.map((entry) => (
+                          <li key={`rem-${entry.kind}-${entry.name}`}>
+                            <span className="text-clay-ink font-semibold">
+                              -{entry.kind === 'chat_input' ? ` /${entry.name}` : ` ${entry.name}`}
+                            </span>
+                            {entry.description ? ` : ${entry.description}` : ''}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  <p className="text-[11px] text-ink-muted">
+                    Checked <TimeDisplay value={cmdDiff.checked_at} />. Dry run only: no changes
+                    have been pushed to Discord yet.
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
 
         {error && (
           <div
