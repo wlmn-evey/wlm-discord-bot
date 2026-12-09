@@ -48,7 +48,7 @@ serenity = { git = "https://github.com/serenity-rs/serenity", branch = "next", d
     "rustls_backend",
     "utils",
 ] }
-sha2 = "0.10"
+sha2 = "0.11"
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "migrate", "chrono"] }
 subtle = "2"
 thiserror = "2"
