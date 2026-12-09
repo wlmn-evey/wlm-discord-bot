@@ -1,3 +1,6 @@
+import { isSandboxGuildId } from './sandbox/constants';
+import { SandboxHttpError, handleSandboxApiFetch } from './sandbox/sandboxEngine';
+
 export class ApiError extends Error {
   constructor(message, { status = null, code = null, retryAfter = null, data = null } = {}) {
     super(message);
@@ -349,6 +352,37 @@ export async function apiFetch(path, options = {}) {
 
   const { resolvedPath, headerGuildId } = resolveApiPath(path, { guildId, skipGuildScope });
 
+  const pathGuildMatch = resolvedPath.match(/^\/api\/guilds\/(\d{15,22})(?:\/|\?|$)/);
+  const sandboxTargetId = headerGuildId || pathGuildMatch?.[1] || null;
+  if (isSandboxGuildId(sandboxTargetId)) {
+    let parsedBody = rest.body;
+    if (typeof rest.body === 'string' && rest.body.trim()) {
+      try {
+        parsedBody = JSON.parse(rest.body);
+      } catch {
+        parsedBody = rest.body;
+      }
+    }
+    try {
+      return await handleSandboxApiFetch({
+        path,
+        resolvedPath,
+        method: rest.method || 'GET',
+        body: parsedBody,
+        signal: rest.signal,
+      });
+    } catch (err) {
+      if (err instanceof SandboxHttpError) {
+        throw new ApiError(err.message, {
+          status: err.status,
+          code: err.code,
+          data: err.data,
+        });
+      }
+      throw err;
+    }
+  }
+
   const mergedHeaders = {
     'X-Requested-With': 'fetch',
     ...(headerGuildId ? { 'X-WLM-Guild-Id': headerGuildId } : {}),
@@ -643,6 +677,135 @@ export function saveXpLevelReward(payload, guildId, options = {}) {
 export function deleteXpLevelReward(level, guildId, options = {}) {
   return apiFetch(`/api/xp/level-rewards/${encodeURIComponent(level)}`, {
     method: 'DELETE',
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+// ── Rehearsal Mode & Zero-Risk Onboarding APIs ───────────────────────────────
+
+/**
+ * Fetch current Rehearsal Mode status, staged plan counts, Quiet Observation
+ * shadow summary, and Go-Live readiness checks.
+ */
+export function getRehearsalStatus(guildId, options = {}) {
+  return apiFetch('/api/rehearsal/status', normalizeGuildOptions(guildId, options));
+}
+
+/**
+ * Toggle Rehearsal Mode on or off (`{ enabled: boolean }`).
+ */
+export function setRehearsalMode(enabled, guildId, options = {}) {
+  return apiFetch('/api/rehearsal/mode', {
+    method: 'PUT',
+    body: JSON.stringify({ enabled: Boolean(enabled) }),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * List all staged categories, roles, channels, and panels for the active server.
+ */
+export function getRehearsalStaged(guildId, options = {}) {
+  return apiFetch('/api/rehearsal/staged', normalizeGuildOptions(guildId, options));
+}
+
+/**
+ * Stage a category, channel, role, or starter panel without touching Discord.
+ */
+export function stageRehearsalAction(payload, guildId, options = {}) {
+  return apiFetch('/api/rehearsal/staged', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Remove a single staged item from the Rehearsal Plan.
+ */
+export function deleteRehearsalStaged(id, guildId, options = {}) {
+  return apiFetch(`/api/rehearsal/staged/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Clear all staged items from the Rehearsal Plan.
+ */
+export function clearRehearsalStaged(guildId, options = {}) {
+  return apiFetch('/api/rehearsal/staged', {
+    method: 'DELETE',
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Run a zero-write dry-run of pronoun enforcement, missed-join reconciliation,
+ * and Welcome Wagon sweeps using current or draft settings.
+ */
+export function simulateRehearsalSweeps(payload = {}, guildId, options = {}) {
+  return apiFetch('/api/rehearsal/simulate/sweeps', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Simulate a single real member, built-in persona, or custom member across
+ * onboarding, enforcement, supporter claim, and command-access scenarios.
+ */
+export function simulateRehearsalMember(payload = {}, guildId, options = {}) {
+  return apiFetch('/api/rehearsal/simulate/member', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Fetch paginated, filterable Quiet Observation Shadow Log events.
+ */
+export function getRehearsalEvents(params = {}, guildId, options = {}) {
+  if (typeof params === 'string') {
+    return apiFetch('/api/rehearsal/events', normalizeGuildOptions(params, options));
+  }
+  const query = new URLSearchParams();
+  if (params && typeof params === 'object') {
+    for (const key of ['event_type', 'severity', 'q', 'limit', 'offset']) {
+      const val = params[key];
+      if (val !== undefined && val !== null && String(val).trim() !== '') {
+        query.set(key, String(val));
+      }
+    }
+  }
+  const qs = query.toString();
+  return apiFetch(
+    `/api/rehearsal/events${qs ? `?${qs}` : ''}`,
+    normalizeGuildOptions(guildId, options)
+  );
+}
+
+/**
+ * Clear all Quiet Observation Shadow Log events for the active server.
+ */
+export function clearRehearsalEvents(guildId, options = {}) {
+  return apiFetch('/api/rehearsal/events', {
+    method: 'DELETE',
+    ...normalizeGuildOptions(guildId, options),
+  });
+}
+
+/**
+ * Execute guided, dependency-ordered Go Live (staged categories -> roles ->
+ * channels -> setting bindings -> instant grandfathering cutoff -> panels ->
+ * exit Rehearsal Mode).
+ */
+export function executeRehearsalGoLive(payload = {}, guildId, options = {}) {
+  return apiFetch('/api/rehearsal/go-live', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
     ...normalizeGuildOptions(guildId, options),
   });
 }

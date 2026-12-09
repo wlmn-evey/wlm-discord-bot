@@ -1,6 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch, isAbortError, setActiveGuildId } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
+import { SANDBOX_GUILD_ID, isSandboxGuildId } from '../sandbox/constants';
+import { getSandboxGuildSummary, subscribeSandboxChanges } from '../sandbox/sandboxEngine';
 import { GuildContext } from './GuildContext';
 
 const LAST_GUILD_STORAGE_KEY = 'wlm_last_guild_id';
@@ -8,7 +10,10 @@ const LAST_GUILD_STORAGE_KEY = 'wlm_last_guild_id';
 function readStoredGuildId() {
   try {
     const raw = window.localStorage.getItem(LAST_GUILD_STORAGE_KEY);
-    return raw && /^\d{15,22}$/.test(raw) ? raw : null;
+    if (!raw || !/^\d{15,22}$/.test(raw) || isSandboxGuildId(raw)) {
+      return null;
+    }
+    return raw;
   } catch {
     return null;
   }
@@ -17,6 +22,8 @@ function readStoredGuildId() {
 function persistStoredGuildId(guildId) {
   try {
     if (guildId && /^\d{15,22}$/.test(String(guildId))) {
+      // Never overwrite the user's real last-opened server with the Sandbox ID.
+      if (isSandboxGuildId(guildId)) return;
       window.localStorage.setItem(LAST_GUILD_STORAGE_KEY, String(guildId));
     } else {
       window.localStorage.removeItem(LAST_GUILD_STORAGE_KEY);
@@ -33,10 +40,25 @@ export function GuildProvider({ user, enabled, children }) {
   const [botClientId, setBotClientId] = useState(() => user?.bot_client_id || null);
   const [allowlistEnabled, setAllowlistEnabled] = useState(() => Boolean(user?.allowlist_enabled));
   const [selectedGuildId, setSelectedGuildIdState] = useState(() => readStoredGuildId());
+  const [sandboxGuild, setSandboxGuild] = useState(() => getSandboxGuildSummary());
   const [loading, setLoading] = useState(false);
   const [loadedOnce, setLoadedOnce] = useState(false);
   const [error, setError] = useState(null);
   const guildsGuard = useAbortableRequest();
+  const selectedGuildIdRef = useRef(selectedGuildId);
+  selectedGuildIdRef.current = selectedGuildId;
+
+  // Keep sandbox guild descriptor synced with in-browser Sandbox state mutations
+  useEffect(() => {
+    setSandboxGuild(getSandboxGuildSummary());
+    return subscribeSandboxChanges(({ summary }) => {
+      if (summary) {
+        setSandboxGuild(summary);
+      } else {
+        setSandboxGuild(getSandboxGuildSummary());
+      }
+    });
+  }, []);
 
   // Sync immediate seed values whenever `user` changes (e.g., fresh login)
   useEffect(() => {
@@ -53,6 +75,7 @@ export function GuildProvider({ user, enabled, children }) {
   }, [user]);
 
   const refreshGuilds = useCallback(async () => {
+    setSandboxGuild(getSandboxGuildSummary());
     if (!enabled) return null;
     const { signal, isCurrent } = guildsGuard.begin();
     try {
@@ -67,7 +90,9 @@ export function GuildProvider({ user, enabled, children }) {
       setBotClientId(data.bot_client_id || null);
       setAllowlistEnabled(Boolean(data.allowlist_enabled));
       setSelectedGuildIdState((prev) =>
-        prev && nextConnected.some((g) => g.guild_id === prev) ? prev : null
+        prev && (isSandboxGuildId(prev) || nextConnected.some((g) => g.guild_id === prev))
+          ? prev
+          : null
       );
       setLoadedOnce(true);
       setError(null);
@@ -91,8 +116,9 @@ export function GuildProvider({ user, enabled, children }) {
       guildsGuard.abort();
       setConnectedGuilds([]);
       setInvitableGuilds([]);
-      setSelectedGuildIdState(null);
-      setActiveGuildId(null);
+      const keepSandbox = isSandboxGuildId(selectedGuildIdRef.current);
+      setSelectedGuildIdState((prev) => (isSandboxGuildId(prev) ? prev : null));
+      setActiveGuildId(keepSandbox ? SANDBOX_GUILD_ID : null);
       setLoadedOnce(false);
       setError(null);
     }
@@ -105,8 +131,21 @@ export function GuildProvider({ user, enabled, children }) {
         : null;
     setActiveGuildId(normalized);
     setSelectedGuildIdState(normalized);
-    if (normalized) {
+    if (normalized && !isSandboxGuildId(normalized)) {
       persistStoredGuildId(normalized);
+    }
+  }, []);
+
+  const enterSandbox = useCallback(() => {
+    setSandboxGuild(getSandboxGuildSummary());
+    setActiveGuildId(SANDBOX_GUILD_ID);
+    setSelectedGuildIdState(SANDBOX_GUILD_ID);
+  }, []);
+
+  const exitSandbox = useCallback(() => {
+    setSelectedGuildIdState((prev) => (isSandboxGuildId(prev) ? null : prev));
+    if (isSandboxGuildId(selectedGuildIdRef.current)) {
+      setActiveGuildId(null);
     }
   }, []);
 
@@ -125,10 +164,14 @@ export function GuildProvider({ user, enabled, children }) {
     return connectedGuilds[0].guild_id;
   }, [connectedGuilds, primaryGuildId]);
 
-  const activeGuild = useMemo(
-    () => connectedGuilds.find((g) => g.guild_id === selectedGuildId) || null,
-    [connectedGuilds, selectedGuildId]
-  );
+  const isSandboxActive = isSandboxGuildId(selectedGuildId);
+
+  const activeGuild = useMemo(() => {
+    if (isSandboxActive) {
+      return sandboxGuild;
+    }
+    return connectedGuilds.find((g) => g.guild_id === selectedGuildId) || null;
+  }, [connectedGuilds, selectedGuildId, isSandboxActive, sandboxGuild]);
 
   const value = useMemo(
     () => ({
@@ -140,11 +183,15 @@ export function GuildProvider({ user, enabled, children }) {
       isBotOwner: Boolean(user?.is_bot_owner),
       selectedGuildId,
       activeGuild,
+      isSandboxActive,
+      sandboxGuild,
       loading,
       loadedOnce,
       guildsLoaded: loadedOnce,
       error,
       selectGuild,
+      enterSandbox,
+      exitSandbox,
       resolveDefaultGuildId,
       refreshGuilds,
     }),
@@ -157,10 +204,14 @@ export function GuildProvider({ user, enabled, children }) {
       user?.is_bot_owner,
       selectedGuildId,
       activeGuild,
+      isSandboxActive,
+      sandboxGuild,
       loading,
       loadedOnce,
       error,
       selectGuild,
+      enterSandbox,
+      exitSandbox,
       resolveDefaultGuildId,
       refreshGuilds,
     ]

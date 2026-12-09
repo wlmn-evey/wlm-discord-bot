@@ -50,6 +50,7 @@ export default function RolePicker({
   disabled = false,
   allowClear = true,
   allowCreate = true,
+  forceLive = false,
   preset = 'custom',
   bindToSetting = false,
   suggestedId = null,
@@ -61,6 +62,7 @@ export default function RolePicker({
 }) {
   const rawMeta = useGuildMetadata();
   const meta = useMemo(() => readSafeGuildMetadata(rawMeta), [rawMeta]);
+  const isRehearsal = Boolean(rawMeta?.rehearsalMode && !forceLive);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createSeedName, setCreateSeedName] = useState('');
@@ -169,13 +171,13 @@ export default function RolePicker({
         };
       }
       const manageable = isRoleManageableByBot(role, meta.botTopPosition);
-      const warnHierarchy = mustBeManageable && !manageable;
+      const warnHierarchy = mustBeManageable && !manageable && !role.is_staged;
       return {
         value: idStr,
         label: `@${role.name}`,
         dotColor: roleColorHex(role.color),
-        badge: warnHierarchy ? 'Above bot role' : null,
-        tone: warnHierarchy ? 'warning' : 'default',
+        badge: role.is_staged ? 'Staged' : warnHierarchy ? 'Above bot role' : null,
+        tone: role.is_staged || warnHierarchy ? 'warning' : 'default',
       };
     });
   }, [multiple, selectedValues, roleMap, meta.botConnected, meta.botTopPosition, mustBeManageable]);
@@ -185,7 +187,7 @@ export default function RolePicker({
     return selectedValues
       .filter((idStr) => !extraOptionMap.has(idStr))
       .map((idStr) => roleMap.get(idStr))
-      .filter((role) => role && !isRoleManageableByBot(role, meta.botTopPosition));
+      .filter((role) => role && !role.is_staged && !isRoleManageableByBot(role, meta.botTopPosition));
   }, [mustBeManageable, meta.botConnected, selectedValues, extraOptionMap, roleMap, meta.botTopPosition]);
 
   const colorShadowInfo = useMemo(() => {
@@ -218,6 +220,12 @@ export default function RolePicker({
     return null;
   }, [showColorShadowWarning, multiple, value, extraOptionMap, roleMap, meta.botConnected, filteredRoles]);
 
+  const singleStagedRole = useMemo(() => {
+    if (multiple || !value) return null;
+    const role = roleMap.get(String(value));
+    return role?.is_staged ? role : null;
+  }, [multiple, value, roleMap]);
+
   const headerStatus = useMemo(() => {
     if (unmanageableSelected.length > 0) {
       return (
@@ -227,8 +235,15 @@ export default function RolePicker({
         </span>
       );
     }
+    if (singleStagedRole) {
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
+          Staged for Go Live
+        </span>
+      );
+    }
     return null;
-  }, [unmanageableSelected]);
+  }, [unmanageableSelected, singleStagedRole]);
 
   const canBotCreateRoles =
     meta.botConnected &&
@@ -243,6 +258,23 @@ export default function RolePicker({
   const createAction = useMemo(() => {
     if (!allowCreate || disabled) return null;
     const defaultCreateName = resolvedPreset.name || 'New Role';
+    if (isRehearsal) {
+      return {
+        label: `+ Stage @${defaultCreateName} in Rehearsal Plan`,
+        queryLabel: (typed) => `+ Stage @${typed.replace(/^@+/, '')} in Rehearsal Plan`,
+        disabled: false,
+        disabledReason: '',
+        note:
+          meta.botPermissions?.manage_roles === false
+            ? 'Will need Manage Roles when you Go Live.'
+            : '',
+        tone: 'rehearsal',
+        onTrigger: (typed) => {
+          setCreateSeedName((typed || '').replace(/^@+/, ''));
+          setCreateOpen(true);
+        },
+      };
+    }
     return {
       label: `Let the bot create & set up @${defaultCreateName}`,
       queryLabel: (typed) => `Let the bot create "@${typed.replace(/^@+/, '')}"`,
@@ -253,7 +285,15 @@ export default function RolePicker({
         setCreateOpen(true);
       },
     };
-  }, [allowCreate, disabled, resolvedPreset.name, canBotCreateRoles, createDisabledReason]);
+  }, [
+    allowCreate,
+    disabled,
+    resolvedPreset.name,
+    isRehearsal,
+    meta.botPermissions?.manage_roles,
+    canBotCreateRoles,
+    createDisabledReason,
+  ]);
 
   const handleProvisioned = (role, res) => {
     if (!role?.id) return;
@@ -311,6 +351,11 @@ export default function RolePicker({
                 />
               )}
               <span className="font-medium text-ink truncate">{opt.label}</span>
+              {opt.role?.is_staged && (
+                <span className="shrink-0 px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
+                  Staged
+                </span>
+              )}
             </span>
           );
         }}
@@ -327,12 +372,17 @@ export default function RolePicker({
               <span className="truncate">{opt.label}</span>
             </span>
             <span className="inline-flex items-center gap-1.5 shrink-0">
+              {opt.role?.is_staged && (
+                <span className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
+                  Staged
+                </span>
+              )}
               {opt.role && typeof opt.role.member_count === 'number' && opt.role.member_count > 0 && (
                 <span className="font-mono text-[10px] text-ink-muted tabular-nums">
                   {formatNumber(opt.role.member_count)}
                 </span>
               )}
-              {mustBeManageable && opt.role && !opt.manageable && (
+              {mustBeManageable && opt.role && !opt.role.is_staged && !opt.manageable && (
                 <span
                   title="This role sits at or above the bot's highest role in Discord."
                   className="px-1.5 py-0.5 rounded font-mono text-[10px] bg-ochre-bg text-ochre-ink border border-ochre-border"
@@ -383,6 +433,7 @@ export default function RolePicker({
         preset={preset}
         initialName={createSeedName}
         bindToSetting={bindToSetting}
+        forceLive={forceLive}
         onClose={() => setCreateOpen(false)}
         onCreated={handleProvisioned}
       />

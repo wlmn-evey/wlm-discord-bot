@@ -2,7 +2,9 @@ import React, { useEffect, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowPathIcon,
+  ArrowRightIcon,
   ArrowTopRightOnSquareIcon,
+  BeakerIcon,
   CheckCircleIcon,
   Cog6ToothIcon,
   ExclamationTriangleIcon,
@@ -13,6 +15,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { useGuilds } from '../context/GuildContext';
 import { useToast } from '../context/ToastContext';
+import { SANDBOX_GUILD_ID } from '../sandbox/constants';
 import { formatNumber, safeHttpsUrl } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
@@ -279,6 +282,48 @@ export default function ServerPicker() {
         </div>
       )}
 
+      {/* Interactive 2,500-Member Sandbox Entry Card */}
+      <section
+        aria-label="Try a 2,500-Member Sandbox Server"
+        className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line"
+      >
+        <div className="bg-card p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div className="flex items-start gap-3.5 min-w-0">
+            <span className="h-11 w-11 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink flex items-center justify-center shrink-0">
+              <BeakerIcon className="h-5 w-5" aria-hidden="true" />
+            </span>
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-display text-base font-bold text-ink">
+                  Try a 2,500-Member Sandbox Server
+                </h2>
+                <span className="inline-flex items-center px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
+                  Rehearsal Sandbox
+                </span>
+              </div>
+              <p className="font-mono text-xs text-ink-muted">
+                Northwind Makers · 2,500 members · Zero Discord risk
+              </p>
+              <p className="text-sm text-ink-secondary leading-relaxed max-w-2xl">
+                Walk through Smart Discovery, Stage 0 Preflight, Staged Setup Plans, and the
+                2,500-member Sweep Simulator in your browser before connecting or changing any live
+                Discord server.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Link
+              to={`/g/${SANDBOX_GUILD_ID}/configuration`}
+              className="wlm-pressable inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
+            >
+              <span>Launch 2,500-Member Sandbox</span>
+              <ArrowRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
+          </div>
+        </div>
+      </section>
+
       {/* Connected Servers Ledger */}
       <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
         <div className="px-5 py-3.5 bg-inset/35 flex items-center justify-between gap-2">
@@ -350,6 +395,13 @@ export default function ServerPicker() {
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
                           <SparklesIcon className="h-3.5 w-3.5" aria-hidden="true" />
                           Needs Setup
+                        </span>
+                      )}
+
+                      {g.rehearsal_mode && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
+                          <BeakerIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                          Rehearsal
                         </span>
                       )}
 

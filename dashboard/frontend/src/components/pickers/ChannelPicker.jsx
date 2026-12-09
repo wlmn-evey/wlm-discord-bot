@@ -66,6 +66,7 @@ export default function ChannelPicker({
   disabled = false,
   allowClear = true,
   allowCreate = true,
+  forceLive = false,
   preset = 'custom',
   bindToSetting = false,
   provisionContext = null,
@@ -78,6 +79,7 @@ export default function ChannelPicker({
 }) {
   const rawMeta = useGuildMetadata();
   const meta = useMemo(() => readSafeGuildMetadata(rawMeta), [rawMeta]);
+  const isRehearsal = Boolean(rawMeta?.rehearsalMode && !forceLive);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createSeedName, setCreateSeedName] = useState('');
@@ -173,6 +175,14 @@ export default function ChannelPicker({
         };
       }
       const st = evaluateChannelStatus(ch, requiredPermissions);
+      if (ch.is_staged) {
+        return {
+          value: idStr,
+          label: `${getChannelPrefix(ch.kind)}${ch.name}`,
+          badge: 'Staged',
+          tone: 'warning',
+        };
+      }
       return {
         value: idStr,
         label: `${getChannelPrefix(ch.kind)}${ch.name}`,
@@ -184,15 +194,25 @@ export default function ChannelPicker({
 
   const singleStatus = useMemo(() => {
     if (multiple || !value) return null;
+    const ch = channelMap.get(String(value));
+    if (ch?.is_staged) {
+      return { status: 'staged', label: 'Staged for Go Live', tone: 'warning' };
+    }
     if (!meta.botConnected) {
       return { status: 'offline', label: 'Bot offline', tone: 'warning' };
     }
-    const ch = channelMap.get(String(value));
     return evaluateChannelStatus(ch, requiredPermissions);
   }, [multiple, value, meta.botConnected, channelMap, requiredPermissions]);
 
   const headerStatus = useMemo(() => {
     if (!singleStatus) return null;
+    if (singleStatus.status === 'staged') {
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
+          Staged for Go Live
+        </span>
+      );
+    }
     if (singleStatus.status === 'ok') {
       return (
         <span className="inline-flex items-center gap-1 text-xs font-medium text-sage-ink">
@@ -232,6 +252,26 @@ export default function ChannelPicker({
     const defaultCreateName = resolvedPreset.name || 'new-channel';
     const targetKind = allowedKinds[0] || 'text';
     const labelPrefix = targetKind === 'forum' ? '💬' : '#';
+    if (isRehearsal) {
+      return {
+        label: `+ Stage ${labelPrefix}${defaultCreateName} in Rehearsal Plan`,
+        queryLabel: (typed) => {
+          const clean = normalizeDiscordChannelName(typed, targetKind) || typed;
+          return `+ Stage ${labelPrefix}${clean} in Rehearsal Plan`;
+        },
+        disabled: false,
+        disabledReason: '',
+        note:
+          meta.botPermissions?.manage_channels === false
+            ? 'Will need Manage Channels when you Go Live.'
+            : '',
+        tone: 'rehearsal',
+        onTrigger: (typed) => {
+          setCreateSeedName(typed || '');
+          setCreateOpen(true);
+        },
+      };
+    }
     return {
       label: `Let the bot set up ${labelPrefix}${defaultCreateName}`,
       queryLabel: (typed) => {
@@ -245,7 +285,16 @@ export default function ChannelPicker({
         setCreateOpen(true);
       },
     };
-  }, [allowCreate, disabled, resolvedPreset.name, allowedKinds, canBotCreateChannels, createDisabledReason]);
+  }, [
+    allowCreate,
+    disabled,
+    resolvedPreset.name,
+    allowedKinds,
+    isRehearsal,
+    meta.botPermissions?.manage_channels,
+    canBotCreateChannels,
+    createDisabledReason,
+  ]);
 
   const handleProvisioned = (channel, res) => {
     if (!channel?.id) return;
@@ -309,6 +358,11 @@ export default function ChannelPicker({
           return (
             <span className="inline-flex items-center gap-1.5 min-w-0">
               <span className="font-medium text-ink truncate">{opt.label}</span>
+              {opt.channel?.is_staged && (
+                <span className="shrink-0 px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
+                  Staged
+                </span>
+              )}
               {opt.channel?.parent_name && (
                 <span className="text-[11px] text-ink-muted truncate hidden sm:inline">
                   ({opt.channel.parent_name})
@@ -320,16 +374,23 @@ export default function ChannelPicker({
         renderOption={(opt) => (
           <div className="flex items-center justify-between gap-2 min-w-0">
             <span className="truncate">{opt.label}</span>
-            {opt.status && opt.status.status !== 'ok' && (
-              <span
-                className={`shrink-0 px-1.5 py-0.5 rounded font-mono text-[10px] border ${
-                  opt.status.tone === 'danger'
-                    ? 'bg-clay-bg text-clay-ink border-clay-border'
-                    : 'bg-ochre-bg text-ochre-ink border-ochre-border'
-                }`}
-              >
-                {opt.status.label}
+            {opt.channel?.is_staged ? (
+              <span className="shrink-0 px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
+                Staged
               </span>
+            ) : (
+              opt.status &&
+              opt.status.status !== 'ok' && (
+                <span
+                  className={`shrink-0 px-1.5 py-0.5 rounded font-mono text-[10px] border ${
+                    opt.status.tone === 'danger'
+                      ? 'bg-clay-bg text-clay-ink border-clay-border'
+                      : 'bg-ochre-bg text-ochre-ink border-ochre-border'
+                  }`}
+                >
+                  {opt.status.label}
+                </span>
+              )
             )}
           </div>
         )}
@@ -350,6 +411,7 @@ export default function ChannelPicker({
         allowedKinds={allowedKinds}
         bindToSetting={bindToSetting}
         provisionContext={provisionContext}
+        forceLive={forceLive}
         onClose={() => setCreateOpen(false)}
         onCreated={handleProvisioned}
       />

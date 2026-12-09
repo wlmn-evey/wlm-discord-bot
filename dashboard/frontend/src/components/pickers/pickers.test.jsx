@@ -1,11 +1,17 @@
 import React, { useState } from 'react';
+import { MemoryRouter } from 'react-router-dom';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '../../api';
+import { GuildContext, useGuilds } from '../../context/GuildContext';
+import { GuildProvider } from '../../context/GuildProvider';
 import { GuildMetadataContext } from '../../context/GuildMetadataContext';
 import { GuildMetadataProvider } from '../../context/GuildMetadataProvider';
 import { ToastProvider } from '../../context/ToastProvider';
+import { PreferencesProvider } from '../../context/PreferencesProvider';
+import ServerPicker from '../../pages/ServerPicker';
+import { SANDBOX_GUILD_ID, resetSandboxState } from '../../sandbox';
 import {
   CategoryPicker,
   ChannelPicker,
@@ -765,5 +771,267 @@ describe('InlineProvisionModal & GuildMetadataProvider optimistic upsert', () =>
 
     expect(within(dialog).getByLabelText('Channel Name')).toHaveValue('custom-audit-feed');
     expect(within(dialog).getByLabelText('Channel Topic (optional)')).toHaveValue('My custom topic');
+  });
+});
+
+describe('Rehearsal Mode staged pickers, GuildProvider sandbox, and ServerPicker', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    resetSandboxState();
+  });
+
+  afterEach(() => {
+    api.setActiveGuildId(null);
+    vi.restoreAllMocks();
+  });
+
+  it('stages a channel in Rehearsal Mode, shows calm ochre Staged badges, and allows staging with missing Manage Channels', async () => {
+    const user = userEvent.setup();
+    api.setActiveGuildId('999999999999999999');
+
+    vi.spyOn(api, 'getGuildMetadata').mockResolvedValue({
+      bot_connected: true,
+      guild_id: '999999999999999999',
+      guild_name: 'Existing Community',
+      bot_permissions: { manage_channels: false, manage_roles: false },
+      bot_top_role_position: 15,
+      has_community: true,
+      rehearsal_mode: true,
+      rehearsal_started_at: '2026-12-08T00:00:00Z',
+      staged_actions: [],
+      channels: MOCK_CHANNELS,
+      roles: MOCK_ROLES,
+    });
+
+    const stageSpy = vi.spyOn(api, 'stageRehearsalAction').mockResolvedValue({
+      ok: true,
+      staged_action: {
+        id: 'stg-1',
+        synthetic_id: 'staged:stg-1',
+        action_type: 'create_channel',
+        purpose: 'flag_alert',
+        setting_key: 'flag_alert_channel_id',
+        display_name: '#flag-alerts',
+        kind: 'text',
+        payload: { name: 'flag-alerts', kind: 'text', privacy_preset: 'staff_only' },
+        preview_summary: 'Creates private staff text channel #flag-alerts.',
+        status: 'staged',
+      },
+      channel: {
+        id: 'staged:stg-1',
+        staged_action_id: 'stg-1',
+        is_staged: true,
+        name: 'flag-alerts',
+        kind: 'text',
+        bot_can_view: true,
+        bot_can_send: true,
+      },
+      warnings: [],
+    });
+
+    const provisionSpy = vi.spyOn(api, 'provisionChannel');
+
+    function RehearsalHarness() {
+      const [val, setVal] = useState('');
+      return (
+        <GuildMetadataProvider enabled guildId="999999999999999999" botOnline>
+          <ChannelPicker
+            id="rehearsal-flag-ch"
+            label="Flag Alerts Channel"
+            value={val}
+            onChange={setVal}
+            preset="flag_alert"
+            bindToSetting
+          />
+          <div data-testid="staged-val">{val}</div>
+        </GuildMetadataProvider>
+      );
+    }
+
+    render(
+      <ToastProvider>
+        <RehearsalHarness />
+      </ToastProvider>
+    );
+
+    await waitFor(() => {
+      expect(api.getGuildMetadata).toHaveBeenCalledTimes(1);
+    });
+
+    const trigger = screen.getByRole('combobox', { name: 'Flag Alerts Channel' });
+    await user.click(trigger);
+
+    // Even with manage_channels: false, staging is allowed with a soft Go-Live note
+    const stageBtn = screen.getByRole('button', {
+      name: /\+ Stage #flag-alerts in Rehearsal Plan/i,
+    });
+    expect(stageBtn).not.toBeDisabled();
+    expect(screen.getByText('Will need Manage Channels when you Go Live.')).toBeInTheDocument();
+
+    await user.click(stageBtn);
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Stage a channel in Rehearsal Plan',
+    });
+    expect(within(dialog).getByText(/Rehearsal Mode: nothing is created in Discord yet/i)).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/[—–]/);
+
+    await user.click(within(dialog).getByRole('button', { name: 'Stage & Select Channel' }));
+
+    await waitFor(() => {
+      expect(stageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action_type: 'create_channel',
+          purpose: 'flag_alert',
+          setting_key: 'flag_alert_channel_id',
+        }),
+        '999999999999999999'
+      );
+    });
+    expect(provisionSpy).not.toHaveBeenCalled();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('staged-val')).toHaveTextContent('staged:stg-1');
+    });
+    expect(trigger).toHaveTextContent('#flag-alerts');
+    expect(trigger).toHaveTextContent('Staged');
+    expect(screen.getByText('Staged for Go Live')).toBeInTheDocument();
+
+    // Opening dropdown also shows calm ochre Staged badge on the staged option
+    await user.click(trigger);
+    const stagedOpt = screen.getByRole('option', { name: /#flag-alerts/i });
+    expect(within(stagedOpt).getByText('Staged')).toBeInTheDocument();
+  });
+
+  it('supports staged RolePicker and CategoryPicker actions and respects forceLive override', async () => {
+    const user = userEvent.setup();
+    renderWithMeta(
+      <>
+        <RolePicker
+          id="stg-role"
+          label="Supporter Role"
+          value="staged:role-1"
+          onChange={vi.fn()}
+          preset="supporter"
+        />
+        <CategoryPicker
+          id="stg-cat"
+          label="Help Category"
+          value="staged:cat-1"
+          onChange={vi.fn()}
+        />
+        <ChannelPicker
+          id="force-live-ch"
+          label="Live Override Channel"
+          value=""
+          onChange={vi.fn()}
+          preset="mod_log"
+          forceLive
+        />
+      </>,
+      {
+        rehearsalMode: true,
+        botPermissions: { manage_channels: false, manage_roles: false },
+        channels: [
+          ...MOCK_CHANNELS,
+          { id: 'staged:cat-1', name: 'Help Desk', kind: 'category', is_staged: true },
+        ],
+        roles: [
+          ...MOCK_ROLES,
+          { id: 'staged:role-1', name: 'Patron', color: 0xf1c40f, is_staged: true, bot_can_manage: true },
+        ],
+      }
+    );
+
+    expect(screen.getByRole('combobox', { name: 'Supporter Role' })).toHaveTextContent('Staged');
+    expect(screen.getByRole('combobox', { name: 'Help Category' })).toHaveTextContent('Staged');
+
+    await user.click(screen.getByRole('combobox', { name: 'Supporter Role' }));
+    expect(
+      screen.getByRole('button', { name: /\+ Stage @Supporter in Rehearsal Plan/i })
+    ).not.toBeDisabled();
+    expect(screen.getByText('Will need Manage Roles when you Go Live.')).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+
+    await user.click(screen.getByRole('combobox', { name: 'Live Override Channel' }));
+    expect(
+      screen.getByRole('button', { name: /Let the bot set up #mod-log/i })
+    ).toBeDisabled();
+  });
+
+  it('GuildProvider enters Sandbox without persisting SANDBOX_GUILD_ID to localStorage', async () => {
+    const user = userEvent.setup();
+    window.localStorage.setItem('wlm_last_guild_id', '111111111111111111');
+
+    function Probe() {
+      const { activeGuild, isSandboxActive, enterSandbox, exitSandbox } = useGuilds();
+      return (
+        <div>
+          <div data-testid="active-name">{activeGuild?.name || 'none'}</div>
+          <div data-testid="is-sandbox">{String(isSandboxActive)}</div>
+          <button type="button" onClick={enterSandbox}>
+            Enter
+          </button>
+          <button type="button" onClick={exitSandbox}>
+            Exit
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <GuildProvider user={null} enabled={false}>
+        <Probe />
+      </GuildProvider>
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Enter' }));
+    expect(screen.getByTestId('active-name')).toHaveTextContent('Northwind Makers');
+    expect(screen.getByTestId('is-sandbox')).toHaveTextContent('true');
+    // Real server ID in localStorage must remain untouched!
+    expect(window.localStorage.getItem('wlm_last_guild_id')).toBe('111111111111111111');
+
+    await user.click(screen.getByRole('button', { name: 'Exit' }));
+    expect(screen.getByTestId('is-sandbox')).toHaveTextContent('false');
+  });
+
+  it('ServerPicker renders the 2,500-Member Sandbox entry card and Rehearsal badge on connected servers', () => {
+    render(
+      <MemoryRouter>
+        <PreferencesProvider>
+          <ToastProvider>
+            <GuildContext.Provider
+              value={{
+                connectedGuilds: [
+                  {
+                    guild_id: '222222222222222222',
+                    name: 'Maple Workshop',
+                    setup_completed: false,
+                    rehearsal_mode: true,
+                    capabilities: { is_admin: true, is_moderator: true, is_welcome_wagon: true },
+                  },
+                ],
+                invitableGuilds: [],
+                botClientId: null,
+                allowlistEnabled: false,
+                isBotOwner: false,
+                loading: false,
+                error: null,
+                refreshGuilds: vi.fn(),
+              }}
+            >
+              <ServerPicker />
+            </GuildContext.Provider>
+          </ToastProvider>
+        </PreferencesProvider>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText('Try a 2,500-Member Sandbox Server')).toBeInTheDocument();
+    expect(screen.getByText(/Northwind Makers · 2,500 members · Zero Discord risk/i)).toBeInTheDocument();
+    const launchLink = screen.getByRole('link', { name: /Launch 2,500-Member Sandbox/i });
+    expect(launchLink).toHaveAttribute('href', `/g/${SANDBOX_GUILD_ID}/configuration`);
+    expect(screen.getByText('Rehearsal')).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/[—–]/);
   });
 });

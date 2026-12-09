@@ -558,7 +558,9 @@ export default function ResourceCombobox({
                       className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-semibold text-left transition-colors ${
                         createAction.disabled
                           ? 'bg-inset text-ink-muted border border-line cursor-not-allowed opacity-75'
-                          : 'wlm-pressable bg-accent-soft hover:bg-accent-soft-hover text-accent-ink border border-accent-border'
+                          : createAction.tone === 'rehearsal'
+                            ? 'wlm-pressable bg-ochre-bg hover:opacity-95 text-ochre-ink border border-ochre-border'
+                            : 'wlm-pressable bg-accent-soft hover:bg-accent-soft-hover text-accent-ink border border-accent-border'
                       }`}
                     >
                       <PlusCircleIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -567,6 +569,11 @@ export default function ResourceCombobox({
                     {createAction.disabled && createAction.disabledReason && (
                       <p className="px-1 text-[11px] text-ochre-ink leading-snug">
                         {createAction.disabledReason}
+                      </p>
+                    )}
+                    {!createAction.disabled && createAction.note && (
+                      <p className="px-1 text-[11px] text-ochre-ink leading-snug">
+                        {createAction.note}
                       </p>
                     )}
                   </div>
