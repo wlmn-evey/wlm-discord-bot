@@ -21,6 +21,7 @@ pub mod onboarding;
 pub mod privacy;
 pub mod profiles;
 pub mod qa;
+pub mod rehearsal;
 pub mod sam;
 pub mod sessions;
 pub mod settings;
@@ -215,6 +216,8 @@ pub const BACKUP_TABLES: &[&str] = &[
     "onboarding_checkin_settings",
     "onboarding_checkin_dms",
     "onboarding_backfill_jobs",
+    "rehearsal_staged_actions",
+    "rehearsal_shadow_events",
     "public_leaderboard_settings",
     "safety_flag_settings",
     "safety_flag_restrictions",

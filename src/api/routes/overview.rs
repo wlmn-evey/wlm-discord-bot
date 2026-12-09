@@ -155,6 +155,9 @@ pub struct GuildMetadataResponse {
     pub member_count: u64,
     pub cached_members: usize,
     pub total_members: u64,
+    pub rehearsal_mode: bool,
+    pub rehearsal_started_at: Option<String>,
+    pub staged_actions: Vec<db::rehearsal::StagedActionDto>,
     pub channels: Vec<GuildChannelMeta>,
     pub roles: Vec<GuildRoleMeta>,
 }
@@ -700,12 +703,16 @@ pub async fn get_overview(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn empty_guild_metadata(
     guild_id: Option<String>,
     bot_nickname: Option<String>,
     bot_display_name: String,
     bot_global_name: String,
     bot_avatar_url: Option<String>,
+    rehearsal_mode: bool,
+    rehearsal_started_at: Option<String>,
+    staged_actions: Vec<db::rehearsal::StagedActionDto>,
 ) -> GuildMetadataResponse {
     GuildMetadataResponse {
         guild_id,
@@ -725,6 +732,9 @@ fn empty_guild_metadata(
         member_count: 0,
         cached_members: 0,
         total_members: 0,
+        rehearsal_mode,
+        rehearsal_started_at,
+        staged_actions,
         channels: vec![],
         roles: vec![],
     }
@@ -742,10 +752,21 @@ pub async fn get_guild_metadata(
             crate::config::DEFAULT_BOT_NAME.to_string(),
             crate::config::DEFAULT_BOT_NAME.to_string(),
             None,
+            false,
+            None,
+            vec![],
         ));
     };
 
     let bot_identity = state.resolve_bot_guild_identity(gid).await;
+    let gcfg = state.guild_config(gid).await;
+    let staged_actions: Vec<db::rehearsal::StagedActionDto> =
+        db::rehearsal::list_staged_actions(&state.pool, gid, Some("staged"))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(db::rehearsal::StagedActionDto::from)
+            .collect();
 
     let Some(handle) = state.discord_handle().await else {
         return Json(empty_guild_metadata(
@@ -754,10 +775,12 @@ pub async fn get_guild_metadata(
             bot_identity.bot_display_name,
             bot_identity.bot_global_name,
             bot_identity.bot_avatar_url,
+            gcfg.rehearsal_mode,
+            gcfg.rehearsal_started_at.clone(),
+            staged_actions,
         ));
     };
 
-    let gcfg = state.guild_config(gid).await;
     let bot_uid = handle.cache.current_user().id;
     let guild_id = GuildId::new(gid);
 
@@ -811,6 +834,9 @@ pub async fn get_guild_metadata(
             bot_identity.bot_display_name,
             bot_identity.bot_global_name,
             bot_identity.bot_avatar_url,
+            gcfg.rehearsal_mode,
+            gcfg.rehearsal_started_at.clone(),
+            staged_actions,
         ));
     };
 
@@ -898,6 +924,9 @@ pub async fn get_guild_metadata(
         member_count: snap.total_members,
         cached_members: snap.cached_members,
         total_members: snap.total_members,
+        rehearsal_mode: gcfg.rehearsal_mode,
+        rehearsal_started_at: gcfg.rehearsal_started_at.clone(),
+        staged_actions,
         channels,
         roles,
     })

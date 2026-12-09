@@ -596,6 +596,19 @@ pub async fn export_member_data_scoped_with_options(
                 FROM xp_guild_reset_tokens WHERE requested_by = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
+        (
+            "rehearsal_shadow_events",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, event_type, severity, actor_username,
+                       channel_id::text AS channel_id, summary, created_at
+                FROM rehearsal_shadow_events WHERE actor_user_id = $1 ORDER BY created_at DESC, id DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, event_type, severity, actor_username,
+                       channel_id::text AS channel_id, summary, created_at
+                FROM rehearsal_shadow_events WHERE actor_user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC, id DESC
+            ) t",
+        ),
     ];
 
     for &(name, sql_all, sql_guilds) in guild_queries {
