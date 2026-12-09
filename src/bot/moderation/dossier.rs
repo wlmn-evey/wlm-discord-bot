@@ -233,13 +233,18 @@ pub(super) async fn build_dossier_card<'a>(
     )
     .await?;
 
+    let active_warn_badge = if active_warns > 0 {
+        format!("⚠️ **{active_warns}** active")
+    } else {
+        "✅ **0** active".to_string()
+    };
     let mut children = vec![
         section_thumb(
             vec![
                 format!("## 🗂️ Staff Dossier: {display_name}"),
                 format!("User: `{}` (`{uid}`)\n{status_line}", user.name),
                 format!(
-                    "**Lv. {level}** (`{xp} XP` · {rank_str}) · **{message_count}** msgs · **{active_warns}** active / **{total_warns}** total warnings"
+                    "**Lv. {level}** (`{xp} XP` · {rank_str}) · **{message_count}** msgs · {active_warn_badge} / **{total_warns}** total warnings"
                 ),
             ],
             avatar_url,

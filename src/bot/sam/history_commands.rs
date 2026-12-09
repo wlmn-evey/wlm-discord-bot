@@ -17,7 +17,7 @@ use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::serde_snowflake::{format_discord_timestamp, truncate_chars};
 
-use super::{format_delta, format_delta_f64, format_msg_count, score_color};
+use super::{format_delta, format_delta_f64, format_msg_count, score_color, score_status_badge};
 
 const SAM_VIEW_IDLE_SECS: u64 = 120;
 
@@ -140,13 +140,14 @@ pub(super) async fn build_sam_channel_sections<'a>(
         .map(|d| format!(" · **7d:** `{d:+}`"))
         .unwrap_or_default();
 
+    let status_badge = score_status_badge(report.health_score);
     let children = vec![
         text(format!(
             "## 📊 SAM Breakdown: #{}\n<#{}> · Category: **{}** · Last message: {last_msg}",
             report.channel_name, report.channel_id, report.category_name
         )),
         text(format!(
-            "**Score:** **{}/100**{delta_str}{base7_str} · **14-Day Activity:** {msg_label} msgs",
+            "**Score:** **{}/100** ({status_badge}){delta_str}{base7_str} · **14-Day Activity:** {msg_label} msgs",
             report.health_score
         )),
         divider(),
@@ -202,9 +203,10 @@ async fn build_channel_history_sections<'a>(
         .collect::<Vec<_>>()
         .join("\n");
 
+    let status_badge = score_status_badge(latest);
     let children = vec![
         text(format!(
-            "## 📈 SAM History: #{channel_name}\n**Latest:** **{latest}/100** · **Net Change:** `{net_delta:+}` · **Checks:** {}",
+            "## 📈 SAM History: #{channel_name}\n**Latest:** **{latest}/100** ({status_badge}) · **Net Change:** `{net_delta:+}` · **Checks:** {}",
             visible.len()
         )),
         divider(),

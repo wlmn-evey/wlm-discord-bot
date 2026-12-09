@@ -503,9 +503,9 @@ export default function WelcomeQueueTab({
             className="wlm-popover w-full max-w-md rounded-2xl p-6 space-y-4 focus:outline-none"
           >
             <div>
-              <h3 id="escalate-modal-title" className="font-display text-base font-bold text-ink">
+              <h2 id="escalate-modal-title" className="font-display text-base font-bold text-ink">
                 Escalate {escalateTarget.display_name} to Moderators
-              </h3>
+              </h2>
               <p className="text-xs text-ink-muted mt-1 leading-relaxed">
                 This marks the member as Escalated in the Welcome Queue and posts a private alert
                 card to your moderator log channel.

@@ -9,7 +9,8 @@ use tracing::warn;
 
 use crate::bot::automod::humanize_mod_action;
 use crate::bot::ui::{
-    button_row, container, divider, enforce_v2_text_budget, safe_v2_text, text, v2_channel_message,
+    button_row, container, divider, enforce_v2_text_budget, prefix_semantic_glyph, safe_v2_text,
+    text, v2_channel_message,
 };
 use crate::db::warnings::FlagType;
 use crate::state::AppState;
@@ -71,13 +72,14 @@ impl ModLogCard {
 
     pub fn into_components(self) -> Vec<CreateComponent<'static>> {
         let mut text_blocks = Vec::new();
+        let display_title = prefix_semantic_glyph(self.color, &self.title);
         let header = match self.summary {
             Some(s) => format!(
                 "### {}\n{}",
-                safe_v2_text(&self.title, 250),
+                safe_v2_text(&display_title, 250),
                 safe_v2_text(&s, 800)
             ),
-            None => format!("### {}", safe_v2_text(&self.title, 250)),
+            None => format!("### {}", safe_v2_text(&display_title, 250)),
         };
         text_blocks.push(header);
 

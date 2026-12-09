@@ -179,7 +179,7 @@ pub async fn basil(
             let card = vec![container(
                 Color::DARK_GREY,
                 vec![text(
-                    "You don't have any **🌿 Fresh Basil** right now! Claim `/daily` for a free sprig every day, or grab a 3-Pack in `/tomato-shop`.",
+                    "ℹ️ You don't have any **🌿 Fresh Basil** right now! Claim `/daily` for a free sprig every day, or grab a 3-Pack in `/tomato-shop`.",
                 )],
             )];
             send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;

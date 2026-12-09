@@ -508,15 +508,15 @@ pub(super) async fn render_warnings_card<'a>(
         safe_v2_text(&joined, 3_100)
     };
 
-    let accent = if all_active > 0 {
-        Color::ORANGE
+    let (accent, heading_glyph) = if all_active > 0 {
+        (Color::ORANGE, "⚠️")
     } else {
-        Color::DARK_GREEN
+        (Color::DARK_GREEN, "✅")
     };
     let mut children = vec![
         section_thumb(
             vec![
-                format!("## ⚠️ Warnings: {}", target.display_name),
+                format!("## {heading_glyph} Warnings: {}", target.display_name),
                 format!(
                     "`{}` · **{all_active}** active / **{all_total}** total",
                     target.user.name

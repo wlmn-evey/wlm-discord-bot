@@ -192,8 +192,9 @@ fn render_waiting_card<'a>(
         format!("**{total}** {word} waiting · oldest first")
     };
 
+    let heading_glyph = if total > 0 { "⏳" } else { "✅" };
     let mut children = vec![
-        text(format!("## ⏳ Waiting Room Queue\n{subtitle}")),
+        text(format!("## {heading_glyph} Waiting Room Queue\n{subtitle}")),
         divider(),
         text(body),
     ];

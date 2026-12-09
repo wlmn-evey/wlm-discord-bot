@@ -5,7 +5,8 @@ use serenity::{
 };
 
 use crate::bot::ui::{
-    button_row, container, divider, pagination_row, safe_v2_text, select_row, text,
+    button_row, container, divider, pagination_row, prefix_semantic_glyph, safe_v2_text,
+    select_row, text,
 };
 use crate::db::suggestions::{
     SuggestionRow, SuggestionSort, category_label, is_votable_status, status_label,
@@ -64,10 +65,11 @@ pub fn build_info_card<'a>(
     title: impl Into<String>,
     body: impl Into<String>,
 ) -> Vec<CreateComponent<'a>> {
+    let heading = prefix_semantic_glyph(accent, &title.into());
     vec![container(
         accent,
         vec![
-            text(format!("### {}", title.into())),
+            text(format!("### {heading}")),
             divider(),
             text(safe_v2_text(&body.into(), 3_500)),
         ],

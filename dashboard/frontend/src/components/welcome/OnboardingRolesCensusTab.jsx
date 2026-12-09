@@ -545,9 +545,9 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {/* Create Group */}
               <form onSubmit={handleCreateGroup} className="wlm-ledger rounded-xl bg-card p-5 space-y-3">
-                <h3 className="font-display text-sm font-bold text-ink">
+                <h2 className="font-display text-sm font-bold text-ink">
                   New Self-Role Group (<code className="font-mono text-xs">/roles</code>)
-                </h3>
+                </h2>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <input
                     type="text"
@@ -607,9 +607,9 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
 
               {/* Post Roles Panel */}
               <div className="wlm-ledger rounded-xl bg-card p-5 space-y-3">
-                <h3 className="font-display text-sm font-bold text-ink">
+                <h2 className="font-display text-sm font-bold text-ink">
                   Post Persistent Role Picker Panel
-                </h3>
+                </h2>
                 <p className="text-xs text-ink-muted leading-relaxed">
                   Posts a permanent Discord card with a &ldquo;Pick Your Roles&rdquo; button. Each
                   member gets a private menu with their current roles pre-selected.
@@ -766,7 +766,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div>
                           <div className="flex items-center gap-2">
-                            <h4 className="font-display text-sm font-bold text-ink">{group.name}</h4>
+                            <h3 className="font-display text-sm font-bold text-ink">{group.name}</h3>
                             <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-inset border border-line text-ink-secondary">
                               {group.selection_mode === 'single'
                                 ? 'Single-select'
@@ -1111,10 +1111,10 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
           <div className="wlm-ledger rounded-xl bg-card p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="font-display text-sm font-bold text-ink flex items-center gap-2">
+                <h2 className="font-display text-sm font-bold text-ink flex items-center gap-2">
                   <ChartBarIcon className="h-4 w-4 text-accent-ink" aria-hidden="true" />
                   Anonymized Census Breakdown
-                </h3>
+                </h2>
                 <p className="text-xs text-ink-muted mt-0.5">
                   Aggregate counts only. Individual responses stay private to each member&apos;s
                   GDPR export.
@@ -1171,7 +1171,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {/* Census Settings */}
               <form onSubmit={handleSaveCensusSettings} className="wlm-ledger rounded-xl bg-card p-5 space-y-3">
-                <h3 className="font-display text-sm font-bold text-ink">Census Settings</h3>
+                <h2 className="font-display text-sm font-bold text-ink">Census Settings</h2>
                 <label className="flex items-center gap-2 text-sm text-ink cursor-pointer">
                   <input
                     type="checkbox"
@@ -1233,7 +1233,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
 
               {/* Create Category */}
               <form onSubmit={handleCreateCategory} className="wlm-ledger rounded-xl bg-card p-5 space-y-3">
-                <h3 className="font-display text-sm font-bold text-ink">New Census Category</h3>
+                <h2 className="font-display text-sm font-bold text-ink">New Census Category</h2>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <input
                     type="text"
@@ -1413,7 +1413,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div>
                       <div className="flex items-center gap-2">
-                        <h4 className="font-display text-sm font-bold text-ink">{category.name}</h4>
+                        <h3 className="font-display text-sm font-bold text-ink">{category.name}</h3>
                         <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-inset border border-line text-ink-secondary">
                           {category.selection_mode === 'single'
                             ? 'Single choice'
