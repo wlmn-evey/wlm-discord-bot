@@ -314,33 +314,62 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
   // 5. Ask a Mod
   if (pathname === '/api/ask-mod/settings') {
     if (method === 'PUT' && body && typeof body === 'object') {
-      Object.assign(state.modules.askMod, body);
+      const next = { ...body };
+      if (next.sla_minutes !== undefined) {
+        const mins = Number(next.sla_minutes);
+        if (!Number.isFinite(mins) || mins < 5 || mins > 10080) {
+          const err = new Error('SLA reminder threshold must be between 5 and 10080 minutes.');
+          err.status = 400;
+          throw err;
+        }
+        next.sla_minutes = Math.trunc(mins);
+      }
+      Object.assign(state.modules.askMod, next);
       return {
         handled: true,
         mutated: true,
         data: {
-          settings: { ...state.modules.askMod },
+          ...state.modules.askMod,
           ping_role_ids_list: state.modules.askMod.ping_role_ids || [],
           fallback_mod_role_ids: [SANDBOX_IDS.ROLE_MODERATOR],
+          fallback_mod_log_channel_id: state.config?.mod_log_channel_id || null,
         },
       };
     }
     return {
       handled: true,
       data: {
-        settings: { ...state.modules.askMod },
+        ...state.modules.askMod,
         ping_role_ids_list: state.modules.askMod.ping_role_ids || [],
         fallback_mod_role_ids: [SANDBOX_IDS.ROLE_MODERATOR],
+        fallback_mod_log_channel_id: state.config?.mod_log_channel_id || null,
       },
     };
   }
   if (method === 'GET' && pathname === '/api/ask-mod/inquiries') {
+    const slaEnabled = Boolean(state.modules.askMod.sla_reminder_enabled);
+    const slaMinutes = Math.min(10080, Math.max(5, Number(state.modules.askMod.sla_minutes ?? 60)));
+    const nowMs = Date.now();
+    const rawInquiries = Array.isArray(state.modules.askMod.inquiries)
+      ? state.modules.askMod.inquiries
+      : [];
+    const inquiries = rawInquiries.map((row) => {
+      const createdMs = Date.parse(row.created_at || '');
+      const ageMinutes = Number.isFinite(createdMs) ? (nowMs - createdMs) / 60000 : 0;
+      const slaBreached =
+        slaEnabled && row.status === 'open' && !row.claimed_by && ageMinutes >= slaMinutes;
+      return {
+        sla_reminded_at: null,
+        ...row,
+        sla_breached: slaBreached,
+      };
+    });
     return {
       handled: true,
       data: {
         counts: { open: 0, claimed: 0, closed: 0, awaiting_staff: 0 },
-        inquiries: [],
-        total: 0,
+        inquiries,
+        total: inquiries.length,
         limit: 25,
         offset: 0,
       },

@@ -2,6 +2,7 @@ pub mod cards;
 pub mod commands;
 pub mod interactions;
 pub mod modals;
+pub mod sla;
 
 use std::sync::{Arc, OnceLock};
 
@@ -29,6 +30,10 @@ pub const ASK_MOD_CUSTOM_ID_PREFIX: &str = "modq:";
 
 pub use commands::{ask_a_mod, post_ask_mod_hub_panel, setup_ask_mod_panel};
 pub use interactions::handle_ask_mod_interaction;
+pub use sla::{
+    EVENT_ASK_MOD_SLA, build_sla_allowed_mentions, build_sla_reminder_card, run_ask_mod_sla_sweep,
+    run_ask_mod_sla_sweep_for_guild, spawn_ask_mod_sla_task,
+};
 
 /// Direct Discord URL to a private Ask a Mod thread.
 pub fn thread_url(guild_id: u64, thread_id: u64) -> String {

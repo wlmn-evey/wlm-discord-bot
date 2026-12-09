@@ -3,7 +3,8 @@ use sqlx::PgPool;
 use crate::serde_snowflake::{parse_snowflake, truncate_chars};
 
 use super::{
-    AskModError, AskModResult, AskModSettingsRow, VALID_AUTO_ARCHIVE_MINUTES, WELCOME_MSG_MAX_LEN,
+    AskModError, AskModResult, AskModSettingsRow, DEFAULT_SLA_MINUTES, SLA_MINUTES_MAX,
+    SLA_MINUTES_MIN, VALID_AUTO_ARCHIVE_MINUTES, WELCOME_MSG_MAX_LEN,
 };
 
 #[derive(Debug, Clone)]
@@ -55,6 +56,36 @@ impl AskModSettingsUpdate {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct AskModSlaSettingsUpdate {
+    pub sla_reminder_enabled: bool,
+    pub sla_minutes: i32,
+    pub sla_alert_channel_id: Option<u64>,
+    pub sla_alert_role_id: Option<u64>,
+}
+
+impl Default for AskModSlaSettingsUpdate {
+    fn default() -> Self {
+        Self {
+            sla_reminder_enabled: false,
+            sla_minutes: DEFAULT_SLA_MINUTES,
+            sla_alert_channel_id: None,
+            sla_alert_role_id: None,
+        }
+    }
+}
+
+impl AskModSlaSettingsUpdate {
+    pub fn validate(&self) -> AskModResult<()> {
+        if !(SLA_MINUTES_MIN..=SLA_MINUTES_MAX).contains(&self.sla_minutes) {
+            return Err(AskModError::Validation(format!(
+                "SLA reminder threshold must be between {SLA_MINUTES_MIN} and {SLA_MINUTES_MAX} minutes."
+            )));
+        }
+        Ok(())
+    }
+}
+
 pub async fn get_settings(pool: &PgPool, guild_id: u64) -> AskModResult<AskModSettingsRow> {
     let row: Option<AskModSettingsRow> = sqlx::query_as(
         r#"
@@ -69,6 +100,10 @@ pub async fn get_settings(pool: &PgPool, guild_id: u64) -> AskModResult<AskModSe
             auto_archive_minutes,
             welcome_message,
             dm_on_close,
+            sla_reminder_enabled,
+            sla_minutes,
+            sla_alert_channel_id,
+            sla_alert_role_id,
             updated_at
         FROM ask_mod_settings
         WHERE guild_id = $1
@@ -142,6 +177,136 @@ pub async fn upsert_settings(
     .bind(update.dm_on_close)
     .execute(pool)
     .await?;
+
+    get_settings(pool, guild_id).await
+}
+
+/// Atomically upsert both base Ask a Mod settings and SLA breach reminder settings in one query.
+pub async fn upsert_settings_with_sla(
+    pool: &PgPool,
+    guild_id: u64,
+    update: &AskModSettingsUpdate,
+    sla: &AskModSlaSettingsUpdate,
+) -> AskModResult<AskModSettingsRow> {
+    let clean_roles = update.validate()?;
+    sla.validate()?;
+    let roles_json = serde_json::to_string(&clean_roles).unwrap_or_else(|_| "[]".to_string());
+    let clean_welcome = update
+        .welcome_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, WELCOME_MSG_MAX_LEN));
+
+    sqlx::query(
+        r#"
+        INSERT INTO ask_mod_settings (
+            guild_id,
+            enabled,
+            parent_channel_id,
+            staff_alert_channel_id,
+            ping_role_ids,
+            max_open_per_user,
+            cooldown_minutes,
+            auto_archive_minutes,
+            welcome_message,
+            dm_on_close,
+            sla_reminder_enabled,
+            sla_minutes,
+            sla_alert_channel_id,
+            sla_alert_role_id,
+            updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, utc_now_iso())
+        ON CONFLICT (guild_id) DO UPDATE SET
+            enabled = EXCLUDED.enabled,
+            parent_channel_id = EXCLUDED.parent_channel_id,
+            staff_alert_channel_id = EXCLUDED.staff_alert_channel_id,
+            ping_role_ids = EXCLUDED.ping_role_ids,
+            max_open_per_user = EXCLUDED.max_open_per_user,
+            cooldown_minutes = EXCLUDED.cooldown_minutes,
+            auto_archive_minutes = EXCLUDED.auto_archive_minutes,
+            welcome_message = EXCLUDED.welcome_message,
+            dm_on_close = EXCLUDED.dm_on_close,
+            sla_reminder_enabled = EXCLUDED.sla_reminder_enabled,
+            sla_minutes = EXCLUDED.sla_minutes,
+            sla_alert_channel_id = EXCLUDED.sla_alert_channel_id,
+            sla_alert_role_id = EXCLUDED.sla_alert_role_id,
+            updated_at = utc_now_iso()
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(update.enabled)
+    .bind(update.parent_channel_id.map(|v| v as i64))
+    .bind(update.staff_alert_channel_id.map(|v| v as i64))
+    .bind(&roles_json)
+    .bind(update.max_open_per_user)
+    .bind(update.cooldown_minutes)
+    .bind(update.auto_archive_minutes)
+    .bind(clean_welcome.as_deref())
+    .bind(update.dm_on_close)
+    .bind(sla.sla_reminder_enabled)
+    .bind(sla.sla_minutes)
+    .bind(sla.sla_alert_channel_id.map(|v| v as i64))
+    .bind(sla.sla_alert_role_id.map(|v| v as i64))
+    .execute(pool)
+    .await?;
+
+    get_settings(pool, guild_id).await
+}
+
+/// Update only the SLA breach reminder settings for `guild_id`, preserving base Ask a Mod settings
+/// (or initializing them with guild-appropriate defaults if no row exists yet).
+pub async fn update_sla_settings(
+    pool: &PgPool,
+    guild_id: u64,
+    sla: &AskModSlaSettingsUpdate,
+) -> AskModResult<AskModSettingsRow> {
+    sla.validate()?;
+    let res = sqlx::query(
+        r#"
+        UPDATE ask_mod_settings
+        SET sla_reminder_enabled = $1,
+            sla_minutes = $2,
+            sla_alert_channel_id = $3,
+            sla_alert_role_id = $4,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $5
+        "#,
+    )
+    .bind(sla.sla_reminder_enabled)
+    .bind(sla.sla_minutes)
+    .bind(sla.sla_alert_channel_id.map(|v| v as i64))
+    .bind(sla.sla_alert_role_id.map(|v| v as i64))
+    .bind(guild_id as i64)
+    .execute(pool)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        let cur = get_settings(pool, guild_id).await?;
+        let base = AskModSettingsUpdate {
+            enabled: cur.enabled,
+            parent_channel_id: cur
+                .parent_channel_id
+                .and_then(crate::serde_snowflake::from_db_id)
+                .map(|n| n.get()),
+            staff_alert_channel_id: cur
+                .staff_alert_channel_id
+                .and_then(crate::serde_snowflake::from_db_id)
+                .map(|n| n.get()),
+            ping_role_ids: cur
+                .parsed_ping_role_ids()
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect(),
+            max_open_per_user: cur.max_open_per_user,
+            cooldown_minutes: cur.cooldown_minutes,
+            auto_archive_minutes: cur.auto_archive_minutes,
+            welcome_message: cur.welcome_message,
+            dm_on_close: cur.dm_on_close,
+        };
+        return upsert_settings_with_sla(pool, guild_id, &base, sla).await;
+    }
 
     get_settings(pool, guild_id).await
 }
