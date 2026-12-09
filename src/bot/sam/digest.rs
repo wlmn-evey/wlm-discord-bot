@@ -218,7 +218,9 @@ pub(super) async fn build_sam_digest_card<'a>(
 }
 
 /// Called automatically after scheduled SAM appraisals to post the configured digest if due.
-pub(super) async fn maybe_post_scheduled_sam_digest(
+/// In Rehearsal Mode, skips Discord posting and leaves `JOB_WEEKLY_SAM_DIGEST` untouched while
+/// recording a concise shadow event when a digest would have been sent.
+pub async fn maybe_post_scheduled_sam_digest(
     http: &Http,
     state: &AppState,
     guild_id: GuildId,
@@ -251,6 +253,79 @@ pub(super) async fn maybe_post_scheduled_sam_digest(
         return;
     };
     let cache = state.discord_handle().await.map(|h| h.cache);
+
+    if settings.rehearsal_mode {
+        if let Some(ref c) = cache
+            && !crate::bot::channel_belongs_to_guild(c, guild_id.get(), ch_id.get())
+        {
+            return;
+        }
+        if cadence == "weekly"
+            && !db::jobs::is_due(
+                &state.pool,
+                guild_id.get(),
+                JOB_WEEKLY_SAM_DIGEST,
+                ChronoDuration::hours(WEEKLY_SAM_DIGEST_INTERVAL_HOURS),
+            )
+            .await
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let cadence_label = SamDigestCadence::label_from_str(cadence);
+        let (_card, has_alert) =
+            build_sam_digest_card(&state.pool, guild_id, reports, cadence_label).await;
+        if cadence == "alerts_only" && !has_alert {
+            return;
+        }
+        let channel_label = cache
+            .as_deref()
+            .and_then(|c| {
+                c.guild(guild_id).and_then(|g| {
+                    g.viewable_channels
+                        .get(&ch_id)
+                        .map(|ch| format!("#{}", ch.base.name))
+                })
+            })
+            .unwrap_or_else(|| format!("#{}", ch_id.get()));
+        let total = reports.len();
+        let ch_word = if total == 1 { "channel" } else { "channels" };
+        let severity = if has_alert {
+            crate::bot::rehearsal::SEVERITY_WARNING
+        } else {
+            crate::bot::rehearsal::SEVERITY_INFO
+        };
+        let payload = crate::bot::rehearsal::ShadowEventPayload::new(
+            guild_id.get(),
+            "sam_digest",
+            severity,
+            format!(
+                "Would post {cadence_label} SAM Health Digest ({total} {ch_word}) to {channel_label}"
+            ),
+        )
+        .channel(Some(ch_id.get()))
+        .planned_actions(vec![format!(
+            "Post SAM Health Digest card to {channel_label} (cadence: {cadence})"
+        )])
+        .blocked_reason(
+            "Rehearsal Mode active: zero Discord messages posted; weekly digest schedule not burned.",
+        );
+        crate::bot::rehearsal::record_shadow_event_with_debounce(
+            state,
+            &payload,
+            std::time::Duration::from_secs(crate::bot::rehearsal::DEFAULT_NOISY_DEBOUNCE_SECS),
+        )
+        .await;
+        info!(
+            guild_id = guild_id.get(),
+            channel_id = ch_id.get(),
+            cadence,
+            channels = total,
+            "Rehearsal Mode: suppressed automated SAM health digest"
+        );
+        return;
+    }
+
     if !crate::bot::verify_channel_belongs_to_guild(
         http,
         cache.as_deref(),

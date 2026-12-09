@@ -213,6 +213,17 @@ fn is_explicit_discord_rejection(err: &serenity::Error) -> bool {
     )
 }
 
+fn channel_label(cache: &serenity::Cache, guild_id: GuildId, channel_id: u64) -> String {
+    cache
+        .guild(guild_id)
+        .and_then(|g| {
+            g.viewable_channels
+                .get(&ChannelId::new(channel_id))
+                .map(|ch| format!("#{}", ch.base.name))
+        })
+        .unwrap_or_else(|| format!("#{channel_id}"))
+}
+
 /// Process all due pending scheduled messages for `guild_id`.
 /// Cross-replica coordination is handled atomically at the row level by
 /// `claim_due_scheduled_messages` (`FOR UPDATE SKIP LOCKED`), so no `PgPool` connection or
@@ -241,6 +252,66 @@ pub async fn run_scheduled_messages_sweep(
         }
     };
     if !settings.scheduled_announcements_enabled {
+        return summary;
+    }
+
+    let gcfg = state.guild_config(gid).await;
+    if gcfg.rehearsal_mode {
+        match db::announcements::find_pending_due(&state.pool, gid, Utc::now(), 25).await {
+            Ok(due) => {
+                summary.checked = due.len() as u64;
+                if !due.is_empty() {
+                    let guild_id_obj = GuildId::new(gid);
+                    let first_channel = due
+                        .first()
+                        .and_then(|r| from_db_id(r.channel_id).map(|nz| nz.get()));
+                    let planned: Vec<String> = due
+                        .iter()
+                        .take(crate::bot::rehearsal::MAX_SWEEP_SAMPLE_EVENTS)
+                        .map(|r| {
+                            let ch = from_db_id(r.channel_id)
+                                .map(|nz| channel_label(&handle.cache, guild_id_obj, nz.get()))
+                                .unwrap_or_else(|| "configured channel".to_string());
+                            format!("Post scheduled announcement #{} to {ch}", r.id)
+                        })
+                        .collect();
+                    let word = if due.len() == 1 {
+                        "scheduled announcement"
+                    } else {
+                        "scheduled announcements"
+                    };
+                    let payload = crate::bot::rehearsal::ShadowEventPayload::new(
+                        gid,
+                        "scheduled_announcement",
+                        crate::bot::rehearsal::SEVERITY_ACTION,
+                        format!("Would post {} due {word}", due.len()),
+                    )
+                    .channel(first_channel)
+                    .planned_actions(planned)
+                    .blocked_reason(
+                        "Rehearsal Mode active: zero Discord messages posted; scheduled rows left unclaimed.",
+                    );
+                    crate::bot::rehearsal::record_shadow_event_with_debounce(
+                        state,
+                        &payload,
+                        Duration::from_secs(1_800),
+                    )
+                    .await;
+                    info!(
+                        guild_id = gid,
+                        due_count = due.len(),
+                        "Rehearsal Mode: suppressed scheduled announcements delivery (zero rows claimed)"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(
+                    guild_id = gid,
+                    error = %err,
+                    "Rehearsal Mode: failed reading due scheduled announcements"
+                );
+            }
+        }
         return summary;
     }
 
@@ -691,6 +762,54 @@ pub async fn run_birthday_announcements_sweep(
     .await
     .map_err(|e| e.to_string())?;
 
+    if gcfg.rehearsal_mode && !force_now {
+        let celebrants: Vec<u64> = candidates
+            .into_iter()
+            .filter_map(|p| from_db_id(p.user_id).map(|nz| nz.get()))
+            .filter(|uid| guild_member_ids.contains(uid))
+            .collect();
+        summary.eligible_count = celebrants.len();
+        summary.skipped_reason =
+            Some("Rehearsal Mode is active (automatic birthday announcements paused).".to_string());
+        if !celebrants.is_empty() {
+            let ch = channel_label(&handle.cache, GuildId::new(gid), channel_id.get());
+            let word = if celebrants.len() == 1 {
+                "birthday"
+            } else {
+                "birthdays"
+            };
+            let payload = crate::bot::rehearsal::ShadowEventPayload::new(
+                gid,
+                "birthday_announcement",
+                crate::bot::rehearsal::SEVERITY_ACTION,
+                format!(
+                    "Would announce {} community {word} in {ch}",
+                    celebrants.len()
+                ),
+            )
+            .channel(Some(channel_id.get()))
+            .planned_actions(vec![format!(
+                "Post daily birthday card for {} celebrant(s) in {ch}",
+                celebrants.len()
+            )])
+            .blocked_reason(
+                "Rehearsal Mode active: zero Discord messages posted; birthday claims not burned.",
+            );
+            crate::bot::rehearsal::record_shadow_event_with_debounce(
+                state,
+                &payload,
+                Duration::from_secs(1_800),
+            )
+            .await;
+            info!(
+                guild_id = gid,
+                eligible = celebrants.len(),
+                "Rehearsal Mode: suppressed automatic daily birthday announcement (zero rows claimed)"
+            );
+        }
+        return Ok(summary);
+    }
+
     let cache_drifted = guild_member_ids.is_empty()
         || !bot_cached
         || cached_total.saturating_add(5) < reported_total;
@@ -975,6 +1094,7 @@ pub fn spawn_birthday_announcements_task(state: AppState) {
                             if let Some(reason) = summary.skipped_reason.as_deref()
                                 && reason != "Birthday announcements are disabled."
                                 && !reason.starts_with("Waiting until ")
+                                && !reason.starts_with("Rehearsal Mode")
                             {
                                 warn!(
                                     guild_id = gid,

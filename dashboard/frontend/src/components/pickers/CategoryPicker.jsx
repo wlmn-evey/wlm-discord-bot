@@ -22,6 +22,7 @@ export default function CategoryPicker({
   disabled = false,
   allowClear = true,
   allowCreate = true,
+  forceLive = false,
   preset = 'category',
   suggestedId = null,
   suggestedReason = '',
@@ -32,6 +33,7 @@ export default function CategoryPicker({
 }) {
   const rawMeta = useGuildMetadata();
   const meta = useMemo(() => readSafeGuildMetadata(rawMeta), [rawMeta]);
+  const isRehearsal = Boolean(rawMeta?.rehearsalMode && !forceLive);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createSeedName, setCreateSeedName] = useState('');
@@ -85,6 +87,14 @@ export default function CategoryPicker({
     return value.map((rawId) => {
       const idStr = String(rawId);
       const cat = catMap.get(idStr);
+      if (cat?.is_staged) {
+        return {
+          value: idStr,
+          label: cat.name,
+          badge: 'Staged',
+          tone: 'warning',
+        };
+      }
       return {
         value: idStr,
         label: cat ? cat.name : meta.botConnected ? `Missing (${idStr})` : `Category ${idStr}`,
@@ -105,6 +115,23 @@ export default function CategoryPicker({
 
   const createAction = useMemo(() => {
     if (!allowCreate || disabled) return null;
+    if (isRehearsal) {
+      return {
+        label: '+ Stage category in Rehearsal Plan',
+        queryLabel: (typed) => `+ Stage "${typed}" in Rehearsal Plan`,
+        disabled: false,
+        disabledReason: '',
+        note:
+          meta.botPermissions?.manage_channels === false
+            ? 'Will need Manage Channels when you Go Live.'
+            : '',
+        tone: 'rehearsal',
+        onTrigger: (typed) => {
+          setCreateSeedName(typed || '');
+          setCreateOpen(true);
+        },
+      };
+    }
     return {
       label: 'Let the bot create a category',
       queryLabel: (typed) => `Let the bot create category "${typed}"`,
@@ -115,7 +142,14 @@ export default function CategoryPicker({
         setCreateOpen(true);
       },
     };
-  }, [allowCreate, disabled, canBotCreateCategories, createDisabledReason]);
+  }, [
+    allowCreate,
+    disabled,
+    isRehearsal,
+    meta.botPermissions?.manage_channels,
+    canBotCreateCategories,
+    createDisabledReason,
+  ]);
 
   const handleProvisioned = (category, res) => {
     if (!category?.id) return;
@@ -155,14 +189,39 @@ export default function CategoryPicker({
         createAction={createAction}
         onFocusField={onFocusField}
         className={className}
+        renderValue={(opt, rawVal) => {
+          if (!opt && !rawVal) {
+            return <span className="text-ink-muted">{placeholder || emptyLabel}</span>;
+          }
+          if (!opt) {
+            return <span className="text-ink-secondary">Category {String(rawVal)}</span>;
+          }
+          return (
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <span className="font-medium text-ink truncate">{opt.label}</span>
+              {opt.category?.is_staged && (
+                <span className="shrink-0 px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
+                  Staged
+                </span>
+              )}
+            </span>
+          );
+        }}
         renderOption={(opt) => (
           <div className="flex items-center justify-between gap-2 min-w-0">
             <span className="truncate">{opt.label}</span>
-            {opt.category && (
-              <span className="font-mono text-[10px] text-ink-muted shrink-0 tabular-nums">
-                {opt.childCount} {opt.childCount === 1 ? 'ch' : 'chs'}
-              </span>
-            )}
+            <span className="inline-flex items-center gap-1.5 shrink-0">
+              {opt.category?.is_staged && (
+                <span className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-ochre-bg text-ochre-ink border border-ochre-border">
+                  Staged
+                </span>
+              )}
+              {opt.category && (
+                <span className="font-mono text-[10px] text-ink-muted shrink-0 tabular-nums">
+                  {opt.childCount} {opt.childCount === 1 ? 'ch' : 'chs'}
+                </span>
+              )}
+            </span>
           </div>
         )}
       />
@@ -179,6 +238,7 @@ export default function CategoryPicker({
         resourceType="category"
         preset={preset}
         initialName={createSeedName}
+        forceLive={forceLive}
         onClose={() => setCreateOpen(false)}
         onCreated={handleProvisioned}
       />

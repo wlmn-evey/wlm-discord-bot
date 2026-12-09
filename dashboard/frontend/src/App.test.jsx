@@ -60,6 +60,16 @@ vi.mock('./pages/Members', () => ({
   },
 }));
 
+vi.mock('./pages/RehearsalStudio', () => ({
+  default: function MockRehearsalStudio({ activeGuild }) {
+    return (
+      <div data-testid="mock-rehearsal-studio">
+        <h1>Rehearsal Studio for {activeGuild?.name || 'Unknown'}</h1>
+      </div>
+    );
+  },
+}));
+
 vi.mock('./pages/Configuration', () => ({
   default: function MockConfiguration({ onDirtyChange, onSkipSetup }) {
     const [draft, setDraft] = useState('initial');
@@ -440,6 +450,160 @@ describe('App shell: auth, 401 re-auth overlay, guild access gating, and dirty n
     await user.click(screen.getByRole('button', { name: 'Skip to Dashboard' }));
     expect(await screen.findByTestId('mock-dashboard')).toBeInTheDocument();
     expect(window.sessionStorage.getItem(`wlm_setup_skipped_${unconfiguredGuild.guild_id}`)).toBe('true');
+  });
+
+  it('launches the 2,500-Member Sandbox from the unauthenticated sign-in screen via /sandbox and exits back to sign-in', async () => {
+    const user = userEvent.setup();
+    window.sessionStorage.clear();
+
+    globalThis.fetch.mockImplementation(async (url) => {
+      if (url === '/api/status') {
+        return makeJsonResponse({
+          logged_in: true,
+          bot_tag: 'WLM Bot',
+          auth_required: true,
+          oauth_configured: true,
+          missing_config: [],
+        });
+      }
+      if (url === '/api/auth/me') {
+        return makeJsonResponse({ detail: 'Not signed in' }, { status: 401 });
+      }
+      return makeJsonResponse({});
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <App />
+      </MemoryRouter>
+    );
+
+    const sandboxBtn = await screen.findByRole('link', { name: /Try 2,500-Member Sandbox/i });
+    expect(sandboxBtn).toHaveAttribute('href', '/sandbox');
+
+    await user.click(sandboxBtn);
+
+    // Seamless transition into Northwind Makers Sandbox setup with calm top banner
+    expect(await screen.findByTestId('mock-configuration')).toBeInTheDocument();
+    expect(
+      await screen.findByText(/Interactive 2,500-Member Sandbox \(Northwind Makers\)/i)
+    ).toBeInTheDocument();
+
+    // Navigating to Rehearsal Studio inside Sandbox works without logging in
+    await user.click(screen.getByRole('link', { name: /Open Rehearsal Studio/i }));
+    expect(await screen.findByTestId('mock-rehearsal-studio')).toBeInTheDocument();
+
+    // Exiting Sandbox while unauthenticated returns cleanly to Sign-In screen
+    await user.click(screen.getByRole('button', { name: /Exit Sandbox/i }));
+    expect(await screen.findByRole('link', { name: /sign in with discord/i })).toBeInTheDocument();
+  });
+
+  it('allows authenticated staff to launch /sandbox and exit cleanly back to /servers', async () => {
+    const user = userEvent.setup();
+    window.sessionStorage.clear();
+
+    globalThis.fetch.mockImplementation(async (url) => {
+      if (url === '/api/status') {
+        return makeJsonResponse({
+          logged_in: true,
+          bot_tag: 'WLM Bot',
+          auth_required: true,
+          oauth_configured: true,
+          missing_config: [],
+        });
+      }
+      if (url === '/api/auth/me') {
+        return makeJsonResponse(STAFF_USER);
+      }
+      if (url === '/api/auth/guilds') {
+        return makeJsonResponse({
+          connected_guilds: [GUILD_A],
+          invitable_guilds: [],
+          primary_guild_id: GUILD_A.guild_id,
+        });
+      }
+      return makeJsonResponse({});
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/sandbox']}>
+        <App />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByTestId('mock-configuration')).toBeInTheDocument();
+    expect(
+      await screen.findByText(/Interactive 2,500-Member Sandbox \(Northwind Makers\)/i)
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Exit Sandbox/i }));
+    expect(await screen.findByTestId('mock-server-picker')).toBeInTheDocument();
+  });
+
+  it('shows the calm live RehearsalBanner when a connected server has rehearsal_mode active', async () => {
+    globalThis.fetch.mockImplementation(async (url) => {
+      if (url === '/api/status') {
+        return makeJsonResponse({
+          logged_in: true,
+          bot_tag: 'WLM Bot',
+          auth_required: true,
+          oauth_configured: true,
+          missing_config: [],
+        });
+      }
+      if (url === '/api/auth/me') {
+        return makeJsonResponse(STAFF_USER);
+      }
+      if (url === '/api/auth/guilds') {
+        return makeJsonResponse({
+          connected_guilds: [{ ...GUILD_A, rehearsal_mode: true }],
+          invitable_guilds: [],
+          primary_guild_id: GUILD_A.guild_id,
+        });
+      }
+      if (url.endsWith('/guild/metadata')) {
+        return makeJsonResponse({
+          guild_id: GUILD_A.guild_id,
+          guild_name: GUILD_A.name,
+          bot_connected: true,
+          rehearsal_mode: true,
+          staged_actions: [
+            {
+              id: 'stg-1',
+              synthetic_id: 'staged:stg-1',
+              action_type: 'create_channel',
+              display_name: '#flag-alerts',
+              status: 'staged',
+            },
+          ],
+          channels: [],
+          roles: [],
+        });
+      }
+      if (url.endsWith('/rehearsal/status')) {
+        return makeJsonResponse({
+          rehearsal_mode: true,
+          staged_count: 1,
+          shadow_summary: { total_events: 9 },
+        });
+      }
+      return makeJsonResponse({});
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/g/${GUILD_A.guild_id}/configuration`]}>
+        <App />
+      </MemoryRouter>
+    );
+
+    expect(
+      await screen.findByText(/zero Discord changes, role edits, or DMs are sent/i)
+    ).toBeInTheDocument();
+    expect(await screen.findByText(/1 staged · 9 shadow events/i)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Review & Go Live/i })).toHaveAttribute(
+      'href',
+      `/g/${GUILD_A.guild_id}/rehearsal?tab=go-live`
+    );
   });
 });
 

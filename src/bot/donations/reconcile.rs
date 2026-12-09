@@ -885,6 +885,7 @@ pub async fn run_donation_reconciliation(
                         if outcome.removed_count > 0
                             && pending.is_auto_refund
                             && settings.send_confirmation_dm
+                            && !gcfg.rehearsal_mode
                         {
                             send_refund_revocation_dm(state, pending.member_id).await;
                         }
@@ -1041,8 +1042,9 @@ pub async fn run_donation_reconciliation(
 }
 
 /// Post a reconciliation alert card to `#mod-log`. Returns `true` only when Discord actually
-/// accepted the message.
-async fn notify_reconciliation_alert(
+/// accepted the message. In Rehearsal Mode, records a concise shadow event and returns `false`
+/// without calling Discord HTTP or consuming alert watermarks.
+pub async fn notify_reconciliation_alert(
     state: &AppState,
     alert_channel_id: Option<i64>,
     run: &DonationReconciliationRunRow,
@@ -1050,10 +1052,60 @@ async fn notify_reconciliation_alert(
     let Some(cid_nz) = alert_channel_id.and_then(from_db_id) else {
         return false;
     };
+    let run_guild_id = run.guild_id as u64;
+    let gcfg = state.guild_config(run_guild_id).await;
+    if gcfg.rehearsal_mode {
+        let channel_label = state
+            .discord_handle()
+            .await
+            .and_then(|h| {
+                h.cache
+                    .guild(serenity::GuildId::new(run_guild_id))
+                    .and_then(|g| {
+                        g.viewable_channels
+                            .get(&ChannelId::new(cid_nz.get()))
+                            .map(|ch| format!("#{}", ch.base.name))
+                    })
+            })
+            .unwrap_or_else(|| format!("#{}", cid_nz.get()));
+        let severity = if run.status == "failed" {
+            crate::bot::rehearsal::SEVERITY_WARNING
+        } else {
+            crate::bot::rehearsal::SEVERITY_INFO
+        };
+        let payload = crate::bot::rehearsal::ShadowEventPayload::new(
+            run_guild_id,
+            crate::bot::rehearsal::EVENT_SUPPORTER_GRANT,
+            severity,
+            format!(
+                "Would post Givebutter reconciliation alert ({}) to {channel_label}",
+                run.status
+            ),
+        )
+        .channel(Some(cid_nz.get()))
+        .planned_actions(vec![format!(
+            "Post Givebutter reconciliation alert card to {channel_label} (status: {}, trigger: {}, updated: {}, refunds: {})",
+            run.status, run.trigger, run.drift_count, run.refunds_processed
+        )])
+        .blocked_reason("Rehearsal Mode active: zero Discord alert cards posted.");
+        crate::bot::rehearsal::record_shadow_event_with_debounce(
+            state,
+            &payload,
+            Duration::from_secs(crate::bot::rehearsal::DEFAULT_NOISY_DEBOUNCE_SECS),
+        )
+        .await;
+        info!(
+            guild_id = run_guild_id,
+            channel_id = cid_nz.get(),
+            run_id = run.id,
+            status = %run.status,
+            "Rehearsal Mode: suppressed Givebutter reconciliation alert card"
+        );
+        return false;
+    }
     let Some(handle) = state.discord_handle().await else {
         return false;
     };
-    let run_guild_id = run.guild_id as u64;
     if !crate::bot::verify_channel_belongs_to_guild(
         &handle.http,
         Some(&handle.cache),

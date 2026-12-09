@@ -1,13 +1,17 @@
 import React from 'react';
+import { Link } from 'react-router-dom';
 import {
   ArrowPathIcon,
+  ArrowRightIcon,
   ArrowTopRightOnSquareIcon,
+  BeakerIcon,
   BuildingLibraryIcon,
   CheckCircleIcon,
   ExclamationTriangleIcon,
   ShieldCheckIcon,
   SparklesIcon,
 } from '@heroicons/react/24/outline';
+import { guildPath } from '../../api';
 import { formatNumber, safeHttpsUrl } from '../../utils/format';
 
 /**
@@ -23,6 +27,11 @@ export default function OnboardingPreflightCard({
   botConnected,
   rechecking = false,
   onRecheck,
+  guildId = null,
+  rehearsalMode = false,
+  stagedActionCount = 0,
+  rehearsalBusy = false,
+  onToggleRehearsalMode = null,
 }) {
   const safeReinviteUrl = safeHttpsUrl(preflight?.reinviteUrl);
   const extraMissing = preflight?.extraMissingPermissions || [];
@@ -134,6 +143,73 @@ export default function OnboardingPreflightCard({
           </button>
         </div>
       </div>
+
+      {/* Stage 0 Rehearsal Mode Card */}
+      {onToggleRehearsalMode && (
+        <div
+          className={`px-5 sm:px-6 py-4 transition-colors ${
+            rehearsalMode ? 'bg-ochre-bg/45' : 'bg-card'
+          }`}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+            <label className="flex items-start gap-3 cursor-pointer min-w-0 flex-1">
+              <input
+                type="checkbox"
+                checked={Boolean(rehearsalMode)}
+                disabled={rehearsalBusy}
+                onChange={(e) => onToggleRehearsalMode(e.target.checked)}
+                className="mt-1 h-4 w-4 rounded border-line-strong bg-card accent-accent disabled:opacity-50"
+              />
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <BeakerIcon
+                    className={`h-4 w-4 shrink-0 ${
+                      rehearsalMode ? 'text-ochre-ink' : 'text-accent-ink'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span className="font-display text-sm font-bold text-ink">
+                    Start in Rehearsal Mode (recommended for existing servers)
+                  </span>
+                  <span
+                    className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                      rehearsalMode
+                        ? 'bg-ochre-bg text-ochre-ink border-ochre-border'
+                        : 'bg-inset text-ink-muted border-line'
+                    }`}
+                  >
+                    {rehearsalBusy ? 'Updating...' : rehearsalMode ? 'Active' : 'Off'}
+                  </span>
+                  {rehearsalMode && stagedActionCount > 0 && (
+                    <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-card text-ink-secondary border border-line tabular-nums">
+                      {formatNumber(stagedActionCount)} staged
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-ink-secondary leading-relaxed">
+                  {rehearsalMode
+                    ? 'All inline creations stage into your Rehearsal Plan and automated bot actions log silently without touching members.'
+                    : 'Stage missing channels and roles with zero Discord writes, run 2,500-member sweep dry-runs, and inspect quiet shadow logs before going live.'}
+                </p>
+              </div>
+            </label>
+
+            {guildId && (
+              <Link
+                to={guildPath(guildId, '/rehearsal')}
+                className={`wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold shrink-0 self-start ${
+                  rehearsalMode
+                    ? 'bg-accent hover:bg-accent-hover text-on-accent'
+                    : 'bg-canvas hover:bg-hover text-ink border border-line'
+                }`}
+              >
+                <span>Open Rehearsal Studio</span>
+                <ArrowRightIcon className="h-3.5 w-3.5" aria-hidden="true" />
+              </Link>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Live Bot Permission Preflight */}
       <div className="px-5 sm:px-6 py-4 bg-inset/20 space-y-3">

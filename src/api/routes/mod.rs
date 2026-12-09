@@ -31,6 +31,7 @@ mod privacy;
 mod public_leaderboard;
 mod public_qa;
 mod qa;
+mod rehearsal;
 mod roles;
 mod roles_audit;
 mod roles_member;
@@ -301,6 +302,21 @@ pub use qa::{
     list_qa_categories, list_qa_questions, list_qa_tags, moderate_qa_answer, moderate_qa_question,
     sync_all_qa_forum_replies, sync_qa_question_forum, update_qa_category, update_qa_question_tags,
     update_qa_settings,
+};
+pub use rehearsal::{
+    CommandAccessSimDto, CreateStagedActionRequest, CreateStagedActionResponse,
+    CustomSimMemberInput, DeleteRehearsalResponse, GoLiveRequest, GoLiveResponse,
+    GoLiveStepResultDto, MissedJoinReconcileSimDto, PronounEnforcementSimDto, ReadinessCheckDto,
+    RehearsalEventsQuery, RehearsalEventsResponse, RehearsalReadinessDto, RehearsalStatusResponse,
+    SetRehearsalModeRequest, SetRehearsalModeResponse, SimulateMemberRequest,
+    SimulateMemberResponse, SimulateSweepsRequest, SimulateSweepsResponse,
+    SimulatedDiscordPreviewDto, SimulatedStepDto, SimulatedSubjectDto, StagedActionsListResponse,
+    StagedChannelPreview, StagedRolePreview, SweepMemberSampleDto, WelcomeWagonSampleDto,
+    WelcomeWagonSimDto, build_channel_permission_summary, clear_rehearsal_events_api,
+    clear_rehearsal_staged_api, create_rehearsal_staged_api, delete_rehearsal_staged_item_api,
+    execute_rehearsal_go_live_api, get_rehearsal_status, list_rehearsal_events_api,
+    list_rehearsal_staged_api, set_rehearsal_mode_api, simulate_rehearsal_member_api,
+    simulate_rehearsal_sweeps_api,
 };
 pub use roles::{
     ChannelRoleAccessDto, MatrixChannelDto, MatrixRoleDto, RoleMatrixResponse, RolePositionUpdate,

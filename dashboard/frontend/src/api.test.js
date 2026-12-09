@@ -4,12 +4,19 @@ import {
   apiDownload,
   apiFetch,
   cancelOnboardingGrandfatherJob,
+  clearRehearsalEvents,
+  clearRehearsalStaged,
   completeOnboardingSetup,
+  deleteRehearsalStaged,
   deleteXpLevelReward,
+  executeRehearsalGoLive,
   getActiveGuildId,
   getGuildMetadata,
   getOnboardingDiscovery,
   getOnboardingGrandfatherJob,
+  getRehearsalEvents,
+  getRehearsalStaged,
+  getRehearsalStatus,
   getXpLevelRewards,
   guildPath,
   isAbortError,
@@ -20,10 +27,15 @@ import {
   runOnboardingGrandfather,
   saveXpLevelReward,
   setActiveGuildId,
+  setRehearsalMode,
   setUnauthorizedHandler,
+  simulateRehearsalMember,
+  simulateRehearsalSweeps,
+  stageRehearsalAction,
   testPronounRegex,
   withGuildQuery,
 } from './api';
+import { SANDBOX_GUILD_ID, resetSandboxState } from './sandbox';
 import { safeHttpsUrl } from './utils/format';
 
 function mockJsonResponse(
@@ -371,6 +383,42 @@ describe('apiFetch guild scoping, AbortSignal, and ApiError parsing', () => {
       return true;
     });
   });
+
+  it('intercepts apiDownload in Sandbox mode without calling network fetch or unauthorizedHandler', async () => {
+    resetSandboxState();
+    setActiveGuildId(SANDBOX_GUILD_ID);
+    const onUnauth = vi.fn();
+    setUnauthorizedHandler(onUnauth);
+    globalThis.fetch.mockClear();
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    try {
+      const membersFilename = await apiDownload('/api/members/directory.csv?limit=50', {
+        filenameFallback: 'members.csv',
+      });
+      expect(membersFilename).toBe('northwind-makers-members-sandbox.csv');
+
+      const auditMeta = await apiDownload('/api/audit-log/export.csv', {
+        filenameFallback: 'audit.csv',
+        returnMeta: true,
+      });
+      expect(auditMeta.filename).toBe('northwind-makers-audit-log-sandbox.csv');
+      expect(auditMeta.truncated).toBe(false);
+      expect(auditMeta.headers.get('content-type')).toContain('text/csv');
+
+      const backupFilename = await apiDownload('/api/owner/backup', {
+        method: 'POST',
+        filenameFallback: 'server-bot-backup.json',
+      });
+      expect(backupFilename).toBe('server-bot-backup.json');
+
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+      expect(onUnauth).not.toHaveBeenCalled();
+      expect(clickSpy).toHaveBeenCalledTimes(3);
+    } finally {
+      clickSpy.mockRestore();
+    }
+  });
 });
 
 describe('safeHttpsUrl', () => {
@@ -527,5 +575,105 @@ describe('Onboarding, provisioning, metadata, and XP level reward API helpers', 
       '/api/guilds/111111111111111111/xp/level-rewards/10',
       expect.objectContaining({ method: 'DELETE' })
     );
+  });
+
+  it('calls exact REST routes and payloads for Rehearsal Mode API helpers', async () => {
+    globalThis.fetch.mockImplementation(async () => mockJsonResponse({ ok: true }));
+
+    await getRehearsalStatus();
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/rehearsal/status',
+      expect.any(Object)
+    );
+
+    await setRehearsalMode(true);
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/rehearsal/mode',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ enabled: true }),
+      })
+    );
+
+    await getRehearsalStaged();
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/rehearsal/staged',
+      expect.any(Object)
+    );
+
+    await stageRehearsalAction({
+      action_type: 'create_channel',
+      purpose: 'flag_alert',
+      payload: { name: 'flag-alerts', kind: 'text' },
+    });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/rehearsal/staged',
+      expect.objectContaining({ method: 'POST' })
+    );
+
+    await deleteRehearsalStaged('stg-9');
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/rehearsal/staged/stg-9',
+      expect.objectContaining({ method: 'DELETE' })
+    );
+
+    await clearRehearsalStaged();
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/rehearsal/staged',
+      expect.objectContaining({ method: 'DELETE' })
+    );
+
+    await simulateRehearsalSweeps({ approval_existing_member_policy: 'new_joins_only' });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/rehearsal/simulate/sweeps',
+      expect.objectContaining({ method: 'POST' })
+    );
+
+    await simulateRehearsalMember({ persona: 'newcomer_no_pronouns', scenario: 'join' });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/rehearsal/simulate/member',
+      expect.objectContaining({ method: 'POST' })
+    );
+
+    await getRehearsalEvents({ event_type: 'member_join', severity: 'action', limit: 25, offset: 0 });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/rehearsal/events?event_type=member_join&severity=action&limit=25&offset=0',
+      expect.any(Object)
+    );
+
+    await clearRehearsalEvents();
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/rehearsal/events',
+      expect.objectContaining({ method: 'DELETE' })
+    );
+
+    await executeRehearsalGoLive({ apply_staged: true, run_instant_cutoff: true });
+    expect(globalThis.fetch).toHaveBeenLastCalledWith(
+      '/api/guilds/111111111111111111/rehearsal/go-live',
+      expect.objectContaining({ method: 'POST' })
+    );
+  });
+
+  it('intercepts SANDBOX_GUILD_ID requests before network fetch and throws real ApiError on 409', async () => {
+    resetSandboxState();
+    const meta = await getGuildMetadata(SANDBOX_GUILD_ID);
+    expect(meta.guild_name).toBe('Northwind Makers');
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+
+    // Direct guild-prefixed path interception also bypasses fetch
+    const direct = await apiFetch(`/api/guilds/${SANDBOX_GUILD_ID}/rehearsal/status`);
+    expect(direct.rehearsal_mode).toBe(true);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+
+    // Duplicate channel conflict throws real ApiError
+    await expect(
+      provisionChannel({ purpose: 'mod_log', name: 'mod-log' }, SANDBOX_GUILD_ID)
+    ).rejects.toSatisfy((err) => {
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.status).toBe(409);
+      expect(err.code).toBe('channel_already_exists');
+      return true;
+    });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 });

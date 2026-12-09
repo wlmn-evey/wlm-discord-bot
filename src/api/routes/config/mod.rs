@@ -192,6 +192,9 @@ async fn build_config_response(
         tomato_enabled: gcfg.tomato_enabled,
         sam_enabled: gcfg.sam_enabled,
         organization_name: gcfg.organization_name.clone(),
+        rehearsal_mode: gcfg.rehearsal_mode,
+        rehearsal_started_at: gcfg.rehearsal_started_at.clone(),
+        rehearsal_ended_at: gcfg.rehearsal_ended_at.clone(),
         warnings,
         bot_nickname: bot_identity.bot_nickname,
         bot_display_name: bot_identity.bot_display_name,
@@ -406,6 +409,11 @@ pub async fn update_config(
                 Ok(None)
             }
             PatchField::Value(raw) => {
+                if db::rehearsal::is_staged_id(raw) {
+                    // Gracefully preserve existing DB value when a Rehearsal Mode staged placeholder
+                    // (`staged:<id>`) is selected in the UI and the admin saves other settings.
+                    return Ok(existing_val.and_then(from_db_id).map(|n| n.get()));
+                }
                 let parsed = parse_optional_snowflake(Some(raw.as_str()), label)?;
                 if parsed.is_none() {
                     cleared_set.insert(key.to_string());
@@ -497,13 +505,23 @@ pub async fn update_config(
 
     let flag_moderator_role_ids = match &payload.flag_moderator_role_ids {
         Some(list) => {
-            let validated = validate_snowflake_vec(list, "Flag moderator roles")?;
-            if validated.is_empty() {
-                cleared_set.insert("flag_moderator_role_ids".to_string());
+            let had_staged = list.iter().any(|s| db::rehearsal::is_staged_id(s));
+            let real_only: Vec<String> = list
+                .iter()
+                .filter(|s| !db::rehearsal::is_staged_id(s))
+                .cloned()
+                .collect();
+            let validated = validate_snowflake_vec(&real_only, "Flag moderator roles")?;
+            if validated.is_empty() && had_staged {
+                None
             } else {
-                cleared_set.remove("flag_moderator_role_ids");
+                if validated.is_empty() {
+                    cleared_set.insert("flag_moderator_role_ids".to_string());
+                } else {
+                    cleared_set.remove("flag_moderator_role_ids");
+                }
+                Some(validated)
             }
-            Some(validated)
         }
         None => None,
     };
@@ -580,7 +598,9 @@ pub async fn update_config(
     let explicit_splatted_role_requested = matches!(
         &payload.tomato_splatted_role_id,
         PatchField::Value(raw)
-            if !raw.trim().is_empty() && !raw.trim().eq_ignore_ascii_case("auto")
+            if !raw.trim().is_empty()
+                && !raw.trim().eq_ignore_ascii_case("auto")
+                && !db::rehearsal::is_staged_id(raw)
     );
     let (tomato_splatted_role_id, tomato_splatted_role_enabled_from_patch) = match &payload
         .tomato_splatted_role_id
@@ -592,7 +612,9 @@ pub async fn update_config(
         }
         PatchField::Value(raw) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            if db::rehearsal::is_staged_id(trimmed) {
+                (prev_splatted_role_id, None)
+            } else if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
                 cleared_set.remove("tomato_splatted_role_id");
                 (None, Some(true))
             } else {
@@ -646,7 +668,11 @@ pub async fn update_config(
         .as_deref()
         .or_else(|| existing.as_ref().map(|s| s.sam_digest_cadence_str()))
         .unwrap_or("off");
-    if effective_sam_cadence != "off" && sam_report_channel_id.is_none() {
+    let sam_report_is_staged = matches!(
+        &payload.sam_report_channel_id,
+        PatchField::Value(raw) if db::rehearsal::is_staged_id(raw)
+    );
+    if effective_sam_cadence != "off" && sam_report_channel_id.is_none() && !sam_report_is_staged {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Choose a SAM digest channel before enabling a scheduled SAM digest cadence.",
@@ -783,7 +809,13 @@ pub async fn update_config(
 
     let restricted_role_ids = match &payload.restricted_role_ids {
         Some(list) => {
-            let mut validated = validate_snowflake_vec(list, "Restricted roles")?;
+            let had_staged = list.iter().any(|s| db::rehearsal::is_staged_id(s));
+            let real_only: Vec<String> = list
+                .iter()
+                .filter(|s| !db::rehearsal::is_staged_id(s))
+                .cloned()
+                .collect();
+            let mut validated = validate_snowflake_vec(&real_only, "Restricted roles")?;
             let mut seen = std::collections::HashSet::with_capacity(validated.len());
             validated.retain(|id| seen.insert(id.clone()));
             for raw_id in &validated {
@@ -799,7 +831,11 @@ pub async fn update_config(
                     }
                 }
             }
-            Some(validated)
+            if validated.is_empty() && had_staged {
+                None
+            } else {
+                Some(validated)
+            }
         }
         None => None,
     };
@@ -1020,28 +1056,42 @@ pub async fn update_config(
         ));
     }
 
+    let filter_real_ids = |list: &[String], label: &str| -> Result<Option<Vec<String>>, ApiError> {
+        let had_staged = list.iter().any(|s| db::rehearsal::is_staged_id(s));
+        let real_only: Vec<String> = list
+            .iter()
+            .filter(|s| !db::rehearsal::is_staged_id(s))
+            .cloned()
+            .collect();
+        let validated = validate_snowflake_vec(&real_only, label)?;
+        if validated.is_empty() && had_staged {
+            Ok(None)
+        } else {
+            Ok(Some(validated))
+        }
+    };
     let sam_excluded_channel_ids = match &payload.sam_excluded_channel_ids {
-        Some(list) => Some(validate_snowflake_vec(list, "SAM excluded channels")?),
+        Some(list) => filter_real_ids(list, "SAM excluded channels")?,
         None => None,
     };
     let sam_excluded_category_ids = match &payload.sam_excluded_category_ids {
-        Some(list) => Some(validate_snowflake_vec(list, "SAM excluded categories")?),
+        Some(list) => filter_real_ids(list, "SAM excluded categories")?,
         None => None,
     };
     let xp_excluded_channel_ids = match &payload.xp_excluded_channel_ids {
-        Some(list) => Some(validate_snowflake_vec(list, "XP excluded channels")?),
+        Some(list) => filter_real_ids(list, "XP excluded channels")?,
         None => None,
     };
     let xp_excluded_category_ids = match &payload.xp_excluded_category_ids {
-        Some(list) => Some(validate_snowflake_vec(list, "XP excluded categories")?),
+        Some(list) => filter_real_ids(list, "XP excluded categories")?,
         None => None,
     };
     let busy_exempt_channel_ids = match &payload.busy_exempt_channel_ids {
-        Some(list) => Some(validate_snowflake_vec(list, "Busy-exempt channels")?),
+        Some(list) => filter_real_ids(list, "Busy-exempt channels")?,
         None => None,
     };
     let busy_exempt_category_ids = match &payload.busy_exempt_category_ids {
-        Some(list) => Some(validate_snowflake_vec(list, "Busy-exempt categories")?),
+        Some(list) => filter_real_ids(list, "Busy-exempt categories")?,
         None => None,
     };
 
@@ -1108,6 +1158,9 @@ pub async fn update_config(
             tomato_enabled: payload.tomato_enabled,
             sam_enabled: payload.sam_enabled,
             organization_name,
+            rehearsal_mode: None,
+            rehearsal_started_at: None,
+            rehearsal_ended_at: None,
             cleared_fields,
         },
     )

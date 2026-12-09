@@ -18,6 +18,7 @@ import ExistingMemberSafetyCard from './ExistingMemberSafetyCard';
 import SplattedRolePicker from './SplattedRolePicker';
 import { extractSuggestion } from './discoveryUtils';
 import { PRONOUN_PRESETS } from './setupSteps';
+import { isStagedSyntheticId } from '../rehearsal/rehearsalUtils';
 
 function buildProvisionContext(form) {
   return {
@@ -98,7 +99,10 @@ export function OnboardingStepPanel({
           pattern: form.pronoun_regex,
           sample_nicknames: samples,
           dry_run_guild: true,
-          candidate_member_role_id: form.approval_member_role_id || null,
+          candidate_member_role_id:
+            form.approval_member_role_id && !isStagedSyntheticId(form.approval_member_role_id)
+              ? form.approval_member_role_id
+              : null,
           scope: 'member_role',
         },
         guildMeta.guildId

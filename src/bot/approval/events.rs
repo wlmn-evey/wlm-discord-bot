@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use poise::serenity_prelude as serenity;
 use serenity::{
     ChannelId, Color, ComponentInteraction, CreateAllowedMentions, CreateCheckboxGroupOption,
@@ -7,6 +9,10 @@ use serenity::{
 };
 use tracing::{error, info, warn};
 
+use crate::bot::rehearsal::{
+    DEFAULT_NOISY_DEBOUNCE_SECS, EVENT_MEMBER_JOIN, EVENT_NICKNAME_UPDATE, SEVERITY_ACTION,
+    SEVERITY_INFO, SEVERITY_WARNING, ShadowEventPayload,
+};
 use crate::bot::ui::{
     ModalValues, container, divider, modal_checkbox_group, modal_note, modal_text_input,
     section_thumb, text, v2_channel_message,
@@ -80,13 +86,260 @@ pub async fn on_member_join(ctx: &serenity::Context, member: &Member, state: &Ap
 }
 
 /// Pure guard deciding whether `onboard_unapproved_member` should assign `@Unapproved` and greet
-/// a joining member in `#waiting-room`. Returns `false` whenever approval is not fully configured
-/// OR the guild's existing-member policy is `AuditOnly` (preview mode performs zero role mutations
-/// or `#waiting-room` pings).
+/// a joining member in `#waiting-room`. Returns `false` whenever Rehearsal Mode is active,
+/// approval is not fully configured, OR the guild's existing-member policy is `AuditOnly`
+/// (preview mode performs zero role mutations or `#waiting-room` pings).
 pub fn should_onboard_unapproved_member(gcfg: &crate::db::guilds::ResolvedGuildConfig) -> bool {
-    gcfg.approval_ready()
+    !gcfg.rehearsal_mode
+        && gcfg.approval_ready()
         && super::ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy)
             != super::ExistingMemberPolicy::AuditOnly
+}
+
+/// Pure Rehearsal Mode classification for a member join or Membership Screening completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RehearsalJoinOutcome {
+    AssignWaitingRoom {
+        unapproved_role_name: String,
+        waiting_room_name: String,
+    },
+    AutoApprove {
+        member_role_name: String,
+        unapproved_role_name: Option<String>,
+        new_in_town_role_name: Option<String>,
+        include_welcome_queue: bool,
+    },
+    AuditOnly,
+    AlreadyCompliant {
+        reason: String,
+    },
+}
+
+/// Build a `member_join` Quiet Observation shadow event from a classified join outcome.
+pub fn build_member_join_shadow_event(
+    guild_id: u64,
+    user_id: u64,
+    display_name: &str,
+    channel_id: Option<u64>,
+    outcome: &RehearsalJoinOutcome,
+) -> ShadowEventPayload {
+    match outcome {
+        RehearsalJoinOutcome::AssignWaitingRoom {
+            unapproved_role_name,
+            waiting_room_name,
+        } => ShadowEventPayload::new(
+            guild_id,
+            EVENT_MEMBER_JOIN,
+            SEVERITY_ACTION,
+            format!(
+                "Would assign @{unapproved_role_name} + post greeting in #{waiting_room_name} for {display_name}"
+            ),
+        )
+        .actor(user_id, display_name)
+        .channel(channel_id)
+        .planned_actions(vec![
+            format!("Assign @{unapproved_role_name}"),
+            format!("Post welcome pronoun greeting card in #{waiting_room_name}"),
+        ])
+        .blocked_reason("Rehearsal Mode active: zero Discord role edits or channel posts sent."),
+        RehearsalJoinOutcome::AutoApprove {
+            member_role_name,
+            unapproved_role_name,
+            new_in_town_role_name,
+            include_welcome_queue,
+        } => {
+            let mut actions = vec![format!("Assign @{member_role_name}")];
+            if let Some(unapp) = unapproved_role_name {
+                actions.push(format!("Remove @{unapp}"));
+            }
+            if let Some(nit) = new_in_town_role_name {
+                actions.push(format!("Assign @{nit}"));
+            }
+            if *include_welcome_queue {
+                actions.push(
+                    "Enqueue member in Welcome Wagon queue and schedule check-in DMs".to_string(),
+                );
+            }
+            actions.push("Send welcome approval DM".to_string());
+            ShadowEventPayload::new(
+                guild_id,
+                EVENT_MEMBER_JOIN,
+                SEVERITY_ACTION,
+                format!(
+                    "Would auto-approve {display_name} -> @{member_role_name} (compliant pronouns)"
+                ),
+            )
+            .actor(user_id, display_name)
+            .channel(channel_id)
+            .planned_actions(actions)
+            .blocked_reason("Rehearsal Mode active: zero Discord role edits, queue writes, or DMs sent.")
+        }
+        RehearsalJoinOutcome::AuditOnly => ShadowEventPayload::new(
+            guild_id,
+            EVENT_MEMBER_JOIN,
+            SEVERITY_INFO,
+            format!(
+                "Observed join for {display_name} (audit_only policy: no role changes or greeting)"
+            ),
+        )
+        .actor(user_id, display_name)
+        .channel(channel_id)
+        .planned_actions(vec![
+            "Audit-only policy active: would take no action on join.".to_string(),
+        ])
+        .blocked_reason("Rehearsal Mode active (and audit_only policy): zero Discord writes sent."),
+        RehearsalJoinOutcome::AlreadyCompliant { reason } => ShadowEventPayload::new(
+            guild_id,
+            EVENT_MEMBER_JOIN,
+            SEVERITY_INFO,
+            format!("Grandfathered / compliant join for {display_name}: {reason}"),
+        )
+        .actor(user_id, display_name)
+        .channel(channel_id)
+        .planned_actions(vec![format!("No action required ({reason})")])
+        .blocked_reason("Rehearsal Mode active: observation only."),
+    }
+}
+
+/// Pure Rehearsal Mode classification for a member nickname update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RehearsalNicknameOutcome {
+    AutoApprove {
+        member_role_name: String,
+        removed_unapproved_role_name: Option<String>,
+        new_in_town_role_name: Option<String>,
+        include_welcome_queue: bool,
+    },
+    GraceWindowReminder {
+        before_name: String,
+        after_name: String,
+    },
+    GrandfatheredExempt,
+    CompliantNoAction,
+    StillMissingPronouns {
+        unapproved_role_name: String,
+    },
+}
+
+/// Build a `nickname_update` Quiet Observation shadow event from a classified nickname update.
+pub fn build_nickname_update_shadow_event(
+    guild_id: u64,
+    user_id: u64,
+    display_name: &str,
+    channel_id: Option<u64>,
+    outcome: &RehearsalNicknameOutcome,
+) -> ShadowEventPayload {
+    match outcome {
+        RehearsalNicknameOutcome::AutoApprove {
+            member_role_name,
+            removed_unapproved_role_name,
+            new_in_town_role_name,
+            include_welcome_queue,
+        } => {
+            let mut actions = vec![format!("Assign @{member_role_name}")];
+            if let Some(unapp) = removed_unapproved_role_name {
+                actions.push(format!("Remove @{unapp}"));
+            }
+            if let Some(nit) = new_in_town_role_name {
+                actions.push(format!("Assign @{nit}"));
+            }
+            if *include_welcome_queue {
+                actions.push(
+                    "Enqueue member in Welcome Wagon queue and schedule check-in DMs".to_string(),
+                );
+            }
+            actions.push("Send welcome approval DM".to_string());
+            actions.push("Delete waiting-room greeting message (if present)".to_string());
+            ShadowEventPayload::new(
+                guild_id,
+                EVENT_NICKNAME_UPDATE,
+                SEVERITY_ACTION,
+                format!(
+                    "Would auto-approve {display_name} -> @{member_role_name} (nickname now matches pronoun format)"
+                ),
+            )
+            .actor(user_id, display_name)
+            .channel(channel_id)
+            .planned_actions(actions)
+            .blocked_reason("Rehearsal Mode active: zero Discord role edits, queue writes, or DMs sent.")
+        }
+        RehearsalNicknameOutcome::GraceWindowReminder {
+            before_name,
+            after_name,
+        } => ShadowEventPayload::new(
+            guild_id,
+            EVENT_NICKNAME_UPDATE,
+            SEVERITY_WARNING,
+            format!(
+                "Would send grace-window pronoun reminder DM to {display_name} (nickname changed `{before_name}` -> `{after_name}`)"
+            ),
+        )
+        .actor(user_id, display_name)
+        .channel(channel_id)
+        .planned_actions(vec![
+            "Send 6-hour grace-window pronoun reminder DM".to_string(),
+            "Eligible for next hourly pronoun enforcement sweep if pronouns are not restored"
+                .to_string(),
+        ])
+        .blocked_reason("Rehearsal Mode active: zero DMs or cooldown mutations performed."),
+        RehearsalNicknameOutcome::GrandfatheredExempt => ShadowEventPayload::new(
+            guild_id,
+            EVENT_NICKNAME_UPDATE,
+            SEVERITY_INFO,
+            format!(
+                "Grandfathered / compliant: {display_name} removed pronouns from nickname but is protected by grandfathering cutoff"
+            ),
+        )
+        .actor(user_id, display_name)
+        .channel(channel_id)
+        .planned_actions(vec![
+            "Grandfathered before cutoff: skip grace-window DM and hourly enforcement".to_string(),
+        ])
+        .blocked_reason("Rehearsal Mode active: observation only."),
+        RehearsalNicknameOutcome::CompliantNoAction => ShadowEventPayload::new(
+            guild_id,
+            EVENT_NICKNAME_UPDATE,
+            SEVERITY_INFO,
+            format!("Grandfathered / compliant: {display_name} updated nickname and remains compliant"),
+        )
+        .actor(user_id, display_name)
+        .channel(channel_id)
+        .planned_actions(vec!["Nickname matches pronoun format: no action needed".to_string()])
+        .blocked_reason("Rehearsal Mode active: observation only."),
+        RehearsalNicknameOutcome::StillMissingPronouns {
+            unapproved_role_name,
+        } => ShadowEventPayload::new(
+            guild_id,
+            EVENT_NICKNAME_UPDATE,
+            SEVERITY_INFO,
+            format!(
+                "{display_name} updated nickname without matching pronoun format; would remain in @{unapproved_role_name}"
+            ),
+        )
+        .actor(user_id, display_name)
+        .channel(channel_id)
+        .planned_actions(vec![format!(
+            "Keep @{unapproved_role_name} until nickname matches pronoun format"
+        )])
+        .blocked_reason("Rehearsal Mode active: zero Discord writes performed."),
+    }
+}
+
+fn channel_display_name(
+    cache: &serenity::Cache,
+    guild_id: serenity::GuildId,
+    channel_id: Option<u64>,
+    fallback: &str,
+) -> String {
+    channel_id
+        .and_then(|cid| {
+            cache.guild(guild_id).and_then(|g| {
+                g.viewable_channels
+                    .get(&ChannelId::new(cid))
+                    .map(|ch| ch.base.name.to_string())
+            })
+        })
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 /// Shared, race-safe onboarding routine used by both live `GUILD_MEMBER_ADD` / screening
@@ -110,6 +363,67 @@ pub async fn onboard_unapproved_member(
     if !gcfg.approval_ready() {
         return OnboardOutcome::Skipped;
     }
+
+    if gcfg.rehearsal_mode {
+        let member_role = gcfg.approval_member_role_id.map(RoleId::new);
+        let unapproved_role = gcfg.approval_unapproved_role_id.map(RoleId::new);
+        if unapproved_role.is_some_and(|ur| member.roles.contains(&ur)) {
+            return OnboardOutcome::Skipped;
+        }
+        let policy =
+            super::ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy);
+        let display_name = member.display_name().to_string();
+        let outcome = if member_role.is_some_and(|mr| member.roles.contains(&mr)) {
+            let member_role_name = crate::bot::role_display_name(
+                cache,
+                member.guild_id,
+                gcfg.approval_member_role_id,
+                "Member",
+            );
+            RehearsalJoinOutcome::AlreadyCompliant {
+                reason: format!("already holds @{member_role_name}"),
+            }
+        } else if policy == super::ExistingMemberPolicy::AuditOnly {
+            RehearsalJoinOutcome::AuditOnly
+        } else {
+            let unapproved_role_name = crate::bot::role_display_name(
+                cache,
+                member.guild_id,
+                gcfg.approval_unapproved_role_id,
+                "Unapproved",
+            );
+            let waiting_room_name = channel_display_name(
+                cache,
+                member.guild_id,
+                gcfg.approval_waiting_room_channel_id,
+                "waiting-room",
+            );
+            RehearsalJoinOutcome::AssignWaitingRoom {
+                unapproved_role_name,
+                waiting_room_name,
+            }
+        };
+        let payload = build_member_join_shadow_event(
+            gid,
+            member.user.id.get(),
+            &display_name,
+            gcfg.approval_waiting_room_channel_id,
+            &outcome,
+        );
+        crate::bot::rehearsal::record_shadow_event_with_debounce(
+            state,
+            &payload,
+            Duration::from_secs(DEFAULT_NOISY_DEBOUNCE_SECS),
+        )
+        .await;
+        info!(
+            guild_id = gid,
+            user_id = member.user.id.get(),
+            "Rehearsal Mode recorded member join shadow event (zero Discord writes)"
+        );
+        return OnboardOutcome::Skipped;
+    }
+
     if !should_onboard_unapproved_member(&gcfg) {
         info!(
             guild_id = gid,
@@ -275,8 +589,10 @@ pub async fn on_member_update(
     let gcfg = state.guild_config(gid).await;
 
     // Clear graduation queue if New In Town role was manually removed in Discord
-    // (runs even when Pronoun Approval is disabled on this guild).
-    if let Some(nit_id) = gcfg.welcome_new_in_town_role_id {
+    // (runs even when Pronoun Approval is disabled on this guild; skipped in Rehearsal Mode).
+    if !gcfg.rehearsal_mode
+        && let Some(nit_id) = gcfg.welcome_new_in_town_role_id
+    {
         let nit_role = RoleId::new(nit_id);
         if let Some(prev) = before
             && prev.roles.contains(&nit_role)
@@ -301,7 +617,7 @@ pub async fn on_member_update(
     // unless they already set a compliant nickname/global name (in which case fall through to
     // auto-approval below). Protect pre-existing grandfathered veterans and `audit_only` guilds!
     let policy = super::ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy);
-    if policy == super::ExistingMemberPolicy::AuditOnly {
+    if !gcfg.rehearsal_mode && policy == super::ExistingMemberPolicy::AuditOnly {
         return;
     }
     let grandfather_cutoff =
@@ -314,6 +630,210 @@ pub async fn on_member_update(
 
     let completed_screening = before.is_some_and(|prev| prev.pending() && !after.pending())
         || (before.is_none() && !after.pending() && after.roles.is_empty() && !is_grandfathered);
+
+    if gcfg.rehearsal_mode {
+        let Some(member_role_id) = gcfg.approval_member_role_id else {
+            return;
+        };
+        let member_role = RoleId::new(member_role_id);
+        let unapproved_role = gcfg.approval_unapproved_role_id.map(RoleId::new);
+        let display_name = after.display_name().to_string();
+        let uid = after.user.id.get();
+        let member_role_name = crate::bot::role_display_name(
+            &ctx.cache,
+            after.guild_id,
+            gcfg.approval_member_role_id,
+            "Member",
+        );
+        let unapproved_role_name = crate::bot::role_display_name(
+            &ctx.cache,
+            after.guild_id,
+            gcfg.approval_unapproved_role_id,
+            "Unapproved",
+        );
+        let new_in_town_role_name = gcfg.welcome_wagon_ready().then(|| {
+            crate::bot::role_display_name(
+                &ctx.cache,
+                after.guild_id,
+                gcfg.welcome_new_in_town_role_id,
+                "New In Town",
+            )
+        });
+        let waiting_room_name = channel_display_name(
+            &ctx.cache,
+            after.guild_id,
+            gcfg.approval_waiting_room_channel_id,
+            "waiting-room",
+        );
+        let (re, _) = resolve_pronoun_config(state, after.guild_id).await;
+
+        if completed_screening
+            && let Some(unapp_role) = unapproved_role
+            && !after.roles.contains(&unapp_role)
+            && !after.roles.contains(&member_role)
+        {
+            let effective_name = after.nick.as_deref().or(after.user.global_name.as_deref());
+            let already_compliant = effective_name.is_some_and(|n| matches_pronoun_policy(n, &re));
+            let outcome = if policy == super::ExistingMemberPolicy::AuditOnly {
+                RehearsalJoinOutcome::AuditOnly
+            } else if already_compliant {
+                let bot_joined_at = db::guilds::get_guild(&state.pool, gid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|row| super::parse_rfc3339_utc(Some(&row.joined_at)));
+                let is_preexisting = super::is_preexisting_member_for_welcome_enrollment(
+                    member_joined_at,
+                    grandfather_cutoff,
+                    bot_joined_at,
+                    chrono::Utc::now(),
+                );
+                let grant_welcome = gcfg.welcome_wagon_ready() && !is_preexisting;
+                RehearsalJoinOutcome::AutoApprove {
+                    member_role_name,
+                    unapproved_role_name: None,
+                    new_in_town_role_name: grant_welcome.then_some(new_in_town_role_name).flatten(),
+                    include_welcome_queue: grant_welcome,
+                }
+            } else {
+                RehearsalJoinOutcome::AssignWaitingRoom {
+                    unapproved_role_name,
+                    waiting_room_name,
+                }
+            };
+            let payload = build_member_join_shadow_event(
+                gid,
+                uid,
+                &display_name,
+                gcfg.approval_waiting_room_channel_id,
+                &outcome,
+            );
+            crate::bot::rehearsal::record_shadow_event_with_debounce(
+                state,
+                &payload,
+                Duration::from_secs(DEFAULT_NOISY_DEBOUNCE_SECS),
+            )
+            .await;
+            return;
+        }
+
+        let needs_approval = !after.roles.contains(&member_role)
+            || unapproved_role.is_some_and(|u| after.roles.contains(&u));
+        if !needs_approval {
+            if let Some(prev) = before
+                && prev.nick != after.nick
+            {
+                let is_exempt = ctx.cache.guild(after.guild_id).is_some_and(|g| {
+                    g.owner_id == after.user.id
+                        || super::is_staff_member(
+                            &state.config,
+                            &gcfg,
+                            uid,
+                            &after.roles,
+                            g.member_permissions(after),
+                        )
+                });
+                if !is_exempt {
+                    let before_name = prev.nick.as_deref().or(prev.user.global_name.as_deref());
+                    let after_name = after.nick.as_deref().or(after.user.global_name.as_deref());
+                    let before_matches =
+                        before_name.is_some_and(|n| matches_pronoun_policy(n, &re));
+                    let after_matches = after_name.is_some_and(|n| matches_pronoun_policy(n, &re));
+                    let maybe_outcome = if before_matches && !after_matches {
+                        if is_grandfathered {
+                            Some(RehearsalNicknameOutcome::GrandfatheredExempt)
+                        } else if policy != super::ExistingMemberPolicy::AuditOnly {
+                            Some(RehearsalNicknameOutcome::GraceWindowReminder {
+                                before_name: before_name.unwrap_or(&prev.user.name).to_string(),
+                                after_name: after_name.unwrap_or(&after.user.name).to_string(),
+                            })
+                        } else {
+                            None
+                        }
+                    } else if after_matches {
+                        Some(RehearsalNicknameOutcome::CompliantNoAction)
+                    } else {
+                        None
+                    };
+                    if let Some(outcome) = maybe_outcome {
+                        let payload = build_nickname_update_shadow_event(
+                            gid,
+                            uid,
+                            &display_name,
+                            gcfg.approval_waiting_room_channel_id,
+                            &outcome,
+                        );
+                        crate::bot::rehearsal::record_shadow_event_with_debounce(
+                            state,
+                            &payload,
+                            Duration::from_secs(DEFAULT_NOISY_DEBOUNCE_SECS),
+                        )
+                        .await;
+                    }
+                }
+            }
+            return;
+        }
+
+        let before_nick_unchanged = before.is_some_and(|prev| prev.nick == after.nick);
+        if !completed_screening && before_nick_unchanged {
+            return;
+        }
+        let has_restricted =
+            super::member_has_restricted_role(&ctx.cache, after.guild_id, &after.roles, &gcfg);
+        let has_unapproved = unapproved_role.is_some_and(|u| after.roles.contains(&u));
+        if evaluate_member_update_auto_approve_policy(
+            completed_screening,
+            before_nick_unchanged,
+            has_restricted,
+            has_unapproved,
+            after.roles.is_empty(),
+        )
+        .is_none()
+        {
+            return;
+        }
+
+        let display = after.nick.as_deref().or(after.user.global_name.as_deref());
+        let outcome = if display.is_some_and(|name| matches_pronoun_policy(name, &re)) {
+            let bot_joined_at = db::guilds::get_guild(&state.pool, gid)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| super::parse_rfc3339_utc(Some(&row.joined_at)));
+            let is_preexisting = super::is_preexisting_member_for_welcome_enrollment(
+                member_joined_at,
+                grandfather_cutoff,
+                bot_joined_at,
+                chrono::Utc::now(),
+            );
+            let grant_welcome = gcfg.welcome_wagon_ready() && !is_preexisting;
+            RehearsalNicknameOutcome::AutoApprove {
+                member_role_name,
+                removed_unapproved_role_name: has_unapproved.then_some(unapproved_role_name),
+                new_in_town_role_name: grant_welcome.then_some(new_in_town_role_name).flatten(),
+                include_welcome_queue: grant_welcome,
+            }
+        } else {
+            RehearsalNicknameOutcome::StillMissingPronouns {
+                unapproved_role_name,
+            }
+        };
+        let payload = build_nickname_update_shadow_event(
+            gid,
+            uid,
+            &display_name,
+            gcfg.approval_waiting_room_channel_id,
+            &outcome,
+        );
+        crate::bot::rehearsal::record_shadow_event_with_debounce(
+            state,
+            &payload,
+            Duration::from_secs(DEFAULT_NOISY_DEBOUNCE_SECS),
+        )
+        .await;
+        return;
+    }
     if completed_screening
         && let (Some(unapproved_id), Some(member_id)) = (
             gcfg.approval_unapproved_role_id,
@@ -996,8 +1516,85 @@ mod tests {
         gcfg.approval_existing_member_policy = "enforce_all".to_string();
         assert!(should_onboard_unapproved_member(&gcfg));
 
+        // Rehearsal Mode must NEVER mutate live Discord roles or post greetings.
+        gcfg.rehearsal_mode = true;
+        assert!(!should_onboard_unapproved_member(&gcfg));
+        gcfg.rehearsal_mode = false;
+
         // Disabled / incomplete approval never onboards.
         gcfg.approval_enabled = false;
         assert!(!should_onboard_unapproved_member(&gcfg));
+    }
+
+    #[test]
+    fn rehearsal_join_and_nickname_shadow_events_build_accurate_payloads() {
+        let waiting = build_member_join_shadow_event(
+            10,
+            42,
+            "Sam",
+            Some(900),
+            &RehearsalJoinOutcome::AssignWaitingRoom {
+                unapproved_role_name: "Waiting".to_string(),
+                waiting_room_name: "waiting-room".to_string(),
+            },
+        );
+        assert_eq!(waiting.event_type, EVENT_MEMBER_JOIN);
+        assert_eq!(waiting.severity, SEVERITY_ACTION);
+        assert!(waiting.summary.contains("@Waiting"));
+        assert!(
+            waiting
+                .planned_actions
+                .iter()
+                .any(|a| a.contains("#waiting-room"))
+        );
+
+        let auto = build_member_join_shadow_event(
+            10,
+            43,
+            "Alex (they/them)",
+            Some(900),
+            &RehearsalJoinOutcome::AutoApprove {
+                member_role_name: "Member".to_string(),
+                unapproved_role_name: None,
+                new_in_town_role_name: Some("Fresh Faces".to_string()),
+                include_welcome_queue: true,
+            },
+        );
+        assert_eq!(auto.severity, SEVERITY_ACTION);
+        assert!(auto.planned_actions.iter().any(|a| a.contains("@Member")));
+        assert!(
+            auto.planned_actions
+                .iter()
+                .any(|a| a.contains("Welcome Wagon"))
+        );
+
+        let grace = build_nickname_update_shadow_event(
+            10,
+            44,
+            "Jordan",
+            None,
+            &RehearsalNicknameOutcome::GraceWindowReminder {
+                before_name: "Jordan (he/him)".to_string(),
+                after_name: "Jordan".to_string(),
+            },
+        );
+        assert_eq!(grace.event_type, EVENT_NICKNAME_UPDATE);
+        assert_eq!(grace.severity, SEVERITY_WARNING);
+        assert!(
+            grace
+                .planned_actions
+                .iter()
+                .any(|a| a.contains("grace-window"))
+        );
+
+        let gf = build_nickname_update_shadow_event(
+            10,
+            45,
+            "Veteran",
+            None,
+            &RehearsalNicknameOutcome::GrandfatheredExempt,
+        );
+        assert_eq!(gf.severity, SEVERITY_INFO);
+        assert!(gf.summary.contains("Grandfathered"));
     }
 }

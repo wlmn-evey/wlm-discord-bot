@@ -19,9 +19,12 @@ use crate::db::xp_ledger::{
 };
 use crate::state::AppState;
 
+use super::build_level_up_shadow_event;
 use super::exclusions::is_channel_xp_excluded_for_config;
 use super::negative_xp_cooldown;
-use super::rewards::{format_with_commas, grant_level_rewards_with_handles};
+use super::rewards::{
+    format_with_commas, grant_level_rewards_with_handles, preview_level_rewards_with_handles,
+};
 
 /// Returns `true` when the reacted message's author is ineligible for Reaction XP
 /// (self-reactions, bot messages, or webhook messages).
@@ -268,16 +271,29 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
         return;
     }
 
-    let unlocked_rewards = grant_level_rewards_with_handles(
-        &ctx.http,
-        &ctx.cache,
-        guild_id,
-        user_id,
-        outcome.old_level,
-        outcome.new_level,
-        state,
-    )
-    .await;
+    let unlocked_rewards = if gcfg.rehearsal_mode {
+        preview_level_rewards_with_handles(
+            &ctx.cache,
+            guild_id,
+            user_id,
+            outcome.old_level,
+            outcome.new_level,
+            state,
+            &gcfg,
+        )
+        .await
+    } else {
+        grant_level_rewards_with_handles(
+            &ctx.http,
+            &ctx.cache,
+            guild_id,
+            user_id,
+            outcome.old_level,
+            outcome.new_level,
+            state,
+        )
+        .await
+    };
 
     announce_passive_level_up(
         &ctx.http,
@@ -285,6 +301,7 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
         state,
         guild_id,
         user_id,
+        outcome.old_level,
         outcome.new_level,
         outcome.total_xp,
         &unlocked_rewards,
@@ -298,18 +315,68 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
 /// Respects `gcfg.level_up_announcements`, `level_up_overflow_only`, and `BusyMode`/`ChannelBusyLevel`,
 /// failing open so notification failures never affect XP awards.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn announce_passive_level_up(
+pub async fn announce_passive_level_up(
     http: &Arc<serenity::Http>,
     cache: &serenity::Cache,
     state: &AppState,
     guild_id: GuildId,
     user_id: UserId,
+    old_level: i64,
     new_level: i64,
     total_xp: i64,
     unlocked_rewards: &[String],
     gcfg: &ResolvedGuildConfig,
     fallback_channel: Option<serenity::GenericChannelId>,
 ) {
+    if gcfg.rehearsal_mode {
+        let dest_channel_id = gcfg
+            .level_up_channel_id
+            .filter(|&cid| crate::bot::channel_belongs_to_guild(cache, guild_id.get(), cid))
+            .or_else(|| fallback_channel.map(|c| c.get()));
+        let (display_name, dest_channel_name) = cache
+            .guild(guild_id)
+            .map(|g| {
+                let name = g
+                    .members
+                    .get(&user_id)
+                    .map(|m| m.display_name().to_string())
+                    .unwrap_or_else(|| format!("Member {}", user_id.get()));
+                let ch = dest_channel_id.and_then(|cid| {
+                    g.viewable_channels
+                        .get(&ChannelId::new(cid))
+                        .map(|c| c.base.name.to_string())
+                        .or_else(|| {
+                            g.threads
+                                .iter()
+                                .find(|t| t.id.get() == cid)
+                                .map(|t| t.base.name.to_string())
+                        })
+                });
+                (name, ch)
+            })
+            .unwrap_or_else(|| (format!("Member {}", user_id.get()), None));
+
+        let payload = build_level_up_shadow_event(
+            guild_id.get(),
+            user_id.get(),
+            &display_name,
+            old_level,
+            new_level,
+            total_xp,
+            gcfg.level_up_announcements,
+            dest_channel_id,
+            dest_channel_name.as_deref(),
+            unlocked_rewards,
+        );
+        crate::bot::rehearsal::record_shadow_event_with_debounce(
+            state,
+            &payload,
+            Duration::from_secs(crate::bot::rehearsal::DEFAULT_NOISY_DEBOUNCE_SECS),
+        )
+        .await;
+        return;
+    }
+
     if !gcfg.level_up_announcements {
         return;
     }

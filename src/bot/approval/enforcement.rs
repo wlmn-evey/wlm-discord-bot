@@ -10,6 +10,10 @@ use serenity::{
 use tracing::{info, warn};
 
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
+use crate::bot::rehearsal::{
+    EVENT_PRONOUN_ENFORCEMENT, MAX_SWEEP_SAMPLE_EVENTS, SEVERITY_ACTION, SEVERITY_CIRCUIT_BREAKER,
+    SEVERITY_INFO, SEVERITY_WARNING, ShadowEventPayload,
+};
 use crate::bot::ui::{container, divider, safe_v2_text, text, v2_channel_message};
 use crate::db;
 use crate::db::guilds::ResolvedGuildConfig;
@@ -134,6 +138,197 @@ pub fn evaluate_enforcement_sweep_decision(
     }
 }
 
+/// Candidate metadata passed into [`build_pronoun_enforcement_shadow_events`] during Rehearsal Mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnforcementRehearsalTarget {
+    pub user_id: u64,
+    pub display_name: String,
+    pub has_new_in_town: bool,
+}
+
+/// Resolved role and channel display labels used to render plain-English Rehearsal Mode shadow logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnforcementRehearsalLabels {
+    pub member_role_name: String,
+    pub unapproved_role_name: String,
+    pub new_in_town_role_name: Option<String>,
+    pub waiting_room_name: String,
+    pub waiting_room_channel_id: Option<u64>,
+    pub mod_log_name: Option<String>,
+    pub mod_log_channel_id: Option<u64>,
+}
+
+/// Build the summary `pronoun_enforcement` shadow event plus up to [`MAX_SWEEP_SAMPLE_EVENTS`]
+/// per-member sample events for a Rehearsal Mode sweep (pure, zero side effects).
+pub fn build_pronoun_enforcement_shadow_events(
+    guild_id: u64,
+    policy: ExistingMemberPolicy,
+    total_member_holders: usize,
+    targets: &[EnforcementRehearsalTarget],
+    labels: &EnforcementRehearsalLabels,
+) -> Vec<ShadowEventPayload> {
+    let decision = evaluate_enforcement_sweep_decision(policy, targets.len(), total_member_holders);
+    let summary_channel = labels.mod_log_channel_id.or(labels.waiting_room_channel_id);
+    let member_role = &labels.member_role_name;
+    let unapproved_role = &labels.unapproved_role_name;
+    let waiting_room = &labels.waiting_room_name;
+
+    let (summary_event, sample_severity, sample_blocked) = match decision {
+        EnforcementSweepDecision::NoCandidates => (
+            ShadowEventPayload::new(
+                guild_id,
+                EVENT_PRONOUN_ENFORCEMENT,
+                SEVERITY_INFO,
+                format!(
+                    "Pronoun enforcement dry-run scanned {total_member_holders} @{member_role} holder(s); 0 candidates require action (policy: {}).",
+                    policy.as_str()
+                ),
+            )
+            .channel(summary_channel)
+            .planned_actions(vec![
+                "No members missing pronouns under current policy and grandfathering cutoff."
+                    .to_string(),
+            ])
+            .blocked_reason(
+                "Rehearsal Mode active: zero role changes, DMs, or channel posts sent.",
+            ),
+            SEVERITY_INFO,
+            "Rehearsal Mode active: zero role changes, DMs, or waiting-room pings sent.",
+        ),
+        EnforcementSweepDecision::AuditOnly {
+            would_affect,
+            total_member_holders,
+        } => (
+            ShadowEventPayload::new(
+                guild_id,
+                EVENT_PRONOUN_ENFORCEMENT,
+                SEVERITY_INFO,
+                format!(
+                    "Pronoun enforcement dry-run found {would_affect} of {total_member_holders} @{member_role} holder(s) missing pronouns (audit_only policy)."
+                ),
+            )
+            .channel(summary_channel)
+            .planned_actions(vec![
+                format!(
+                    "Audit-only policy active: would log {would_affect} candidate(s) without removing @{member_role} or sending DMs"
+                ),
+                "Switch policy or run Instant Grandfathering Cutoff before Go Live.".to_string(),
+            ])
+            .blocked_reason(
+                "Rehearsal Mode active (and audit_only policy): zero role changes, DMs, or channel posts sent.",
+            ),
+            SEVERITY_INFO,
+            "Rehearsal Mode active (audit_only policy): zero role changes, DMs, or waiting-room pings sent.",
+        ),
+        EnforcementSweepDecision::CircuitBreakerTripped {
+            would_affect,
+            total_member_holders,
+            reason,
+        } => {
+            let alert_dest = labels
+                .mod_log_name
+                .as_deref()
+                .map(|n| format!("#{n}"))
+                .unwrap_or_else(|| "#mod-log".to_string());
+            (
+                ShadowEventPayload::new(
+                    guild_id,
+                    EVENT_PRONOUN_ENFORCEMENT,
+                    SEVERITY_CIRCUIT_BREAKER,
+                    format!("Pronoun enforcement circuit breaker tripped: {reason}"),
+                )
+                .channel(summary_channel)
+                .planned_actions(vec![
+                    format!(
+                        "Detected {would_affect} of {total_member_holders} @{member_role} holder(s) missing pronouns"
+                    ),
+                    format!("Circuit breaker paused sweep; would post safety alert to {alert_dest}"),
+                    "Run Instant Grandfathering Cutoff before Go Live to protect existing members."
+                        .to_string(),
+                ])
+                .blocked_reason(
+                    "Safety circuit breaker tripped and Rehearsal Mode active: zero role mutations, DMs, waiting-room pings, or mod-log alerts sent.",
+                ),
+                SEVERITY_WARNING,
+                "Safety circuit breaker tripped and Rehearsal Mode active: zero changes performed.",
+            )
+        }
+        EnforcementSweepDecision::Proceed { count } => {
+            let mut actions = vec![
+                format!(
+                    "Remove @{member_role} and assign @{unapproved_role} for {count} member(s)"
+                ),
+                format!(
+                    "Send pronoun reminder DM to each member (fallback: ping in #{waiting_room})"
+                ),
+            ];
+            if let Some(ref ml) = labels.mod_log_name {
+                if count > ENFORCEMENT_DIGEST_THRESHOLD {
+                    actions.push(format!("Post 1 digest summary card in #{ml}"));
+                } else {
+                    actions.push(format!("Post {count} individual revert card(s) in #{ml}"));
+                }
+            }
+            (
+                ShadowEventPayload::new(
+                    guild_id,
+                    EVENT_PRONOUN_ENFORCEMENT,
+                    SEVERITY_ACTION,
+                    format!(
+                        "Pronoun enforcement dry-run would revert {count} of {total_member_holders} @{member_role} holder(s) to @{unapproved_role} (policy: {}).",
+                        policy.as_str()
+                    ),
+                )
+                .channel(summary_channel)
+                .planned_actions(actions)
+                .blocked_reason(
+                    "Rehearsal Mode active: zero role mutations, DMs, waiting-room pings, or mod-log posts sent.",
+                ),
+                SEVERITY_ACTION,
+                "Rehearsal Mode active: zero role changes, DMs, or waiting-room pings sent.",
+            )
+        }
+    };
+
+    let mut events = Vec::with_capacity(1 + targets.len().min(MAX_SWEEP_SAMPLE_EVENTS));
+    events.push(summary_event);
+
+    for target in targets.iter().take(MAX_SWEEP_SAMPLE_EVENTS) {
+        let mut planned = vec![
+            format!("Assign @{unapproved_role}"),
+            format!("Remove @{member_role}"),
+        ];
+        if target.has_new_in_town
+            && let Some(ref nit) = labels.new_in_town_role_name
+        {
+            planned.push(format!("Remove @{nit}"));
+        }
+        planned.push(format!(
+            "Send pronoun reminder DM (fallback: ping in #{waiting_room})"
+        ));
+        if let Some(ref ml) = labels.mod_log_name {
+            planned.push(format!("Post revert entry in #{ml}"));
+        }
+        events.push(
+            ShadowEventPayload::new(
+                guild_id,
+                EVENT_PRONOUN_ENFORCEMENT,
+                sample_severity,
+                format!(
+                    "Would revert {} for missing pronouns (remove @{member_role}, assign @{unapproved_role})",
+                    target.display_name
+                ),
+            )
+            .actor(target.user_id, &target.display_name)
+            .channel(labels.waiting_room_channel_id.or(labels.mod_log_channel_id))
+            .planned_actions(planned)
+            .blocked_reason(sample_blocked),
+        );
+    }
+
+    events
+}
+
 /// Periodically verify approved members still display pronouns and catch any missed downtime joins.
 /// Uses persistent `scheduled_job_runs` so restarts do not starve the hourly cadence, and reads the
 /// live `DiscordHandle` on each tick so gateway reconnects never use a stale cache.
@@ -197,7 +392,7 @@ pub fn spawn_enforce_pronouns_task(state: AppState) {
 }
 
 /// Returns `true` when the guild was cached and the enforcement sweep executed.
-async fn run_pronoun_enforcement_once(
+pub async fn run_pronoun_enforcement_once(
     http: &serenity::Http,
     cache: &serenity::Cache,
     state: &AppState,
@@ -231,6 +426,7 @@ async fn run_pronoun_enforcement_once(
         guild_name: String,
         total_member_holders: usize,
         revert_targets: Vec<(UserId, String, bool)>, // (uid, display_name, has_new_in_town)
+        rehearsal_labels: EnforcementRehearsalLabels,
     }
 
     let sweep: Option<EnforcementSweep> = cache.guild(guild_id).and_then(|guild| {
@@ -246,6 +442,36 @@ async fn run_pronoun_enforcement_once(
         if !bot_is_owner && bot_top_rank.is_none() {
             return None;
         }
+
+        let member_role_name = guild
+            .roles
+            .get(&member_role)
+            .map(|r| r.name.to_string())
+            .unwrap_or_else(|| "Member".to_string());
+        let unapproved_role_name = guild
+            .roles
+            .get(&unapproved_role)
+            .map(|r| r.name.to_string())
+            .unwrap_or_else(|| "Unapproved".to_string());
+        let new_in_town_role_name = new_in_town_role.map(|rid| {
+            guild
+                .roles
+                .get(&rid)
+                .map(|r| r.name.to_string())
+                .unwrap_or_else(|| "New In Town".to_string())
+        });
+        let waiting_room_name = gcfg
+            .approval_waiting_room_channel_id
+            .and_then(|cid| guild.viewable_channels.get(&ChannelId::new(cid)))
+            .map(|ch| ch.base.name.to_string())
+            .unwrap_or_else(|| "waiting-room".to_string());
+        let mod_log_name = gcfg.mod_log_channel_id.map(|cid| {
+            guild
+                .viewable_channels
+                .get(&ChannelId::new(cid))
+                .map(|ch| ch.base.name.to_string())
+                .unwrap_or_else(|| "mod-log".to_string())
+        });
 
         let mut total_member_holders = 0usize;
         let mut revert_targets = Vec::new();
@@ -294,12 +520,51 @@ async fn run_pronoun_enforcement_once(
             guild_name: guild.name.to_string(),
             total_member_holders,
             revert_targets,
+            rehearsal_labels: EnforcementRehearsalLabels {
+                member_role_name,
+                unapproved_role_name,
+                new_in_town_role_name,
+                waiting_room_name,
+                waiting_room_channel_id: gcfg.approval_waiting_room_channel_id,
+                mod_log_name,
+                mod_log_channel_id: gcfg.mod_log_channel_id,
+            },
         })
     });
 
     let Some(sweep) = sweep else {
         return false;
     };
+
+    if gcfg.rehearsal_mode {
+        let rehearsal_targets: Vec<EnforcementRehearsalTarget> = sweep
+            .revert_targets
+            .iter()
+            .map(|(uid, name, has_nit)| EnforcementRehearsalTarget {
+                user_id: uid.get(),
+                display_name: name.clone(),
+                has_new_in_town: *has_nit,
+            })
+            .collect();
+        let events = build_pronoun_enforcement_shadow_events(
+            gid,
+            policy,
+            sweep.total_member_holders,
+            &rehearsal_targets,
+            &sweep.rehearsal_labels,
+        );
+        for ev in &events {
+            crate::bot::rehearsal::record_shadow_event(state, ev).await;
+        }
+        info!(
+            guild_id = gid,
+            candidates = sweep.revert_targets.len(),
+            total_member_holders = sweep.total_member_holders,
+            policy = policy.as_str(),
+            "Rehearsal Mode pronoun enforcement dry-run recorded (zero role mutations, DMs, or posts)"
+        );
+        return true;
+    }
 
     match evaluate_enforcement_sweep_decision(
         policy,
@@ -891,5 +1156,104 @@ mod tests {
             evaluate_enforcement_sweep_decision(ExistingMemberPolicy::EnforceAll, 10, 40),
             EnforcementSweepDecision::Proceed { count: 10 }
         );
+    }
+
+    #[test]
+    fn rehearsal_enforcement_shadow_events_cover_all_decisions_and_cap_samples() {
+        let labels = EnforcementRehearsalLabels {
+            member_role_name: "Member".to_string(),
+            unapproved_role_name: "Waiting".to_string(),
+            new_in_town_role_name: Some("Fresh Faces".to_string()),
+            waiting_room_name: "waiting-room".to_string(),
+            waiting_room_channel_id: Some(501),
+            mod_log_name: Some("mod-log".to_string()),
+            mod_log_channel_id: Some(502),
+        };
+
+        // 0 candidates -> single info summary, 0 samples
+        let empty = build_pronoun_enforcement_shadow_events(
+            100,
+            ExistingMemberPolicy::NewJoinsOnly,
+            200,
+            &[],
+            &labels,
+        );
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].severity, SEVERITY_INFO);
+        assert_eq!(empty[0].event_type, EVENT_PRONOUN_ENFORCEMENT);
+
+        // 15 candidates out of 500 -> Proceed (3% <= 5%, <= 25): 1 summary ("action") + 10 capped samples
+        let fifteen: Vec<EnforcementRehearsalTarget> = (1..=15u64)
+            .map(|i| EnforcementRehearsalTarget {
+                user_id: i,
+                display_name: format!("Member {i}"),
+                has_new_in_town: i % 2 == 0,
+            })
+            .collect();
+        let proceed = build_pronoun_enforcement_shadow_events(
+            100,
+            ExistingMemberPolicy::NewJoinsOnly,
+            500,
+            &fifteen,
+            &labels,
+        );
+        assert_eq!(proceed.len(), 1 + MAX_SWEEP_SAMPLE_EVENTS);
+        assert_eq!(proceed[0].severity, SEVERITY_ACTION);
+        assert!(
+            proceed[0]
+                .planned_actions
+                .iter()
+                .any(|a| a.contains("digest summary card"))
+        );
+        // Even member sample includes removing New In Town role
+        assert_eq!(proceed[2].actor_user_id, Some(2));
+        assert!(
+            proceed[2]
+                .planned_actions
+                .iter()
+                .any(|a| a.contains("@Fresh Faces"))
+        );
+        assert!(
+            proceed[2]
+                .planned_actions
+                .iter()
+                .any(|a| a.contains("@Waiting"))
+        );
+
+        // Circuit breaker (> 25) -> summary uses "circuit_breaker", samples use "warning"
+        let thirty: Vec<EnforcementRehearsalTarget> = (1..=30u64)
+            .map(|i| EnforcementRehearsalTarget {
+                user_id: i,
+                display_name: format!("Veteran {i}"),
+                has_new_in_town: false,
+            })
+            .collect();
+        let tripped = build_pronoun_enforcement_shadow_events(
+            100,
+            ExistingMemberPolicy::EnforceAll,
+            2_000,
+            &thirty,
+            &labels,
+        );
+        assert_eq!(tripped.len(), 1 + MAX_SWEEP_SAMPLE_EVENTS);
+        assert_eq!(tripped[0].severity, SEVERITY_CIRCUIT_BREAKER);
+        assert_eq!(tripped[1].severity, SEVERITY_WARNING);
+        assert!(
+            tripped[0]
+                .blocked_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("circuit breaker"))
+        );
+
+        // AuditOnly -> info severity with audit_only context
+        let audit = build_pronoun_enforcement_shadow_events(
+            100,
+            ExistingMemberPolicy::AuditOnly,
+            500,
+            &fifteen[..2],
+            &labels,
+        );
+        assert_eq!(audit.len(), 3);
+        assert_eq!(audit[0].severity, SEVERITY_INFO);
     }
 }

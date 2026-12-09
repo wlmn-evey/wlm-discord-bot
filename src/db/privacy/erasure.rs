@@ -1413,6 +1413,14 @@ pub async fn preview_member_erasure_scoped(
                     uid,
                     guild_filter,
                 )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM rehearsal_staged_actions WHERE created_by = $1::text",
+                    "SELECT COUNT(*) FROM rehearsal_staged_actions WHERE created_by = $1::text AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
                 .await?,
             "Staff actor IDs scrubbed while preserving server onboarding configuration",
         ),
@@ -1767,6 +1775,20 @@ pub async fn preview_member_erasure_scoped(
             )
             .await?,
             "Member ID and summary redacted while preserving aggregate anti-abuse telemetry",
+        ),
+        step(
+            "rehearsal_shadow_events",
+            "Rehearsal Shadow Observation Events",
+            "anonymize",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM rehearsal_shadow_events WHERE actor_user_id = $1",
+                "SELECT COUNT(*) FROM rehearsal_shadow_events WHERE actor_user_id = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Member identifiers and simulated details scrubbed while preserving aggregate rehearsal counts",
         ),
         step(
             "warnings",
@@ -2807,8 +2829,18 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
         guild_filter,
     )
     .await?;
-    let anon_onboarding_actors =
-        anon_welcome_actors + anon_self_role_creators + anon_census_creators;
+    let anon_rehearsal_staged_creators = exec_guilds(
+        tx,
+        "UPDATE rehearsal_staged_actions SET created_by = NULL WHERE created_by = $1::text",
+        "UPDATE rehearsal_staged_actions SET created_by = NULL WHERE created_by = $1::text AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+    let anon_onboarding_actors = anon_welcome_actors
+        + anon_self_role_creators
+        + anon_census_creators
+        + anon_rehearsal_staged_creators;
 
     let anon_scheduled_msgs = exec_guilds(
         tx,
@@ -3085,6 +3117,15 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
         tx,
         "UPDATE safety_flag_abuse_events SET user_id = NULL, summary = '[redacted]' WHERE user_id = $1",
         "UPDATE safety_flag_abuse_events SET user_id = NULL, summary = '[redacted]' WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_rehearsal_shadow_events = exec_guilds(
+        tx,
+        "UPDATE rehearsal_shadow_events SET actor_user_id = NULL, actor_username = '[erased]', summary = '[redacted]', planned_actions_json = '[]', blocked_reason = NULL WHERE actor_user_id = $1",
+        "UPDATE rehearsal_shadow_events SET actor_user_id = NULL, actor_username = '[erased]', summary = '[redacted]', planned_actions_json = '[]', blocked_reason = NULL WHERE actor_user_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -3768,6 +3809,13 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
             "anonymize",
             anon_flag_abuse_events,
             "Member ID and summary redacted while preserving aggregate anti-abuse telemetry",
+        ),
+        step(
+            "rehearsal_shadow_events",
+            "Rehearsal Shadow Observation Events",
+            "anonymize",
+            anon_rehearsal_shadow_events,
+            "Member identifiers and simulated details scrubbed while preserving aggregate rehearsal counts",
         ),
         step(
             "warnings",

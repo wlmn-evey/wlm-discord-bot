@@ -1,11 +1,12 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  BeakerIcon,
   CheckCircleIcon,
   ExclamationTriangleIcon,
   SparklesIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { provisionChannel, provisionRole } from '../../api';
+import { provisionChannel, provisionRole, stageRehearsalAction } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
@@ -44,11 +45,15 @@ export default function InlineProvisionModal({
   allowedKinds = null,
   bindToSetting = false,
   provisionContext = null,
+  forceLive = false,
   onClose,
   onCreated,
 }) {
   const rawMeta = useGuildMetadata();
   const meta = useMemo(() => readSafeGuildMetadata(rawMeta), [rawMeta]);
+  const isRehearsal = Boolean(rawMeta?.rehearsalMode && !forceLive);
+  const upsertStagedAction =
+    typeof rawMeta?.upsertStagedAction === 'function' ? rawMeta.upsertStagedAction : null;
   const toast = useToast();
 
   const dialogRef = useRef(null);
@@ -174,6 +179,21 @@ export default function InlineProvisionModal({
   const showHierarchyCaution =
     isRole &&
     (meta.botCeilingCompressed || (typeof meta.botTopPosition === 'number' && meta.botTopPosition <= 1));
+  const missingGoLivePermissionNote = isRehearsal
+    ? isRole
+      ? meta.botPermissions?.manage_roles === false
+        ? 'Will need Manage Roles when you Go Live.'
+        : ''
+      : meta.botPermissions?.manage_channels === false
+        ? 'Will need Manage Channels when you Go Live.'
+        : ''
+    : '';
+
+  const resolveSettingKey = (defaultKey) => {
+    if (typeof bindToSetting === 'string' && bindToSetting.trim()) return bindToSetting.trim();
+    if (bindToSetting === true && defaultKey) return defaultKey;
+    return null;
+  };
 
   const submitProvision = async ({ allowDuplicate = false, overrideKind = null } = {}) => {
     const trimmedName = name.trim();
@@ -198,6 +218,31 @@ export default function InlineProvisionModal({
           allow_duplicate: allowDuplicate,
           bind_to_setting: Boolean(bindToSetting),
         };
+        if (isRehearsal) {
+          const res = await stageRehearsalAction(
+            {
+              action_type: 'create_role',
+              purpose: rolePreset.purpose || 'custom',
+              setting_key: resolveSettingKey(rolePreset.bindSetting),
+              display_name: trimmedName,
+              payload,
+            },
+            meta.guildId
+          );
+          const previewRole = res?.role || res?.preview_entity || null;
+          if (res?.staged_action) {
+            upsertStagedAction?.(res.staged_action, previewRole);
+          } else if (previewRole) {
+            meta.upsertRole?.(previewRole);
+          }
+          meta.refreshMetadata?.({ fresh: true });
+          toast.success(
+            `Staged @${previewRole?.name || trimmedName} in Rehearsal Plan and selected it.`
+          );
+          onCreated?.(previewRole, res);
+          onClose?.();
+          return;
+        }
         const res = await provisionRole(payload, meta.guildId);
         if (res?.role) {
           meta.upsertRole?.(res.role);
@@ -256,6 +301,43 @@ export default function InlineProvisionModal({
         bind_to_setting: Boolean(bindToSetting),
         post_initial_panel: Boolean(postInitialPanel && channelPreset.supportsPostPanel),
       };
+
+      if (isRehearsal) {
+        const stagedPayload =
+          activeKind === 'category'
+            ? { ...payload, private_to_staff: privacyPreset === 'staff_only' }
+            : payload;
+        const res = await stageRehearsalAction(
+          {
+            action_type: activeKind === 'category' ? 'create_category' : 'create_channel',
+            purpose: isCategory ? 'custom' : channelPreset.purpose || 'custom',
+            setting_key: isCategory ? null : resolveSettingKey(channelPreset.bindSetting),
+            display_name: finalName,
+            payload: stagedPayload,
+          },
+          meta.guildId
+        );
+        if (res?.created_category_action) {
+          upsertStagedAction?.(res.created_category_action, res.created_category || null);
+        } else if (res?.created_category) {
+          meta.upsertChannel?.(res.created_category);
+        }
+        const previewChannel = res?.channel || res?.preview_entity || null;
+        if (res?.staged_action) {
+          upsertStagedAction?.(res.staged_action, previewChannel);
+        } else if (previewChannel) {
+          meta.upsertChannel?.(previewChannel);
+        }
+        meta.refreshMetadata?.({ fresh: true });
+        const stagedLabel =
+          activeKind === 'category'
+            ? previewChannel?.name || finalName
+            : `#${previewChannel?.name || finalName}`;
+        toast.success(`Staged ${stagedLabel} in Rehearsal Plan and selected it.`);
+        onCreated?.(previewChannel, res);
+        onClose?.();
+        return;
+      }
 
       const res = await provisionChannel(payload, meta.guildId);
       if (res?.created_category) {
@@ -329,11 +411,17 @@ export default function InlineProvisionModal({
 
   if (!open) return null;
 
-  const modalTitle = isRole
-    ? 'Let the bot create & set up a role'
-    : isCategory
-      ? 'Let the bot create a category'
-      : 'Let the bot create & set up a channel';
+  const modalTitle = isRehearsal
+    ? isRole
+      ? 'Stage a role in Rehearsal Plan'
+      : isCategory
+        ? 'Stage a category in Rehearsal Plan'
+        : 'Stage a channel in Rehearsal Plan'
+    : isRole
+      ? 'Let the bot create & set up a role'
+      : isCategory
+        ? 'Let the bot create a category'
+        : 'Let the bot create & set up a channel';
 
   return (
     <ModalPortal>
@@ -358,19 +446,31 @@ export default function InlineProvisionModal({
           {/* Header */}
           <div className="px-5 py-4 border-b border-line bg-inset/35 flex items-start justify-between gap-3">
             <div className="flex items-start gap-2.5">
-              <span className="p-2 rounded-xl bg-accent-soft text-accent-ink border border-accent-border shrink-0">
-                <SparklesIcon className="h-4 w-4" aria-hidden="true" />
+              <span
+                className={`p-2 rounded-xl border shrink-0 ${
+                  isRehearsal
+                    ? 'bg-ochre-bg text-ochre-ink border-ochre-border'
+                    : 'bg-accent-soft text-accent-ink border-accent-border'
+                }`}
+              >
+                {isRehearsal ? (
+                  <BeakerIcon className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <SparklesIcon className="h-4 w-4" aria-hidden="true" />
+                )}
               </span>
               <div>
                 <h2 id={titleId} className="font-display text-base font-bold text-ink">
                   {modalTitle}
                 </h2>
                 <p className="text-xs text-ink-secondary mt-0.5 leading-relaxed">
-                  {isRole
-                    ? rolePreset.description || 'Creates the role in Discord and selects it here immediately.'
-                    : isCategory
-                      ? 'Creates a new Discord category and selects it right away.'
-                      : 'Creates the channel in Discord with safe bot permissions and selects it immediately.'}
+                  {isRehearsal
+                    ? 'Adds this item to your Staged Plan with zero Discord changes until you Go Live.'
+                    : isRole
+                      ? rolePreset.description || 'Creates the role in Discord and selects it here immediately.'
+                      : isCategory
+                        ? 'Creates a new Discord category and selects it right away.'
+                        : 'Creates the channel in Discord with safe bot permissions and selects it immediately.'}
                 </p>
               </div>
             </div>
@@ -393,6 +493,18 @@ export default function InlineProvisionModal({
             }}
             className="flex-1 overflow-y-auto px-5 py-4 space-y-4"
           >
+            {/* Rehearsal Mode zero-write guarantee notice */}
+            {isRehearsal && (
+              <div className="rounded-xl bg-ochre-bg border border-ochre-border px-3.5 py-2.5 text-xs text-ochre-ink space-y-1">
+                <p className="leading-relaxed">
+                  Rehearsal Mode: nothing is created in Discord yet. This item is added to your
+                  Staged Plan and created when you Go Live.
+                </p>
+                {missingGoLivePermissionNote && (
+                  <p className="font-semibold text-ink">{missingGoLivePermissionNote}</p>
+                )}
+              </div>
+            )}
             {/* Duplicate 409 conflict recovery */}
             {duplicateConflict && (
               <div
@@ -429,7 +541,7 @@ export default function InlineProvisionModal({
                     onClick={() => submitProvision({ allowDuplicate: true })}
                     className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line"
                   >
-                    Create duplicate anyway
+                    {isRehearsal ? 'Stage duplicate anyway' : 'Create duplicate anyway'}
                   </button>
                 </div>
               </div>
@@ -465,7 +577,9 @@ export default function InlineProvisionModal({
                     }}
                     className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
                   >
-                    Create as Standard Text Channel (#{previewChannelName})
+                    {isRehearsal
+                      ? `Stage as Standard Text Channel (#${previewChannelName})`
+                      : `Create as Standard Text Channel (#${previewChannelName})`}
                   </button>
                 )}
               </div>
@@ -588,7 +702,9 @@ export default function InlineProvisionModal({
                       className="text-[11px] font-semibold text-accent-ink hover:underline"
                     >
                       {parentMode === 'existing'
-                        ? '+ Create new category'
+                        ? isRehearsal
+                          ? '+ Stage new category'
+                          : '+ Create new category'
                         : 'Use existing category'}
                     </button>
                   </div>
@@ -604,7 +720,7 @@ export default function InlineProvisionModal({
                       <option value="">Top-level (no category)</option>
                       {meta.categories.map((cat) => (
                         <option key={cat.id} value={cat.id}>
-                          {cat.name}
+                          {cat.is_staged ? `${cat.name} (Staged)` : cat.name}
                         </option>
                       ))}
                     </select>
@@ -711,8 +827,14 @@ export default function InlineProvisionModal({
                       className="mt-0.5 h-3.5 w-3.5 rounded border-line-strong accent-accent"
                     />
                     <span>
-                      <strong className="text-ink">Post starter interactive panel</strong> right
-                      after creating this channel.
+                      <strong className="text-ink">
+                        {isRehearsal
+                          ? 'Stage starter interactive panel'
+                          : 'Post starter interactive panel'}
+                      </strong>{' '}
+                      {isRehearsal
+                        ? 'to post after this channel is created when you Go Live.'
+                        : 'right after creating this channel.'}
                     </span>
                   </label>
                 )}
@@ -856,12 +978,20 @@ export default function InlineProvisionModal({
                 className="wlm-pressable px-4 py-2 rounded-xl text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
               >
                 {submitting
-                  ? 'Creating in Discord...'
-                  : isRole
-                    ? 'Create & Select Role'
-                    : isCategory
-                      ? 'Create & Select Category'
-                      : 'Create & Select Channel'}
+                  ? isRehearsal
+                    ? 'Staging in Rehearsal Plan...'
+                    : 'Creating in Discord...'
+                  : isRehearsal
+                    ? isRole
+                      ? 'Stage & Select Role'
+                      : isCategory
+                        ? 'Stage & Select Category'
+                        : 'Stage & Select Channel'
+                    : isRole
+                      ? 'Create & Select Role'
+                      : isCategory
+                        ? 'Create & Select Category'
+                        : 'Create & Select Channel'}
               </button>
             </div>
           </form>

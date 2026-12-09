@@ -18,6 +18,8 @@ import {
   completeOnboardingSetup,
   getOnboardingDiscovery,
   isAbortError,
+  setRehearsalMode,
+  stageRehearsalAction,
 } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useGuilds } from '../context/GuildContext';
@@ -43,6 +45,67 @@ import {
 } from '../components/setup/SetupStepPanels';
 import { SETUP_STEPS, evaluateStepReadiness } from '../components/setup/setupSteps';
 import TimeDisplay from '../components/TimeDisplay';
+import {
+  REHEARSAL_UPDATED_EVENT,
+  emitRehearsalUpdated,
+  isStagedSyntheticId,
+} from '../components/rehearsal/rehearsalUtils';
+
+const SINGLE_STAGED_FIELDS = [
+  'approval_waiting_room_channel_id',
+  'approval_unapproved_role_id',
+  'approval_member_role_id',
+  'welcome_wagon_role_id',
+  'welcome_new_in_town_role_id',
+  'welcome_wagon_report_channel_id',
+  'welcome_celebration_channel_id',
+  'mod_log_channel_id',
+  'flag_alert_channel_id',
+  'level_up_channel_id',
+  'sam_report_channel_id',
+  'tomato_splatted_role_id',
+];
+
+const ARRAY_STAGED_FIELDS = [
+  'flag_moderator_role_ids',
+  'restricted_role_ids',
+  'flag_notify_user_ids',
+  'sam_excluded_channel_ids',
+  'sam_excluded_category_ids',
+  'busy_exempt_channel_ids',
+  'busy_exempt_category_ids',
+];
+
+function readStagedBindingIds(stagedBindings, key) {
+  const raw = stagedBindings?.[key];
+  if (Array.isArray(raw)) return raw.filter(Boolean);
+  return raw ? [raw] : [];
+}
+
+function hydrateFormWithStagedBindings(baseForm, stagedBindings = {}) {
+  if (!baseForm || !stagedBindings || typeof stagedBindings !== 'object') return baseForm;
+  const next = { ...baseForm };
+  for (const key of SINGLE_STAGED_FIELDS) {
+    const ids = readStagedBindingIds(stagedBindings, key);
+    const stagedId = ids[ids.length - 1];
+    if (!stagedId) continue;
+    const cur = next[key];
+    const isEmpty = key === 'tomato_splatted_role_id' ? !cur || cur === 'auto' : !cur;
+    if (isEmpty || isStagedSyntheticId(cur)) {
+      next[key] = stagedId;
+    }
+  }
+  for (const key of ARRAY_STAGED_FIELDS) {
+    const stagedIds = readStagedBindingIds(stagedBindings, key);
+    if (stagedIds.length === 0) continue;
+    const curArr = Array.isArray(next[key]) ? next[key] : [];
+    const missing = stagedIds.filter((id) => !curArr.includes(id));
+    if (missing.length > 0) {
+      next[key] = [...curArr, ...missing];
+    }
+  }
+  return next;
+}
 
 function formFromConfig(cfg) {
   return {
@@ -108,6 +171,7 @@ function Configuration({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [recheckingDiscord, setRecheckingDiscord] = useState(false);
+  const [togglingRehearsal, setTogglingRehearsal] = useState(false);
   const [saving, setSaving] = useState(false);
   const [completing, setCompleting] = useState(false);
   const [saveWarnings, setSaveWarnings] = useState([]);
@@ -129,6 +193,21 @@ function Configuration({
 
   const effectiveGuildId = activeGuild?.guild_id || guildMeta.guildId || null;
   const isFirstRun = Boolean(activeGuild && !activeGuild.setup_completed);
+  const stagedBindings = useMemo(
+    () => guildMeta.stagedBindings || {},
+    [guildMeta.stagedBindings]
+  );
+  const stagedBindingsRef = useRef(stagedBindings);
+  stagedBindingsRef.current = stagedBindings;
+  const activeStagedSyntheticIds = useMemo(
+    () =>
+      new Set(
+        (guildMeta.stagedActions || [])
+          .map((a) => a?.synthetic_id || (a?.id ? `staged:${a.id}` : null))
+          .filter(Boolean)
+      ),
+    [guildMeta.stagedActions]
+  );
 
   useEffect(() => {
     if (urlStep && SETUP_STEPS.some((s) => s.id === urlStep)) {
@@ -164,7 +243,7 @@ function Configuration({
         if (!isCurrent()) return;
         configRef.current = data;
         setConfig(data);
-        setForm(formFromConfig(data));
+        setForm(hydrateFormWithStagedBindings(formFromConfig(data), stagedBindingsRef.current));
         setError(null);
       } catch (err) {
         if (isAbortError(err) || !isCurrent()) return;
@@ -188,11 +267,72 @@ function Configuration({
     loadDiscovery();
   }, [loadConfig, loadDiscovery]);
 
+  useEffect(() => {
+    setForm((prev) => {
+      if (!prev) return prev;
+      let changed = false;
+      const next = { ...prev };
+      for (const key of SINGLE_STAGED_FIELDS) {
+        const cur = next[key];
+        if (isStagedSyntheticId(cur) && !activeStagedSyntheticIds.has(cur)) {
+          next[key] =
+            key === 'tomato_splatted_role_id'
+              ? configRef.current?.tomato_splatted_role_disabled
+                ? '__disabled__'
+                : configRef.current?.tomato_splatted_role_id || 'auto'
+              : configRef.current?.[key] || '';
+          changed = true;
+        }
+        const boundIds = readStagedBindingIds(stagedBindings, key);
+        const bound = boundIds[boundIds.length - 1];
+        if (bound) {
+          const isEmpty =
+            key === 'tomato_splatted_role_id' ? !next[key] || next[key] === 'auto' : !next[key];
+          if (isEmpty) {
+            next[key] = bound;
+            changed = true;
+          }
+        }
+      }
+      for (const key of ARRAY_STAGED_FIELDS) {
+        const curArr = Array.isArray(next[key]) ? next[key] : [];
+        const cleaned = curArr.filter(
+          (id) => !isStagedSyntheticId(id) || activeStagedSyntheticIds.has(id)
+        );
+        const boundIds = readStagedBindingIds(stagedBindings, key);
+        const missingBound = boundIds.filter((id) => !cleaned.includes(id));
+        const withBound = missingBound.length > 0 ? [...cleaned, ...missingBound] : cleaned;
+        if (
+          withBound.length !== curArr.length ||
+          withBound.some((v, idx) => v !== curArr[idx])
+        ) {
+          next[key] = withBound;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [stagedBindings, activeStagedSyntheticIds]);
+
   const initialFormJson = useMemo(
-    () => (config ? JSON.stringify(formFromConfig(config)) : ''),
-    [config]
+    () =>
+      config
+        ? JSON.stringify(hydrateFormWithStagedBindings(formFromConfig(config), stagedBindings))
+        : '',
+    [config, stagedBindings]
   );
   const isDirty = Boolean(form && initialFormJson && JSON.stringify(form) !== initialFormJson);
+
+  useEffect(() => {
+    const onRehearsalUpdated = () => {
+      loadDiscovery();
+      if (!isDirty) {
+        loadConfig({ silent: true });
+      }
+    };
+    window.addEventListener(REHEARSAL_UPDATED_EVENT, onRehearsalUpdated);
+    return () => window.removeEventListener(REHEARSAL_UPDATED_EVENT, onRehearsalUpdated);
+  }, [loadDiscovery, loadConfig, isDirty]);
 
   useEffect(() => {
     onDirtyChange?.(isDirty);
@@ -205,11 +345,38 @@ function Configuration({
 
   const handleReset = useCallback(() => {
     if (config) {
-      setForm(formFromConfig(config));
+      setForm(hydrateFormWithStagedBindings(formFromConfig(config), stagedBindings));
       setSaveWarnings([]);
       toast.info('Reverted unsaved changes.');
     }
-  }, [config, toast]);
+  }, [config, stagedBindings, toast]);
+
+  const handleToggleRehearsalMode = useCallback(
+    async (nextEnabled) => {
+      if (!effectiveGuildId || togglingRehearsal) return;
+      try {
+        setTogglingRehearsal(true);
+        const res = await setRehearsalMode(nextEnabled, effectiveGuildId);
+        guildMeta.setRehearsalModeLocal?.(res.rehearsal_mode, res.rehearsal_started_at);
+        await Promise.all([refreshGuilds?.(), loadDiscovery()]);
+        emitRehearsalUpdated();
+        if (res?.warning) {
+          toast.warning(res.warning);
+        } else if (res.rehearsal_mode) {
+          toast.success(
+            'Rehearsal Mode is active. Inline creations will stage safely with zero Discord edits.'
+          );
+        } else {
+          toast.info('Rehearsal Mode turned off.');
+        }
+      } catch (err) {
+        toast.error(err?.message || 'Could not update Rehearsal Mode right now.');
+      } finally {
+        setTogglingRehearsal(false);
+      }
+    },
+    [effectiveGuildId, togglingRehearsal, guildMeta, refreshGuilds, loadDiscovery, toast]
+  );
 
   const handleRecheckDiscord = useCallback(async () => {
     try {
@@ -292,46 +459,55 @@ function Configuration({
       saveInFlightRef.current = true;
       try {
         setSaving(true);
+        // Pass `staged:...` IDs straight through so the backend preserves existing DB
+        // bindings without marking fields cleared and honors staged SAM digest channels.
+        const singleValue = (key) => form[key] || null;
+        const arrayValue = (key) => (Array.isArray(form[key]) ? form[key] : []);
+        const splattedRoleValue = () => {
+          const val = form.tomato_splatted_role_id;
+          if (val === '__disabled__') return null;
+          return val || 'auto';
+        };
+
         const payload = {
           onboarding_mode: form.onboarding_mode || 'existing_server',
           organization_name: form.organization_name?.trim() || null,
           approval_enabled: Boolean(form.approval_enabled),
-          approval_waiting_room_channel_id: form.approval_waiting_room_channel_id || null,
-          approval_unapproved_role_id: form.approval_unapproved_role_id || null,
-          approval_member_role_id: form.approval_member_role_id || null,
+          approval_waiting_room_channel_id: singleValue('approval_waiting_room_channel_id'),
+          approval_unapproved_role_id: singleValue('approval_unapproved_role_id'),
+          approval_member_role_id: singleValue('approval_member_role_id'),
           approval_existing_member_policy:
             form.approval_existing_member_policy || 'new_joins_only',
           approval_grandfathered_before: form.approval_grandfathered_before || null,
           welcome_wagon_enabled: Boolean(form.welcome_wagon_enabled),
-          welcome_wagon_role_id: form.welcome_wagon_role_id || null,
-          welcome_new_in_town_role_id: form.welcome_new_in_town_role_id || null,
-          flag_moderator_role_ids: form.flag_moderator_role_ids || [],
-          restricted_role_ids: form.restricted_role_ids || [],
-          flag_notify_user_ids: form.flag_notify_user_ids || [],
+          welcome_wagon_role_id: singleValue('welcome_wagon_role_id'),
+          welcome_new_in_town_role_id: singleValue('welcome_new_in_town_role_id'),
+          flag_moderator_role_ids: arrayValue('flag_moderator_role_ids'),
+          restricted_role_ids: arrayValue('restricted_role_ids'),
+          flag_notify_user_ids: arrayValue('flag_notify_user_ids').filter(
+            (id) => !isStagedSyntheticId(id)
+          ),
           welcome_graduation_threshold: thresholdNum,
-          welcome_wagon_report_channel_id: form.welcome_wagon_report_channel_id || null,
-          welcome_celebration_channel_id: form.welcome_celebration_channel_id || null,
+          welcome_wagon_report_channel_id: singleValue('welcome_wagon_report_channel_id'),
+          welcome_celebration_channel_id: singleValue('welcome_celebration_channel_id'),
           pronoun_regex: form.pronoun_regex,
           pronoun_format_hint: form.pronoun_format_hint.trim() || null,
-          mod_log_channel_id: form.mod_log_channel_id || null,
-          flag_alert_channel_id: form.flag_alert_channel_id || null,
-          level_up_channel_id: form.level_up_channel_id || null,
+          mod_log_channel_id: singleValue('mod_log_channel_id'),
+          flag_alert_channel_id: singleValue('flag_alert_channel_id'),
+          level_up_channel_id: singleValue('level_up_channel_id'),
           level_up_announcements: Boolean(form.level_up_announcements),
           level_up_overflow_only: Boolean(form.level_up_overflow_only),
           tomato_enabled: Boolean(form.tomato_enabled),
           sam_enabled: Boolean(form.sam_enabled),
-          sam_excluded_channel_ids: form.sam_excluded_channel_ids,
-          sam_excluded_category_ids: form.sam_excluded_category_ids,
-          sam_report_channel_id: form.sam_report_channel_id || null,
+          sam_excluded_channel_ids: arrayValue('sam_excluded_channel_ids'),
+          sam_excluded_category_ids: arrayValue('sam_excluded_category_ids'),
+          sam_report_channel_id: singleValue('sam_report_channel_id'),
           sam_digest_cadence: form.sam_digest_cadence || 'off',
-          tomato_splatted_role_id:
-            form.tomato_splatted_role_id === '__disabled__'
-              ? null
-              : form.tomato_splatted_role_id || 'auto',
+          tomato_splatted_role_id: splattedRoleValue(),
           tomato_chat_drops_enabled: Boolean(form.tomato_chat_drops_enabled),
           busy_mode: form.busy_mode || 'balanced',
-          busy_exempt_channel_ids: form.busy_exempt_channel_ids || [],
-          busy_exempt_category_ids: form.busy_exempt_category_ids || [],
+          busy_exempt_channel_ids: arrayValue('busy_exempt_channel_ids'),
+          busy_exempt_category_ids: arrayValue('busy_exempt_category_ids'),
         };
         const updated = await apiFetch('/api/config', {
           method: 'PUT',
@@ -339,7 +515,24 @@ function Configuration({
         });
         configRef.current = updated;
         setConfig(updated);
-        setForm(formFromConfig(updated));
+        const rehydrated = hydrateFormWithStagedBindings(
+          formFromConfig(updated),
+          stagedBindingsRef.current
+        );
+        for (const key of SINGLE_STAGED_FIELDS) {
+          if (isStagedSyntheticId(form[key]) && activeStagedSyntheticIds.has(form[key])) {
+            rehydrated[key] = form[key];
+          }
+        }
+        for (const key of ARRAY_STAGED_FIELDS) {
+          const preservedStaged = (Array.isArray(form[key]) ? form[key] : []).filter(
+            (id) => isStagedSyntheticId(id) && activeStagedSyntheticIds.has(id)
+          );
+          if (preservedStaged.length > 0) {
+            rehydrated[key] = Array.from(new Set([...(rehydrated[key] || []), ...preservedStaged]));
+          }
+        }
+        setForm(rehydrated);
         const warnings = Array.isArray(updated?.warnings) ? updated.warnings.filter(Boolean) : [];
         setSaveWarnings(warnings);
         refreshGuilds();
@@ -347,6 +540,10 @@ function Configuration({
         if (!silentSuccess) {
           if (warnings.length > 0) {
             toast.warning(`Settings saved with ${warnings.length} notice(s) to review.`);
+          } else if (guildMeta.rehearsalMode) {
+            toast.success(
+              'Settings saved! Rehearsal Mode is active, so automated bot actions stay quiet until Go Live.'
+            );
           } else {
             toast.success('Settings saved! Changes are live in Discord right away.');
           }
@@ -360,7 +557,7 @@ function Configuration({
         setSaving(false);
       }
     },
-    [form, refreshGuilds, loadDiscovery, toast]
+    [form, activeStagedSyntheticIds, guildMeta.rehearsalMode, refreshGuilds, loadDiscovery, toast]
   );
 
   const handleSaveAndPostPanel = useCallback(async () => {
@@ -369,6 +566,32 @@ function Configuration({
       if (!saved) return;
     }
     try {
+      const waitingId = form?.approval_waiting_room_channel_id || null;
+      if (guildMeta.rehearsalMode || isStagedSyntheticId(waitingId)) {
+        const waitingCh = waitingId ? guildMeta.getChannel?.(waitingId) : null;
+        const displayName = waitingCh ? `#${waitingCh.name}` : '#waiting-room';
+        const res = await stageRehearsalAction(
+          {
+            action_type: 'post_panel',
+            purpose: 'waiting_room',
+            display_name: displayName,
+            payload: {
+              channel_id: waitingId,
+              channel_name: displayName,
+              purpose: 'waiting_room',
+            },
+          },
+          effectiveGuildId
+        );
+        if (res?.staged_action) {
+          guildMeta.upsertStagedAction?.(res.staged_action);
+        }
+        emitRehearsalUpdated();
+        toast.success(
+          `Staged the pronoun panel for ${displayName} in your Rehearsal Plan (0 Discord messages sent).`
+        );
+        return;
+      }
       const res = await apiFetch('/api/actions/setup-waiting-room', {
         method: 'POST',
         body: JSON.stringify({}),
@@ -377,7 +600,7 @@ function Configuration({
     } catch (err) {
       toast.error(err.message);
     }
-  }, [isDirty, handleSave, toast]);
+  }, [isDirty, handleSave, form?.approval_waiting_room_channel_id, guildMeta, effectiveGuildId, toast]);
 
   const handleCompleteSetup = useCallback(async () => {
     if (completing || saving) return;
@@ -930,6 +1153,11 @@ function Configuration({
               botConnected={guildMeta.botConnected}
               rechecking={recheckingDiscord}
               onRecheck={handleRecheckDiscord}
+              guildId={effectiveGuildId}
+              rehearsalMode={Boolean(guildMeta.rehearsalMode)}
+              stagedActionCount={guildMeta.stagedActionCount || 0}
+              rehearsalBusy={togglingRehearsal}
+              onToggleRehearsalMode={handleToggleRehearsalMode}
             />
 
             {/* Stage 1: Smart Auto-Discovery Review Bar */}
