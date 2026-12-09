@@ -30,6 +30,7 @@ import { handleRovingKeyDown } from '../utils/a11y';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import BotIdentityCard from '../components/setup/BotIdentityCard';
+import ConfigPortabilityCard from '../components/setup/ConfigPortabilityCard';
 import DiscordPreviewCard from '../components/setup/DiscordPreviewCard';
 import AdminOpsPanel from '../components/setup/AdminOpsPanel';
 import OnboardingPreflightCard from '../components/setup/OnboardingPreflightCard';
@@ -1465,6 +1466,20 @@ function Configuration({
               </div>
             )}
           </div>
+
+          {/* Portable Guild JSON Config Export & Import */}
+          <ConfigPortabilityCard
+            guildId={effectiveGuildId}
+            guildName={activeGuild?.name || guildMeta.guildName}
+            rehearsalMode={Boolean(guildMeta.rehearsalMode)}
+            onImported={async () => {
+              await Promise.all([
+                loadConfig({ silent: true }),
+                loadDiscovery(),
+                refreshGuilds?.(),
+              ]);
+            }}
+          />
 
           {/* Sticky Unsaved Changes Bar */}
           {isDirty && (
