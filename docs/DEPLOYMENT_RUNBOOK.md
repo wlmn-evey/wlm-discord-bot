@@ -44,6 +44,18 @@ services:
 
 Then deploy specific immutable tags using [`scripts/deploy.example.sh`](../scripts/deploy.example.sh) (see Section 4).
 
+### Keeping VPS `docker-compose.yml` in Sync with This Repository
+
+When maintaining a server-local `docker-compose.yml` on the VPS (instead of layering a minimal `docker-compose.prod.yml` override on top of the tracked [`docker-compose.yml`](../docker-compose.yml)), review diffs against the repository copy after infrastructure updates so security and reliability hardening does not drift:
+
+- **Never add `env_file: .env` to the PostgreSQL service:** The database container only needs `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD` passed via its `environment:` block (Docker Compose interpolates those from `.env` automatically). Attaching `env_file: .env` to `postgres` loads `DISCORD_BOT_TOKEN`, `SESSION_SECRET`, Givebutter/Resend keys, and HMAC secrets into the database container's environment.
+- **Keep log rotation and shutdown grace periods aligned:** Ensure both services retain the bounded `json-file` `logging:` block (`max-size: "20m"`, `max-file: "5"`) and `wlm-bot` retains `stop_grace_period: 30s` for clean Discord shard disconnects and voice XP flushing.
+- **Audit database container env keys after any Compose change** (prints key names only, never values):
+  ```bash
+  docker inspect <postgres-container> --format '{{range .Config.Env}}{{println .}}{{end}}' | cut -d= -f1 | sort
+  ```
+  Confirm only `POSTGRES_*` and standard base-image variables appear.
+
 ---
 
 ## 2. Reverse Proxy, TLS & Pre-Flight Checklist
