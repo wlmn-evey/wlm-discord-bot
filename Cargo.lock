@@ -3472,7 +3472,7 @@ dependencies = [
  "dashmap",
  "dotenvy",
  "futures-util",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "http-body-util",
  "poise",
  "rand 0.9.5",
