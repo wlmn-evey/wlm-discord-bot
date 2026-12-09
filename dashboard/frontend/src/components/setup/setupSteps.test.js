@@ -481,4 +481,29 @@ describe('discoveryUtils & dynamic resolveServerLabels', () => {
     expect(fallback.modLogChannel).toBe('the moderation log');
     expect(fallback.organizationName).not.toMatch(/WLM/i);
   });
+
+  it('provides plain-English structured explainers for all 7 setup steps without em/en dashes', () => {
+    expect(SETUP_STEPS).toHaveLength(7);
+    for (const step of SETUP_STEPS) {
+      expect(step.requirementLabel).toBeTruthy();
+      expect(step.whatItDoes).toBeTruthy();
+      expect(Array.isArray(step.howItWorks)).toBe(true);
+      expect(step.howItWorks.length).toBeGreaterThanOrEqual(2);
+      expect(step.existingServerTip).toBeTruthy();
+      expect(step.newServerTip).toBeTruthy();
+      expect(step.whatItDoesNotTouch).toBeTruthy();
+
+      const allCopy = [
+        step.title,
+        step.subtitle,
+        step.requirementLabel,
+        step.whatItDoes,
+        ...step.howItWorks,
+        step.existingServerTip,
+        step.newServerTip,
+        step.whatItDoesNotTouch,
+      ].join(' ');
+      expect(allCopy).not.toMatch(/[—–]/);
+    }
+  });
 });

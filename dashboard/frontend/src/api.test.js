@@ -419,6 +419,19 @@ describe('apiFetch guild scoping, AbortSignal, and ApiError parsing', () => {
       clickSpy.mockRestore();
     }
   });
+
+  it('intercepts unscoped /api/status in Sandbox mode without calling network fetch', async () => {
+    resetSandboxState();
+    setActiveGuildId(SANDBOX_GUILD_ID);
+    globalThis.fetch.mockClear();
+
+    const status = await apiFetch('/api/status', { suppressUnauthorized: true });
+    expect(status.ok).toBe(true);
+    expect(status.bot_connected).toBe(true);
+    expect(status.rehearsal_sandbox).toBe(true);
+    expect(status.missing_config).toEqual([]);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
 });
 
 describe('safeHttpsUrl', () => {

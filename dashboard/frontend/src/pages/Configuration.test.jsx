@@ -858,6 +858,16 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
     expect(screen.getByRole('button', { name: /Preview @Staged Member Backfill/i })).toBeDisabled();
     expect(screen.getByRole('button', { name: /Backfill @Staged Member Role/i })).toBeDisabled();
 
+    // StepExplainerCard renders structured plain-English guidance and Rehearsal Mode safety guarantee
+    expect(screen.getByText('How this step works')).toBeInTheDocument();
+    expect(screen.getByText('Optional, safe to skip')).toBeInTheDocument();
+    expect(screen.getByText('Safe in Rehearsal Mode')).toBeInTheDocument();
+    const toggleBtn = screen.getByRole('button', { name: /Hide details/i });
+    fireEvent.click(toggleBtn);
+    expect(screen.getByRole('button', { name: /Show details/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Show details/i }));
+    expect(screen.getByText(/For your existing server/i)).toBeInTheDocument();
+
     await user.click(screen.getByRole('button', { name: /Preview Instant Cutoff/i }));
     await waitFor(() => {
       expect(grandfatherPreviewPayload).not.toBeNull();

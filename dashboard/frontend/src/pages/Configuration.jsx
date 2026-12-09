@@ -34,6 +34,7 @@ import DiscordPreviewCard from '../components/setup/DiscordPreviewCard';
 import AdminOpsPanel from '../components/setup/AdminOpsPanel';
 import OnboardingPreflightCard from '../components/setup/OnboardingPreflightCard';
 import SmartDiscoveryBar from '../components/setup/SmartDiscoveryBar';
+import StepExplainerCard from '../components/setup/StepExplainerCard';
 import ModulesHubPanel from '../components/setup/ModulesHubPanel';
 import { normalizeModules, normalizePreflight } from '../components/setup/discoveryUtils';
 import {
@@ -239,7 +240,10 @@ function Configuration({
           setLoading(true);
           setError(null);
         }
-        const data = await apiFetch('/api/config', { signal });
+        const data = await apiFetch('/api/config', {
+          signal,
+          ...(effectiveGuildId ? { guildId: effectiveGuildId } : {}),
+        });
         if (!isCurrent()) return;
         configRef.current = data;
         setConfig(data);
@@ -259,7 +263,7 @@ function Configuration({
         }
       }
     },
-    [configGuard, toast]
+    [configGuard, effectiveGuildId, toast]
   );
 
   useEffect(() => {
@@ -969,9 +973,9 @@ function Configuration({
             {/* Asymmetric Synthesis Dispatch Header */}
             <section
               aria-label="Configuration setup summary"
-              className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-line bg-card"
+              className="grid grid-cols-1 2xl:grid-cols-12 divide-y 2xl:divide-y-0 2xl:divide-x divide-line bg-card"
             >
-              <div className="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-3">
+              <div className="2xl:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-3">
                 <div>
                   <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
                     Setup &amp; Settings
@@ -1018,18 +1022,18 @@ function Configuration({
                 </div>
               </div>
 
-              <div className="lg:col-span-7 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+              <div className="2xl:col-span-7 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
                 <button
                   type="button"
                   onClick={() =>
                     handleSelectStep(setupStats.firstAttentionStepId || SETUP_STEPS[0].id)
                   }
-                  className="text-left px-4 py-4 hover:bg-hover/70 transition-colors flex flex-col justify-between gap-1.5"
+                  className="min-w-0 text-left px-3.5 sm:px-4 py-4 hover:bg-hover/70 transition-colors flex flex-col justify-between gap-1.5"
                 >
                   <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
                     Steps Ready
                   </span>
-                  <span className="font-mono text-2xl font-bold text-ink tabular-nums">
+                  <span className="font-mono text-xl xl:text-[1.35rem] leading-tight font-bold text-ink tabular-nums">
                     {setupStats.readyCount}/{SETUP_STEPS.length}
                   </span>
                   <span
@@ -1056,7 +1060,7 @@ function Configuration({
                   onClick={() =>
                     handleSelectStep(setupStats.firstAttentionStepId || activeStepId)
                   }
-                  className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
+                  className={`min-w-0 text-left px-3.5 sm:px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
                     setupStats.totalChecksToReview > 0
                       ? 'bg-ochre-bg/55 hover:bg-ochre-bg/80'
                       : 'hover:bg-hover/70'
@@ -1066,7 +1070,7 @@ function Configuration({
                     Setup Checks
                   </span>
                   <span
-                    className={`font-mono text-2xl font-bold tabular-nums ${
+                    className={`font-mono text-xl xl:text-[1.35rem] leading-tight font-bold tabular-nums ${
                       setupStats.totalChecksToReview > 0
                         ? 'text-ochre-ink'
                         : !guildMeta.botConnected
@@ -1096,7 +1100,7 @@ function Configuration({
                 </button>
 
                 <div
-                  className={`px-4 py-4 flex flex-col justify-between gap-1.5 ${
+                  className={`min-w-0 px-3.5 sm:px-4 py-4 flex flex-col justify-between gap-1.5 ${
                     isDirty ? 'bg-ochre-bg/45' : ''
                   }`}
                 >
@@ -1104,7 +1108,7 @@ function Configuration({
                     Config State
                   </span>
                   <span
-                    className={`font-mono text-2xl font-bold ${
+                    className={`font-mono text-xl xl:text-[1.35rem] leading-tight font-bold ${
                       isDirty ? 'text-ochre-ink' : 'text-ink'
                     }`}
                   >
@@ -1125,12 +1129,12 @@ function Configuration({
                   </span>
                 </div>
 
-                <div className="px-4 py-4 flex flex-col justify-between gap-1.5">
+                <div className="min-w-0 px-3.5 sm:px-4 py-4 flex flex-col justify-between gap-1.5">
                   <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
                     Discord Link
                   </span>
                   <span
-                    className={`font-mono text-2xl font-bold ${
+                    className={`font-mono text-xl xl:text-[1.35rem] leading-tight font-bold ${
                       guildMeta.botConnected ? 'text-sage-ink' : 'text-clay-ink'
                     }`}
                   >
@@ -1316,6 +1320,16 @@ function Configuration({
                           {readiness.label}
                         </span>
                       </div>
+                      <div className="mb-4">
+                        <StepExplainerCard
+                          key={`all-${step.id}`}
+                          step={step}
+                          onboardingMode={form.onboarding_mode || preflight.recommendedMode}
+                          humanMembers={preflight.humanMembers}
+                          rehearsalMode={Boolean(guildMeta.rehearsalMode)}
+                          defaultExpanded={false}
+                        />
+                      </div>
                       {renderStepBody(step.id)}
                     </section>
                   );
@@ -1358,7 +1372,17 @@ function Configuration({
                   )}
                 </div>
 
-                <div className="px-5 sm:px-6 py-5 bg-card">{renderStepBody(currentStep.id)}</div>
+                <div className="px-5 sm:px-6 py-5 bg-card space-y-5">
+                  <StepExplainerCard
+                    key={`guided-${currentStep.id}`}
+                    step={currentStep}
+                    onboardingMode={form.onboarding_mode || preflight.recommendedMode}
+                    humanMembers={preflight.humanMembers}
+                    rehearsalMode={Boolean(guildMeta.rehearsalMode)}
+                    defaultExpanded
+                  />
+                  {renderStepBody(currentStep.id)}
+                </div>
 
                 <div className="px-5 sm:px-6 py-3.5 bg-inset/30 flex flex-wrap items-center justify-between gap-3">
                   <button
@@ -1454,7 +1478,9 @@ function Configuration({
                 <div>
                   <p className="font-semibold text-ink">You have unsaved setting changes</p>
                   <p className="text-xs text-ink-muted">
-                    Changes take effect in Discord as soon as you save.
+                    {guildMeta.rehearsalMode
+                      ? 'Rehearsal Mode is active. Saving updates your draft plan without touching Discord members or channels.'
+                      : 'Changes take effect in Discord as soon as you save.'}
                   </p>
                 </div>
               </div>

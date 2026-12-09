@@ -1290,7 +1290,7 @@ function AppInner() {
       const statusData = await apiFetch('/api/status', { suppressUnauthorized: true });
       setStatus(statusData);
 
-      if ((statusData.missing_config || []).length === 0) {
+      if ((statusData.missing_config || []).length === 0 && !statusData.rehearsal_sandbox) {
         try {
           const me = await apiFetch('/api/auth/me', { suppressUnauthorized: true });
           setUser(me);

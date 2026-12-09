@@ -1749,6 +1749,18 @@ export async function handleSandboxApiFetch({
     return handleGoLive(state, body || {});
   }
 
+  if (verb === 'GET' && pathname === '/api/status') {
+    return {
+      ok: true,
+      status: 'ok',
+      bot_connected: true,
+      missing_config: [],
+      oauth_configured: true,
+      rehearsal_sandbox: true,
+      guild_id: SANDBOX_GUILD_ID,
+    };
+  }
+
   // ── 5. Supporting Console Routes ───────────────────────────────────────────
   const supporting = handleSupportingSandboxRoute(state, {
     pathname,

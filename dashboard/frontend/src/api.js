@@ -1,4 +1,4 @@
-import { isSandboxGuildId } from './sandbox/constants';
+import { SANDBOX_GUILD_ID, isSandboxGuildId } from './sandbox/constants';
 import {
   SandboxHttpError,
   handleSandboxApiDownload,
@@ -122,7 +122,12 @@ export function resolveApiPath(path, options = {}) {
     return { resolvedPath: path, headerGuildId: explicitGid };
   }
 
-  const targetGid = explicitGid || activeGuildId;
+  const urlSandboxFallback =
+    typeof window !== 'undefined' &&
+    window.location.pathname.startsWith(`/g/${SANDBOX_GUILD_ID}`)
+      ? SANDBOX_GUILD_ID
+      : null;
+  const targetGid = explicitGid || activeGuildId || urlSandboxFallback;
   if (!targetGid) {
     throw new ApiError('No active Discord server is selected for this request.', {
       status: 400,
@@ -357,8 +362,15 @@ export async function apiFetch(path, options = {}) {
   const { resolvedPath, headerGuildId } = resolveApiPath(path, { guildId, skipGuildScope });
 
   const pathGuildMatch = resolvedPath.match(/^\/api\/guilds\/(\d{15,22})(?:\/|\?|$)/);
+  const sandboxRouteActive =
+    typeof window !== 'undefined' &&
+    (window.location.pathname === '/sandbox' ||
+      window.location.pathname.startsWith(`/g/${SANDBOX_GUILD_ID}`));
+  const isSandboxStatusCheck =
+    (resolvedPath === '/api/status' || resolvedPath.startsWith('/api/status?')) &&
+    (isSandboxGuildId(activeGuildId) || sandboxRouteActive);
   const sandboxTargetId = headerGuildId || pathGuildMatch?.[1] || null;
-  if (isSandboxGuildId(sandboxTargetId)) {
+  if (isSandboxGuildId(sandboxTargetId) || isSandboxStatusCheck) {
     let parsedBody = rest.body;
     if (typeof rest.body === 'string' && rest.body.trim()) {
       try {
