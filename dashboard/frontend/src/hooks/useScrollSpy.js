@@ -1,6 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { usePreferences } from '../context/PreferencesContext';
 
+// Measure the rendered bar, including wrapped actions on narrow screens.
+// Desktop sidebars sit next to the content and should never count here.
+function stickyHeight(container) {
+  const bars = (container || document).querySelectorAll('[data-section-bar]');
+  let height = 0;
+  for (const bar of bars) {
+    const rect = bar.getBoundingClientRect();
+    if (rect.height && getComputedStyle(bar).position === 'sticky') {
+      height = Math.max(height, rect.height);
+    }
+  }
+  return height;
+}
+
 /**
  * Lightweight scroll-position spy for ChapterSpine,
  * TelescopingRibbon, and ObservatoryStage category synchronization.
@@ -50,12 +64,13 @@ export function useScrollSpy(sectionIds, { scrollContainerId = null, offsetPx = 
       }
 
       const containerTop = container ? container.getBoundingClientRect().top : 0;
+      const threshold = Math.max(offsetPx, stickyHeight(container) + 16);
       let current = presentIds[0];
       for (const id of presentIds) {
         const el = document.getElementById(id);
         if (!el) continue;
         const relTop = el.getBoundingClientRect().top - containerTop;
-        if (relTop <= offsetPx) {
+        if (relTop <= threshold) {
           current = id;
         }
       }
@@ -100,20 +115,15 @@ export function useScrollSpy(sectionIds, { scrollContainerId = null, offsetPx = 
       }, lockMs);
 
       const container = scrollContainerId ? document.getElementById(scrollContainerId) : null;
-      if (container) {
-        const containerTop = container.getBoundingClientRect().top;
-        const targetTop = el.getBoundingClientRect().top - containerTop + container.scrollTop - 64;
-        container.scrollTo({
-          top: Math.max(0, targetTop),
-          behavior: isCalmMotion ? 'auto' : 'smooth',
-        });
-      } else {
-        const y = el.getBoundingClientRect().top + window.scrollY - 72;
-        window.scrollTo({
-          top: Math.max(0, y),
-          behavior: isCalmMotion ? 'auto' : 'smooth',
-        });
-      }
+      if (!el.hasAttribute('tabindex') && el.tabIndex < 0) el.tabIndex = -1;
+      el.focus({ preventScroll: true });
+      const offset = stickyHeight(container) + 12;
+      const start = container ? container.getBoundingClientRect().top : 0;
+      const scroll = container ? container.scrollTop : window.scrollY;
+      (container || window).scrollTo({
+        top: Math.max(0, el.getBoundingClientRect().top - start + scroll - offset),
+        behavior: isCalmMotion ? 'auto' : 'smooth',
+      });
     },
     [scrollContainerId, isCalmMotion]
   );

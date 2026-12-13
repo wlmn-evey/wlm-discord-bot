@@ -145,6 +145,7 @@ struct MockDiscordRecorder {
     kick_reasons: Mutex<Vec<Option<String>>>,
     ban_reasons: Mutex<Vec<Option<String>>>,
     unban_calls: Mutex<Vec<(u64, Option<String>)>>,
+    current_bans: Mutex<HashMap<u64, String>>,
     posted_messages: Mutex<Vec<(u64, String)>>,
     channel_patches: Mutex<Vec<(u64, Value, Option<String>)>>,
     audit_log_ban_adds: Mutex<Vec<Value>>,
@@ -384,6 +385,22 @@ async fn spawn_mock_discord_server(
         StatusCode::NO_CONTENT
     }
 
+    async fn get_ban(
+        AxumState(rec): AxumState<Arc<MockDiscordRecorder>>,
+        AxumPath((_guild_id, user_id)): AxumPath<(u64, u64)>,
+    ) -> (StatusCode, String) {
+        match rec.current_bans.lock().unwrap().get(&user_id) {
+            Some(reason) => (
+                StatusCode::OK,
+                json!({
+                    "reason": reason,
+                    "user": { "id": user_id.to_string(), "username": "banned-member", "discriminator": "0" }
+                }).to_string(),
+            ),
+            None => (StatusCode::NOT_FOUND, json!({"code": 10026, "message": "Unknown Ban"}).to_string()),
+        }
+    }
+
     async fn unban_member(
         AxumState(rec): AxumState<Arc<MockDiscordRecorder>>,
         AxumPath((_guild_id, user_id)): AxumPath<(u64, u64)>,
@@ -459,7 +476,7 @@ async fn spawn_mock_discord_server(
         )
         .route(
             "/api/v10/guilds/{guild_id}/bans/{user_id}",
-            put(ban_member).delete(unban_member),
+            get(get_ban).put(ban_member).delete(unban_member),
         )
         .route("/api/v10/guilds/{guild_id}/audit-logs", get(get_audit_logs))
         .route(
@@ -1529,22 +1546,40 @@ async fn mod19_hyg03_temp_ban_expiry_checks_audit_log_and_records_system_audit()
     .await
     .unwrap();
 
-    // Backdate both temp bans so they were created 2 hours ago and expired 10 minutes ago.
+    let tb_unverified = create_temp_ban(
+        &pool,
+        gid,
+        EXTERNAL_HUMAN_UID,
+        None,
+        MOD_UID,
+        "No available audit history",
+        60,
+    )
+    .await
+    .unwrap();
+
+    // Legacy unmarked bans need both a matching current ban and corroborating audit history.
+    rec.current_bans.lock().unwrap().extend([
+        (TARGET_A_UID, tb_superseded.reason.clone()),
+        (TARGET_B_UID, tb_normal.reason.clone()),
+        (EXTERNAL_HUMAN_UID, tb_unverified.reason.clone()),
+    ]);
     let created_dt = Utc::now() - Duration::hours(2);
     let created_iso = created_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let expired_iso = (Utc::now() - Duration::minutes(10))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
-    sqlx::query("UPDATE temp_bans SET created_at = $2, expires_at = $3 WHERE id IN ($1, $4)")
+    sqlx::query("UPDATE temp_bans SET created_at = $2, expires_at = $3 WHERE id IN ($1, $4, $5)")
         .bind(tb_superseded.id)
         .bind(&created_iso)
         .bind(&expired_iso)
         .bind(tb_normal.id)
+        .bind(tb_unverified.id)
         .execute(&pool)
         .await
         .unwrap();
 
-    // Populate mock Discord Audit Log with a newer native permanent ban for TARGET_A_UID (1 hour after temp ban).
+    // Discord's audit history distinguishes a newer native ban even when its reason was reused.
     let newer_ban_unix = (created_dt + Duration::hours(1)).timestamp();
     let newer_entry_id = snowflake_for_unix_secs(newer_ban_unix, 42);
     rec.audit_log_ban_adds.lock().unwrap().push(json!({
@@ -1552,27 +1587,43 @@ async fn mod19_hyg03_temp_ban_expiry_checks_audit_log_and_records_system_audit()
         "action_type": 22,
         "user_id": ADMIN_UID.to_string(),
         "target_id": TARGET_A_UID.to_string(),
-        "reason": "Escalated to permanent ban natively",
+        "reason": tb_superseded.reason,
+        "changes": []
+    }));
+    rec.audit_log_ban_adds.lock().unwrap().push(json!({
+        "id": snowflake_for_unix_secs(created_dt.timestamp(), 1).to_string(),
+        "action_type": 22,
+        "user_id": BOT_UID.to_string(),
+        "target_id": TARGET_B_UID.to_string(),
+        "reason": tb_normal.reason,
         "changes": []
     }));
 
-    // Spawn worker (first interval tick fires immediately) and wait up to 3s for both rows to process.
+    // Wait for both system audit records and for the unverified ban to enter retry backoff.
     spawn_temp_ban_expiry_task(state.clone());
     for _ in 0..60 {
-        let lifted_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM temp_bans WHERE id IN ($1, $2) AND lifted_at IS NOT NULL",
+        let complete: bool = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM admin_audit_logs WHERE guild_id = $1 AND action IN ('moderation.temp_ban_superseded', 'moderation.temp_ban_expired')) = 2
+                AND EXISTS (SELECT 1 FROM temp_bans WHERE id = $2 AND lifted_at IS NULL AND retry_count > 0)",
         )
-        .bind(tb_superseded.id)
-        .bind(tb_normal.id)
+        .bind(gid as i64)
+        .bind(tb_unverified.id)
         .fetch_one(&pool)
         .await
         .unwrap();
-        if lifted_count == 2 {
+        if complete {
             break;
         }
         tokio::time::sleep(StdDuration::from_millis(50)).await;
     }
     state.shutdown.cancel();
+    let deferred: bool = sqlx::query_scalar(
+        "SELECT lifted_at IS NULL AND retry_count > 0 AND next_retry_at IS NOT NULL FROM temp_bans WHERE id = $1"
+    ).bind(tb_unverified.id).fetch_one(&pool).await.unwrap();
+    assert!(
+        deferred,
+        "a current ban without attributable audit history must be deferred"
+    );
 
     // TARGET_A_UID must NOT have been unbanned; TARGET_B_UID MUST have been unbanned.
     let unbanned_ids: Vec<u64> = rec
@@ -1590,6 +1641,7 @@ async fn mod19_hyg03_temp_ban_expiry_checks_audit_log_and_records_system_audit()
         unbanned_ids.contains(&TARGET_B_UID),
         "normal expired temp-ban must execute remove_ban"
     );
+    assert!(!unbanned_ids.contains(&EXTERNAL_HUMAN_UID));
 
     let superseded_audits: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM admin_audit_logs WHERE guild_id = $1 AND action = 'moderation.temp_ban_superseded' AND source = 'system'",
@@ -1811,4 +1863,78 @@ async fn hyg11_automod_kick_and_ban_revoke_guild_user_sessions() {
         ban_revoked.contains(&gid),
         "automod ban must revoke guild web sessions synchronously"
     );
+}
+
+#[tokio::test]
+async fn temp_ban_case_finalization_failure_keeps_the_matching_expiry_on_restart() {
+    let pool = test_pool().await;
+    let gid = 1_660_000_000_000_000_041u64;
+    let state = build_state(pool.clone(), gid);
+    db::guilds::upsert_guild(&pool, gid, "Pending Temp Ban", None, true)
+        .await
+        .unwrap();
+    let (_handle, rec, _guard) =
+        attach_mock_discord(&state, gid, &[(TARGET_A_UID, "target_a", &[ROLE_MEMBER])]).await;
+    let cookie =
+        create_signed_session_cookie(&state, "pending-temp-ban", ADMIN_UID, true, true, true).await;
+    let app = build_router(state.clone());
+    // Fail only the post-Discord case update. The prepared timer and case must survive.
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_case_finalization() RETURNS trigger AS $$
+          BEGIN RAISE EXCEPTION 'synthetic failure'; END $$ LANGUAGE plpgsql;
+         CREATE TRIGGER fail_case_finalization BEFORE UPDATE ON moderation_logs
+          FOR EACH ROW WHEN (OLD.action='tempban_pending' AND NEW.action='tempban')
+          EXECUTE FUNCTION fail_case_finalization();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, response) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/members/{TARGET_A_UID}/ban"),
+        &cookie,
+        Some(json!({"reason":"Test case","dm_user":false,"duration_minutes":5})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let cid = response["case_id"].as_i64().unwrap();
+    assert!(response["temp_ban_warning"].is_string());
+    assert!(response["temp_ban_expires_at"].is_string());
+    assert_eq!(rec.ban_reasons.lock().unwrap().len(), 1);
+    let timer = db::moderation_cases::get_active_temp_ban(&pool, gid, TARGET_A_UID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(timer.case_id, Some(cid));
+    sqlx::query("DROP TRIGGER fail_case_finalization ON moderation_logs")
+        .execute(&pool)
+        .await
+        .unwrap();
+    rec.current_bans.lock().unwrap().insert(
+        TARGET_A_UID,
+        format!("[WLM temporary case {cid}] Test case"),
+    );
+    sqlx::query("UPDATE temp_bans SET created_at='2020-01-01T00:00:00Z',expires_at='2020-01-01T00:05:00Z' WHERE id=$1")
+        .bind(timer.id).execute(&pool).await.unwrap();
+    spawn_temp_ban_expiry_task(state.clone());
+    for _ in 0..60 {
+        if db::moderation_cases::get_active_temp_ban(&pool, gid, TARGET_A_UID)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    state.shutdown.cancel();
+    let action: String = sqlx::query_scalar("SELECT action FROM moderation_logs WHERE id=$1")
+        .bind(cid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(action, "tempban");
+    assert_eq!(rec.unban_calls.lock().unwrap().len(), 1);
+    assert_eq!(rec.unban_calls.lock().unwrap()[0].0, TARGET_A_UID);
 }

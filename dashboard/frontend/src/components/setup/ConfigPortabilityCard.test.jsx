@@ -140,6 +140,22 @@ describe('ConfigPortabilityCard', () => {
     expect(screen.getByRole('button', { name: /Confirm & Apply Import/i })).toBeDisabled();
   });
 
+  it('discards a preview when the document changes before its response arrives', async () => {
+    const user = userEvent.setup();
+    let resolvePreview;
+    vi.spyOn(api, 'previewGuildConfigImport').mockImplementation(
+      () => new Promise((resolve) => { resolvePreview = resolve; })
+    );
+    renderCard({ defaultImportOpen: true });
+    const editor = screen.getByLabelText(/Portable Configuration JSON/i);
+    fireEvent.change(editor, { target: { value: SAMPLE_PORTABLE_JSON } });
+    await user.click(screen.getByRole('button', { name: /Preview Diff/i }));
+    fireEvent.change(editor, { target: { value: '{"format":"wlm-guild-config-v1"}' } });
+    resolvePreview({ valid: true, can_apply: true, sections_included: [], changes: [] });
+    await waitFor(() => expect(screen.getByRole('button', { name: /Preview Diff/i })).toBeEnabled());
+    expect(screen.queryByRole('button', { name: /Confirm & Apply Import/i })).toBeNull();
+  });
+
   it('confirms and applies a validated preview via ConfirmDialog and triggers onImported', async () => {
     const user = userEvent.setup();
     const onImported = vi.fn().mockResolvedValue(undefined);

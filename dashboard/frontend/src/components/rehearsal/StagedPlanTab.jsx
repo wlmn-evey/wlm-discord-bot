@@ -15,7 +15,7 @@ import { useToast } from '../../context/ToastContext';
 import { formatNumber, roleColorHex } from '../../utils/format';
 import ConfirmDialog from '../ConfirmDialog';
 import TimeDisplay from '../TimeDisplay';
-import { emitRehearsalUpdated, getActionTypeMeta } from './rehearsalUtils';
+import { emitRehearsalUpdated, getActionTypeMeta, orderedStagedActions, stagedRecoveryMessage } from './rehearsalUtils';
 
 function humanizeSettingKey(key) {
   if (!key) return '';
@@ -63,15 +63,9 @@ export default function StagedPlanTab({
   const [removingId, setRemovingId] = useState(null);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [clearingAll, setClearingAll] = useState(false);
+  const [reviewedItem, setReviewedItem] = useState(null);
 
-  const orderedActions = useMemo(() => {
-    const list = Array.isArray(stagedActions) ? stagedActions : [];
-    return [...list].sort((a, b) => {
-      const orderDiff = getActionTypeMeta(a.action_type).order - getActionTypeMeta(b.action_type).order;
-      if (orderDiff !== 0) return orderDiff;
-      return String(a.created_at || '').localeCompare(String(b.created_at || ''));
-    });
-  }, [stagedActions]);
+  const orderedActions = useMemo(() => orderedStagedActions(stagedActions), [stagedActions]);
 
   const counts = useMemo(() => {
     const out = { categories: 0, roles: 0, channels: 0, panels: 0 };
@@ -88,6 +82,7 @@ export default function StagedPlanTab({
     if (!action?.id || removingId) return;
     try {
       setRemovingId(action.id);
+      setReviewedItem(null);
       await deleteRehearsalStaged(action.id, guildId);
       guildMeta.removeStagedAction?.(action.id);
       await guildMeta.refreshMetadata?.();
@@ -132,9 +127,8 @@ export default function StagedPlanTab({
               Staged Setup Plan ({formatNumber(orderedActions.length)})
             </h2>
             <p className="text-xs text-ink-secondary mt-0.5 leading-relaxed">
-              Items queued here exist only in your rehearsal draft. Go Live applies them in
-              dependency order: categories, roles, channels with atomic overwrites, then starter
-              panels.
+              Go Live applies these items in the order shown. It sets channel permissions before
+              posting starter panels.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -240,6 +234,7 @@ export default function StagedPlanTab({
               : [];
             const isRemoving = removingId === action.id;
             const displayName = formatStagedDisplayName(action);
+            const recovery = stagedRecoveryMessage(action);
             return (
               <div
                 key={action.id}
@@ -279,6 +274,9 @@ export default function StagedPlanTab({
                       )}
                     </div>
 
+                    {recovery && (
+                      <p className="text-xs font-medium text-ochre-ink">{recovery}</p>
+                    )}
                     {action.preview_summary && (
                       <p className="text-xs text-ink-secondary leading-relaxed">
                         {action.preview_summary}
@@ -304,7 +302,9 @@ export default function StagedPlanTab({
                   <button
                     type="button"
                     disabled={isRemoving}
-                    onClick={() => handleRemoveOne(action)}
+                    onClick={() => ['applying', 'needs_review'].includes(action.status)
+                      ? setReviewedItem(action)
+                      : handleRemoveOne(action)}
                     aria-label={`Remove staged ${displayName}`}
                     className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-clay-bg text-ink-secondary hover:text-clay-ink border border-line hover:border-clay-border disabled:opacity-50"
                   >
@@ -319,12 +319,19 @@ export default function StagedPlanTab({
       )}
 
       <ConfirmDialog
+        open={Boolean(reviewedItem)}
+        variant="warning"
+        title="Have you checked Discord?"
+        description="This action may already have completed. Verify the channel, role or message in Discord before removing the step."
+        confirmLabel="I checked Discord · Remove step"
+        onConfirm={() => handleRemoveOne(reviewedItem)}
+        onCancel={() => setReviewedItem(null)}
+      />
+      <ConfirmDialog
         open={clearConfirmOpen}
         variant="danger"
         title="Clear all staged rehearsal items?"
-        description={`This removes all ${formatNumber(
-          orderedActions.length
-        )} queued categories, roles, channels, and panels from your Rehearsal Plan. Nothing in Discord is affected.`}
+        description="This removes queued and failed steps. Verify uncertain deliveries in Discord and remove those entries individually."
         confirmLabel="Clear Staged Plan"
         busy={clearingAll}
         onConfirm={handleClearAll}

@@ -20,7 +20,9 @@ import TimeDisplay from '../TimeDisplay';
 import {
   emitRehearsalUpdated,
   getActionTypeMeta,
+  orderedStagedActions,
   normalizeGoLiveStepStatus,
+  stagedRecoveryMessage,
   normalizeReadinessStatus,
 } from './rehearsalUtils';
 
@@ -39,6 +41,7 @@ function CheckStatusIcon({ statusKey, className }) {
 
 export default function GoLiveTab({
   guildId,
+  active = true,
   isSandbox = false,
   rehearsalStatus = null,
   stagedActions = [],
@@ -54,39 +57,61 @@ export default function GoLiveTab({
     [readiness]
   );
 
-  const orderedStaged = useMemo(() => {
-    const list = Array.isArray(stagedActions) ? stagedActions : [];
-    return [...list].sort((a, b) => {
-      const orderDiff = getActionTypeMeta(a.action_type).order - getActionTypeMeta(b.action_type).order;
-      if (orderDiff !== 0) return orderDiff;
-      return String(a.created_at || '').localeCompare(String(b.created_at || ''));
-    });
-  }, [stagedActions]);
+  const orderedStaged = useMemo(() => orderedStagedActions(stagedActions), [stagedActions]);
 
-  const [selectedIds, setSelectedIds] = useState(() => orderedStaged.map((a) => a.id));
+  const warnings = Array.isArray(readiness?.circuit_breaker_warnings)
+    ? readiness.circuit_breaker_warnings : [];
+  // Preserve a decision only while this exact action still exists on this server.
+  const fingerprints = useMemo(
+    () => new Map(orderedStaged.map((action) => [action.id, JSON.stringify([guildId, action])])),
+    [guildId, orderedStaged]
+  );
+  const [reviewed, setReviewed] = useState(fingerprints);
+  const [selected, setSelected] = useState(fingerprints);
+  const selectedIds = orderedStaged
+    .filter(({ id }) => selected.get(id) === fingerprints.get(id))
+    .map(({ id }) => id);
+  const hasChanges = orderedStaged.some(({ id }) => reviewed.get(id) !== fingerprints.get(id));
   const [runInstantCutoff, setRunInstantCutoff] = useState(() =>
     Boolean(!readiness?.grandfathered_before)
   );
   const [exitAndComplete, setExitAndComplete] = useState(true);
-  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmation, setConfirmation] = useState(null);
+  const [acknowledged, setAcknowledged] = useState(false);
+  const decision = JSON.stringify([
+    guildId, rehearsalStatus?.review_version, rehearsalStatus?.rehearsal_mode, readiness,
+    orderedStaged, selectedIds, runInstantCutoff, exitAndComplete,
+  ]);
+  const confirmOpen = active && confirmation === decision;
   const [executing, setExecuting] = useState(false);
   const [executionReport, setExecutionReport] = useState(null);
 
-  // Keep selected staged IDs synced when staged items are added or removed
-  const stagedIdsKey = orderedStaged.map((a) => a.id).join(',');
   useEffect(() => {
-    setSelectedIds(stagedIdsKey ? stagedIdsKey.split(',') : []);
-  }, [stagedIdsKey]);
+    // Prune removed IDs so a later re-addition is treated as new.
+    function keepCurrent(previous) {
+      const current = new Map([...previous].filter(([id, key]) => fingerprints.get(id) === key));
+      return current.size === previous.size ? previous : current;
+    }
+    setSelected(keepCurrent);
+    setReviewed(keepCurrent);
+  }, [fingerprints]);
+
+  useEffect(() => {
+    if (confirmation !== null && !confirmOpen) setConfirmation(null);
+  }, [confirmation, confirmOpen]);
 
   const toggleItem = (id) => {
-    setSelectedIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
+    const next = new Map(selected);
+    if (selectedIds.includes(id)) next.delete(id);
+    else next.set(id, fingerprints.get(id));
+    setSelected(next);
+    setReviewed(new Map(reviewed).set(id, fingerprints.get(id)));
   };
 
   const allSelected = orderedStaged.length > 0 && selectedIds.length === orderedStaged.length;
   const toggleAll = () => {
-    setSelectedIds(allSelected ? [] : orderedStaged.map((a) => a.id));
+    setSelected(allSelected ? new Map() : fingerprints);
+    setReviewed(fingerprints);
   };
 
   const blockerChecks = useMemo(
@@ -94,10 +119,16 @@ export default function GoLiveTab({
     [checks]
   );
 
+  const hasWork = selectedIds.length > 0 || runInstantCutoff || exitAndComplete;
+  const canConfirm = hasWork && readiness && blockerChecks.length === 0 &&
+    (!warnings.length || acknowledged) && rehearsalStatus?.review_version;
   const handleConfirmGoLive = async () => {
+    if (executing || !canConfirm || !confirmOpen) return;
     try {
       setExecuting(true);
       const payload = {
+        review_version: rehearsalStatus?.review_version,
+        acknowledge_sweep_warnings: acknowledged,
         apply_staged: selectedIds.length > 0,
         ...(selectedIds.length > 0 ? { staged_ids: selectedIds } : {}),
         run_instant_cutoff: runInstantCutoff,
@@ -105,16 +136,16 @@ export default function GoLiveTab({
         complete_setup: exitAndComplete,
       };
       const result = await executeRehearsalGoLive(payload, guildId);
-      setConfirmOpen(false);
+      setConfirmation(null);
       setExecutionReport(result);
 
       if (typeof result?.rehearsal_mode === 'boolean') {
         guildMeta.setRehearsalModeLocal?.(result.rehearsal_mode);
       }
-      await Promise.all([
+      const refreshed = await Promise.allSettled([
         guildMeta.refreshMetadata?.({ fresh: true }),
         refreshGuilds?.(),
-        onRefresh?.(),
+        onRefresh?.(result),
       ]);
       emitRehearsalUpdated();
 
@@ -122,20 +153,34 @@ export default function GoLiveTab({
         toast.warning(
           `Go Live completed with ${formatNumber(result.failed_count)} step(s) that need review.`
         );
+      } else if (refreshed.some((read) => read.status === 'rejected' || read.value === null)) {
+        toast.warning('Plan applied. Refresh to see the latest server status.');
+      } else if (result?.rehearsal_mode) {
+        toast.success('Plan applied. Rehearsal Mode remains active.');
+      } else if (isSandbox) {
+        toast.success('Sandbox Go Live finished. Review the results below.');
       } else {
-        toast.success(
-          isSandbox
-            ? 'Sandbox Go Live finished! Review the execution ledger below.'
-            : 'Go Live completed cleanly! Your server is ready.'
-        );
+        toast.success('Selected changes applied. Review the results below.');
       }
     } catch (err) {
+      setConfirmation(null);
       toast.error(err?.message || 'Could not execute Go Live right now.');
+      await Promise.allSettled([onRefresh?.()]);
     } finally {
       setExecuting(false);
     }
   };
 
+  if (!active) return null;
+  const warningList = warnings.length > 0 && (
+    <div className="rounded-xl bg-ochre-bg px-5 py-4 text-sm text-ochre-ink">
+      <p className="font-semibold">Review automated actions before launch</p>
+      <ul className="list-disc pl-5 mt-1 space-y-1">
+        {warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+      </ul>
+      <p className="mt-1">Check the sweep simulator before enabling automatic handling.</p>
+    </div>
+  );
   return (
     <div className="space-y-5">
       {/* Execution Ledger (shown immediately after Go Live runs) */}
@@ -165,12 +210,16 @@ export default function GoLiveTab({
                 <h2 className="font-display text-base font-bold text-ink">
                   {executionReport.failed_count > 0
                     ? `Go Live Finished with ${formatNumber(executionReport.failed_count)} Issue(s)`
-                    : 'Go Live Completed Successfully'}
+                    : executionReport.rehearsal_mode || executionReport.setup_completed === false
+                      ? 'Selected Changes Applied'
+                      : 'Go Live Completed Successfully'}
                 </h2>
                 <p className="text-xs text-ink-secondary leading-relaxed">
                   {executionReport.rehearsal_mode
-                    ? 'Rehearsal Mode remains active as requested.'
-                    : 'Rehearsal Mode is now off and live bot handling is active.'}
+                    ? 'Rehearsal Mode remains active.'
+                    : isSandbox
+                      ? 'Rehearsal Mode is off in the sandbox. No live server was changed.'
+                      : 'Rehearsal Mode is off.'}
                   {executionReport.cutoff_before && (
                     <>
                       {' '}
@@ -272,6 +321,8 @@ export default function GoLiveTab({
               {formatNumber(blockerChecks.length)}{' '}
               {blockerChecks.length === 1 ? 'blocker' : 'blockers'}
             </span>
+          ) : warnings.length || !readiness?.preflight_ok ? (
+            <span className="text-sm font-semibold text-ochre-ink">Review required</span>
           ) : (
             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-mono text-[11px] font-semibold bg-sage-bg text-sage-ink border border-sage-border">
               Ready to review
@@ -279,6 +330,7 @@ export default function GoLiveTab({
           )}
         </div>
 
+        {warningList}
         <ul className="divide-y divide-line">
           {checks.length === 0 ? (
             <li className="px-5 py-4 text-xs text-ink-muted">
@@ -346,6 +398,11 @@ export default function GoLiveTab({
           )}
         </div>
 
+        {hasChanges && (
+          <p role="status" className="px-5 py-3 text-sm text-ochre-ink bg-ochre-bg">
+            The plan changed. New and changed items are unchecked until you review them.
+          </p>
+        )}
         {orderedStaged.length === 0 ? (
           <div className="px-5 py-4 text-xs text-ink-secondary bg-inset/20">
             No pending staged categories, roles, channels, or panels. Go Live will apply your
@@ -355,6 +412,7 @@ export default function GoLiveTab({
           <ul className="divide-y divide-line">
             {orderedStaged.map((action) => {
               const checked = selectedIds.includes(action.id);
+              const recovery = stagedRecoveryMessage(action);
               const meta = getActionTypeMeta(action.action_type);
               return (
                 <li key={action.id} className="px-5 py-3 hover:bg-hover/40 transition-colors">
@@ -368,12 +426,18 @@ export default function GoLiveTab({
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-semibold text-ink">{action.display_name}</span>
+                        {reviewed.get(action.id) !== fingerprints.get(action.id) && (
+                          <span className="text-xs font-semibold text-ochre-ink">New or changed</span>
+                        )}
                         <span
                           className={`px-2 py-0.5 rounded font-mono text-[10px] font-semibold border ${meta.badgeClass}`}
                         >
                           {meta.label}
                         </span>
                       </div>
+                      {recovery && (
+                        <p className="text-xs font-medium text-ochre-ink">{recovery}</p>
+                      )}
                       {action.preview_summary && (
                         <p className="text-xs text-ink-secondary leading-relaxed">
                           {action.preview_summary}
@@ -429,14 +493,16 @@ export default function GoLiveTab({
         {/* Action Footer */}
         <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-3 bg-card">
           <p className="text-xs text-ink-secondary">
-            {isSandbox
-              ? 'Sandbox mode: Go Live applies everything inside Northwind Makers only. Zero real Discord calls are made.'
-              : 'You will review a final confirmation prompt before any Discord channel, role, or setting changes occur.'}
+            {!hasWork
+              ? 'Choose at least one staged item or setup option to continue.'
+              : isSandbox
+                ? 'Changes apply only to the Northwind Makers sandbox.'
+                : 'Review your selections before any Discord channels, roles, or settings change.'}
           </p>
           <button
             type="button"
-            disabled={executing}
-            onClick={() => setConfirmOpen(true)}
+            disabled={!hasWork || executing || orderedStaged.some((action) => ['applying', 'needs_review'].includes(action.status))}
+            onClick={() => { setAcknowledged(false); setConfirmation(decision); }}
             className="wlm-pressable inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg text-sm font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50 shrink-0"
           >
             <RocketLaunchIcon className="h-4 w-4" aria-hidden="true" />
@@ -447,30 +513,38 @@ export default function GoLiveTab({
 
       <ConfirmDialog
         open={confirmOpen}
-        variant={blockerChecks.length > 0 ? 'warning' : 'primary'}
+        variant={blockerChecks.length || warnings.length ? 'warning' : 'primary'}
+        confirmDisabled={!canConfirm}
         title={isSandbox ? 'Apply Rehearsal Plan in Sandbox?' : 'Go Live & Apply Rehearsal Plan?'}
         description={
           isSandbox
             ? 'This applies your selected staged items and cutover options inside the Northwind Makers Sandbox only. Nothing touches any live Discord server.'
-            : 'Confirming executes your selected staged items in Discord in dependency order, binds settings, and applies your chosen cutover options.'
+            : 'Confirming applies your selections to ' + (guildMeta.guildName || 'this server') +
+              '. Selected items change Discord even if you keep Rehearsal Mode on.'
         }
         confirmLabel="Confirm Go Live"
         busy={executing}
         onConfirm={handleConfirmGoLive}
-        onCancel={() => setConfirmOpen(false)}
+        onCancel={() => setConfirmation(null)}
       >
         <ul className="rounded-xl bg-inset/50 border border-line px-4 py-3 text-xs text-ink-secondary space-y-1.5">
           <li>
             Staged items to apply:{' '}
             <strong className="text-ink font-mono">{formatNumber(selectedIds.length)}</strong>
           </li>
+          {orderedStaged.map((item) => (
+            <li key={item.id}>
+              <strong>{selectedIds.includes(item.id) ? 'Apply' : 'Skip'}</strong>
+              {' '}{getActionTypeMeta(item.action_type).label} · {item.display_name}
+            </li>
+          ))}
           <li>
             Instant Grandfathering Cutoff:{' '}
             <strong className="text-ink">{runInstantCutoff ? 'Yes (0 Discord calls)' : 'No'}</strong>
           </li>
           <li>
             Exit Rehearsal Mode &amp; Complete Setup:{' '}
-            <strong className="text-ink">{exitAndComplete ? 'Yes' : 'Keep Rehearsing'}</strong>
+            <strong className="text-ink">{exitAndComplete ? 'Yes' : 'Leave current mode unchanged'}</strong>
           </li>
           {blockerChecks.length > 0 && (
             <li className="text-ochre-ink font-semibold pt-1">
@@ -478,6 +552,18 @@ export default function GoLiveTab({
             </li>
           )}
         </ul>
+        {!rehearsalStatus?.review_version && (
+          <p role="alert" className="mt-2 text-sm text-clay-ink">Refresh to load the latest plan before confirming.</p>
+        )}
+        {warnings.length > 0 && (
+          <div className="mt-3 space-y-3">
+            {warningList}
+            <label className="flex gap-2 items-start text-sm text-ink">
+              <input type="checkbox" checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} />
+              I reviewed the automated actions and their warnings.
+            </label>
+          </div>
+        )}
       </ConfirmDialog>
     </div>
   );

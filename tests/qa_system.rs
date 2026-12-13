@@ -1814,3 +1814,182 @@ async fn qa_hardening_non_mod_redaction_tag_filter_gdpr_xp_and_tombstones() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn forum_replay_and_delayed_xp_respect_member_privacy() {
+    use wlm_discord_bot::bot::qa::{ForumReplyMessage, reconcile_forum_thread_snapshot};
+
+    let pool = common::test_pool().await;
+    let scope = db::networks::guild_scope_key(GUILD_ID);
+    let cat = qa::create_category(&pool, GUILD_ID, "Introductions", None, 0, Some(900), MOD_ID)
+        .await
+        .unwrap();
+    let q = qa::ask_question(
+        &pool,
+        GUILD_ID,
+        AUTHOR_ID,
+        cat.id,
+        "How can I introduce myself?",
+        "I would like to meet the community.",
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    qa::moderate_question(&pool, GUILD_ID, q.id, MOD_ID, "approved", None)
+        .await
+        .unwrap();
+    qa::set_question_forum_post(&pool, GUILD_ID, q.id, 900, 901, 901)
+        .await
+        .unwrap();
+    let answer = qa::record_forum_reply(
+        &pool,
+        GUILD_ID,
+        q.id,
+        ANSWERER_ID,
+        902,
+        "Original reply",
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut snapshot = vec![
+        ForumReplyMessage {
+            message_id: 902,
+            author_id: ANSWERER_ID,
+            body: "An edited reply during pause".into(),
+            created_at_iso: None,
+        },
+        ForumReplyMessage {
+            message_id: 903,
+            author_id: ADMIN_ID,
+            body: "Another member's reply".into(),
+            created_at_iso: None,
+        },
+    ];
+    db::privacy::add_restriction(&pool, &scope, ANSWERER_ID, "qa_participation", None)
+        .await
+        .unwrap();
+    let sync = reconcile_forum_thread_snapshot(&pool, GUILD_ID, q.id, &snapshot, true).await;
+    assert!(!sync.had_error);
+    assert_eq!((sync.added, sync.updated), (1, 0));
+    assert_eq!(
+        qa::get_answer(&pool, GUILD_ID, answer.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        "Original reply"
+    );
+    assert!(
+        qa::record_forum_reply(&pool, GUILD_ID, q.id, ANSWERER_ID, 904, "Paused", None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db::privacy::lift_restriction(&pool, &scope, ANSWERER_ID, "qa_participation", ANSWERER_ID)
+        .await
+        .unwrap();
+
+    // Take the real worker snapshot while both high-vote awards are valid.
+    sqlx::query(
+        "INSERT INTO qa_settings (guild_id, xp_awards_enabled, highly_voted_question_threshold, highly_voted_answer_threshold)
+         VALUES ($1, TRUE, 1, 1)",
+    )
+    .bind(GUILD_ID as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (target, id) in [
+        (VoteTarget::Question, q.id),
+        (VoteTarget::Answer, answer.id),
+    ] {
+        qa::cast_vote(&pool, GUILD_ID, MOD_ID, target, id, 1, || true)
+            .await
+            .unwrap();
+    }
+    let cfg = qa::get_settings(&pool, GUILD_ID).await.unwrap();
+    let candidates = qa::list_xp_candidates(&pool, GUILD_ID, &cfg).await.unwrap();
+    assert_eq!(candidates.len(), 2);
+    let question = candidates.iter().find(|c| c.user_id == AUTHOR_ID).unwrap();
+    let reply = candidates
+        .iter()
+        .find(|c| c.user_id == ANSWERER_ID)
+        .unwrap();
+    // The question can fall back below the threshold after discovery.
+    sqlx::query("UPDATE qa_questions SET vote_score = 0 WHERE id = $1")
+        .bind(q.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        qa::record_xp_award_and_grant(&pool, GUILD_ID, question)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query("UPDATE qa_questions SET vote_score = 1 WHERE id = $1")
+        .bind(q.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    db::privacy::add_restriction(&pool, &scope, AUTHOR_ID, "xp_tracking", None)
+        .await
+        .unwrap();
+    assert!(
+        qa::record_xp_award_and_grant(&pool, GUILD_ID, question)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db::privacy::lift_restriction(&pool, &scope, AUTHOR_ID, "xp_tracking", AUTHOR_ID)
+        .await
+        .unwrap();
+    assert!(
+        qa::record_xp_award_and_grant(&pool, GUILD_ID, question)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    db::privacy::execute_member_erasure(&pool, ANSWERER_ID)
+        .await
+        .unwrap();
+    assert!(
+        qa::record_xp_award_and_grant(&pool, GUILD_ID, reply)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db::levels::get_user(&pool, ANSWERER_ID, GUILD_ID)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for body in ["Original reply", "Edited after erasure"] {
+        snapshot[0].body = body.into();
+        let sync = reconcile_forum_thread_snapshot(&pool, GUILD_ID, q.id, &snapshot, true).await;
+        assert!(!sync.had_error && !sync.has_changes());
+        let redacted = qa::get_answer(&pool, GUILD_ID, answer.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(redacted.author_id, 0);
+        assert_eq!(redacted.body, "[redacted]");
+    }
+    let tombstone: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM qa_deleted_forum_messages WHERE guild_id = $1 AND forum_message_id = 902)",
+    ).bind(GUILD_ID as i64).fetch_one(&pool).await.unwrap();
+    assert!(tombstone);
+    snapshot.remove(0);
+    let prune = reconcile_forum_thread_snapshot(&pool, GUILD_ID, q.id, &snapshot, true).await;
+    assert_eq!(prune.deleted, 1);
+    assert!(
+        qa::record_forum_reply(&pool, GUILD_ID, q.id, ANSWERER_ID, 902, "Replay", None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

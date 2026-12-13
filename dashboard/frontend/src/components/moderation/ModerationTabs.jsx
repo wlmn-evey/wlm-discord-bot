@@ -7,6 +7,7 @@ import { actionBadgeClasses, formatNumber, humanizeAction } from '../../utils/fo
 import TimeDisplay from '../TimeDisplay';
 
 export function MemberLookupTab({
+  queueState,
   memberSearch,
   onMemberSearchChange,
   memberRole,
@@ -60,7 +61,7 @@ export function MemberLookupTab({
       </div>
 
       <div className="divide-y divide-line bg-card">
-        {members.length === 0 ? (
+        {queueState || (!members ? null : members.length === 0 ? (
           <p className="p-8 text-center text-sm text-ink-muted">
             No server members matched that search.
           </p>
@@ -95,13 +96,14 @@ export function MemberLookupTab({
               </button>
             </div>
           ))
-        )}
+        ))}
       </div>
     </div>
   );
 }
 
 export function ModerationLogsTab({
+  queueState,
   logData,
   logAction,
   setLogAction,
@@ -191,7 +193,7 @@ export function ModerationLogsTab({
 
       <div className="overflow-x-auto bg-card">
         {!logData ? (
-          <p className="p-6 text-sm text-ink-muted">Loading moderation log...</p>
+          queueState || <p className="p-6 text-sm text-ink-muted">Loading moderation log...</p>
         ) : logData.logs.length === 0 ? (
           <p className="p-8 text-center text-sm text-ink-muted">No log entries match those filters.</p>
         ) : (
@@ -349,6 +351,7 @@ export function ChannelLocksTab({ locks, onUnlock }) {
 }
 
 export function BannedUsersTab({
+  queueState,
   bansData,
   banSearch,
   onBanSearchChange,
@@ -379,7 +382,7 @@ export function BannedUsersTab({
 
       <div className="divide-y divide-line bg-card">
         {!bansData ? (
-          <p className="p-6 text-sm text-ink-muted">Loading server ban list...</p>
+          queueState || <p className="p-6 text-sm text-ink-muted">Loading server ban list...</p>
         ) : !bansData.bot_connected ? (
           <p className="p-8 text-center text-sm text-ink-muted">
             Bot must be connected to Discord to inspect the server ban list.

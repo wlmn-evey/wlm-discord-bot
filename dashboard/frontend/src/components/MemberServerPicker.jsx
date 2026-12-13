@@ -1,9 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ExclamationTriangleIcon, GlobeAltIcon, ServerStackIcon } from '@heroicons/react/24/outline';
-import { apiFetch, isAbortError } from '../api';
+import { apiFetch, isAbortError, isPortalGuildId } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
-
-const SNOWFLAKE_RE = /^\d{15,22}$/;
 
 /**
  * Compact server selector for authenticated member portals (/portal, /privacy, /appeals, /donate, /profile).
@@ -26,13 +24,11 @@ export default function MemberServerPicker({
   const onSelectGuildRef = useRef(onSelectGuild);
   const onActiveGuildChangeRef = useRef(onActiveGuildChange);
   const selectedGuildIdRef = useRef(selectedGuildId);
-  const allowExternalRef = useRef(allowExternalSelection);
 
   useEffect(() => {
     onSelectGuildRef.current = onSelectGuild;
     onActiveGuildChangeRef.current = onActiveGuildChange;
     selectedGuildIdRef.current = selectedGuildId;
-    allowExternalRef.current = allowExternalSelection;
   });
 
   const loadGuilds = useCallback(async () => {
@@ -46,7 +42,7 @@ export default function MemberServerPicker({
         signal,
       });
       if (!isCurrent()) return;
-      const list = data?.guilds || [];
+      const list = (data?.guilds || []).filter((g) => isPortalGuildId(g.guild_id));
       const primary = data?.primary_guild_id || null;
       setGuilds(list);
       setPrimaryGuildId(primary);
@@ -58,20 +54,10 @@ export default function MemberServerPicker({
       if (!notify || list.length === 0) return;
 
       const fallback = list.find((g) => g.guild_id === primary) || list[0];
-      if (!currentGid && fallback) {
+      if (currentGid == null && fallback) {
         notify(fallback.guild_id, fallback, {
           replace: true,
           isPrimaryFallback: Boolean(primary && fallback.guild_id === primary),
-        });
-      } else if (
-        currentGid &&
-        !allowExternalRef.current &&
-        !list.some((g) => g.guild_id === currentGid) &&
-        fallback
-      ) {
-        notify(fallback.guild_id, fallback, {
-          replace: true,
-          isPrimaryFallback: false,
         });
       }
     } catch (err) {
@@ -103,18 +89,16 @@ export default function MemberServerPicker({
     };
   }, [enabled, loadGuilds, loadGuard]);
 
-  const validSelectedId =
-    selectedGuildId && SNOWFLAKE_RE.test(String(selectedGuildId).trim())
-      ? String(selectedGuildId).trim()
-      : null;
-
+  // Keep an explicit destination, even for former members. Only an omitted
+  // selection can fall back to the primary server without a member action.
+  const validSelectedId = isPortalGuildId(selectedGuildId) ? selectedGuildId : null;
   const matchedGuild = useMemo(
     () => (validSelectedId ? guilds.find((g) => g.guild_id === validSelectedId) || null : null),
     [guilds, validSelectedId]
   );
 
   const isExternalSelection = Boolean(
-    allowExternalSelection && validSelectedId && loaded && !matchedGuild
+    selectedGuildId != null && loaded && !matchedGuild
   );
 
   const active = useMemo(() => {
@@ -142,7 +126,7 @@ export default function MemberServerPicker({
       >
         <div className="flex items-center gap-2 min-w-0">
           <ExclamationTriangleIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span className="truncate">{error}</span>
+          <span className="break-words">{error}</span>
         </div>
         <button
           type="button"
@@ -166,9 +150,9 @@ export default function MemberServerPicker({
         ) : (
           <ServerStackIcon className="h-4 w-4 text-accent-ink shrink-0" aria-hidden="true" />
         )}
-        <span className="font-semibold text-ink">{active.name}</span>
+        <span className="font-semibold text-ink min-w-0 [overflow-wrap:anywhere]">{active.name}</span>
         {active.network_name && (
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-accent-soft border border-accent-border text-accent-ink text-[11px] font-medium">
+          <span className="inline-flex max-w-full [overflow-wrap:anywhere] items-center gap-1 px-2 py-0.5 rounded-full bg-accent-soft border border-accent-border text-accent-ink text-[11px] font-medium">
             <GlobeAltIcon className="h-3 w-3" aria-hidden="true" />
             {active.network_name}
           </span>
@@ -177,11 +161,16 @@ export default function MemberServerPicker({
     );
   }
 
+  const externalLabel = validSelectedId
+    ? allowExternalSelection
+      ? 'Selected server (' + validSelectedId + ')'
+      : 'Not in your server list (' + validSelectedId + ')'
+    : 'Invalid server link. Choose a server.';
   if (isExternalSelection && guilds.length === 0) {
     return (
       <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary bg-card border border-line rounded-2xl px-4 py-2.5">
         <ServerStackIcon className="h-4 w-4 text-accent-ink shrink-0" aria-hidden="true" />
-        <span className="font-semibold text-ink">Selected server ({validSelectedId})</span>
+        <span className="font-semibold text-ink [overflow-wrap:anywhere]">{externalLabel}</span>
       </div>
     );
   }
@@ -200,7 +189,7 @@ export default function MemberServerPicker({
         )}
         <span className="font-medium text-ink-secondary">Server:</span>
         {active?.network_name && (
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-accent-soft border border-accent-border text-accent-ink text-[11px] font-medium truncate">
+          <span className="inline-flex max-w-full [overflow-wrap:anywhere] items-center gap-1 px-2 py-0.5 rounded-full bg-accent-soft border border-accent-border text-accent-ink text-[11px] font-medium truncate">
             <GlobeAltIcon className="h-3 w-3 shrink-0" aria-hidden="true" />
             {active.network_name}
           </span>
@@ -208,16 +197,16 @@ export default function MemberServerPicker({
       </div>
       <select
         aria-label="Select Discord server"
-        value={isExternalSelection ? validSelectedId : active?.guild_id || ''}
+        value={isExternalSelection ? validSelectedId || '' : active?.guild_id || ''}
         onChange={(e) => {
           const nextId = e.target.value;
           const nextGuild = guilds.find((g) => g.guild_id === nextId) || null;
           onSelectGuild?.(nextId, nextGuild, { replace: false });
         }}
-        className="rounded-lg bg-inset border border-line px-3 py-1.5 text-xs font-medium text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent max-w-xs"
+        className="min-w-0 max-w-full w-full sm:w-auto sm:max-w-xs min-h-11 rounded-lg bg-inset border border-line px-3 py-1.5 text-sm font-medium text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
       >
         {isExternalSelection && (
-          <option value={validSelectedId}>Selected server ({validSelectedId})</option>
+          <option value={validSelectedId || ''} disabled={!validSelectedId}>{externalLabel}</option>
         )}
         {guilds.map((g) => (
           <option key={g.guild_id} value={g.guild_id}>

@@ -14,6 +14,7 @@ import {
 import { apiFetch, getRehearsalStatus, isAbortError, setRehearsalMode } from '../api';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
+import ExitRehearsalDialog from '../components/rehearsal/ExitRehearsalDialog';
 import GoLiveTab from '../components/rehearsal/GoLiveTab';
 import ShadowLogTab from '../components/rehearsal/ShadowLogTab';
 import SimulatorTab from '../components/rehearsal/SimulatorTab';
@@ -27,7 +28,8 @@ import { useGuilds } from '../context/GuildContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
-import { isSandboxGuildId, subscribeSandboxChanges } from '../sandbox';
+import { isSandboxGuildId } from '../sandbox/constants';
+import { subscribeSandboxChanges } from '../sandbox/runtime';
 import { handleRovingKeyDown } from '../utils/a11y';
 import { formatNumber } from '../utils/format';
 
@@ -86,6 +88,7 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [togglingMode, setTogglingMode] = useState(false);
+  const [confirmExit, setConfirmExit] = useState(false);
   const [modeWarning, setModeWarning] = useState(null);
   const [error, setError] = useState(null);
 
@@ -173,6 +176,7 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
     };
   }, [isSandbox, fetchStatus, fetchConfig]);
 
+  const ready = statusData?.readiness?.preflight_ok && !statusData.readiness.circuit_breaker_warnings?.length;
   const rehearsalMode = Boolean(statusData?.rehearsal_mode ?? guildMeta.rehearsalMode);
   const stagedActions = useMemo(() => {
     if (Array.isArray(statusData?.staged_actions)) return statusData.staged_actions;
@@ -181,21 +185,40 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
   const shadowTotal = Number(statusData?.shadow_summary?.total_events ?? 0);
 
   const handleToggleRehearsalMode = async () => {
-    if (!guildId || togglingMode) return;
+    if (!guildId || togglingMode || !statusData) return;
     const nextEnabled = !rehearsalMode;
+    if (rehearsalMode && !confirmExit) {
+      setConfirmExit(true);
+      return;
+    }
     try {
       setTogglingMode(true);
       setModeWarning(null);
       const res = await setRehearsalMode(nextEnabled, guildId);
       guildMeta.setRehearsalModeLocal?.(res.rehearsal_mode, res.rehearsal_started_at);
-      await Promise.all([fetchStatus({ silent: true }), refreshGuilds?.()]);
+      // Reflect the accepted change even if the follow-up read fails.
+      setStatusData((prev) => ({ ...prev, rehearsal_mode: res.rehearsal_mode, review_version: null }));
+      const [status, guilds] = await Promise.allSettled([
+        fetchStatus({ silent: true }),
+        refreshGuilds?.(),
+      ]);
+      if (status.status === 'rejected' || guilds.status === 'rejected' || guilds.value === null) {
+        toast.warning('Mode changed. Refresh to see the latest server status.');
+      }
       emitRehearsalUpdated();
       if (res?.warning) {
-        setModeWarning(res.warning);
-        toast.warning(res.warning);
+        const message = res.staged_count
+          ? 'You still have ' + formatNumber(res.staged_count) +
+            ' unapplied staged ' + (res.staged_count === 1 ? 'item.' : 'items.') +
+            ' Review them in Go Live or remove them in Staged Plan.'
+          : res.warning;
+        setModeWarning(message);
+        toast.warning(message);
       } else if (res.rehearsal_mode) {
         toast.success(
-          'Rehearsal Mode is now active. Zero Discord edits, role changes, or DMs will be sent.'
+          isSandbox
+            ? 'Rehearsal Mode is active in the sandbox.'
+            : 'Rehearsal Mode is active. Manual staff actions can still reach Discord.'
         );
       } else {
         toast.info('Rehearsal Mode is now off.');
@@ -204,6 +227,7 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
       toast.error(err?.message || 'Could not update Rehearsal Mode right now.');
     } finally {
       setTogglingMode(false);
+      setConfirmExit(false);
     }
   };
 
@@ -243,7 +267,7 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={togglingMode || loading}
+                disabled={togglingMode || loading || !statusData}
                 onClick={handleToggleRehearsalMode}
                 className={`wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50 ${
                   rehearsalMode
@@ -256,7 +280,7 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
                   {togglingMode
                     ? 'Updating...'
                     : rehearsalMode
-                      ? 'Rehearsal Mode Active'
+                      ? 'Exit Rehearsal'
                       : 'Enable Rehearsal Mode'}
                 </span>
               </button>
@@ -281,6 +305,15 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
         />
       )}
     >
+      <ExitRehearsalDialog
+        open={confirmExit && rehearsalMode}
+        guildName={activeGuild?.name || guildMeta.guildName}
+        isSandbox={isSandbox}
+        stagedCount={stagedActions.length}
+        busy={togglingMode}
+        onConfirm={handleToggleRehearsalMode}
+        onCancel={() => setConfirmExit(false)}
+      />
       {loading && !statusData ? (
         <div
           role="status"
@@ -352,7 +385,7 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
                     {rehearsalMode ? (
                       <>
                         <BeakerIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Zero Discord Writes</span>
+                        <span>Policy simulation active</span>
                       </>
                     ) : (
                       <>
@@ -393,10 +426,10 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
                   </span>
                   <span
                     className={`font-mono text-base font-bold ${
-                      statusData?.readiness?.preflight_ok ? 'text-sage-ink' : 'text-ochre-ink'
+                      ready ? 'text-sage-ink' : 'text-ochre-ink'
                     }`}
                   >
-                    {statusData?.readiness?.preflight_ok ? 'Ready' : 'Review'}
+                    {ready ? 'Ready' : 'Review'}
                   </span>
                   <span className="text-xs text-ink-secondary flex items-center gap-1">
                     <ClipboardDocumentCheckIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -520,15 +553,22 @@ export default function RehearsalStudio({ activeGuild: activeGuildProp = null })
                 onRefreshStatus={() => fetchStatus({ silent: true })}
               />
             )}
-            {activeTab === 'go-live' && (
+            {statusData && (!statusData.guild_id || statusData.guild_id === guildId) && (
               <GoLiveTab
+                key={guildId}
+                active={activeTab === 'go-live'}
                 guildId={guildId}
                 isSandbox={isSandbox}
                 rehearsalStatus={statusData}
                 stagedActions={stagedActions}
-                onRefresh={() => {
-                  fetchStatus({ silent: true });
+                onRefresh={(result) => {
+                  if (typeof result?.rehearsal_mode === 'boolean') {
+                    setStatusData((prev) => ({
+                      ...prev, rehearsal_mode: result.rehearsal_mode, review_version: null,
+                    }));
+                  }
                   fetchConfig();
+                  return fetchStatus({ silent: true });
                 }}
               />
             )}

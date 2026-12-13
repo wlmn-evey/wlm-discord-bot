@@ -570,6 +570,17 @@ pub async fn ungraduate(
         return Ok(());
     }
 
+    if let Err(reason) =
+        crate::bot::approval::check_onboarding_grant(ctx.cache(), member.guild_id, role_id, &gcfg)
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(reason)
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
     ctx.defer_ephemeral().await?;
     if let Err(err) = ctx
         .http()

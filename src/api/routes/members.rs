@@ -107,7 +107,7 @@ pub struct MemberDossierResponse {
     pub legacy_notes: Option<String>,
     pub recent_mod_logs: Vec<ModerationLogDto>,
     pub escalation: Option<db::automod::MemberEscalationSummary>,
-    pub community_profile: Option<db::profiles::MemberProfileRow>,
+    pub has_community_profile: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -538,10 +538,24 @@ pub async fn get_member_dossier(
     let escalation = db::automod::compute_member_escalation_summary(&state.pool, gid, uid)
         .await
         .ok();
-    let community_profile = db::profiles::get_profile(&state.pool, gid, uid)
+    // Staff can inspect the profile through the separately authorized detail
+    // route. Keep personal fields out of routine moderation requests, and
+    // never disclose whether a hidden profile exists.
+    let has_community_profile = !db::privacy::is_restricted_for_guild_fail_closed(
+        &state.pool,
+        gid,
+        uid,
+        "profile_data",
+    )
+    .await
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM member_profiles WHERE guild_id = $1 AND user_id = $2)",
+        )
+        .bind(gid as i64)
+        .bind(uid as i64)
+        .fetch_one(&state.pool)
         .await
-        .ok()
-        .flatten();
+        .unwrap_or(false);
 
     Ok(Json(MemberDossierResponse {
         user_id: uid.to_string(),
@@ -563,7 +577,7 @@ pub async fn get_member_dossier(
         legacy_notes,
         recent_mod_logs,
         escalation,
-        community_profile,
+        has_community_profile,
     }))
 }
 

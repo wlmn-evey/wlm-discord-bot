@@ -82,6 +82,7 @@ impl From<DonorMemberLinkRow> for MemberDonorLinkDto {
 
 #[derive(Debug, Serialize)]
 pub struct MemberDonationStatusResponse {
+    pub guild_id: String,
     pub guild_name: String,
     pub organization_name: String,
     pub donation_url: String,
@@ -605,10 +606,12 @@ pub async fn receive_givebutter_webhook(
         }
     };
 
-    let outcome = match db::donations::upsert_donation_record_with_refund_mode(
+    let outcome = match db::donations::records::apply_webhook_donation_with_refund_id(
         &state.pool,
+        event_row.id,
         &upsert_input,
         is_incremental_refund_delta,
+        parsed.refund_id.as_deref(),
     )
     .await
     {
@@ -626,7 +629,8 @@ pub async fn receive_givebutter_webhook(
     };
 
     let mut roles_revoked = 0i64;
-    if outcome.record.is_fully_refunded()
+    if !outcome.requires_refund_review
+        && outcome.record.is_fully_refunded()
         && let Some(ref email_hash) = outcome.record.donor_email_hash
     {
         let settings = match db::donations::get_settings(
@@ -720,9 +724,9 @@ pub async fn receive_givebutter_webhook(
         "roles_revoked": roles_revoked,
     })
     .to_string();
-    let _ =
-        db::donations::update_webhook_event_status(&state.pool, event_row.id, "processed", &detail)
-            .await;
+    db::donations::update_webhook_event_status(&state.pool, event_row.id, "processed", &detail)
+        .await
+        .map_err(map_donation_error)?;
 
     info!(
         guild_id,
@@ -797,6 +801,7 @@ pub async fn get_member_donation_status(
     let organization_name = gcfg.effective_organization_name(&state.config);
 
     Ok(Json(MemberDonationStatusResponse {
+        guild_id: guild_id.to_string(),
         guild_name,
         organization_name,
         donation_url: ledger_settings.donation_url,

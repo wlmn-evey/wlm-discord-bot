@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '../api';
@@ -190,6 +190,147 @@ describe('Wave D Member Portal Unification, Copy Cleanup & Cross-Guild Safety', 
     expect(shellSrc).toContain('bg-canvas');
   });
 
+  it.each([
+    ['/portal', MemberPortal],
+    ['/privacy', MemberPrivacySettings],
+    ['/appeals', MemberAppeals],
+    ['/donate', MemberDonateClaim],
+    ['/privacy/request', PublicPrivacyRequest],
+  ])('does not load another server when %s has conflicting IDs', async (path, Page) => {
+    const fetch = vi.spyOn(api, 'apiFetch').mockRejectedValue(new Error('Unexpected request'));
+    renderInRouter(<Page />, [path + '?guild_id=' + GUILD_A + '&guild_id=' + GUILD_B]);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/single Discord server|verify the destination/);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('retries a failed session check and keeps profile and privacy shortcuts on the selected server', async () => {
+    let offline = true;
+    const fetch = vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => {
+      if (path === '/api/member/me') {
+        if (offline) throw new Error('Session service unavailable');
+        return { ...SAMPLE_MEMBER, guild_id: GUILD_B };
+      }
+      if (path === '/api/member/guilds') return SAMPLE_GUILDS_RESP;
+      if (path === '/api/member/portal') return makePortalResponse({ guild_id: GUILD_B });
+      throw new Error('Unexpected request');
+    });
+    renderInRouter(<MemberPortal />, ['/portal?guild_id=' + GUILD_B]);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Session service unavailable');
+    expect(screen.queryByText('Sign in with Discord')).toBeNull();
+    offline = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Try Again' }));
+    expect(await screen.findByRole('link', { name: 'Edit your profile' }))
+      .toHaveAttribute('href', '/profile?guild_id=' + GUILD_B);
+    expect(screen.getByRole('link', { name: 'Privacy settings' }))
+      .toHaveAttribute('href', '/privacy?guild_id=' + GUILD_B);
+    expect(fetch).toHaveBeenCalledWith('/api/member/portal', expect.objectContaining({ guildId: GUILD_B }));
+  });
+
+  it('rejects a session for another server before loading any account data', async () => {
+    const fetch = vi.spyOn(api, 'apiFetch').mockResolvedValue(SAMPLE_MEMBER);
+    renderInRouter(<MemberPortal />, ['/portal?guild_id=' + GUILD_B]);
+    expect(await screen.findByRole('alert')).toHaveTextContent('session did not match the selected server');
+    expect(fetch).toHaveBeenCalledExactlyOnceWith('/api/member/me', expect.objectContaining({ guildId: GUILD_B }));
+  });
+
+  it('sends former members straight to appeals and privacy without inviting them to edit a profile', async () => {
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => {
+      if (path === '/api/member/me') return { ...SAMPLE_MEMBER, is_guild_member: false };
+      if (path === '/api/member/guilds') return { guilds: [] };
+      if (path === '/api/member/portal') return makePortalResponse({ is_guild_member: false });
+      throw new Error('Unexpected request');
+    });
+    renderInRouter(<MemberPortal />, ['/portal?guild_id=' + GUILD_A]);
+    expect(await screen.findByRole('link', { name: 'review cases and appeal' }))
+      .toHaveAttribute('href', '/appeals?guild_id=' + GUILD_A);
+    expect(screen.getByRole('link', { name: 'manage your data' }))
+      .toHaveAttribute('href', '/privacy?guild_id=' + GUILD_A);
+    expect(screen.queryByText(/^Edit (your )?profile$/i)).toBeNull();
+  });
+
+  it.each([
+    ['/appeals', MemberAppeals, { cases: [], appeals: [] }],
+    ['/donate', MemberDonateClaim, { links: [] }],
+    ['/privacy', MemberPrivacySettings, { restriction_options: [], consent_options: [] }],
+    ['/portal', MemberPortal, makePortalResponse({ guild_id: undefined })],
+  ])('rejects a response without a server ID on %s', async (path, Page, result) => {
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (endpoint) => {
+      if (endpoint === '/api/member/me') return SAMPLE_MEMBER;
+      if (endpoint === '/api/member/guilds') return SAMPLE_GUILDS_RESP;
+      return result;
+    });
+    renderInRouter(<Page />, [path + '?guild_id=' + GUILD_A]);
+    expect(await screen.findByRole('alert')).toHaveTextContent('account or server changed');
+  });
+
+  it('does not redisplay private hub data if a refresh completes after sign out', async () => {
+    let finishRefresh;
+    let count = 0;
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => {
+      if (path === '/api/member/me') return SAMPLE_MEMBER;
+      if (path === '/api/member/guilds') return SAMPLE_GUILDS_RESP;
+      if (path === '/api/auth/logout') return null;
+      if (path === '/api/member/portal') {
+        if (++count === 1) return makePortalResponse();
+        return new Promise((resolve) => { finishRefresh = resolve; });
+      }
+      throw new Error('Unexpected request');
+    });
+    renderInRouter(<MemberPortal />, ['/portal?guild_id=' + GUILD_A]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(finishRefresh).toBeTypeOf('function'));
+    fireEvent.click(screen.getByRole('button', { name: 'Sign Out' }));
+    await screen.findByText('Sign in with Discord');
+    await act(async () => finishRefresh(makePortalResponse()));
+    expect(screen.getByText('Sign in with Discord')).toBeVisible();
+    expect(screen.queryByText('Learning something new every day.')).toBeNull();
+  });
+
+  it('preserves a former member’s appeal text until they choose to discard it or submit', async () => {
+    const submit = vi.fn();
+    let failReload = false;
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path, options) => {
+      if (path === '/api/member/me') return { ...SAMPLE_MEMBER, guild_id: GUILD_B, is_guild_member: false };
+      if (path === '/api/member/guilds') return { ...SAMPLE_GUILDS_RESP, guilds: SAMPLE_GUILDS_RESP.guilds.slice(0, 1) };
+      if (path === '/api/member/appeals') {
+        if (options.guildId !== GUILD_B) throw new Error('Wrong server');
+        if (options.method === 'POST') {
+          submit(options.guildId, JSON.parse(options.body));
+          failReload = true;
+          return {};
+        }
+        if (failReload) throw new Error('Unavailable');
+        return {
+          guild_id: GUILD_B, appeals: [],
+          cases: [42, 43].map((id) => ({
+            id, action: 'warn_yellow', reason: 'Spam', created_at: '2026-12-07T00:00:00Z',
+            already_appealed: submit.mock.calls.length > 0, appeal_status: 'pending',
+          })),
+        };
+      }
+      throw new Error('Unexpected request');
+    });
+    renderInRouter(<MemberAppeals />, ['/appeals?guild_id=' + GUILD_B]);
+    const first = await screen.findByRole('button', { name: 'Appeal Case #42' });
+    fireEvent.click(first);
+    const explanation = screen.getByLabelText(/Appeal explanation for Case #42/);
+    expect(explanation).toHaveFocus();
+    fireEvent.change(explanation, { target: { value: 'Please review the context.' } });
+    fireEvent.click(first);
+    expect(explanation).toHaveValue('Please review the context.');
+    fireEvent.click(screen.getByRole('button', { name: 'Appeal Case #43' }));
+    expect(screen.getByRole('dialog')).toHaveAccessibleName('Discard your appeal draft?');
+    fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+    expect(explanation).toHaveValue('Please review the context.');
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Appeal' }));
+    expect(await screen.findByText(/Your appeal was submitted, but/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Appeal Case #42' })).toBeNull();
+    failReload = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findAllByText('Appealed (pending)');
+    expect(submit).toHaveBeenCalledExactlyOnceWith(GUILD_B, { case_id: 42, reason: 'Please review the context.' });
+  });
+
   it('renders signed-out MemberPortal inside 1320px shell with plain human copy (no AI slop)', async () => {
     vi.spyOn(api, 'apiFetch').mockRejectedValue(
       Object.assign(new Error('Unauthorized'), { status: 401 })
@@ -261,16 +402,32 @@ describe('Wave D Member Portal Unification, Copy Cleanup & Cross-Guild Safety', 
     expect(container.textContent).not.toContain('—');
   });
 
+  it('shows the paused state on the hub in place of an invitation to edit', async () => {
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (endpoint) => {
+      if (endpoint === '/api/member/me') return SAMPLE_MEMBER;
+      if (endpoint === '/api/member/guilds') return SAMPLE_GUILDS_RESP;
+      if (endpoint === '/api/member/portal') {
+        return makePortalResponse({ profile: { paused: true, has_profile: false } });
+      }
+      throw new Error(`Unexpected endpoint: ${endpoint}`);
+    });
+    renderInRouter(<MemberPortal />, [`/portal?guild_id=${GUILD_A}`]);
+    await screen.findByText(/Your profile is paused/);
+    expect(screen.getByText('Manage Profile')).toBeVisible();
+    expect(screen.queryByText('Edit Profile')).not.toBeInTheDocument();
+  });
+
   it('ignores stale cross-guild MemberProfile save responses and closes open Delete modal on Browser Back/Forward (FE-07)', async () => {
     const user = userEvent.setup();
     let resolveSaveGuildA;
 
     vi.spyOn(api, 'apiFetch').mockImplementation((endpoint, opts = {}) => {
-      if (endpoint === '/api/member/me') return Promise.resolve(SAMPLE_MEMBER);
+      if (endpoint === '/api/member/me') return Promise.resolve({ ...SAMPLE_MEMBER, guild_id: opts.guildId ?? GUILD_A });
       if (endpoint === '/api/member/guilds') return Promise.resolve(SAMPLE_GUILDS_RESP);
       if (endpoint === '/api/member/profile' && (!opts.method || opts.method === 'GET')) {
         const gid = opts.guildId || GUILD_A;
         return Promise.resolve({
+          user_id: SAMPLE_MEMBER.user_id,
           guild_id: gid,
           birthday_opted_out: false,
           birthday_announcements_enabled: true,
@@ -339,6 +496,7 @@ describe('Wave D Member Portal Unification, Copy Cleanup & Cross-Guild Safety', 
 
     // Now resolve the stale Guild B save response — MUST NOT overwrite Guild A's form!
     resolveSaveGuildA({
+      user_id: SAMPLE_MEMBER.user_id,
       guild_id: GUILD_B,
       birthday_opted_out: false,
       birthday_announcements_enabled: true,
@@ -361,8 +519,8 @@ describe('Wave D Member Portal Unification, Copy Cleanup & Cross-Guild Safety', 
   });
 
   it('interpolates active guildName and uses plain member-friendly copy on MemberDonateClaim (COPY-07, COPY-09)', async () => {
-    vi.spyOn(api, 'apiFetch').mockImplementation(async (endpoint) => {
-      if (endpoint === '/api/member/me') return SAMPLE_MEMBER;
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (endpoint, options) => {
+      if (endpoint === '/api/member/me') return { ...SAMPLE_MEMBER, guild_id: options.guildId };
       if (endpoint === '/api/member/guilds') return SAMPLE_GUILDS_RESP;
       if (endpoint === '/api/member/donations/status') {
         return {
@@ -395,6 +553,85 @@ describe('Wave D Member Portal Unification, Copy Cleanup & Cross-Guild Safety', 
     expect(container.textContent).not.toContain('—');
   });
 
+  it('keeps an unavailable supporter link on its original server when only the primary is listed', async () => {
+    const requests = [];
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path, options) => {
+      if (path === '/api/member/me') return { ...SAMPLE_MEMBER, guild_id: GUILD_B, is_guild_member: false };
+      if (path === '/api/member/guilds') return { ...SAMPLE_GUILDS_RESP, guilds: SAMPLE_GUILDS_RESP.guilds.slice(0, 1) };
+      if (path === '/api/member/donations/status') {
+        requests.push(options.guildId);
+        throw Object.assign(new Error('Closed'), { status: 403, code: 'donations_not_enabled_for_guild' });
+      }
+      throw new Error('Unexpected request');
+    });
+    renderInRouter(<MemberDonateClaim />, ['/donate?guild_id=' + GUILD_B]);
+    expect(await screen.findByText('Supporter Role Claiming Not Enabled for This Server')).toBeVisible();
+    expect(requests).toEqual([GUILD_B]);
+    expect(screen.queryByLabelText('Givebutter Donation Email')).toBeNull();
+  });
+
+  it('keeps a code tied to the submitted email and distinguishes linking from granting a role', async () => {
+    let sent;
+    const verified = vi.fn();
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path, options) => {
+      if (path === '/api/member/me') return SAMPLE_MEMBER;
+      if (path === '/api/member/guilds') return SAMPLE_GUILDS_RESP;
+      if (path === '/api/member/donations/status') return {
+        guild_id: GUILD_A, is_guild_member: true, links: [],
+        self_service_claim_enabled: true, claim_ready: true,
+      };
+      if (path === '/api/member/donations/claim/request') {
+        return new Promise((resolve) => { sent = resolve; });
+      }
+      if (path === '/api/member/donations/claim/verify') {
+        verified(options.guildId, JSON.parse(options.body));
+        return { verified: true, role_granted: false, message: 'Staff will check the role.' };
+      }
+      throw new Error('Unexpected request');
+    });
+    renderInRouter(<MemberDonateClaim />, ['/donate?guild_id=' + GUILD_A]);
+    const email = await screen.findByLabelText('Givebutter Donation Email');
+    fireEvent.change(email, { target: { value: 'donor@example.com' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send 6-Digit Verification Code' }));
+    expect(email).toBeDisabled();
+    await act(async () => sent({ message: 'Check your email.' }));
+    const code = await screen.findByLabelText('6-Digit Verification Code');
+    expect(code).toHaveFocus();
+    fireEvent.change(code, { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: /Verify & Activate/ }));
+    expect(await screen.findByText('Donation linked. Discord role pending.')).toBeVisible();
+    expect(verified).toHaveBeenCalledExactlyOnceWith(GUILD_A, { email: 'donor@example.com', code: '123456' });
+    expect(screen.queryByDisplayValue('123456')).toBeNull();
+  });
+
+  it('retries a failed leaderboard and hides previous standings when the time window changes', async () => {
+    let retry = false;
+    let finishWeek;
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => {
+      if (path === '/api/public/leaderboard/guilds') return SAMPLE_GUILDS_RESP;
+      if (path === '/api/public/leaderboard/meta') {
+        if (!retry) throw new Error('Settings unavailable');
+        return { guild_id: GUILD_A, guild_name: 'WLMN Primary', enabled: true, show_xp: true };
+      }
+      if (path.includes('window=all_time')) return {
+        guild_id: GUILD_A, total_ranked: 1,
+        entries: [{ rank: 1, user_id: '1', display_name: 'Lifetime winner', level: 2, total_xp: 300, period_xp: 300 }],
+      };
+      if (path.includes('window=7d')) return new Promise((resolve) => { finishWeek = resolve; });
+      throw new Error('Unexpected request');
+    });
+    renderInRouter(<PublicLeaderboard />, ['/leaderboard?guild_id=' + GUILD_A]);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Settings unavailable');
+    retry = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findAllByText('Lifetime winner');
+    fireEvent.click(screen.getByRole('button', { name: '7D' }));
+    expect(screen.getByRole('status', { name: 'Loading standings' })).toBeVisible();
+    expect(screen.queryByText('Lifetime winner')).toBeNull();
+    await act(async () => finishWeek({ guild_id: GUILD_A, entries: [], total_ranked: 0 }));
+    expect(await screen.findByText('No standings yet')).toBeVisible();
+  });
+
   it('blocks rapid Enter-key double-submits on PublicPrivacyRequest via synchronous inFlightRef (FE-11)', async () => {
     let resolvePost;
     const postSpy = vi.fn(
@@ -407,6 +644,8 @@ describe('Wave D Member Portal Unification, Copy Cleanup & Cross-Guild Safety', 
     vi.spyOn(api, 'apiFetch').mockImplementation((endpoint, opts = {}) => {
       if (endpoint === '/api/public/privacy/request' && (!opts.method || opts.method === 'GET')) {
         return Promise.resolve({
+          guild_id: GUILD_A,
+          guild_name: 'WLMN Primary',
           title: 'Submit a Data Rights Request',
           intro: 'Ask for a copy or deletion of your data.',
           response_window_days: 30,
@@ -432,6 +671,7 @@ describe('Wave D Member Portal Unification, Copy Cleanup & Cross-Guild Safety', 
     fireEvent.submit(form);
 
     expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(postSpy.mock.calls[0][0].guildId).toBe(GUILD_A);
 
     resolvePost({ message: 'Your request has been logged.' });
     await waitFor(() => {
@@ -463,6 +703,7 @@ describe('Wave D Member Portal Unification, Copy Cleanup & Cross-Guild Safety', 
       }
       if (endpoint.startsWith('/api/public/leaderboard/tomato')) {
         return {
+          guild_id: GUILD_A,
           total_ranked: 3,
           tomato_scope_shared: true,
           network_name: 'WLM Network',
@@ -528,8 +769,8 @@ describe('Wave D Member Portal Unification, Copy Cleanup & Cross-Guild Safety', 
   });
 
   it('clears MemberAppeals draft on guild change and removes em dashes on MemberPrivacySettings', async () => {
-    vi.spyOn(api, 'apiFetch').mockImplementation(async (endpoint) => {
-      if (endpoint === '/api/member/me') return SAMPLE_MEMBER;
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (endpoint, options) => {
+      if (endpoint === '/api/member/me') return { ...SAMPLE_MEMBER, guild_id: options.guildId };
       if (endpoint === '/api/member/guilds') return SAMPLE_GUILDS_RESP;
       if (endpoint === '/api/member/privacy/state') {
         return {
@@ -548,6 +789,7 @@ describe('Wave D Member Portal Unification, Copy Cleanup & Cross-Guild Safety', 
       }
       if (endpoint === '/api/member/appeals') {
         return {
+          guild_id: options.guildId,
           cases: [
             {
               id: 42,
@@ -632,12 +874,12 @@ describe('Wave D Member Portal Unification, Copy Cleanup & Cross-Guild Safety', 
 
   it('closes open MemberDonateClaim unlink modal on Browser Back/Forward (FE-07)', async () => {
     const user = userEvent.setup();
-    vi.spyOn(api, 'apiFetch').mockImplementation(async (endpoint) => {
-      if (endpoint === '/api/member/me') return SAMPLE_MEMBER;
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (endpoint, options) => {
+      if (endpoint === '/api/member/me') return { ...SAMPLE_MEMBER, guild_id: options.guildId };
       if (endpoint === '/api/member/guilds') return SAMPLE_GUILDS_RESP;
       if (endpoint === '/api/member/donations/status') {
         return {
-          guild_id: GUILD_A,
+          guild_id: options.guildId,
           donation_url: 'https://givebutter.com/wlmn',
           self_service_claim_enabled: true,
           claim_ready: true,

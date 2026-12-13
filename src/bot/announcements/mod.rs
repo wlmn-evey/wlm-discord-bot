@@ -255,7 +255,14 @@ pub async fn run_scheduled_messages_sweep(
         return summary;
     }
 
-    let gcfg = state.guild_config(gid).await;
+    let gcfg = match db::guilds::load_resolved_guild_config(&state.pool, &state.config, gid).await {
+        Ok(config) => config,
+        Err(err) => {
+            warn!(guild_id = gid, error = %err, "Could not verify rehearsal settings, deferring scheduled messages");
+            summary.transient_errors += 1;
+            return summary;
+        }
+    };
     if gcfg.rehearsal_mode {
         match db::announcements::find_pending_due(&state.pool, gid, Utc::now(), 25).await {
             Ok(due) => {
@@ -599,11 +606,13 @@ async fn unclaim_birthdays_with_retry(
 /// serialized per guild via transaction-scoped `pg_advisory_xact_lock`.
 /// Both the lock and the `PgPool` connection are released immediately on commit — strictly
 /// BEFORE any Discord HTTP I/O — avoiding pool starvation, lock leaks, and PgBouncer breakage.
-async fn claim_birthdays_batch_atomic(
+pub async fn claim_birthdays_batch_atomic(
     pool: &sqlx::PgPool,
     guild_id: u64,
     batch: &[u64],
     local_date: chrono::NaiveDate,
+    settings: &db::announcements::ProfileBirthdaySettingsRow,
+    force_now: bool,
 ) -> Result<Vec<u64>, sqlx::Error> {
     if batch.is_empty() {
         return Ok(Vec::new());
@@ -618,6 +627,41 @@ async fn claim_birthdays_batch_atomic(
         .execute(&mut *tx)
         .await?;
 
+    db::privacy::erasure::lock_member_privacy_batch(&mut tx, &ids_i64).await?;
+    let scope = db::networks::resolve_privacy_scope_key_in_tx(&mut tx, guild_id).await?;
+
+    // Do not deliver with the previous channel, template or clock if staff
+    // changed the settings during the Discord membership checks.
+    let still_enabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM profile_birthday_settings p
+             WHERE p.guild_id = $1 AND p.birthday_announcements_enabled
+               AND p.birthday_channel_id = $2 AND p.guild_timezone = $3
+               AND p.birthday_announce_hour = $4 AND p.birthday_message_template = $5
+               AND ($6 OR NOT EXISTS (
+                   SELECT 1 FROM guild_settings WHERE guild_id = $1 AND rehearsal_mode
+               ))
+         )",
+    )
+    .bind(guild_id as i64)
+    .bind(settings.birthday_channel_id)
+    .bind(&settings.guild_timezone)
+    .bind(settings.birthday_announce_hour)
+    .bind(&settings.birthday_message_template)
+    .bind(force_now)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !still_enabled {
+        return Ok(Vec::new());
+    }
+    let eligible =
+        db::profiles::birthday_candidates(&mut *tx, guild_id, &scope, local_date, Some(&ids_i64))
+            .await?;
+    let eligible_ids: Vec<i64> = eligible
+        .into_iter()
+        .map(|profile| profile.user_id)
+        .collect();
+
     let inserted_ids: Vec<i64> = sqlx::query_scalar(
         r#"
         INSERT INTO birthday_announcement_log (guild_id, user_id, announced_date)
@@ -630,7 +674,7 @@ async fn claim_birthdays_batch_atomic(
     )
     .bind(guild_id as i64)
     .bind(&date_key)
-    .bind(&ids_i64)
+    .bind(&eligible_ids)
     .fetch_all(&mut *tx)
     .await?;
 
@@ -752,7 +796,12 @@ pub async fn run_birthday_announcements_sweep(
 
     // `find_unannounced_birthdays_for_date` already filters out `birthday_announcements`
     // processing restrictions in SQL for `gcfg.privacy_scope_key`.
-    let gcfg = state.guild_config(gid).await;
+    let gcfg = db::guilds::load_resolved_guild_config(&state.pool, &state.config, gid)
+        .await
+        .map_err(|err| {
+            warn!(guild_id = gid, error = %err, "Could not verify birthday privacy scope");
+            "Could not verify this server's privacy settings. Please try again.".to_owned()
+        })?;
     let candidates = db::profiles::find_unannounced_birthdays_for_date(
         &state.pool,
         gid,
@@ -885,9 +934,16 @@ pub async fn run_birthday_announcements_sweep(
         // Atomically claim this batch in `birthday_announcement_log` BEFORE posting to Discord.
         // If PostgreSQL is unavailable we abort without posting (zero duplicate posts); if
         // Discord delivery fails we release the claim so the next sweep retries cleanly.
-        let claimed_batch = claim_birthdays_batch_atomic(&state.pool, gid, batch, local_date)
+        let claimed_batch = claim_birthdays_batch_atomic(&state.pool, gid, batch, local_date, &settings, force_now)
             .await
-            .map_err(|e| format!("Failed to claim birthday announcement batch: {e}"))?;
+            .map_err(|err| {
+                warn!(guild_id = gid, error = %err, "Failed to verify and claim birthday announcements");
+                "Could not verify birthday eligibility. Please try again.".to_owned()
+            })?;
+        if claimed_batch.len() != batch.len() {
+            summary.eligible_count -= batch.len() - claimed_batch.len();
+            summary.skipped_reason = Some("Some birthdays were skipped after rechecking settings, member preferences and previous announcements.".into());
+        }
         if claimed_batch.is_empty() {
             continue;
         }

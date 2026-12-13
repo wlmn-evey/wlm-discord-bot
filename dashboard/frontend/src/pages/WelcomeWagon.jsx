@@ -6,6 +6,8 @@ import {
   PaperAirplaneIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
+import { useSearchParams } from 'react-router-dom';
+import { isSandboxGuildId } from '../sandbox/constants';
 import { apiFetch, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useDossier } from '../context/DossierContext';
@@ -33,20 +35,36 @@ function WelcomeWagon({ user }) {
   );
   const isAdmin = Boolean(user?.capabilities && user.capabilities.is_admin);
 
-  const [tab, setTab] = useState('welcome-queue');
+  const liveActionsPaused = guildMeta.rehearsalMode && !isSandboxGuildId(guildMeta.guildId);
+  const [query, setQuery] = useSearchParams();
+  const requestedTab = query.get('tab');
+  const readyOnly = requestedTab === 'ready';
+  const tab = readyOnly
+    ? 'new-members'
+    : ['new-members', 'waiting-room', 'history', 'checkins', 'roles-census'].includes(requestedTab)
+      ? requestedTab
+      : 'welcome-queue';
   const [data, setData] = useState(null);
-  const dataRef = useRef(null);
-  const [newMembersNotice, setNewMembersNotice] = useState(null);
+  const loadedRef = useRef(false);
   const [queueData, setQueueData] = useState(null);
   const [waitingRoom, setWaitingRoom] = useState(null);
   const [history, setHistory] = useState(null);
+  const [panelErrors, setPanelErrors] = useState({});
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
 
   const [search, setSearch] = useState('');
-  const [readyOnly, setReadyOnly] = useState(false);
   const [selectedIds, setSelectedIds] = useState([]);
+
+  const setTab = (id) => {
+    const next = new URLSearchParams(query);
+    if (id === 'welcome-queue') next.delete('tab');
+    else next.set('tab', id);
+    setQuery(next, { replace: true });
+    if (tab !== 'new-members' || !['new-members', 'ready'].includes(id)) setSearch('');
+    setSelectedIds([]);
+  };
 
   const [gradModalMembers, setGradModalMembers] = useState([]);
   const [gradBusy, setGradBusy] = useState(false);
@@ -59,11 +77,15 @@ function WelcomeWagon({ user }) {
   const tabPrefix = useId();
   const tabRefs = useRef([]);
   const loadGuard = useAbortableRequest();
+  const pageGuard = useAbortableRequest();
+  const [loadingMore, setLoadingMore] = useState(false);
 
   const loadAll = useCallback(
     async (isRefresh = false) => {
+      pageGuard.abort();
+      setLoadingMore(false);
       const { signal, isCurrent } = loadGuard.begin();
-      const hasData = Boolean(dataRef.current);
+      const hasData = loadedRef.current;
       try {
         if (isRefresh && hasData) setRefreshing(true);
         else {
@@ -77,36 +99,27 @@ function WelcomeWagon({ user }) {
           apiFetch('/api/welcome-wagon/history?limit=50', { signal }),
         ]);
         if (!isCurrent()) return;
-        if (newRes.status === 'fulfilled') {
-          dataRef.current = newRes.value;
-          setData(newRes.value);
-          setNewMembersNotice(null);
-        } else if (!isAbortError(newRes.reason)) {
-          setNewMembersNotice(
-            newRes.reason?.message || `${labels.newcomerRole} is not configured yet.`
-          );
+        const failures = {};
+        for (const [panel, result, assign] of [
+          ['new-members', newRes, setData],
+          ['welcome-queue', queueRes, setQueueData],
+          ['waiting-room', waitRes, setWaitingRoom],
+          ['history', histRes, setHistory],
+        ]) {
+          assign(result.status === 'fulfilled' ? result.value : null);
+          if (result.status === 'rejected') {
+            failures[panel] = result.reason?.message || 'This section could not be loaded.';
+          }
         }
-        if (queueRes.status === 'fulfilled') {
-          setQueueData(queueRes.value);
-        }
-        if (waitRes.status === 'fulfilled') {
-          setWaitingRoom(waitRes.value);
-        }
-        if (histRes.status === 'fulfilled') {
-          setHistory(histRes.value);
-        }
-        if (
-          newRes.status === 'rejected' &&
-          queueRes.status === 'rejected' &&
-          waitRes.status === 'rejected'
-        ) {
+        setPanelErrors(failures);
+        if (Object.keys(failures).length === 4) {
           throw queueRes.reason || newRes.reason;
         }
+        loadedRef.current = true;
         setError(null);
       } catch (err) {
         if (isAbortError(err) || !isCurrent()) return;
-        if (isRefresh && hasData) toast.error(err.message);
-        else setError(err.message);
+        setError(err.message);
       } finally {
         if (isCurrent()) {
           setLoading(false);
@@ -114,24 +127,25 @@ function WelcomeWagon({ user }) {
         }
       }
     },
-    [toast, loadGuard, labels.newcomerRole]
+    [loadGuard, pageGuard]
   );
 
   useEffect(() => {
-    loadAll(Boolean(dataRef.current));
+    loadAll(loadedRef.current);
   }, [refreshTick, loadAll]);
 
   const threshold = data?.graduation_threshold || 50;
 
   const filteredMembers = useMemo(() => {
     const list = data?.members || [];
-    const needle = search.trim().toLowerCase();
+    const needle = search.trim().replace(/^@/, '').toLowerCase();
     return list.filter((m) => {
       if (readyOnly && !m.ready_for_graduation) return false;
       if (!needle) return true;
       return (
-        m.display_name.toLowerCase().includes(needle) ||
-        m.name.toLowerCase().includes(needle)
+        m.display_name?.toLowerCase().includes(needle) ||
+        m.name?.toLowerCase().includes(needle) ||
+        m.id.includes(needle)
       );
     });
   }, [data, search, readyOnly]);
@@ -140,16 +154,15 @@ function WelcomeWagon({ user }) {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const selectAllReady = () => {
-    const readyIds = filteredMembers.filter((m) => m.ready_for_graduation).map((m) => m.id);
-    setSelectedIds(readyIds);
-  };
+  const readyIds = filteredMembers
+    .filter((m) => m.ready_for_graduation && !m.graduation_queued)
+    .map((m) => m.id);
 
   const handleConfirmGraduate = async ({ announce, channelId }) => {
     if (!gradModalMembers.length) return;
     try {
       setGradBusy(true);
-      const graduatedIds = gradModalMembers.map((m) => m.id);
+      let graduatedIds = gradModalMembers.map((m) => m.id);
       if (gradModalMembers.length === 1) {
         const m = gradModalMembers[0];
         const res = await apiFetch(`/api/welcome-wagon/graduate/${encodeURIComponent(m.id)}`, {
@@ -170,6 +183,7 @@ function WelcomeWagon({ user }) {
             channel_id: channelId,
           }),
         });
+        graduatedIds = graduatedIds.filter((id) => !res.failed.includes(id));
         const parts = [];
         if (res.graduated.length) parts.push(`${res.graduated.length} graduated`);
         if (res.queued.length) parts.push(`${res.queued.length} queued`);
@@ -234,7 +248,9 @@ function WelcomeWagon({ user }) {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      if (res.pronoun_warning) {
+      if (res.status === 'already_approved') {
+        toast.info(`${res.display_name} is already approved.`);
+      } else if (res.pronoun_warning) {
         toast.warning(res.pronoun_warning, 9000);
       } else {
         toast.success(`Approved ${res.display_name}!`);
@@ -265,38 +281,81 @@ function WelcomeWagon({ user }) {
     }
   };
 
-  const selectedMemberObjs = (data?.members || []).filter((m) => selectedIds.includes(m.id));
-  const pendingWelcomeCount = queueData?.counts?.pending || 0;
-  const fallingOffCount = queueData?.counts?.falling_off || 0;
-  const welcomeQueueCount = queueData?.total ?? queueData?.items?.length ?? 0;
-  const newInTownCount = data?.total ?? data?.members?.length ?? 0;
-  const readyCount = data?.ready_count || 0;
-  const waitingRoomCount = waitingRoom?.count || 0;
+  const selectedMemberObjs = filteredMembers.filter(
+    (m) => !m.graduation_queued && selectedIds.includes(m.id)
+  );
+  const pendingWelcomeCount = queueData ? queueData.counts?.pending ?? 0 : null;
+  const fallingOffCount = queueData ? queueData.counts?.falling_off ?? 0 : null;
+  const welcomeQueueCount = queueData?.total ?? queueData?.items?.length ?? null;
+  const newInTownCount = data?.bot_connected === false ? null : data?.total ?? data?.members?.length ?? null;
+  const readyCount = data && data.bot_connected !== false ? data.ready_count ?? 0 : null;
+  const waitingRoomCount = waitingRoom?.bot_connected === false ? null : waitingRoom?.total ?? waitingRoom?.count ?? null;
+  const offline = (tab === 'new-members' && data?.bot_connected === false)
+    || (tab === 'waiting-room' && waitingRoom?.bot_connected === false);
+
+  const currentPage = {
+    'welcome-queue': { path: 'queue', data: queueData, assign: setQueueData, field: 'items' },
+    'new-members': { path: 'new-members', data, assign: setData, field: 'members' },
+    'waiting-room': { path: 'waiting-room', data: waitingRoom, assign: setWaitingRoom, field: 'members' },
+    history: { path: 'history', data: history, assign: setHistory, field: 'logs' },
+  }[tab];
+  const rows = currentPage?.data?.[currentPage.field] ?? [];
+  const totalRows = currentPage?.data?.total ?? currentPage?.data?.total_count ?? rows.length;
+  const moreRows = !offline && rows.length < totalRows && (
+    !readyOnly || rows.filter((member) => member.ready_for_graduation).length < readyCount
+  );
+
+  const loadMore = async () => {
+    if (!moreRows || loadingMore || refreshing) return;
+    const { path, field, assign } = currentPage;
+    const { signal, isCurrent } = pageGuard.begin();
+    setLoadingMore(true);
+    try {
+      const page = await apiFetch(`/api/welcome-wagon/${path}?limit=100&offset=${rows.length}`, { signal });
+      if (!isCurrent()) return;
+      if (page.bot_connected === false && field === 'members') {
+        assign(page);
+        return;
+      }
+      const key = (row) => field === 'items' ? row.user_id : row.id;
+      const combined = new Map(rows.map((row) => [key(row), row]));
+      for (const row of page[field]) combined.set(key(row), row);
+      if (combined.size === rows.length) {
+        toast.info('This list has changed. Refresh to see the latest entries.');
+        return;
+      }
+      assign({ ...page, offset: 0, [field]: [...combined.values()] });
+    } catch (err) {
+      if (isCurrent() && !isAbortError(err)) toast.error(err.message || 'Could not load more entries.');
+    } finally {
+      if (isCurrent()) setLoadingMore(false);
+    }
+  };
 
   const ribbonMetrics = useMemo(
     () => [
       {
         id: 'welcome',
         label: 'Needs Welcome',
-        value: formatNumber(pendingWelcomeCount),
+        value: pendingWelcomeCount === null ? '—' : formatNumber(pendingWelcomeCount),
         tone: pendingWelcomeCount > 0 ? 'warning' : 'success',
       },
       {
         id: 'quiet',
         label: 'Quiet',
-        value: formatNumber(fallingOffCount),
+        value: fallingOffCount === null ? '—' : formatNumber(fallingOffCount),
         tone: fallingOffCount > 0 ? 'warning' : 'neutral',
       },
       {
         id: 'ready',
         label: 'Ready',
-        value: formatNumber(readyCount),
+        value: readyCount === null ? '—' : formatNumber(readyCount),
         tone: readyCount > 0 ? 'success' : 'neutral',
       },
       {
         id: 'waiting',
         label: labels.waitingRoomRole,
-        value: formatNumber(waitingRoomCount),
+        value: waitingRoomCount === null ? '—' : formatNumber(waitingRoomCount),
         tone: waitingRoomCount > 0 ? 'accent' : 'neutral',
       },
     ],
@@ -326,7 +385,7 @@ function WelcomeWagon({ user }) {
       {
         id: 'history',
         label: 'History',
-        count: history?.total_count || 0,
+        count: history?.total_count ?? null,
         urgent: false,
       },
       {
@@ -429,8 +488,8 @@ function WelcomeWagon({ user }) {
                   {
                     key: 'pending',
                     label: 'Needs Welcome',
-                    value: formatNumber(pendingWelcomeCount),
-                    hint: pendingWelcomeCount > 0 ? 'Unclaimed' : 'All greeted',
+                    value: pendingWelcomeCount === null ? '—' : formatNumber(pendingWelcomeCount),
+                    hint: pendingWelcomeCount === null ? 'Unavailable' : pendingWelcomeCount > 0 ? 'Unclaimed' : 'All greeted',
                     toneClass: pendingWelcomeCount > 0 ? 'text-ochre-ink' : 'text-sage-ink',
                     active: tab === 'welcome-queue',
                     onClick: () => setTab('welcome-queue'),
@@ -438,8 +497,8 @@ function WelcomeWagon({ user }) {
                   {
                     key: 'falling_off',
                     label: 'Quiet / Falling Off',
-                    value: formatNumber(fallingOffCount),
-                    hint: fallingOffCount > 0 ? 'Check-in due' : 'Steady activity',
+                    value: fallingOffCount === null ? '—' : formatNumber(fallingOffCount),
+                    hint: fallingOffCount === null ? 'Unavailable' : fallingOffCount > 0 ? 'Check-in due' : 'Steady activity',
                     toneClass: fallingOffCount > 0 ? 'text-ochre-ink' : 'text-ink-muted',
                     active: tab === 'checkins',
                     onClick: () => setTab('checkins'),
@@ -447,32 +506,26 @@ function WelcomeWagon({ user }) {
                   {
                     key: 'new_in_town',
                     label: labels.newcomerRole,
-                    value: formatNumber(newInTownCount),
-                    hint: `${formatNumber(threshold)}+ msgs goal`,
+                    value: newInTownCount === null ? '—' : formatNumber(newInTownCount),
+                    hint: newInTownCount === null ? 'Unavailable' : `${formatNumber(threshold)}+ msgs goal`,
                     toneClass: 'text-ink-muted',
                     active: tab === 'new-members' && !readyOnly,
-                    onClick: () => {
-                      setReadyOnly(false);
-                      setTab('new-members');
-                    },
+                    onClick: () => setTab('new-members'),
                   },
                   {
                     key: 'ready',
                     label: 'Ready to Graduate',
-                    value: formatNumber(readyCount),
-                    hint: `${formatNumber(threshold)}+ msgs met`,
+                    value: readyCount === null ? '—' : formatNumber(readyCount),
+                    hint: readyCount === null ? 'Unavailable' : `${formatNumber(threshold)}+ msgs met`,
                     toneClass: readyCount > 0 ? 'text-sage-ink' : 'text-ink-muted',
                     active: tab === 'new-members' && readyOnly,
-                    onClick: () => {
-                      setReadyOnly(true);
-                      setTab('new-members');
-                    },
+                    onClick: () => setTab('ready'),
                   },
                   {
                     key: 'waiting',
                     label: labels.waitingRoomRole,
-                    value: formatNumber(waitingRoomCount),
-                    hint: waitingRoomCount > 0 ? 'Awaiting approval' : 'Room empty',
+                    value: waitingRoomCount === null ? '—' : formatNumber(waitingRoomCount),
+                    hint: waitingRoomCount === null ? 'Unavailable' : waitingRoomCount > 0 ? 'Awaiting approval' : 'Room empty',
                     toneClass: waitingRoomCount > 0 ? 'text-accent-ink' : 'text-ink-muted',
                     active: tab === 'waiting-room',
                     onClick: () => setTab('waiting-room'),
@@ -529,7 +582,7 @@ function WelcomeWagon({ user }) {
 
           {/* Architectural Hairline Tab Strip */}
           <div
-            className="flex items-center gap-1 border-b border-line overflow-x-auto wlm-no-scrollbar"
+            className="flex flex-wrap items-center gap-1 border-b border-line"
             role="tablist"
             aria-label="Welcome Wagon sections"
           >
@@ -556,8 +609,8 @@ function WelcomeWagon({ user }) {
                       tabRefs
                     )
                   }
-                  onClick={() => setTab(t.id)}
-                  className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
+                  onClick={() => { if (!selected) setTab(t.id); }}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2.5 min-h-11 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
                     selected
                       ? 'border-accent text-accent-ink'
                       : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
@@ -588,7 +641,35 @@ function WelcomeWagon({ user }) {
             aria-labelledby={`${tabPrefix}-tab-${tab}`}
             className="space-y-4"
           >
-            {tab === 'welcome-queue' && (
+            {moreRows && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-ink-secondary">
+                <p role="status">
+                  Loaded {formatNumber(rows.length)} of {formatNumber(totalRows)} entries.
+                  {(tab === 'welcome-queue' || tab === 'new-members') && ' Filters apply to loaded entries.'}
+                </p>
+                <button type="button" disabled={loadingMore || refreshing} onClick={loadMore}
+                  className="wlm-pressable min-h-11 rounded-lg border border-line bg-card px-3 font-semibold hover:bg-hover disabled:opacity-50">
+                  {loadingMore ? 'Loading…' : 'Load more'}
+                </button>
+              </div>
+            )}
+            {offline && (
+              <div role="status" className="wlm-inset p-4 text-sm">
+                The bot is disconnected. Refresh after it reconnects to see the current roster.
+              </div>
+            )}
+            {liveActionsPaused && ['new-members', 'waiting-room', 'history'].includes(tab) && (
+              <div role="status" className="wlm-inset p-4 text-sm">
+                Approvals and graduation changes are paused during rehearsal.
+              </div>
+            )}
+            {panelErrors[tab] && (
+              <div role="alert" className="wlm-inset p-4 text-sm">
+                <p>{panelErrors[tab]}</p>
+                <button type="button" onClick={() => loadAll(true)} className="mt-2 underline">Retry this section</button>
+              </div>
+            )}
+            {tab === 'welcome-queue' && !panelErrors[tab] && (
               <WelcomeQueueTab
                 queueData={queueData}
                 user={user}
@@ -608,18 +689,11 @@ function WelcomeWagon({ user }) {
 
             {tab === 'roles-census' && <OnboardingRolesCensusTab isAdmin={isAdmin} />}
 
-            {tab === 'new-members' && newMembersNotice && !data && (
-              <div className="wlm-ledger rounded-xl p-6 text-sm text-ink-secondary">
-                {newMembersNotice} Configure your Newcomer Role in Setup &amp; Settings to track
-                graduation progress.
-              </div>
-            )}
-
-            {tab === 'new-members' && data && (
+            {tab === 'new-members' && data && !offline && (
               <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
                 <div className="bg-inset/40 px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[240px]">
-                    <div className="relative flex-1 max-w-xs">
+                  <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-0">
+                    <div className="relative basis-full sm:flex-1 sm:min-w-56 max-w-xs">
                       <MagnifyingGlassIcon
                         className="h-4 w-4 text-ink-muted absolute left-3 top-2.5"
                         aria-hidden="true"
@@ -632,17 +706,14 @@ function WelcomeWagon({ user }) {
                           setSelectedIds([]);
                         }}
                         aria-label={`Filter ${labels.newcomerRole} members`}
-                        placeholder="Filter by member name..."
+                        placeholder="Name, @username or ID"
                         className="w-full pl-9 pr-3 py-2 rounded-lg bg-card border border-line text-sm text-ink placeholder:text-ink-muted"
                       />
                     </div>
                     <button
                       type="button"
                       aria-pressed={readyOnly}
-                      onClick={() => {
-                        setReadyOnly((v) => !v);
-                        setSelectedIds([]);
-                      }}
+                      onClick={() => setTab(readyOnly ? 'new-members' : 'ready')}
                       className={`px-3 py-2 rounded-lg text-xs font-semibold border transition-colors ${
                         readyOnly
                           ? 'bg-sage-bg border-sage-border text-sage-ink'
@@ -651,19 +722,19 @@ function WelcomeWagon({ user }) {
                     >
                       Ready Only ({formatNumber(readyCount)})
                     </button>
-                    {filteredMembers.some((m) => m.ready_for_graduation) && (
+                    {!liveActionsPaused && readyIds.length > 0 && (
                       <button
                         type="button"
-                        onClick={selectAllReady}
+                        onClick={() => setSelectedIds(readyIds.slice(0, 50))}
                         className="text-xs font-semibold text-accent-ink hover:underline"
                       >
-                        Select all ready
+                        {readyIds.length > 50 ? 'Select first 50 ready' : moreRows ? 'Select loaded ready members' : 'Select all ready'}
                       </button>
                     )}
                   </div>
 
                   {selectedMemberObjs.length > 0 && (
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         onClick={() => setSelectedIds([])}
@@ -673,6 +744,7 @@ function WelcomeWagon({ user }) {
                       </button>
                       <button
                         type="button"
+                        disabled={liveActionsPaused}
                         onClick={() => setGradModalMembers(selectedMemberObjs)}
                         className="wlm-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-sage-fill text-on-accent"
                       >
@@ -687,32 +759,35 @@ function WelcomeWagon({ user }) {
                   {filteredMembers.length === 0 ? (
                     <div className="p-8 text-center text-sm text-ink-muted">
                       {search || readyOnly
-                        ? `No ${labels.newcomerRole} members match that filter right now.`
-                        : `Everyone has graduated! No members currently hold ${labels.newcomerRole}.`}
+                        ? moreRows
+                          ? 'No loaded members match. Load more entries or change your filter.'
+                          : `No ${labels.newcomerRole} members match that filter right now.`
+                        : `No members currently hold ${labels.newcomerRole}.`}
                     </div>
                   ) : (
-                    <table className="w-full text-left text-sm">
-                      <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
+                    <table className="w-full text-left text-sm max-md:block">
+                      <thead className="max-md:sr-only bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
                         <tr>
                           <th className="py-3 pl-4 pr-2 w-8">
                             <span className="sr-only">Select</span>
                           </th>
                           <th className="py-3 px-3">Member</th>
                           <th className="py-3 px-3">Progress</th>
-                          <th className="py-3 px-3 hidden sm:table-cell">Joined</th>
+                          <th className="py-3 px-3 hidden md:table-cell">Joined</th>
                           <th className="py-3 px-4 text-right">Action</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-line">
+                      <tbody className="max-md:block divide-y divide-line">
                         {filteredMembers.map((m) => {
                           const pct = Math.min(100, Math.round((m.message_count / threshold) * 100));
                           const checked = selectedIds.includes(m.id);
                           return (
-                            <tr key={m.id} className="hover:bg-hover/60 transition-colors">
+                            <tr key={m.id} className="max-md:grid max-md:grid-cols-[auto_minmax(0,1fr)] hover:bg-hover/60 transition-colors">
                               <td className="py-3 pl-4 pr-2">
                                 <input
                                   type="checkbox"
-                                  checked={checked}
+                                  disabled={liveActionsPaused || m.graduation_queued}
+                                  checked={checked && !m.graduation_queued}
                                   onChange={() => toggleSelect(m.id)}
                                   aria-label={`Select ${m.display_name}`}
                                   className="rounded border-line bg-card accent-accent"
@@ -721,8 +796,8 @@ function WelcomeWagon({ user }) {
                               <td className="py-3 px-3">
                                 <div className="flex items-center gap-2.5 min-w-0">
                                   <img
-                                    src={m.avatar_url}
-                                    alt={m.display_name}
+                                    src={m.avatar_url || undefined}
+                                    alt=""
                                     className="h-8 w-8 rounded-full border border-line shrink-0"
                                   />
                                   <div className="min-w-0">
@@ -739,11 +814,11 @@ function WelcomeWagon({ user }) {
                                         {m.display_name}
                                       </span>
                                     )}
-                                    <span className="text-xs text-ink-muted">@{m.name}</span>
+                                    <span className="block truncate text-xs text-ink-muted">@{m.name}</span>
                                   </div>
                                 </div>
                               </td>
-                              <td className="py-3 px-3 min-w-[160px]">
+                              <td className="max-md:col-span-full max-md:py-1 max-md:px-4 py-3 px-3 min-w-[160px]">
                                 <div className="flex items-center justify-between text-xs mb-1 font-mono tabular-nums">
                                   <span
                                     className={
@@ -765,10 +840,10 @@ function WelcomeWagon({ user }) {
                                   />
                                 </div>
                               </td>
-                              <td className="py-3 px-3 text-xs text-ink-muted hidden sm:table-cell">
+                              <td className="py-3 px-3 text-xs text-ink-muted hidden md:table-cell">
                                 <TimeDisplay value={m.joined_at} />
                               </td>
-                              <td className="py-3 px-4 text-right">
+                              <td className="max-md:col-span-full py-3 px-4 text-right">
                                 {m.graduation_queued ? (
                                   <button
                                     type="button"
@@ -781,8 +856,10 @@ function WelcomeWagon({ user }) {
                                 ) : (
                                   <button
                                     type="button"
+                                    disabled={liveActionsPaused}
+                                    aria-label={`Graduate ${m.display_name}`}
                                     onClick={() => setGradModalMembers([m])}
-                                    className={`wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                                    className={`wlm-pressable min-h-11 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors disabled:opacity-50 ${
                                       m.ready_for_graduation
                                         ? 'bg-sage-fill text-on-accent'
                                         : 'bg-canvas hover:bg-hover text-ink border border-line'
@@ -802,20 +879,22 @@ function WelcomeWagon({ user }) {
               </div>
             )}
 
-            {tab === 'waiting-room' && (
+            {tab === 'waiting-room' && !offline && !panelErrors[tab] && (
               <WaitingRoomTab
                 members={waitingRoom?.members}
                 canModerate={canModerate}
                 onOpenDossier={openDossier}
+                liveActionsPaused={liveActionsPaused}
                 onQuickApprove={setApproveTarget}
               />
             )}
 
-            {tab === 'history' && (
+            {tab === 'history' && !panelErrors[tab] && (
               <GraduationHistoryTab
                 logs={history?.logs}
                 canModerate={canModerate}
                 onOpenDossier={openDossier}
+                liveActionsPaused={liveActionsPaused}
                 onUngraduate={setUngradTarget}
                 newcomerRoleLabel={labels.newcomerRole}
               />
@@ -825,6 +904,7 @@ function WelcomeWagon({ user }) {
       )}
 
       <GraduateConfirmModal
+        labels={labels}
         open={gradModalMembers.length > 0}
         members={gradModalMembers}
         threshold={threshold}
@@ -834,6 +914,7 @@ function WelcomeWagon({ user }) {
       />
 
       <QuickApproveModal
+        labels={labels}
         open={Boolean(approveTarget)}
         member={approveTarget}
         busy={approveBusy}

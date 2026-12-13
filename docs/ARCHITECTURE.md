@@ -15,7 +15,7 @@ This document describes the runtime architecture, multi-server tenant model, aut
   Discord Gateway ◄────►│  Serenity + Poise Bot (src/bot/)             │
   (9 Gateway Intents)   │  • 84 slash commands + 6 context menus       │
                         │  • Components V2 / Modals V2 UI (a11y glyphs)│
-                        │  • 25 background workers (spawned on Ready)  │
+                        │  • Discord workers start on the first Ready  │
                         │                      │                       │
                         │                Shared AppState               │
                         │       (PgPool, DashMap caches, Locks,        │
@@ -30,12 +30,12 @@ This document describes the runtime architecture, multi-server tenant model, aut
                                                │ sqlx 0.9 (Rustls TLS)
                                                ▼
                                     PostgreSQL 17 Database
-                                  (migrations/0001..0033.sql)
+                                  (embedded SQLx migrations)
 ```
 
 ### Core Components
 
-- **Startup & Degraded Mode (`src/main.rs`)**: Loads `.env` via `dotenvy`, builds `AppConfig`, initializes dual-sink `tracing` (stdout + 14-day daily rolling `bot.log` in `LOG_DIR`), opens the `sqlx` PostgreSQL pool (`max_connections = 16`, `min_connections = 1`, `acquire_timeout = 10s`, `test_before_acquire = true`), runs embedded migrations (`sqlx::migrate!("./migrations")`), bootstraps the primary guild from legacy `.env` keys if applicable, and prunes stale sessions. If required config (such as `DISCORD_BOT_TOKEN`) is missing or invalid, the Discord client skips login while the Axum HTTP server stays online so staff can view `ConfigError` and `/api/health` remains reachable.
+- **Startup & Degraded Mode (`src/main.rs`)**: Loads `.env` via `dotenvy`, builds `AppConfig`, initializes dual-sink `tracing` (stdout + 14-day daily rolling `bot.log` in `LOG_DIR`), opens the `sqlx` PostgreSQL pool (`DB_MAX_CONNECTIONS` defaults to 16 and is clamped to 4–40, `min_connections = 1`, `acquire_timeout = 10s`, `test_before_acquire = false`), runs embedded migrations (`sqlx::migrate!("./migrations")`), bootstraps the primary guild from legacy `.env` keys if applicable, and prunes stale sessions. If required config (such as `DISCORD_BOT_TOKEN`) is missing or invalid, the Discord client skips login while the Axum HTTP server stays online so staff can view `ConfigError` and `/api/health` remains reachable.
 - **Bot Framework (`src/bot/mod.rs`)**: Uses `serenity` + `poise` with automatic exponential-backoff reconnect (5s up to 60s), global slash command registration (`all_commands()` = **84 slash commands + 6 context menus**) with guild-command deduplication, dry-run slash command diff preview (`src/bot/command_diff.rs`, `/sync dry_run:true`), non-color semantic state glyphs across Components V2 cards (`src/bot/ui/v2.rs`), and 9 gateway intents (`GUILDS`, `GUILD_MEMBERS`, `GUILD_MODERATION`, `GUILD_PRESENCES`, `GUILD_VOICE_STATES`, `GUILD_MESSAGES`, `GUILD_MESSAGE_REACTIONS`, `DIRECT_MESSAGES`, `MESSAGE_CONTENT`).
 - **HTTP Server & Embedded SPA (`src/api/mod.rs`)**: Serves all JSON/CSV API endpoints under `/api` and optionally serves the built React 19 + Vite 6 + Tailwind v4 SPA (`ServeDir` with `index.html` fallback) when `STATIC_FRONTEND_DIR` points to a built `dist/` directory. Outer security headers (`CSP`, `X-Frame-Options`, `nosniff`, `Referrer-Policy`, conditional `HSTS`) wrap both `/api/*` and SPA responses.
 
@@ -94,9 +94,11 @@ Live guild capabilities are verified against Serenity's guild cache with bounded
 
 ---
 
-## 4. PostgreSQL Schema Evolution (`migrations/0001..0033`)
+## 4. PostgreSQL Schema Evolution
 
-All 33 migrations in [`migrations/`](../migrations/) run automatically on startup via `sqlx::migrate!("./migrations")`:
+The [migration directory](../migrations/) defines the schema. Run `bash scripts/migration-manifest.sh` to see the current versions and SHA-384 checksums. Docker builds package that manifest at `/app/migrations.sha384`. Startup uses `sqlx::migrate!("./migrations")` to validate applied migrations and run pending ones. A binary missing a version already applied to the database can fail before HTTP starts. The [deployment runbook](DEPLOYMENT_RUNBOOK.md) describes checks for both release and recovery images.
+
+The following table groups changes by purpose.
 
 | Migration(s) | Scope |
 | ------------ | ----- |
@@ -125,22 +127,30 @@ All 33 migrations in [`migrations/`](../migrations/) run automatically on startu
 | `0031` | Rehearsal Mode & Quiet Observation (`rehearsal_mode`, `rehearsal_shadow_events`, `rehearsal_staged_changes`) |
 | `0032` | Step-Up Re-Confirmation tokens (`step_up_confirmation_tokens` storing SHA-256 digests with scoped single-use indexes; excluded from logical backups) |
 | `0033` | Ask a Mod SLA breach reminders (`ask_mod_settings` SLA columns, `ask_mod_threads.sla_reminded_at`, and partial due-thread index) |
+| `0034` | Rehearsal action claims, panel IDs and manual review of uncertain deliveries |
+| `0035` | Ask a Mod reminder delivery state and retry timing |
+| `0036` | Givebutter webhook ledger application tracking |
+| `0037` | Census role ownership and removal retries |
+| `0038` | Durable forum redaction, deleted transcript cleanup and reply receipts |
+| `0039` | Pending onboarding backfill targets, worker leases and role delivery state |
+| `0040` | Evidence for partial refunds alongside cumulative provider totals |
+| `0041` | Session-bound erasure previews and durable Discord cleanup |
 
 ---
 
 ## 5. Background Workers & Graceful Shutdown
 
-### 25 Background Workers (`src/bot/mod.rs`)
+### Startup and gateway workers
 
-Spawned exactly once on Discord `Ready` (`spawn_background.swap(false, Ordering::SeqCst)`):
+`src/main.rs` starts daily database retention independently of Discord login. The first Discord `Ready` event starts the gateway workers in `src/bot/mod.rs`. A reconnect leaves the existing workers running.
 
-- **Approval & Onboarding (2)**: `approval::spawn_onboarding_reconcile_task`, `approval::spawn_enforce_pronouns_task`
+- **Approval & Onboarding** includes `approval::spawn_onboarding_reconcile_task`, `approval::spawn_enforce_pronouns_task`, `approval::census::spawn_census_role_worker` and the onboarding backfill worker.
 - **Welcome Wagon (4)**: `welcome_wagon::spawn_suggest_graduates_task`, `welcome_wagon::spawn_graduation_queue_task`, `welcome_wagon::spawn_checkin_dm_task`, `welcome_wagon::spawn_falling_off_task`
 - **Moderation, Safety Flags & Automod (5)**: `moderation::spawn_auto_unlock_task`, `moderation::spawn_temp_ban_expiry_task`, `flag_abuse::spawn_flag_restriction_expiry_task` (`flag_restriction_expiry`, 60s auto-restore sweep), `moderation::spawn_appeal_timeout_task`, `automod::spawn_raid_mode_expiry_task`
 - **Ask a Mod (1)**: `ask_mod::spawn_ask_mod_sla_task` (60s unclaimed-thread SLA breach reminder sweep with Rehearsal Mode shadow logging)
 - **Community Q&A (4)**: `qa::spawn_qa_xp_award_task`, `qa::spawn_qa_stale_escalation_task`, `qa::spawn_qa_counter_reconciliation_task`, `qa::spawn_qa_forum_reply_reconcile_task`
 - **SAM Channel Health (1)**: `sam::spawn_daily_appraisal_task`
-- **Privacy / GDPR (1)**: `privacy::spawn_privacy_retention_task`
+- **Privacy** uses `privacy::spawn_discord_cleanup_worker` for pending Discord work after erasure.
 - **Tomato & Goose Games (3)**: `tomato_game::spawn_splatted_cleanup_task`, `goose::spawn_goose_rampage_task`, `goose::spawn_goose_arsenal_cleanup_task`
 - **Givebutter Donations (1)**: `donations::spawn_donation_reconciliation_task`
 - **Announcements & Birthdays (2)**: `announcements::spawn_scheduled_messages_task`, `announcements::spawn_birthday_announcements_task`

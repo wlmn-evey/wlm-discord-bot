@@ -84,7 +84,14 @@ function ConfigPortabilityCard({
   const [parseError, setParseError] = useState(null);
 
   const [previewing, setPreviewing] = useState(false);
-  const [preview, setPreview] = useState(null);
+  const [review, setReview] = useState(null);
+  const preview = review?.result;
+  const draftRevision = useRef(0);
+  const invalidatePreview = () => {
+    draftRevision.current += 1;
+    setReview(null);
+    setConfirmOpen(false);
+  };
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [applying, setApplying] = useState(false);
   const [applyResult, setApplyResult] = useState(null);
@@ -131,16 +138,19 @@ function ConfigPortabilityCard({
   const handleFileSelected = async (event) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    invalidatePreview();
+    const revision = draftRevision.current;
     try {
       const text = await file.text();
+      if (revision !== draftRevision.current) return;
       setRawJson(text);
       setFileName(file.name);
       setParseError(null);
-      setPreview(null);
+      invalidatePreview();
       setApplyResult(null);
       setImportOpen(true);
     } catch {
-      setParseError('Could not read the selected file. Try pasting the JSON directly.');
+      if (revision === draftRevision.current) setParseError('Could not read the selected file. Try pasting the JSON directly.');
     } finally {
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
@@ -153,21 +163,22 @@ function ConfigPortabilityCard({
     const parsed = parseDraftConfig();
     if (!parsed) return;
 
+    const revision = draftRevision.current;
+    const payload = {
+      config: parsed.config && typeof parsed.config === 'object' ? parsed.config : parsed,
+      missing_ref_policy: missingRefPolicy,
+    };
     previewInFlightRef.current = true;
     try {
       setPreviewing(true);
       setApplyResult(null);
-      const res = await previewGuildConfigImport(
-        {
-          config: parsed.config && typeof parsed.config === 'object' ? parsed.config : parsed,
-          missing_ref_policy: missingRefPolicy,
-        },
-        guildId
-      );
-      setPreview(res);
+      const res = await previewGuildConfigImport(payload, guildId);
+      if (revision !== draftRevision.current) return;
+      setReview({ result: res, payload, guildId, revision });
       setParseError(null);
     } catch (err) {
-      setPreview(null);
+      if (revision !== draftRevision.current) return;
+      setReview(null);
       setParseError(err?.message || 'Could not validate this configuration file.');
       toast.error(err?.message || 'Could not preview configuration import.');
     } finally {
@@ -178,8 +189,7 @@ function ConfigPortabilityCard({
 
   const handleApplyConfirmed = async () => {
     if (applyInFlightRef.current) return;
-    const parsed = parseDraftConfig();
-    if (!parsed) {
+    if (!review?.result.can_apply || review.guildId !== guildId || review.revision !== draftRevision.current) {
       setConfirmOpen(false);
       return;
     }
@@ -187,16 +197,10 @@ function ConfigPortabilityCard({
     applyInFlightRef.current = true;
     try {
       setApplying(true);
-      const res = await applyGuildConfigImport(
-        {
-          config: parsed.config && typeof parsed.config === 'object' ? parsed.config : parsed,
-          missing_ref_policy: missingRefPolicy,
-        },
-        guildId
-      );
+      const res = await applyGuildConfigImport(review.payload, review.guildId);
       setApplyResult(res);
       setConfirmOpen(false);
-      setPreview(null);
+      invalidatePreview();
       toast.success(
         `Imported ${formatNumber(res.sections_applied?.length || 0)} configuration section(s) with ${formatNumber(res.changes_applied || 0)} change(s).`
       );
@@ -214,7 +218,7 @@ function ConfigPortabilityCard({
     setRawJson('');
     setFileName(null);
     setParseError(null);
-    setPreview(null);
+    invalidatePreview();
     setApplyResult(null);
   };
 
@@ -351,7 +355,7 @@ function ConfigPortabilityCard({
                 value={missingRefPolicy}
                 onChange={(e) => {
                   setMissingRefPolicy(e.target.value);
-                  setPreview(null);
+                  invalidatePreview();
                 }}
                 className="w-full rounded-lg bg-canvas border border-line-strong px-3 py-1.5 text-xs text-ink"
               >
@@ -374,7 +378,7 @@ function ConfigPortabilityCard({
               onChange={(e) => {
                 setRawJson(e.target.value);
                 setParseError(null);
-                setPreview(null);
+                invalidatePreview();
               }}
               placeholder='{"format": "wlm-guild-config-v1", "guild_settings": { ... }}'
               className="w-full rounded-lg bg-canvas border border-line-strong px-3 py-2 font-mono text-xs text-ink placeholder:text-ink-muted"
@@ -443,7 +447,7 @@ function ConfigPortabilityCard({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setPreview(null)}
+                  onClick={() => invalidatePreview()}
                   className="text-xs font-semibold text-ink-muted hover:text-ink"
                 >
                   Dismiss
@@ -574,7 +578,7 @@ function ConfigPortabilityCard({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setPreview(null)}
+                    onClick={() => invalidatePreview()}
                     className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line"
                   >
                     Cancel

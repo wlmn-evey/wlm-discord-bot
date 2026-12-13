@@ -26,6 +26,7 @@ export default function OnboardingPreflightCard({
   preflight,
   botConnected,
   rechecking = false,
+  recheckIncomplete = false,
   onRecheck,
   guildId = null,
   rehearsalMode = false,
@@ -36,6 +37,7 @@ export default function OnboardingPreflightCard({
   const safeReinviteUrl = safeHttpsUrl(preflight?.reinviteUrl);
   const extraMissing = preflight?.extraMissingPermissions || [];
   const missingCount = preflight?.missingPermissions?.length || 0;
+  const unchecked = recheckIncomplete || preflight?.permissionChecks?.some((p) => p.granted === null);
   const hasHierarchyIssue = Boolean(
     botConnected &&
       (preflight?.botCeilingCompressed || (preflight?.rolesAboveBotCount || 0) > 0)
@@ -83,7 +85,7 @@ export default function OnboardingPreflightCard({
               aria-hidden="true"
             />
             <div className="min-w-0 flex-1 space-y-1">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span
                   className={`text-sm font-semibold ${
                     mode === 'existing_server' ? 'text-accent-ink' : 'text-ink'
@@ -121,7 +123,7 @@ export default function OnboardingPreflightCard({
               aria-hidden="true"
             />
             <div className="min-w-0 flex-1 space-y-1">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span
                   className={`text-sm font-semibold ${
                     mode === 'new_server' ? 'text-accent-ink' : 'text-ink'
@@ -188,7 +190,7 @@ export default function OnboardingPreflightCard({
                 </div>
                 <p className="text-xs text-ink-secondary leading-relaxed">
                   {rehearsalMode
-                    ? 'All inline creations stage into your Rehearsal Plan and automated bot actions log silently without touching members.'
+                    ? 'New channels and roles go into your plan. Onboarding checks and AutoMod are simulated. Manual staff actions can still reach Discord.'
                     : 'Stage missing channels and roles with zero Discord writes, run 2,500-member sweep dry-runs, and inspect quiet shadow logs before going live.'}
                 </p>
               </div>
@@ -212,14 +214,18 @@ export default function OnboardingPreflightCard({
       )}
 
       {/* Live Bot Permission Preflight */}
-      <div className="px-5 sm:px-6 py-4 bg-inset/20 space-y-3">
+      <div
+        id="setup-discord-check"
+        tabIndex={-1}
+        className="scroll-mt-24 px-5 sm:px-6 py-4 bg-inset/20 space-y-3"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <ShieldCheckIcon
               className={`h-4 w-4 shrink-0 ${
                 !botConnected
                   ? 'text-clay-ink'
-                  : missingCount > 0
+                  : missingCount > 0 || unchecked
                     ? 'text-ochre-ink'
                     : 'text-sage-ink'
               }`}
@@ -232,7 +238,7 @@ export default function OnboardingPreflightCard({
               className={`font-mono text-[11px] font-semibold px-2 py-0.5 rounded border ${
                 !botConnected
                   ? 'bg-clay-bg text-clay-ink border-clay-border'
-                  : missingCount > 0
+                  : missingCount > 0 || unchecked
                     ? 'bg-ochre-bg text-ochre-ink border-ochre-border'
                     : 'bg-sage-bg text-sage-ink border-sage-border'
               }`}
@@ -241,7 +247,7 @@ export default function OnboardingPreflightCard({
                 ? 'Bot offline'
                 : missingCount > 0
                   ? `${missingCount} missing`
-                  : 'All permissions ready'}
+                  : unchecked ? 'Check incomplete' : 'All permissions ready'}
             </span>
           </div>
 
@@ -273,6 +279,12 @@ export default function OnboardingPreflightCard({
         </div>
 
         <div className="flex flex-wrap gap-1.5">
+          {recheckIncomplete && (
+            <p role="alert" className="w-full text-sm text-ochre-ink">
+              The Discord check was incomplete. Some permissions or suggestions may be out of date.
+              Re-check Discord before applying changes.
+            </p>
+          )}
           {(preflight?.permissionChecks || []).map((perm) => {
             const isMissing = perm.granted === false;
             const isGranted = perm.granted === true;
@@ -294,6 +306,7 @@ export default function OnboardingPreflightCard({
                   <CheckCircleIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 ) : null}
                 {perm.label}
+                {isMissing ? ' (missing)' : !isGranted ? ' (unchecked)' : null}
               </span>
             );
           })}

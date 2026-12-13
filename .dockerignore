@@ -6,6 +6,11 @@ tests
 docs
 migrations_sqlite
 docker-compose.yml
+.deploy.lock
+.verified-recovery
+.last-good-tag
+.previous-good-tag
+**/*.dump
 .env
 .env.*
 **/.env

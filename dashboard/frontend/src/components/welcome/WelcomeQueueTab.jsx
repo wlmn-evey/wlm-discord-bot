@@ -83,7 +83,9 @@ export default function WelcomeQueueTab({
     const all = queueData?.items || [];
     return all.filter((item) => {
       if (filter === 'pending') return item.status === 'pending';
-      if (filter === 'mine') return myUserId && item.claimed_by === myUserId;
+      if (filter === 'mine') {
+        return myUserId && item.claimed_by === myUserId && ['claimed', 'escalated'].includes(item.status);
+      }
       if (filter === 'falling_off') return Boolean(item.falling_off_flagged_at);
       if (filter === 'escalated') return item.status === 'escalated';
       if (filter === 'engaged') return item.status === 'engaged';
@@ -221,7 +223,7 @@ export default function WelcomeQueueTab({
   };
 
   const filterOptions = [
-    { id: 'all', label: `All Active (${(queueData?.items || []).length})` },
+    { id: 'all', label: `All Active (${queueData?.total ?? queueData?.items?.length ?? 0})` },
     { id: 'pending', label: `Needs Welcome (${counts.pending})` },
     { id: 'mine', label: `Claimed by Me (${counts.claimed_by_me})` },
     { id: 'falling_off', label: `Falling Off (${counts.falling_off})` },
@@ -236,6 +238,7 @@ export default function WelcomeQueueTab({
           <button
             key={opt.id}
             type="button"
+            aria-pressed={filter === opt.id}
             onClick={() => setFilter(opt.id)}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
               filter === opt.id
@@ -250,7 +253,9 @@ export default function WelcomeQueueTab({
 
       {items.length === 0 ? (
         <div className="wlm-ledger rounded-xl bg-card p-8 text-center text-sm text-ink-muted">
-          No newcomers match this filter right now.
+          {queueData?.items?.length < queueData?.total
+            ? 'No loaded newcomers match. Load more entries or change your filter.'
+            : 'No newcomers match this filter right now.'}
         </div>
       ) : (
         <div className="wlm-ledger rounded-xl bg-card overflow-hidden divide-y divide-line">

@@ -1049,21 +1049,21 @@ async fn online_discord_discovery_provisioning_conflicts_community_gate_and_fres
         Some(json!({
             "approval_waiting_room_channel_id": created_ch_id,
             "approval_member_role_id": role_member.to_string(),
-            "welcome_new_in_town_role_id": created_role_id,
-            "approval_unapproved_role_id": role_admin.to_string()
+            "welcome_new_in_town_role_id": created_role_id
         })),
     )
     .await;
     assert_eq!(st_cfg_save, StatusCode::OK, "body={cfg_save}");
-    // Picking role_admin (above bot) emits a non-blocking hierarchy warning!
-    let warnings = cfg_save["warnings"].as_array().unwrap();
-    assert!(
-        warnings.iter().any(|w| w
-            .as_str()
-            .unwrap_or("")
-            .contains("above the bot's highest role")),
-        "expected hierarchy warning for role above bot, got {warnings:?}"
-    );
+    let (status, detail) = send_json(
+        &router,
+        Method::PUT,
+        "/api/config",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({ "approval_unapproved_role_id": role_admin.to_string() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={detail}");
 
     // 8. GET /api/guild/metadata?fresh=true immediately includes the newly created channel & role!
     let (st_fresh, fresh) = send_json(
@@ -2009,6 +2009,7 @@ async fn guild_role_meta_staff_tag_and_member_donation_status_names_are_returned
     )
     .await;
     assert_eq!(st_don1, StatusCode::OK, "body={don1}");
+    assert_eq!(don1["guild_id"], gid.to_string());
     assert_eq!(don1["guild_name"], "Maple Creek Discord");
     assert_eq!(don1["organization_name"], "Maple Creek Discord");
 
@@ -2477,4 +2478,218 @@ async fn claim_verification_email_uses_claiming_guild_organization_name_not_prim
             .unwrap()
             .contains("Primary Network HQ")
     );
+}
+
+#[tokio::test]
+async fn handoff_rolls_back_approvals_cutoff_and_live_mode_together() {
+    let pool = test_pool().await;
+    let gid = 718;
+    db::settings::set_rehearsal_mode(&pool, gid, true)
+        .await
+        .unwrap();
+    let members = [750_u64, 751];
+    let cutoff = Some(("2026-12-11T00:00:00Z", "new_joins_only", &members[..]));
+    for (table, rule) in [
+        ("users", "CHECK (user_id <> 751)"),
+        (
+            "guilds",
+            "CHECK (guild_id <> 718 OR setup_completed_at IS NULL)",
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} ADD CONSTRAINT fail_handoff {rule}"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        db::onboarding::backfill::commit_handoff(&pool, gid, cutoff, true, true)
+            .await
+            .expect_err("a rejected write must abort cutover");
+        let settings = db::settings::get_guild_settings(&pool, gid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(settings.rehearsal_mode);
+        assert!(settings.approval_grandfathered_before.is_none());
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE guild_id=718 AND is_approved")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} DROP CONSTRAINT fail_handoff"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        db::onboarding::backfill::commit_handoff(&pool, gid, cutoff, true, true)
+            .await
+            .unwrap(),
+        2
+    );
+    let settings = db::settings::get_guild_settings(&pool, gid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!settings.rehearsal_mode);
+    assert!(settings.approval_grandfathered_before.is_some());
+    assert!(
+        db::guilds::get_guild(&pool, gid)
+            .await
+            .unwrap()
+            .unwrap()
+            .setup_completed_at
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn backfill_restores_confirmed_work_without_regrant_or_overwriting_cancellation() {
+    use db::onboarding::backfill::{self, GrantOutcome};
+    let pool = test_pool().await;
+    let gid = 725;
+    let members: Vec<_> = (1001..=1021_u64).collect();
+    let job = NewBackfillJob {
+        id: "test_resume",
+        guild_id: gid,
+        job_type: "grant_member_role",
+        role_id: 3000,
+        cutoff_before: Some("2026-12-11T00:00:00Z"),
+        total_targets: 21,
+        created_by: None,
+    };
+    backfill::enqueue_backfill(&pool, &job, "new_joins_only", &members, true, None)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE users ADD CONSTRAINT reject_one CHECK (user_id <> 1011)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for user in &members {
+        let target = backfill::claim_target(&pool).await.unwrap().unwrap();
+        assert_eq!(target.user_id, *user as i64);
+        assert!(backfill::can_dispatch(&pool, &target).await.unwrap());
+        if *user == 1011 {
+            backfill::record_target(&pool, &target, GrantOutcome::Granted)
+                .await
+                .expect_err("approval failed");
+        } else {
+            assert!(
+                backfill::record_target(&pool, &target, GrantOutcome::Granted)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    let running = backfill::get_job(&pool, gid, job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(running.pending_approvals, 1);
+    assert_eq!(
+        (
+            running.status.as_str(),
+            running.processed,
+            running.succeeded
+        ),
+        ("running", 20, 20)
+    );
+    assert!(backfill::claim_target(&pool).await.unwrap().is_none());
+    sqlx::query("ALTER TABLE users DROP CONSTRAINT reject_one")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE onboarding_backfill_targets SET lease_until=NOW() - INTERVAL '1 minute'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let recovered = backfill::claim_target(&pool).await.unwrap().unwrap();
+    assert_eq!(recovered.user_id, 1011);
+    assert!(recovered.role_confirmed);
+    assert!(!backfill::can_dispatch(&pool, &recovered).await.unwrap());
+    let finished = backfill::record_target(&pool, &recovered, GrantOutcome::Granted)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            finished.status.as_str(),
+            finished.processed,
+            finished.succeeded
+        ),
+        ("completed", 21, 21)
+    );
+    let approved: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE guild_id=725 AND is_approved")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(approved, 21);
+    assert!(
+        backfill::record_target(&pool, &recovered, GrantOutcome::Granted)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let job = NewBackfillJob {
+        id: "test_cancel",
+        total_targets: 3,
+        ..job
+    };
+    backfill::enqueue_backfill(
+        &pool,
+        &job,
+        "new_joins_only",
+        &[2010, 2011, 2012],
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    let erased = backfill::claim_target(&pool).await.unwrap().unwrap();
+    let delivered = backfill::claim_target(&pool).await.unwrap().unwrap();
+    backfill::cancel_job(&pool, gid, job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!backfill::can_dispatch(&pool, &delivered).await.unwrap());
+    db::privacy::execute_member_erasure(&pool, erased.user_id as u64)
+        .await
+        .unwrap();
+    backfill::record_target(&pool, &erased, GrantOutcome::Granted)
+        .await
+        .unwrap();
+    backfill::record_target(&pool, &delivered, GrantOutcome::Granted)
+        .await
+        .unwrap();
+    assert!(
+        backfill::finish_job(&pool, job.id, "completed", 3, 3, 0, 0, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let final_job = backfill::get_job(&pool, gid, job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (final_job.status.as_str(), final_job.succeeded),
+        ("cancelled", 1)
+    );
+    let users: Vec<i64> =
+        sqlx::query_scalar("SELECT user_id FROM users WHERE guild_id=725 AND user_id>=2010")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(users, vec![delivered.user_id]);
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM onboarding_backfill_targets")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(pending, 0);
 }

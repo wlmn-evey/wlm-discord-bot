@@ -34,6 +34,10 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check migration versions and deployment recovery
+        run: |
+          bash scripts/migration-manifest.sh > "$RUNNER_TEMP/migrations.sha384"
+          bash scripts/test-deploy.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -71,7 +75,7 @@ jobs:
       - run: npm audit --omit=dev --audit-level=high
       - run: npm audit --audit-level=critical
       - run: npm run lint
-      - run: npm test
+      - run: npm test -- --exclude src/test/a11y.test.jsx
       - name: WCAG 2.1 AA accessibility & OKLCH contrast guardrail
         run: npm run test:a11y
       - run: npm run build
@@ -98,6 +102,9 @@ jobs:
           sbom: false
           tags: wlm-discord-bot:pr-check
           cache-from: type=gha
+
+      - name: Verify packaged and applied migrations on isolated PostgreSQL
+        run: bash scripts/check-image-migrations.sh wlm-discord-bot:pr-check
 
       - name: Scan Docker image for HIGH/CRITICAL vulnerabilities (Trivy)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -169,6 +176,9 @@ jobs:
           ignore-unfixed: true
           vuln-type: os,library
           severity: HIGH,CRITICAL
+
+      - name: Verify packaged and applied migrations on isolated PostgreSQL
+        run: bash scripts/check-image-migrations.sh "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}"
 
       - name: Push Docker image with SBOM & provenance
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6

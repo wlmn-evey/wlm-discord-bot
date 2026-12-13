@@ -1,4 +1,8 @@
 use std::collections::HashSet;
+use std::time::Duration;
+
+use crate::db::onboarding::census::grants::{self, Action, Grant};
+use crate::state::DiscordHandle;
 
 use poise::serenity_prelude as serenity;
 use serenity::{
@@ -22,7 +26,7 @@ use crate::state::AppState;
 
 use super::self_roles::{
     check_member_self_service_eligible, is_guild_admin, parse_discord_emoji,
-    resolve_reserved_extra_roles, validate_self_assignable_role_in_guild,
+    validate_self_assignable_role_in_guild,
 };
 
 pub const CENSUS_CUSTOM_ID_PREFIX: &str = "census:";
@@ -84,15 +88,15 @@ pub async fn post_census_panel(
     guild_id: u64,
     channel_id: ChannelId,
     guild_name: &str,
-) -> Result<(), BotError> {
+) -> Result<serenity::model::channel::Message, BotError> {
     let settings = census::get_settings(pool, guild_id).await?;
     let categories = census::list_categories_with_options(pool, guild_id, true).await?;
     let card = build_census_panel_v2(guild_id, guild_name, &settings, &categories);
-    channel_id
+    let message = channel_id
         .widen()
         .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
         .await?;
-    Ok(())
+    Ok(message)
 }
 
 pub fn render_member_census_picker<'a>(
@@ -101,6 +105,26 @@ pub fn render_member_census_picker<'a>(
     settings: &CensusSettingsRow,
     categories: &[CensusCategoryWithOptions],
     selected_option_ids: &HashSet<i64>,
+    page: usize,
+    feedback: Option<&str>,
+) -> Vec<CreateComponent<'a>> {
+    render_picker(
+        guild_id,
+        guild_name,
+        settings,
+        categories,
+        (selected_option_ids, 0),
+        page,
+        feedback,
+    )
+}
+
+fn render_picker<'a>(
+    guild_id: u64,
+    guild_name: &str,
+    settings: &CensusSettingsRow,
+    categories: &[CensusCategoryWithOptions],
+    (selected_option_ids, revision): (&HashSet<i64>, i64),
     page: usize,
     feedback: Option<&str>,
 ) -> Vec<CreateComponent<'a>> {
@@ -176,7 +200,7 @@ pub fn render_member_census_picker<'a>(
 
         let menu = CreateSelectMenu::new(
             format!(
-                "census:pick:{guild_id}:{}:{current_page}",
+                "census:pick:{guild_id}:{}:{current_page}:{revision}",
                 entry.category.id
             ),
             CreateSelectMenuKind::String {
@@ -211,7 +235,7 @@ pub fn render_member_census_picker<'a>(
     }
     children.push(button_row(vec![
         CreateButton::new(format!("census:clear:{guild_id}:{current_page}"))
-            .label("Clear My Answers")
+            .label("Delete Answers and Pause")
             .emoji(unicode_emoji("🧹"))
             .style(ButtonStyle::Secondary)
             .disabled(selected_option_ids.is_empty()),
@@ -282,16 +306,23 @@ pub async fn census_cmd(ctx: BotContext<'_>) -> Result<(), BotError> {
 
     let settings = census::get_settings(&state.pool, gid).await?;
     let categories = census::list_categories_with_options(&state.pool, gid, true).await?;
-    let selected =
-        census::get_member_selected_option_ids(&state.pool, gid, ctx.author().id.get()).await?;
+    let (selected, revision) =
+        census::picker_snapshot(&state.pool, gid, ctx.author().id.get()).await?;
     let guild_name = ctx
         .cache()
         .guild(guild_id)
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "this server".to_string());
 
-    let card =
-        render_member_census_picker(gid, &guild_name, &settings, &categories, &selected, 1, None);
+    let card = render_picker(
+        gid,
+        &guild_name,
+        &settings,
+        &categories,
+        (&selected, revision),
+        1,
+        None,
+    );
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
 }
@@ -382,7 +413,7 @@ pub async fn setup_census_panel(
         .unwrap_or_else(|| "this server".to_string());
 
     match post_census_panel(ctx.http(), &state.pool, gid, target_channel, &guild_name).await {
-        Ok(()) => {
+        Ok(_) => {
             let _ = db::admin_audit::record(
                 &state.pool,
                 audit_entry(
@@ -560,15 +591,20 @@ pub async fn handle_census_interaction(
             let categories = census::list_categories_with_options(&state.pool, gid, true)
                 .await
                 .unwrap_or_default();
-            let selected = census::get_member_selected_option_ids(&state.pool, gid, user_id.get())
-                .await
-                .unwrap_or_default();
-            let card = render_member_census_picker(
+            let Ok((selected, revision)) =
+                census::picker_snapshot(&state.pool, gid, user_id.get()).await
+            else {
+                edit_comp_v2(&ctx.http, comp, vec![container(Color::GOLD, vec![text(
+                    "Could not refresh your answers. Reopen `/census` to check your selections.",
+                )])]).await;
+                return true;
+            };
+            let card = render_picker(
                 gid,
                 &guild_name,
                 &settings,
                 &categories,
-                &selected,
+                (&selected, revision),
                 1,
                 None,
             );
@@ -635,15 +671,20 @@ pub async fn handle_census_interaction(
             let categories = census::list_categories_with_options(&state.pool, gid, true)
                 .await
                 .unwrap_or_default();
-            let selected = census::get_member_selected_option_ids(&state.pool, gid, user_id.get())
-                .await
-                .unwrap_or_default();
-            let card = render_member_census_picker(
+            let Ok((selected, revision)) =
+                census::picker_snapshot(&state.pool, gid, user_id.get()).await
+            else {
+                edit_comp_v2(&ctx.http, comp, vec![container(Color::GOLD, vec![text(
+                    "Could not refresh your answers. Reopen `/census` to check your selections.",
+                )])]).await;
+                return true;
+            };
+            let card = render_picker(
                 gid,
                 &guild_name,
                 &settings,
                 &categories,
-                &selected,
+                (&selected, revision),
                 page,
                 None,
             );
@@ -781,42 +822,27 @@ pub async fn handle_census_interaction(
                 return true;
             }
 
-            if !selected_option_ids.is_empty()
-                && let Err(err) = db::privacy::consents::grant_consent(
-                    &state.pool,
-                    &gcfg.privacy_scope_key,
-                    user_id.get(),
-                    "census_data",
-                    "onboarding",
-                )
-                .await
-            {
-                warn!(
-                    guild_id = gid,
-                    user_id = user_id.get(),
-                    error = %err,
-                    "Failed recording census_data GDPR consent before saving census selection"
-                );
+            let Some(revision) = parts.get(5).and_then(|s| s.parse::<i64>().ok()) else {
                 edit_comp_v2(
                     &ctx.http,
                     comp,
                     vec![container(
-                        Color::RED,
+                        Color::GOLD,
                         vec![text(
-                            "### ⚠️ Could Not Record Privacy Consent\nSomething went wrong recording your `census_data` consent, so your selection was not saved. Please try again in a moment.",
+                            "This census picker expired. Reopen `/census` to continue.",
                         )],
                     )],
                 )
                 .await;
                 return true;
-            }
-
-            let saved = match census::replace_member_category_responses(
+            };
+            let saved = match census::replace_responses_at_revision(
                 &state.pool,
                 gid,
                 user_id.get(),
                 category_id,
                 &selected_option_ids,
+                Some(revision),
             )
             .await
             {
@@ -853,108 +879,48 @@ pub async fn handle_census_interaction(
                 .filter(|o| saved_set.contains(&o.id))
                 .filter_map(|o| o.role_id.and_then(|r| (r > 0).then_some(r as u64)))
                 .collect();
-            let category_roles: HashSet<u64> = cat_data
-                .options
-                .iter()
-                .filter_map(|o| o.role_id.and_then(|r| (r > 0).then_some(r as u64)))
-                .collect();
-
-            let held: HashSet<u64> = member.roles.iter().map(|r| r.get()).collect();
-            let (supporter_role_id, splatted_role_id) =
-                resolve_reserved_extra_roles(state, gid).await;
-            let reward_role_ids: HashSet<u64> =
-                db::levels::list_level_role_rewards(&state.pool, gid)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|r| from_db_id(r.role_id).map(|nz| nz.get()))
-                    .collect();
-            let bot_id = ctx.cache.current_user().id;
-
-            let mut roles_added = 0usize;
-            let mut roles_removed = 0usize;
-            let mut roles_skipped = 0usize;
-
-            for rid in desired_roles.iter().copied().filter(|r| !held.contains(r)) {
-                if reward_role_ids.contains(&rid) {
-                    roles_skipped += 1;
-                    continue;
-                }
-                let allowed = ctx.cache.guild(guild_id).is_some_and(|g| {
-                    g.roles.get(&RoleId::new(rid)).is_some_and(|role| {
-                        validate_self_assignable_role_in_guild(
-                            &g,
-                            bot_id,
-                            role,
-                            &gcfg,
-                            supporter_role_id,
-                            splatted_role_id,
-                        )
-                        .is_ok()
-                    })
-                });
-                if allowed
-                    && member
-                        .add_role(
-                            &ctx.http,
-                            RoleId::new(rid),
-                            Some("Onboarding Census role sync"),
-                        )
-                        .await
-                        .is_ok()
-                {
-                    roles_added += 1;
-                } else {
-                    roles_skipped += 1;
-                }
-            }
-
-            for rid in category_roles
-                .iter()
-                .copied()
-                .filter(|r| held.contains(r) && !desired_roles.contains(r))
-            {
-                if reward_role_ids.contains(&rid) {
-                    roles_skipped += 1;
-                    continue;
-                }
-                let allowed = ctx.cache.guild(guild_id).is_some_and(|g| {
-                    g.roles.get(&RoleId::new(rid)).is_some_and(|role| {
-                        validate_self_assignable_role_in_guild(
-                            &g,
-                            bot_id,
-                            role,
-                            &gcfg,
-                            supporter_role_id,
-                            splatted_role_id,
-                        )
-                        .is_ok()
-                    })
-                });
-                if allowed
-                    && member
-                        .remove_role(
-                            &ctx.http,
-                            RoleId::new(rid),
-                            Some("Onboarding Census role sync"),
-                        )
-                        .await
-                        .is_ok()
-                {
-                    roles_removed += 1;
-                } else {
-                    roles_skipped += 1;
-                }
-            }
-
             let mut note = format!("✅ Saved your **{}** selection.", cat_data.category.name);
-            if roles_added > 0 || roles_removed > 0 {
-                note.push_str(&format!(
-                    " Synced roles (+{roles_added} / -{roles_removed})."
-                ));
+            let mut skipped = false;
+            let mut added = 0;
+            for role_id in desired_roles {
+                // Never assume we own a role the member held before this submission.
+                if member.roles.contains(&RoleId::new(role_id)) {
+                    continue;
+                }
+                let grant = Grant {
+                    guild_id: gid as i64,
+                    user_id: user_id.get() as i64,
+                    role_id: role_id as i64,
+                };
+                let Some(handle) = state.discord_handle().await else {
+                    skipped = true;
+                    break;
+                };
+                match sync_role(state, &handle, grant, true).await {
+                    Ok(Some(Action::Add)) => added += 1,
+                    Ok(_) => skipped = true,
+                    Err(_) => {
+                        warn!(
+                            guild_id = gid,
+                            "Census role grant skipped or awaiting reconciliation"
+                        );
+                        skipped = true;
+                    }
+                }
             }
-            if roles_skipped > 0 {
-                note.push_str(" (Some mapped roles were skipped by safety checks.)");
+            if added > 0 {
+                note.push_str(&format!(" Added {added} role(s)."));
+            }
+            if skipped {
+                note.push_str(
+                    " Some roles could not be assigned. Check your roles or contact a moderator.",
+                );
+            }
+            if census::pending_role_cleanup_count(&state.pool, gid, user_id.get())
+                .await
+                .is_ok_and(|n| n > 0)
+            {
+                note.push_str(" Cleanup of previous roles is pending.");
             }
 
             let settings = census::get_settings(&state.pool, gid)
@@ -963,16 +929,20 @@ pub async fn handle_census_interaction(
             let categories = census::list_categories_with_options(&state.pool, gid, true)
                 .await
                 .unwrap_or_default();
-            let all_selected =
-                census::get_member_selected_option_ids(&state.pool, gid, user_id.get())
-                    .await
-                    .unwrap_or_default();
-            let card = render_member_census_picker(
+            let Ok((selected, revision)) =
+                census::picker_snapshot(&state.pool, gid, user_id.get()).await
+            else {
+                edit_comp_v2(&ctx.http, comp, vec![container(Color::GOLD, vec![text(
+                    "Could not refresh your answers. Reopen `/census` to check your selections.",
+                )])]).await;
+                return true;
+            };
+            let card = render_picker(
                 gid,
                 &guild_name,
                 &settings,
                 &categories,
-                &all_selected,
+                (&selected, revision),
                 page,
                 Some(&note),
             );
@@ -980,134 +950,178 @@ pub async fn handle_census_interaction(
         }
         "clear" => {
             let _ = comp.defer(&ctx.http).await;
-            let page = parts
-                .get(3)
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1);
-            let (deleted, mapped_roles) = match census::clear_member_responses(
+            let mut items = vec![text("### Delete your census answers and pause collection?")];
+            items.push(text(db::privacy::opt_out_persistence_notice("census_data")));
+            items.push(button_row(vec![
+                CreateButton::new(format!("census:confirm_clear:{gid}"))
+                    .label("Delete answers and pause")
+                    .style(ButtonStyle::Danger),
+                CreateButton::new(format!("census:page:{gid}:1"))
+                    .label("Cancel")
+                    .style(ButtonStyle::Secondary),
+            ]));
+            edit_comp_v2(&ctx.http, comp, vec![container(Color::GOLD, items)]).await;
+        }
+        "confirm_clear" => {
+            let _ = comp.defer(&ctx.http).await;
+            // One transaction covers withdrawal, local and peer answers and all cleanup work.
+            let result = db::privacy::revoke_consent_for_guild(
                 &state.pool,
                 gid,
-                user_id.get(),
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    warn!(
-                        guild_id = gid,
-                        user_id = user_id.get(),
-                        error = %err,
-                        "Failed clearing census responses"
-                    );
-                    edit_comp_v2(
-                            &ctx.http,
-                            comp,
-                            vec![container(
-                                Color::RED,
-                                vec![text(
-                                    "### ⚠️ Could Not Clear Census Answers\nSomething went wrong clearing your saved answers. Please try again in a moment.",
-                                )],
-                            )],
-                        )
-                        .await;
-                    return true;
-                }
-            };
-
-            let consent_revoked = match db::privacy::consents::revoke_consent(
-                &state.pool,
-                &gcfg.privacy_scope_key,
                 user_id.get(),
                 "census_data",
             )
-            .await
-            {
-                Ok(_) => true,
-                Err(err) => {
-                    warn!(
-                        guild_id = gid,
-                        user_id = user_id.get(),
-                        error = %err,
-                        "Failed revoking census_data GDPR consent during census:clear"
-                    );
-                    false
+            .await;
+            let (color, message) = match result {
+                Ok(_) => (
+                    Color::DARK_GREEN,
+                    "### Census answers deleted\nCollection is paused across servers sharing this preference. Removal of bot-assigned roles can take longer. If an older role remains visible, ask a moderator to review it. Use `/privacy consent` to re-enable the census.",
+                ),
+                Err(_) => {
+                    warn!(guild_id = gid, "Failed clearing census answers and consent");
+                    (
+                        Color::RED,
+                        "### Could not clear your census answers\nPlease try again or check Privacy Settings.",
+                    )
                 }
             };
-
-            if !mapped_roles.is_empty()
-                && let Ok(member) = guild_id.member(&ctx.http, user_id).await
-            {
-                let held: HashSet<u64> = member.roles.iter().map(|r| r.get()).collect();
-                let (supporter_role_id, splatted_role_id) =
-                    resolve_reserved_extra_roles(state, gid).await;
-                let reward_role_ids: HashSet<u64> =
-                    db::levels::list_level_role_rewards(&state.pool, gid)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|r| from_db_id(r.role_id).map(|nz| nz.get()))
-                        .collect();
-                let bot_id = ctx.cache.current_user().id;
-                for rid in mapped_roles
-                    .into_iter()
-                    .filter(|r| held.contains(r) && !reward_role_ids.contains(r))
-                {
-                    let allowed = ctx.cache.guild(guild_id).is_some_and(|g| {
-                        g.roles.get(&RoleId::new(rid)).is_some_and(|role| {
-                            validate_self_assignable_role_in_guild(
-                                &g,
-                                bot_id,
-                                role,
-                                &gcfg,
-                                supporter_role_id,
-                                splatted_role_id,
-                            )
-                            .is_ok()
-                        })
-                    });
-                    if allowed {
-                        let _ = member
-                            .remove_role(
-                                &ctx.http,
-                                RoleId::new(rid),
-                                Some("Cleared Census answers"),
-                            )
-                            .await;
-                    }
-                }
-            }
-
-            let settings = census::get_settings(&state.pool, gid)
-                .await
-                .unwrap_or_else(|_| CensusSettingsRow::default_for(gid));
-            let categories = census::list_categories_with_options(&state.pool, gid, true)
-                .await
-                .unwrap_or_default();
-            let note = if !consent_revoked {
-                if deleted > 0 {
-                    "⚠️ Cleared your Onboarding Census answers, but we couldn't update your `census_data` consent record right now. Please run `/privacy` to verify your privacy settings."
-                } else {
-                    "⚠️ Couldn't update your `census_data` consent record right now. Please try again or run `/privacy`."
-                }
-            } else if deleted > 0 {
-                "🧹 Cleared all of your Onboarding Census answers and revoked `census_data` consent. Re-enable `census_data` via `/privacy consent` if you want to submit answers again."
-            } else {
-                "ℹ️ You didn't have any saved census answers (`census_data` consent is revoked)."
-            };
-            let card = render_member_census_picker(
-                gid,
-                &guild_name,
-                &settings,
-                &categories,
-                &HashSet::new(),
-                page,
-                Some(note),
-            );
-            edit_comp_v2(&ctx.http, comp, card).await;
+            edit_comp_v2(&ctx.http, comp, vec![container(color, vec![text(message)])]).await;
         }
         _ => {
             let _ = comp.defer(&ctx.http).await;
         }
     }
     true
+}
+
+/// Only the interactive picker may request a fresh role. The restart worker is
+/// limited to verifying uncertain grants and removing bot-owned assignments.
+async fn sync_role(
+    state: &AppState,
+    handle: &DiscordHandle,
+    grant: Grant,
+    new_grant: bool,
+) -> anyhow::Result<Option<Action>> {
+    let gid = grant.guild_id as u64;
+    let guild = GuildId::new(gid);
+    let uid = serenity::UserId::new(grant.user_id as u64);
+    let rid = RoleId::new(grant.role_id as u64);
+    anyhow::ensure!(state.is_guild_allowed(gid), "Server outside bot allowlist");
+    let member = match handle.http.get_member(guild, uid).await {
+        Ok(member) => Some(member),
+        Err(serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp)))
+            if resp.error.code.0 == 10007 =>
+        {
+            None
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let held = member.as_ref().is_some_and(|m| m.roles.contains(&rid));
+    if new_grant && (held || member.is_none()) {
+        return Ok(None);
+    }
+
+    if new_grant || held {
+        // The fallback config used by presentation code cannot authorize a role write.
+        let cfg = db::guilds::load_resolved_guild_config(&state.pool, &state.config, gid).await?;
+        anyhow::ensure!(cfg.is_active && !cfg.rehearsal_mode, "Server is not live");
+        if new_grant && let Some(member) = &member {
+            check_member_self_service_eligible(&handle.cache, guild, member, &state.config, &cfg)
+                .map_err(anyhow::Error::msg)?;
+        }
+        let default_supporter = if state.config.guild_id == Some(gid) {
+            state.config.supporter_role_id
+        } else {
+            None
+        };
+        let supporter = db::donations::get_settings(&state.pool, gid, "", default_supporter)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .supporter_role_id
+            .and_then(from_db_id)
+            .map(|n| n.get())
+            .or(default_supporter);
+        let bot_id = handle.cache.current_user().id;
+        let allowed = handle.cache.guild(guild).is_some_and(|g| {
+            g.roles.get(&rid).is_some_and(|role| {
+                validate_self_assignable_role_in_guild(
+                    &g,
+                    bot_id,
+                    role,
+                    &cfg,
+                    supporter,
+                    cfg.tomato_splatted_role_id,
+                )
+                .is_ok()
+            })
+        });
+        anyhow::ensure!(allowed, "Role safety or hierarchy check failed");
+    }
+    if new_grant && !grant.reserve(&state.pool).await? {
+        return Ok(None);
+    }
+
+    let mut tx = state.pool.begin().await?;
+    let Some(action) = grant.plan(&mut tx, new_grant, held).await? else {
+        return Ok(None);
+    };
+    // Keep the member lock until Discord acknowledges the single mutation. Bound the
+    // wait to avoid starving the pool. A timeout leaves the committed retry marker.
+    let deadline = Duration::from_secs(8);
+    match action {
+        Action::Add => {
+            tokio::time::timeout(
+                deadline,
+                handle
+                    .http
+                    .add_member_role(guild, uid, rid, Some("Onboarding Census role sync")),
+            )
+            .await??
+        }
+        Action::Remove => {
+            tokio::time::timeout(
+                deadline,
+                handle
+                    .http
+                    .remove_member_role(guild, uid, rid, Some("Cleared census answers")),
+            )
+            .await??
+        }
+        Action::Keep | Action::Forget => {}
+    }
+    grant.finish(tx, action).await?;
+    Ok(Some(action))
+}
+
+pub fn spawn_census_role_worker(state: AppState) {
+    let worker = state.clone();
+    state.spawn_tracked(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = worker.shutdown.cancelled() => break,
+                _ = interval.tick() => {}
+            }
+            let Some(handle) = worker.discord_handle().await else {
+                continue;
+            };
+            for _ in 0..25 {
+                if worker.shutdown.is_cancelled() {
+                    return;
+                }
+                let grant = match grants::claim_due(&worker.pool).await {
+                    Ok(Some(grant)) => grant,
+                    Ok(None) => break,
+                    Err(err) => {
+                        warn!(error = %err, "Unable to claim pending census role cleanup");
+                        break;
+                    }
+                };
+                if sync_role(&worker, &handle, grant, false).await.is_err() {
+                    warn!(guild_id = grant.guild_id, "Census role cleanup pending. Check bot permissions, role safety and Discord connectivity. Will retry.");
+                }
+            }
+        }
+    });
 }

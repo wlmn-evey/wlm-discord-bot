@@ -398,7 +398,7 @@ function MemberStatsSection({ stats, activeStatus, activeRoleId, onQuickFilter, 
                         Top Server Roles
                       </h4>
                       <p className="text-xs text-ink-muted mt-0.5">
-                        Click any role to filter the member directory below
+                        Select a role to filter the member directory
                       </p>
                     </div>
                     {activeRoleId && (

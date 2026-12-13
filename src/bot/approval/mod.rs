@@ -4,6 +4,7 @@ mod enforcement;
 mod events;
 mod pronouns;
 mod reconcile;
+mod role_safety;
 pub mod self_roles;
 mod waiting_room;
 
@@ -53,6 +54,7 @@ pub use reconcile::{
     reconcile_missed_joins_once, resolve_effective_grandfather_cutoff,
     spawn_onboarding_reconcile_task, trigger_missed_join_reconciliation,
 };
+pub(crate) use role_safety::{check_onboarding_grant, validate_onboarding_role_attrs};
 pub use self_roles::{
     SelfAssignableRoleCheckInput, build_roles_panel_v2, check_member_self_service_eligible_attrs,
     check_member_self_service_eligible_attrs_with_join, dangerous_self_role_permissions,
@@ -633,6 +635,18 @@ async fn approve_member_inner(
     );
     let skip_newcomer_enrollment = is_returning_veteran || is_preexisting_veteran;
     let already_has_nit = new_in_town_role.is_some_and(|r| member.roles.contains(&r));
+
+    if !member.roles.contains(&member_role) {
+        check_onboarding_grant(cache, guild_id, member_role, &gcfg)
+            .map_err(|reason| ApprovalInnerError::Blocked(reason.to_string()))?;
+    }
+    if let Some(role) = new_in_town_role
+        && !skip_newcomer_enrollment
+        && !already_has_nit
+    {
+        check_onboarding_grant(cache, guild_id, role, &gcfg)
+            .map_err(|reason| ApprovalInnerError::Blocked(reason.to_string()))?;
+    }
 
     // Add Member role BEFORE removing Unapproved role so failures never strand a user roleless.
     if !member.roles.contains(&member_role) {

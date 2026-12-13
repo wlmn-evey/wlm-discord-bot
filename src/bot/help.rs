@@ -417,7 +417,7 @@ fn render_help_hub_with_features<'a>(
                 );
             }
             lines.push(
-                "• `/profile view|edit|timezone|clear` · View or update your private community profile and optional birthday"
+                "• `/profile view|edit|timezone|clear` · Manage your community profile and optional birthday"
                     .to_string(),
             );
             lines.push(

@@ -97,6 +97,8 @@ export default function SmartDiscoveryBar({
             <SparklesIcon className="h-4 w-4" aria-hidden="true" />
             Apply {pendingApplyCount} Suggested {pendingApplyCount === 1 ? 'Match' : 'Matches'}
           </button>
+        ) : summary.applicable.skippedWarnings.length > 0 ? (
+          <span className="text-sm font-semibold text-ochre-ink">Some matches need review</span>
         ) : (
           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-sage-bg text-sage-ink border border-sage-border shrink-0">
             <CheckCircleIcon className="h-4 w-4" aria-hidden="true" />
@@ -105,6 +107,11 @@ export default function SmartDiscoveryBar({
         )}
       </div>
 
+      {summary.applicable.skippedWarnings.length > 0 && (
+        <ul className="list-disc pl-5 text-xs text-ochre-ink">
+          {summary.applicable.skippedWarnings.map((warning) => <li key={warning}>{warning}</li>)}
+        </ul>
+      )}
       <div className="flex flex-wrap gap-1.5">
         {summary.matchedItems.map((item) => {
           const warnAboveBot = Boolean(item.mustBeManageable && !item.suggestion.manageable);

@@ -11,10 +11,13 @@ import {
   TrashIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, isAbortError } from '../api';
+import { Link, useSearchParams } from 'react-router-dom';
+import { apiFetch, guildPath, isAbortError } from '../api';
+import StaffProfileDialog, { ProfileAvatar } from '../components/members/StaffProfileDialog';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
+import { isSandboxGuildId } from '../sandbox/constants';
 import { useDossier } from '../context/DossierContext';
 import { useToast } from '../context/ToastContext';
 import { formatNumber } from '../utils/format';
@@ -57,27 +60,6 @@ const COMMON_TIMEZONES = [
   'Pacific/Auckland',
 ];
 
-const MONTHS = [
-  '',
-  'January',
-  'February',
-  'March',
-  'April',
-  'May',
-  'June',
-  'July',
-  'August',
-  'September',
-  'October',
-  'November',
-  'December',
-];
-
-function formatBirthday(month, day) {
-  if (!month || !day) return 'Not set';
-  return `${MONTHS[month] || `Month ${month}`} ${day}`;
-}
-
 function toLocalDatetimeInputValue(isoString) {
   const date = isoString ? new Date(isoString) : new Date(Date.now() + 15 * 60 * 1000);
   if (Number.isNaN(date.getTime())) return '';
@@ -102,6 +84,8 @@ function statusLabel(status) {
   switch (status) {
     case 'posted':
       return 'Posted';
+    case 'sending':
+      return 'Sending';
     case 'failed':
       return 'Failed';
     default:
@@ -109,42 +93,35 @@ function statusLabel(status) {
   }
 }
 
-function ProfileAvatar({ src, name, size = 'sm' }) {
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    setFailed(false);
-  }, [src]);
-
-  const dim = size === 'lg' ? 'h-12 w-12 text-base' : 'h-8 w-8 text-xs';
-  if (src && !failed) {
-    return (
-      <img
-        src={src}
-        alt={name}
-        onError={() => setFailed(true)}
-        className={`${dim} rounded-full border border-line object-cover shrink-0`}
-      />
-    );
-  }
-  const initial = (name || '?').trim().charAt(0).toUpperCase() || '?';
-  return (
-    <span
-      aria-hidden="true"
-      className={`${dim} rounded-full bg-accent-soft border border-accent-border text-accent-ink font-semibold inline-flex items-center justify-center shrink-0`}
-    >
-      {initial}
-    </span>
-  );
+function settingsFields(saved = {}) {
+  return {
+    scheduled_announcements_enabled: Boolean(saved.scheduled_announcements_enabled),
+    birthday_announcements_enabled: Boolean(saved.birthday_announcements_enabled),
+    birthday_channel_id: saved.birthday_channel_id || '',
+    guild_timezone: saved.guild_timezone || 'UTC',
+    birthday_announce_hour: Number(saved.birthday_announce_hour ?? 9),
+    birthday_message_template: saved.birthday_message_template ||
+      '🎂 Happy Birthday to {mentions}! Wishing you a wonderful day!',
+  };
 }
 
-export default function AnnouncementsProfiles({ user }) {
+export default function AnnouncementsProfiles({ user, onDirtyChange }) {
   const toast = useToast();
-  const { channels, botConnected } = useGuildMetadata();
+  const { channels, botConnected, guildId } = useGuildMetadata();
   const { openDossier } = useDossier();
   const isAdmin = Boolean(user?.capabilities?.is_admin);
 
-  const [activeTab, setActiveTab] = useState(isAdmin ? 'scheduled' : 'profiles');
+  const [params, setParams] = useSearchParams();
+  const requestedTab = params.get('tab');
+  const activeTab = !isAdmin || requestedTab === 'profiles'
+    ? 'profiles'
+    : requestedTab === 'birthdays' ? 'birthdays' : 'scheduled';
+  const setActiveTab = (id) => {
+    const next = new URLSearchParams(params);
+    if (id === 'scheduled') next.delete('tab');
+    else next.set('tab', id);
+    setParams(next, { replace: true });
+  };
   const tabPrefix = useId();
   const tabRefs = useRef([]);
 
@@ -163,6 +140,8 @@ export default function AnnouncementsProfiles({ user }) {
   const [compWhenLocal, setCompWhenLocal] = useState(() => toLocalDatetimeInputValue(null));
   const [compMentionMode, setCompMentionMode] = useState('none');
   const [compSaving, setCompSaving] = useState(false);
+  const [initialComposer, setInitialComposer] = useState(null);
+  const [discardDraft, setDiscardDraft] = useState(false);
   const [cancelTarget, setCancelTarget] = useState(null);
   const [cancelBusy, setCancelBusy] = useState(false);
 
@@ -170,15 +149,26 @@ export default function AnnouncementsProfiles({ user }) {
   const [settingsMeta, setSettingsMeta] = useState(null);
   const [settingsLoading, setSettingsLoading] = useState(false);
   const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState(false);
+  const [confirmBirthday, setConfirmBirthday] = useState(false);
   const [bdayRunBusy, setBdayRunBusy] = useState(false);
-  const [formScheduledEnabled, setFormScheduledEnabled] = useState(true);
-  const [formBdayEnabled, setFormBdayEnabled] = useState(false);
-  const [formBdayChannelId, setFormBdayChannelId] = useState('');
-  const [formTimezone, setFormTimezone] = useState('UTC');
-  const [formBdayHour, setFormBdayHour] = useState(9);
-  const [formBdayTemplate, setFormBdayTemplate] = useState(
-    '🎂 Happy Birthday to {mentions}! Wishing you a wonderful day!'
-  );
+  const [form, setForm] = useState(() => settingsFields());
+  const savedFields = settingsFields(settingsMeta?.settings);
+  const settingsDirty = Boolean(settingsMeta && Object.keys(form).some((key) => form[key] !== savedFields[key]));
+  const composerDirty = Boolean(composerOpen && initialComposer && (
+    compChannelId !== initialComposer.channelId ||
+    compContent !== initialComposer.content ||
+    compWhenLocal !== initialComposer.when ||
+    compMentionMode !== initialComposer.mentionMode
+  ));
+  const dirty = settingsDirty || composerDirty;
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [dirty, onDirtyChange]);
+
+  const updateSetting = (key, value) => setForm((current) => ({ ...current, [key]: value }));
 
   // Admin Member Profiles state
   const [profileSearchInput, setProfileSearchInput] = useState('');
@@ -188,12 +178,9 @@ export default function AnnouncementsProfiles({ user }) {
   const [profilesLoading, setProfilesLoading] = useState(false);
   const [profilesError, setProfilesError] = useState(null);
   const [selectedProfile, setSelectedProfile] = useState(null);
-  const [detailLoading, setDetailLoading] = useState(false);
 
   const composerPanelRef = useRef(null);
-  const profilePanelRef = useRef(null);
   useFocusTrap(composerPanelRef, composerOpen);
-  useFocusTrap(profilePanelRef, Boolean(selectedProfile));
 
   const postableChannels = useMemo(
     () => (channels || []).filter((c) => c.kind === 'text' || c.kind === 'news'),
@@ -206,7 +193,7 @@ export default function AnnouncementsProfiles({ user }) {
   );
 
   const bdayChannelMissing = Boolean(
-    formBdayChannelId && !postableChannelIds.has(formBdayChannelId)
+    form.birthday_channel_id && !postableChannelIds.has(form.birthday_channel_id)
   );
   const compChannelMissing = Boolean(
     compChannelId && !postableChannelIds.has(compChannelId)
@@ -217,10 +204,17 @@ export default function AnnouncementsProfiles({ user }) {
       settingsMeta?.settings?.birthday_channel_id
   );
 
+  const sandbox = isSandboxGuildId(guildId);
+  const birthdayChannel = postableChannels.find((c) => c.id === savedFields.birthday_channel_id);
+  const canRunBirthdays = Boolean(
+    isAdmin && guildId && savedBdayReady && !settingsDirty && !settingsSaving &&
+    !settingsLoading && !settingsError && !bdayRunBusy &&
+    (sandbox || (botConnected && birthdayChannel))
+  );
+
   const schedGuard = useAbortableRequest();
   const settingsGuard = useAbortableRequest();
   const profilesGuard = useAbortableRequest();
-  const profileDetailGuard = useAbortableRequest();
 
   const loadScheduled = useCallback(async () => {
     if (!isAdmin) return;
@@ -235,6 +229,11 @@ export default function AnnouncementsProfiles({ user }) {
       });
       const res = await apiFetch(`/api/announcements/scheduled?${params.toString()}`, { signal });
       if (!isCurrent()) return;
+      const count = res.pagination?.total ?? 0;
+      if (schedOffset > 0 && schedOffset >= count) {
+        setSchedOffset(count ? Math.floor((count - 1) / PAGE_SIZE) * PAGE_SIZE : 0);
+        return;
+      }
       setSchedData(res);
     } catch (err) {
       if (isAbortError(err) || !isCurrent()) return;
@@ -248,22 +247,17 @@ export default function AnnouncementsProfiles({ user }) {
     if (!isAdmin) return;
     const { signal, isCurrent } = settingsGuard.begin();
     setSettingsLoading(true);
+    setSettingsError(false);
     try {
       const res = await apiFetch('/api/announcements/settings', { signal });
       if (!isCurrent()) return;
-      setSettingsMeta(res);
       const s = res.settings;
-      setFormScheduledEnabled(Boolean(s.scheduled_announcements_enabled));
-      setFormBdayEnabled(Boolean(s.birthday_announcements_enabled));
-      setFormBdayChannelId(s.birthday_channel_id || '');
-      setFormTimezone(s.guild_timezone || 'UTC');
-      setFormBdayHour(Number(s.birthday_announce_hour ?? 9));
-      setFormBdayTemplate(
-        s.birthday_message_template ||
-          '🎂 Happy Birthday to {mentions}! Wishing you a wonderful day!'
-      );
+      if (!s) throw new Error('Announcement settings are unavailable.');
+      setSettingsMeta(res);
+      setForm(settingsFields(s));
     } catch (err) {
       if (isAbortError(err) || !isCurrent()) return;
+      setSettingsError(true);
       toast.error(err.message || 'Could not load announcement settings.');
     } finally {
       if (isCurrent()) setSettingsLoading(false);
@@ -284,6 +278,11 @@ export default function AnnouncementsProfiles({ user }) {
       }
       const res = await apiFetch(`/api/admin/member-profiles?${params.toString()}`, { signal });
       if (!isCurrent()) return;
+      const count = res.pagination?.total ?? 0;
+      if (profileOffset > 0 && profileOffset >= count) {
+        setProfileOffset(count ? Math.floor((count - 1) / PAGE_SIZE) * PAGE_SIZE : 0);
+        return;
+      }
       setProfilesData(res);
     } catch (err) {
       if (isAbortError(err) || !isCurrent()) return;
@@ -302,35 +301,31 @@ export default function AnnouncementsProfiles({ user }) {
   useEffect(() => {
     if (activeTab === 'scheduled' && isAdmin) {
       loadScheduled();
-    } else if (activeTab === 'birthdays' && isAdmin) {
-      loadSettings();
     } else if (activeTab === 'profiles') {
       loadProfiles();
     }
-  }, [activeTab, isAdmin, loadScheduled, loadSettings, loadProfiles]);
+  }, [activeTab, isAdmin, loadScheduled, loadProfiles]);
 
-  useModalEscape(composerOpen, () => setComposerOpen(false), compSaving);
-  useModalEscape(Boolean(selectedProfile), () => setSelectedProfile(null), false);
-
-  const openNewComposer = () => {
-    setEditingMsg(null);
-    setCompChannelId(postableChannels.find((c) => c.bot_can_send)?.id || postableChannels[0]?.id || '');
-    setCompContent('');
-    setCompWhenLocal(toLocalDatetimeInputValue(null));
-    setCompMentionMode('none');
-    setComposerOpen(true);
+  const closeComposer = () => {
+    if (compSaving) return;
+    if (composerDirty) setDiscardDraft(true);
+    else setComposerOpen(false);
   };
+  useModalEscape(composerOpen, closeComposer, compSaving);
 
-  const openEditComposer = (msg) => {
+  const openComposer = (msg = null) => {
+    const initial = {
+      channelId: msg?.channel_id || postableChannels.find((c) => c.bot_can_send)?.id || postableChannels[0]?.id || '',
+      content: msg?.content || '',
+      when: toLocalDatetimeInputValue(msg?.status === 'failed' ? null : msg?.scheduled_at),
+      mentionMode: msg?.mention_mode || 'none',
+    };
     setEditingMsg(msg);
-    setCompChannelId(msg.channel_id);
-    setCompContent(msg.content);
-    const defaultTime =
-      msg.status === 'failed'
-        ? toLocalDatetimeInputValue(null)
-        : toLocalDatetimeInputValue(msg.scheduled_at);
-    setCompWhenLocal(defaultTime);
-    setCompMentionMode(msg.mention_mode || 'none');
+    setInitialComposer(initial);
+    setCompChannelId(initial.channelId);
+    setCompContent(initial.content);
+    setCompWhenLocal(initial.when);
+    setCompMentionMode(initial.mentionMode);
     setComposerOpen(true);
   };
 
@@ -341,8 +336,9 @@ export default function AnnouncementsProfiles({ user }) {
       return;
     }
     const parsedDate = new Date(compWhenLocal);
-    if (Number.isNaN(parsedDate.getTime())) {
-      toast.error('Please pick a valid future date and time.');
+    const leadMs = parsedDate.getTime() - Date.now();
+    if (!Number.isFinite(leadMs) || leadMs < 60_000 || leadMs > 365 * 86_400_000) {
+      toast.error('Schedule the post between one minute and 365 days from now.');
       return;
     }
     try {
@@ -394,20 +390,23 @@ export default function AnnouncementsProfiles({ user }) {
 
   const handleSaveSettings = async (e) => {
     e.preventDefault();
+    if (settingsLoading || settingsSaving || settingsError || !settingsMeta) return;
+    if (form.birthday_announcements_enabled && (!form.birthday_channel_id || (bdayChannelMissing && botConnected))) {
+      toast.error('Choose an available birthday channel before enabling birthday posts.');
+      return;
+    }
     try {
       setSettingsSaving(true);
       const res = await apiFetch('/api/announcements/settings', {
         method: 'PUT',
         body: JSON.stringify({
-          scheduled_announcements_enabled: formScheduledEnabled,
-          birthday_announcements_enabled: formBdayEnabled,
-          birthday_channel_id: formBdayChannelId || null,
-          guild_timezone: formTimezone.trim() || 'UTC',
-          birthday_announce_hour: Number(formBdayHour),
-          birthday_message_template: formBdayTemplate,
+          ...form,
+          birthday_channel_id: form.birthday_channel_id || null,
+          guild_timezone: form.guild_timezone.trim() || 'UTC',
         }),
       });
       setSettingsMeta(res);
+      setForm(settingsFields(res.settings));
       toast.success('Saved scheduled announcement & birthday settings.');
     } catch (err) {
       toast.error(err.message);
@@ -417,10 +416,11 @@ export default function AnnouncementsProfiles({ user }) {
   };
 
   const handleRunBirthdaysNow = async () => {
-    if (!savedBdayReady) return;
+    setConfirmBirthday(false);
+    if (!canRunBirthdays) return;
     try {
       setBdayRunBusy(true);
-      const res = await apiFetch('/api/announcements/birthdays/run', { method: 'POST' });
+      const res = await apiFetch('/api/announcements/birthdays/run', { method: 'POST', guildId });
       if (res.skipped_reason) {
         toast.info(res.skipped_reason);
       } else if (res.announced_count > 0) {
@@ -453,47 +453,33 @@ export default function AnnouncementsProfiles({ user }) {
     }
   };
 
-  const handleInspectProfile = async (userId) => {
-    const { signal, isCurrent } = profileDetailGuard.begin();
-    setDetailLoading(true);
-    try {
-      const res = await apiFetch(`/api/admin/member-profiles/${encodeURIComponent(userId)}`, {
-        signal,
-      });
-      if (!isCurrent()) return;
-      setSelectedProfile(res);
-    } catch (err) {
-      if (isAbortError(err) || !isCurrent()) return;
-      toast.error(err.message);
-    } finally {
-      if (isCurrent()) setDetailLoading(false);
-    }
-  };
+  useEffect(() => {
+    setSelectedProfile(null);
+    setConfirmBirthday(false);
+  }, [activeTab, guildId]);
 
   const handleSearchSubmit = (e) => {
     e.preventDefault();
     setProfileOffset(0);
-    setProfileSearch(profileSearchInput.trim());
+    const term = profileSearchInput.trim();
+    if (term === profileSearch && profileOffset === 0) loadProfiles();
+    else setProfileSearch(term);
   };
 
   const handleRefreshActive = () => {
-    if (activeTab === 'scheduled' && isAdmin) {
-      loadScheduled();
-      loadSettings();
-    } else if (activeTab === 'birthdays' && isAdmin) {
-      loadSettings();
-    } else {
-      loadProfiles();
-      if (isAdmin) loadSettings();
-    }
+    if (activeTab === 'scheduled' && isAdmin) loadScheduled();
+    if (activeTab === 'profiles') loadProfiles();
+    if (isAdmin && !settingsDirty && !settingsSaving) loadSettings();
   };
 
-  const counts = schedData?.counts || { pending: 0, posted: 0, failed: 0 };
-  const totalProfilesCount = settingsMeta?.total_profiles ?? profilesData?.pagination?.total ?? 0;
+  const counts = schedData?.counts ?? settingsMeta?.scheduled_counts ?? { pending: null, posted: null, failed: null };
+  const profileMatches = profilesData?.pagination?.total;
+  const totalProfilesCount = settingsMeta?.total_profiles ?? profileMatches ?? 0;
+  const profileCountLabel = !isAdmin && profileSearch ? 'Matching Profiles' : 'Available Profiles';
   const birthdaysCount = settingsMeta?.profiles_with_birthday ?? 0;
   const isRefreshing =
     (activeTab === 'scheduled' && schedLoading) ||
-    (activeTab === 'birthdays' && settingsLoading) ||
+    (activeTab === 'birthdays' && (settingsLoading || settingsSaving || settingsDirty)) ||
     (activeTab === 'profiles' && profilesLoading);
 
   const navTabs = useMemo(
@@ -532,14 +518,14 @@ export default function AnnouncementsProfiles({ user }) {
       return [
         {
           id: 'profiles',
-          label: 'Profiles',
+          label: profileCountLabel,
           value: profilesData?.pagination ? formatNumber(totalProfilesCount) : '--',
           tone: 'accent',
         },
         {
           id: 'privacy',
           label: 'List Mode',
-          value: 'Private List',
+          value: 'Read-only',
           tone: 'success',
         },
       ];
@@ -548,19 +534,19 @@ export default function AnnouncementsProfiles({ user }) {
       {
         id: 'pending',
         label: 'Pending',
-        value: formatNumber(counts.pending),
+        value: counts.pending == null ? '--' : formatNumber(counts.pending),
         tone: counts.pending > 0 ? 'accent' : 'neutral',
       },
       {
         id: 'posted',
         label: 'Posted',
-        value: formatNumber(counts.posted),
+        value: counts.posted == null ? '--' : formatNumber(counts.posted),
         tone: 'success',
       },
       {
         id: 'failed',
         label: 'Failed',
-        value: formatNumber(counts.failed),
+        value: counts.failed == null ? '--' : formatNumber(counts.failed),
         tone: counts.failed > 0 ? 'danger' : 'neutral',
       },
       {
@@ -578,6 +564,7 @@ export default function AnnouncementsProfiles({ user }) {
     settingsMeta,
     profilesData?.pagination,
     totalProfilesCount,
+    profileCountLabel,
   ]);
 
   return (
@@ -585,7 +572,7 @@ export default function AnnouncementsProfiles({ user }) {
       pageKey="announcements"
       topSlot={({ guideButton }) => (
         <TelescopingRibbon
-          title="Announcements & Profiles"
+          title={isAdmin ? 'Announcements & Profiles' : 'Member Profiles'}
           metrics={ribbonMetrics}
           scrollContainerId="main-content"
           actions={
@@ -593,7 +580,7 @@ export default function AnnouncementsProfiles({ user }) {
               {isAdmin && (
                 <button
                   type="button"
-                  onClick={openNewComposer}
+                  onClick={() => openComposer()}
                   className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
                 >
                   <PlusIcon className="h-3.5 w-3.5" aria-hidden="true" />
@@ -603,6 +590,7 @@ export default function AnnouncementsProfiles({ user }) {
               <button
                 type="button"
                 disabled={isRefreshing}
+                title={activeTab === 'birthdays' && settingsDirty ? 'Save or discard changes before refreshing.' : undefined}
                 onClick={handleRefreshActive}
                 className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
               >
@@ -628,10 +616,12 @@ export default function AnnouncementsProfiles({ user }) {
             <div className="xl:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-2">
               <div>
                 <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
-                  Announcements &amp; Profiles
+                  {isAdmin ? 'Announcements & Profiles' : 'Member Profiles'}
                 </h1>
                 <p className="text-sm text-ink-secondary mt-1 max-w-md leading-relaxed">
-                  Schedule future Discord channel posts, configure timezone-aware daily birthday wishes, and inspect community member profiles.
+                  {isAdmin
+                    ? 'Schedule Discord posts, manage daily birthday wishes and inspect community profiles.'
+                    : 'Look up the details members have saved for this server. Members manage their own profiles.'}
                 </p>
               </div>
             </div>
@@ -642,8 +632,8 @@ export default function AnnouncementsProfiles({ user }) {
                   {
                     key: 'pending',
                     label: 'Pending Queue',
-                    value: formatNumber(counts.pending),
-                    hint: `${formatNumber(counts.posted)} delivered`,
+                    value: counts.pending == null ? '--' : formatNumber(counts.pending),
+                    hint: counts.posted == null ? 'Open queue' : `${formatNumber(counts.posted)} delivered`,
                     toneClass: counts.pending > 0 ? 'text-accent-ink' : 'text-sage-ink',
                     active: activeTab === 'scheduled' && statusFilter === 'pending',
                     onClick: () => {
@@ -655,8 +645,8 @@ export default function AnnouncementsProfiles({ user }) {
                   {
                     key: 'failed',
                     label: 'Failed Delivery',
-                    value: formatNumber(counts.failed),
-                    hint: counts.failed > 0 ? 'Needs reschedule' : 'All healthy',
+                    value: counts.failed == null ? '--' : formatNumber(counts.failed),
+                    hint: counts.failed == null ? 'View delivery issues' : counts.failed > 0 ? 'Needs reschedule' : 'No failed posts',
                     toneClass: counts.failed > 0 ? 'text-clay-ink' : 'text-sage-ink',
                     active: activeTab === 'scheduled' && statusFilter === 'failed',
                     onClick: () => {
@@ -717,7 +707,7 @@ export default function AnnouncementsProfiles({ user }) {
                   className="text-left px-4 py-4 bg-accent-soft/75 transition-colors flex flex-col justify-between gap-1.5"
                 >
                   <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
-                    Saved Profiles
+                    {profileCountLabel}
                   </span>
                   <span className="font-mono text-2xl font-bold text-ink tabular-nums">
                     {profilesData?.pagination ? formatNumber(totalProfilesCount) : '--'}
@@ -726,11 +716,11 @@ export default function AnnouncementsProfiles({ user }) {
                 </button>
                 <div className="px-4 py-4 flex flex-col justify-between gap-1.5">
                   <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
-                    Privacy Guard
+                    Staff access
                   </span>
-                  <span className="font-mono text-xl font-bold text-ink">Private List</span>
+                  <span className="font-mono text-xl font-bold text-ink">Read-only</span>
                   <span className="text-xs font-medium text-sage-ink">
-                    Shown only on inspect
+                    Details open on request
                   </span>
                 </div>
               </div>
@@ -740,7 +730,7 @@ export default function AnnouncementsProfiles({ user }) {
 
         {/* Architectural Hairline Tab Strip */}
         <div
-          className="flex items-center gap-1 border-b border-line overflow-x-auto wlm-no-scrollbar"
+          className="flex flex-wrap items-center gap-1 border-b border-line"
           role="tablist"
           aria-label="Announcements and profiles sections"
         >
@@ -769,7 +759,7 @@ export default function AnnouncementsProfiles({ user }) {
                   )
                 }
                 onClick={() => setActiveTab(t.id)}
-                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
+                className={`inline-flex min-h-11 max-w-full items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] sm:whitespace-nowrap border-b-2 transition-colors ${
                   selected
                     ? 'border-accent text-accent-ink'
                     : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
@@ -861,8 +851,8 @@ export default function AnnouncementsProfiles({ user }) {
               )}
 
               <div className="bg-card">
-                {schedLoading && !schedData ? (
-                  <div className="py-10 text-center text-sm text-ink-muted">
+                {schedError ? null : schedLoading || !schedData ? (
+                  <div role="status" className="py-10 text-center text-sm text-ink-muted">
                     Loading scheduled announcements...
                   </div>
                 ) : (schedData?.data || []).length === 0 ? (
@@ -875,11 +865,11 @@ export default function AnnouncementsProfiles({ user }) {
                     </p>
                     <button
                       type="button"
-                      onClick={openNewComposer}
+                      onClick={() => openComposer()}
                       className="wlm-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
                     >
                       <PlusIcon className="h-4 w-4" aria-hidden="true" />
-                      Schedule Your First Announcement
+                      Schedule an announcement
                     </button>
                   </div>
                 ) : (
@@ -887,7 +877,7 @@ export default function AnnouncementsProfiles({ user }) {
                     {schedData.data.map((item) => (
                       <div
                         key={item.id}
-                        className="px-4 sm:px-5 py-4 space-y-3 hover:bg-hover/40 transition-colors"
+                        className="px-4 sm:px-5 py-4 space-y-3 hover:bg-hover/40 transition-colors [overflow-wrap:anywhere]"
                       >
                         <div className="flex flex-wrap items-start justify-between gap-3">
                           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -911,11 +901,11 @@ export default function AnnouncementsProfiles({ user }) {
                               </span>
                             )}
                           </div>
-                          {item.status !== 'posted' && (
-                            <div className="flex items-center gap-2">
+                          {['pending', 'failed'].includes(item.status) && (
+                            <div className="flex flex-wrap items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() => openEditComposer(item)}
+                                onClick={() => openComposer(item)}
                                 className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-canvas hover:bg-accent hover:text-on-accent text-ink border border-line transition-colors"
                               >
                                 <PencilSquareIcon className="h-3.5 w-3.5" aria-hidden="true" />
@@ -964,8 +954,8 @@ export default function AnnouncementsProfiles({ user }) {
                 )}
               </div>
 
-              {schedData?.pagination && schedData.pagination.total > PAGE_SIZE && (
-                <div className="bg-inset/35 px-4 sm:px-5 py-3 flex items-center justify-between text-xs text-ink-muted">
+              {!schedLoading && !schedError && schedData?.pagination?.total > PAGE_SIZE && (
+                <div className="bg-inset/35 px-4 sm:px-5 py-3 flex flex-wrap gap-3 items-center justify-between text-xs text-ink-muted">
                   <span className="font-mono tabular-nums">
                     Showing {formatNumber(schedOffset + 1)} to{' '}
                     {formatNumber(Math.min(schedOffset + PAGE_SIZE, schedData.pagination.total))} of{' '}
@@ -976,7 +966,7 @@ export default function AnnouncementsProfiles({ user }) {
                       type="button"
                       disabled={schedOffset === 0}
                       onClick={() => setSchedOffset((o) => Math.max(0, o - PAGE_SIZE))}
-                      className="wlm-pressable px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
+                      className="wlm-pressable min-h-11 px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
                     >
                       Previous
                     </button>
@@ -984,7 +974,7 @@ export default function AnnouncementsProfiles({ user }) {
                       type="button"
                       disabled={!schedData.pagination.has_more}
                       onClick={() => setSchedOffset((o) => o + PAGE_SIZE)}
-                      className="wlm-pressable px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
+                      className="wlm-pressable min-h-11 px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
                     >
                       Next
                     </button>
@@ -1052,33 +1042,41 @@ export default function AnnouncementsProfiles({ user }) {
                       Daily birthday posts honor each member&apos;s birthday opt-out and celebrate Feb 29 birthdays on
                       Feb 28 in non-leap years.
                     </p>
+                    {!sandbox && savedBdayReady && !botConnected && (
+                      <p className="text-xs text-ochre-ink mt-1">Reconnect the bot before posting birthday wishes.</p>
+                    )}
                   </div>
                   <button
                     type="button"
-                    disabled={bdayRunBusy || !savedBdayReady}
+                    disabled={!canRunBirthdays}
                     title={
                       !savedBdayReady
                         ? 'Enable daily birthday announcements, choose a channel, and save settings first.'
                         : undefined
                     }
-                    onClick={handleRunBirthdaysNow}
+                    onClick={sandbox ? handleRunBirthdaysNow : () => setConfirmBirthday(true)}
                     className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-ochre-bg hover:opacity-90 text-ochre-ink border border-ochre-border disabled:opacity-40"
                   >
                     <CakeIcon className="h-4 w-4" aria-hidden="true" />
-                    {bdayRunBusy ? 'Checking...' : "Run Today's Birthday Check Now"}
+                    {bdayRunBusy ? 'Checking...' : sandbox ? 'Practice birthday check' : 'Post birthday wishes now'}
                   </button>
                 </div>
 
-                {settingsLoading && !settingsMeta ? (
-                  <p className="p-6 text-sm text-ink-muted">Loading settings...</p>
+                {settingsError ? (
+                  <div role="alert" className="p-5 text-sm text-ochre-ink">
+                    <p>Couldn&apos;t load the saved settings. Try again before making changes.</p>
+                    <button type="button" className="min-h-11 font-semibold underline" onClick={loadSettings}>Retry settings</button>
+                  </div>
+                ) : settingsLoading || !settingsMeta ? (
+                  <p role="status" className="p-6 text-sm text-ink-muted">Loading settings...</p>
                 ) : (
-                  <>
+                  <fieldset disabled={settingsSaving} className="min-w-0 divide-y divide-line">
                     <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-line bg-inset/20">
                       <label className="flex items-start gap-3 p-5 cursor-pointer hover:bg-hover/40 transition-colors">
                         <input
                           type="checkbox"
-                          checked={formScheduledEnabled}
-                          onChange={(e) => setFormScheduledEnabled(e.target.checked)}
+                          checked={form.scheduled_announcements_enabled}
+                          onChange={(e) => updateSetting('scheduled_announcements_enabled', e.target.checked)}
                           className="mt-1 h-4 w-4 rounded border-line bg-card accent-accent"
                         />
                         <div>
@@ -1094,8 +1092,8 @@ export default function AnnouncementsProfiles({ user }) {
                       <label className="flex items-start gap-3 p-5 cursor-pointer hover:bg-hover/40 transition-colors">
                         <input
                           type="checkbox"
-                          checked={formBdayEnabled}
-                          onChange={(e) => setFormBdayEnabled(e.target.checked)}
+                          checked={form.birthday_announcements_enabled}
+                          onChange={(e) => updateSetting('birthday_announcements_enabled', e.target.checked)}
                           className="mt-1 h-4 w-4 rounded border-line bg-card accent-accent"
                         />
                         <div>
@@ -1116,8 +1114,8 @@ export default function AnnouncementsProfiles({ user }) {
                           <ChannelPicker
                             id="bday-channel"
                             label="Birthday Announcement Channel"
-                            value={formBdayChannelId}
-                            onChange={setFormBdayChannelId}
+                            value={form.birthday_channel_id}
+                            onChange={(id) => updateSetting('birthday_channel_id', id)}
                             kind="text"
                             preset="birthday_channel"
                             emptyLabel="Not configured"
@@ -1141,8 +1139,8 @@ export default function AnnouncementsProfiles({ user }) {
                             type="text"
                             list="iana-tz-presets"
                             maxLength={50}
-                            value={formTimezone}
-                            onChange={(e) => setFormTimezone(e.target.value)}
+                            value={form.guild_timezone}
+                            onChange={(e) => updateSetting('guild_timezone', e.target.value)}
                             placeholder="America/New_York"
                             className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
                           />
@@ -1162,8 +1160,8 @@ export default function AnnouncementsProfiles({ user }) {
                           </label>
                           <select
                             id="bday-hour"
-                            value={formBdayHour}
-                            onChange={(e) => setFormBdayHour(Number(e.target.value))}
+                            value={form.birthday_announce_hour}
+                            onChange={(e) => updateSetting('birthday_announce_hour', Number(e.target.value))}
                             className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink font-mono tabular-nums"
                           >
                             {Array.from({ length: 24 }, (_, h) => (
@@ -1184,15 +1182,15 @@ export default function AnnouncementsProfiles({ user }) {
                             Birthday Message Template
                           </label>
                           <span className="font-mono text-[11px] text-ink-muted tabular-nums">
-                            {formBdayTemplate.length} / 500
+                            {form.birthday_message_template.length} / 500
                           </span>
                         </div>
                         <textarea
                           id="bday-template"
                           rows={3}
                           maxLength={500}
-                          value={formBdayTemplate}
-                          onChange={(e) => setFormBdayTemplate(e.target.value)}
+                          value={form.birthday_message_template}
+                          onChange={(e) => updateSetting('birthday_message_template', e.target.value)}
                           className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
                         />
                         <p className="text-[11px] text-ink-muted mt-1">
@@ -1201,16 +1199,25 @@ export default function AnnouncementsProfiles({ user }) {
                       </div>
                     </div>
 
-                    <div className="bg-inset/35 px-5 py-3.5 flex justify-end">
+                    <div className="bg-inset/35 px-5 py-3.5 flex flex-wrap items-center justify-end gap-3">
+                      {settingsDirty && (
+                        <>
+                          <span role="status" className="mr-auto text-xs text-ink-secondary">Save changes before running a birthday check.</span>
+                          <button type="button" className="min-h-11 text-sm font-semibold text-ink-secondary hover:underline"
+                            onClick={() => setForm(savedFields)}>
+                            Discard changes
+                          </button>
+                        </>
+                      )}
                       <button
                         type="submit"
-                        disabled={settingsSaving}
+                        disabled={settingsSaving || !settingsDirty}
                         className="wlm-pressable px-5 py-2 rounded-lg text-sm font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
                       >
                         {settingsSaving ? 'Saving...' : 'Save Settings'}
                       </button>
                     </div>
-                  </>
+                  </fieldset>
                 )}
               </form>
             </div>
@@ -1221,21 +1228,24 @@ export default function AnnouncementsProfiles({ user }) {
             <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
               <div className="bg-inset/40 px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="font-display text-sm font-bold text-ink">
-                    Community Member Profiles
-                  </h2>
-                  <p className="text-xs text-ink-muted">
-                    Personal details (birthday, location, timezone, bio, pronouns) are hidden in this
-                    list for privacy and only shown when you inspect a specific member.
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                    <h2 className="font-display text-base font-bold text-ink">Community Member Profiles</h2>
+                    <Link className="text-sm font-semibold text-accent-ink hover:underline" to={guildPath(guildId, '/members')}>
+                      Member Directory
+                    </Link>
+                  </div>
+                  <p className="text-sm text-ink-secondary max-w-2xl mt-1">
+                    Search by saved profile name or exact Discord ID. Inspect a profile to see personal details.
+                    Use the dossier for staff notes and moderation.
                   </p>
                 </div>
                 <form
                   onSubmit={handleSearchSubmit}
                   className="flex flex-wrap items-center gap-2 w-full sm:w-auto"
                 >
-                  <div className="relative flex-1 sm:flex-initial">
+                  <div className="relative min-w-0 flex-1 sm:flex-initial">
                     <MagnifyingGlassIcon
-                      className="h-4 w-4 text-ink-muted absolute left-3 top-2.5"
+                      className="h-4 w-4 text-ink-muted absolute left-3 top-3.5"
                       aria-hidden="true"
                     />
                     <input
@@ -1245,16 +1255,16 @@ export default function AnnouncementsProfiles({ user }) {
                       value={profileSearchInput}
                       onChange={(e) => setProfileSearchInput(e.target.value)}
                       placeholder="Search by name or ID..."
-                      className="rounded-lg bg-card border border-line pl-9 pr-3 py-1.5 text-sm text-ink placeholder:text-ink-muted w-full sm:w-60"
+                      className="min-h-11 rounded-lg bg-card border border-line pl-9 pr-3 py-1.5 text-sm text-ink placeholder:text-ink-muted w-full sm:w-60"
                     />
                   </div>
                   <button
                     type="submit"
-                    className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
+                    className="wlm-pressable min-h-11 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
                   >
                     Search
                   </button>
-                  {profileSearch && (
+                  {(profileSearch || profileSearchInput) && (
                     <button
                       type="button"
                       onClick={() => {
@@ -1262,7 +1272,7 @@ export default function AnnouncementsProfiles({ user }) {
                         setProfileSearch('');
                         setProfileOffset(0);
                       }}
-                      className="wlm-pressable px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink-secondary hover:text-ink border border-line"
+                      className="wlm-pressable min-h-11 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink-secondary hover:text-ink border border-line"
                     >
                       Clear
                     </button>
@@ -1279,26 +1289,31 @@ export default function AnnouncementsProfiles({ user }) {
                   <button
                     type="button"
                     onClick={loadProfiles}
-                    className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
+                    className="wlm-pressable min-h-11 px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
                   >
                     Retry
                   </button>
                 </div>
-              ) : profilesLoading && !profilesData ? (
-                <div className="bg-card py-10 text-center text-sm text-ink-muted">
+              ) : profilesLoading || !profilesData ? (
+                <div role="status" className="bg-card py-10 text-center text-sm text-ink-muted">
                   Loading community profiles...
                 </div>
               ) : (profilesData?.data || []).length === 0 ? (
-                <div className="bg-card p-10 text-center text-sm text-ink-muted">
+                <div role="status" className="bg-card p-10 text-center text-sm text-ink-secondary">
                   {profileSearch
                     ? `No profiles matched "${profileSearch}".`
-                    : 'No members have created a community profile yet. Members can run /profile edit or visit /profile.'}
+                    : 'No profiles are available. Members can create one in My Profile or with /profile edit. Paused profiles stay hidden.'}
                 </div>
               ) : (
                 <>
-                  <div className="bg-card overflow-x-auto">
-                    <table className="w-full text-left text-sm">
-                      <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
+                  {profileSearch && (
+                    <p role="status" className="bg-card px-4 py-2 text-sm text-ink-secondary [overflow-wrap:anywhere]">
+                      {formatNumber(profileMatches)} {profileMatches === 1 ? 'profile' : 'profiles'} matching “{profileSearch}”
+                    </p>
+                  )}
+                  <div className="bg-card">
+                    <table className="w-full text-left text-sm max-md:block">
+                      <thead className="max-md:sr-only bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
                         <tr>
                           <th className="py-3 px-4">Member</th>
                           <th className="py-3 px-4">Created</th>
@@ -1306,17 +1321,17 @@ export default function AnnouncementsProfiles({ user }) {
                           <th className="py-3 px-4 text-right">Actions</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-line">
+                      <tbody className="divide-y divide-line max-md:block">
                         {profilesData.data.map((row) => (
-                          <tr key={row.user_id} className="hover:bg-hover/60 transition-colors">
-                            <td className="py-3 px-4">
+                          <tr key={row.user_id} className="hover:bg-hover/60 transition-colors max-md:grid max-md:grid-cols-2 max-md:py-3">
+                            <td className="max-md:col-span-2 max-md:py-1 py-3 px-4">
                               <div className="flex items-center gap-2.5">
                                 <ProfileAvatar
                                   src={row.avatar_url}
                                   name={row.display_name}
                                   size="sm"
                                 />
-                                <div>
+                                <div className="min-w-0 [overflow-wrap:anywhere]">
                                   <p className="font-semibold text-ink">{row.display_name}</p>
                                   <p className="text-[11px] text-ink-muted font-mono">
                                     {row.user_id}
@@ -1324,28 +1339,31 @@ export default function AnnouncementsProfiles({ user }) {
                                 </div>
                               </div>
                             </td>
-                            <td className="py-3 px-4 text-xs text-ink-muted">
-                              <TimeDisplay value={row.created_at} />
+                            <td className="py-3 max-md:py-1 px-4 text-xs text-ink-muted">
+                              <span className="md:hidden">Created </span><TimeDisplay value={row.created_at} />
                             </td>
-                            <td className="py-3 px-4 text-xs text-ink-muted">
-                              <TimeDisplay value={row.updated_at} />
+                            <td className="py-3 max-md:py-1 px-4 text-xs text-ink-muted">
+                              <span className="md:hidden">Updated </span><TimeDisplay value={row.updated_at} />
                             </td>
-                            <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
-                              <button
-                                type="button"
-                                disabled={detailLoading}
-                                onClick={() => handleInspectProfile(row.user_id)}
-                                className="wlm-pressable px-2.5 py-1 rounded-lg text-xs font-semibold bg-accent-soft hover:bg-accent text-accent-ink hover:text-on-accent border border-accent-border transition-colors disabled:opacity-50"
-                              >
-                                Inspect Profile
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => openDossier(row.user_id, row.display_name)}
-                                className="wlm-pressable px-2.5 py-1 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line transition-colors"
-                              >
-                                Dossier
-                              </button>
+                            <td className="py-3 px-4 text-right max-md:col-span-2 max-md:py-1">
+                              <div className="flex flex-wrap gap-2 md:justify-end">
+                                <button
+                                  type="button"
+                                  aria-label={`Inspect profile for ${row.display_name}`}
+                                  onClick={() => setSelectedProfile(row.user_id)}
+                                  className="wlm-pressable min-h-11 px-2.5 py-1 rounded-lg text-xs font-semibold bg-accent-soft hover:bg-accent text-accent-ink hover:text-on-accent border border-accent-border transition-colors disabled:opacity-50"
+                                >
+                                  Inspect Profile
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Open dossier for ${row.display_name}`}
+                                  onClick={() => openDossier(row.user_id, row.display_name)}
+                                  className="wlm-pressable min-h-11 px-2.5 py-1 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line transition-colors"
+                                >
+                                  Dossier
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -1354,7 +1372,7 @@ export default function AnnouncementsProfiles({ user }) {
                   </div>
 
                   {profilesData.pagination && profilesData.pagination.total > PAGE_SIZE && (
-                    <div className="bg-inset/35 px-4 sm:px-5 py-3 flex items-center justify-between text-xs text-ink-muted">
+                    <div className="bg-inset/35 px-4 sm:px-5 py-3 flex flex-wrap gap-2 items-center justify-between text-xs text-ink-muted">
                       <span className="font-mono tabular-nums">
                         Showing {formatNumber(profileOffset + 1)} to{' '}
                         {formatNumber(
@@ -1367,7 +1385,7 @@ export default function AnnouncementsProfiles({ user }) {
                           type="button"
                           disabled={profileOffset === 0}
                           onClick={() => setProfileOffset((o) => Math.max(0, o - PAGE_SIZE))}
-                          className="wlm-pressable px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
+                          className="wlm-pressable min-h-11 px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
                         >
                           Previous
                         </button>
@@ -1375,7 +1393,7 @@ export default function AnnouncementsProfiles({ user }) {
                           type="button"
                           disabled={!profilesData.pagination.has_more}
                           onClick={() => setProfileOffset((o) => o + PAGE_SIZE)}
-                          className="wlm-pressable px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
+                          className="wlm-pressable min-h-11 px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
                         >
                           Next
                         </button>
@@ -1401,14 +1419,14 @@ export default function AnnouncementsProfiles({ user }) {
           <div
             className="fixed inset-0 backdrop-blur-[2px]"
             style={{ backgroundColor: 'var(--scrim)' }}
-            onClick={() => !compSaving && setComposerOpen(false)}
+            onClick={closeComposer}
             aria-hidden="true"
           />
           <form
             ref={composerPanelRef}
             tabIndex={-1}
             onSubmit={handleSaveScheduled}
-            className="wlm-popover relative z-10 w-full max-w-xl rounded-2xl p-6 space-y-4 focus:outline-none"
+            className="wlm-popover relative z-10 w-full min-w-0 max-w-xl max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain rounded-2xl p-4 sm:p-6 space-y-4 focus:outline-none"
           >
             <div className="flex items-center justify-between">
               <h3 className="font-display text-lg font-bold text-ink">
@@ -1418,8 +1436,8 @@ export default function AnnouncementsProfiles({ user }) {
               </h3>
               <button
                 type="button"
-                onClick={() => !compSaving && setComposerOpen(false)}
-                className="wlm-pressable text-ink-muted hover:text-ink hover:bg-hover p-1 rounded-lg"
+                onClick={closeComposer}
+                className="wlm-pressable min-w-11 min-h-11 shrink-0 inline-flex items-center justify-center text-ink-muted hover:text-ink hover:bg-hover p-1 rounded-lg"
                 aria-label="Close composer"
               >
                 <XMarkIcon className="h-5 w-5" />
@@ -1505,11 +1523,11 @@ export default function AnnouncementsProfiles({ user }) {
               />
             </div>
 
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
               <button
                 type="button"
                 disabled={compSaving}
-                onClick={() => setComposerOpen(false)}
+                onClick={closeComposer}
                 className="wlm-pressable px-4 py-2 rounded-lg text-sm font-medium bg-inset hover:bg-hover text-ink border border-line disabled:opacity-50"
               >
                 Cancel
@@ -1531,126 +1549,40 @@ export default function AnnouncementsProfiles({ user }) {
         </ModalPortal>
       )}
 
-      {/* Full Profile Detail Modal (PII Visible to Staff) */}
-      {selectedProfile && (
-        <ModalPortal>
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Member profile details"
-          >
-          <div
-            className="fixed inset-0 backdrop-blur-[2px]"
-            style={{ backgroundColor: 'var(--scrim)' }}
-            onClick={() => setSelectedProfile(null)}
-            aria-hidden="true"
-          />
-          <div
-            ref={profilePanelRef}
-            tabIndex={-1}
-            className="wlm-popover relative z-10 w-full max-w-lg rounded-2xl p-6 space-y-4 focus:outline-none"
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <ProfileAvatar
-                  src={selectedProfile.profile.avatar_url}
-                  name={selectedProfile.profile.display_name}
-                  size="lg"
-                />
-                <div>
-                  <h3 className="font-display text-lg font-bold text-ink">
-                    {selectedProfile.profile.display_name}
-                  </h3>
-                  <p className="text-xs text-ink-muted font-mono">
-                    {selectedProfile.profile.user_id}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedProfile(null)}
-                className="wlm-pressable text-ink-muted hover:text-ink hover:bg-hover p-1 rounded-lg"
-                aria-label="Close profile detail"
-              >
-                <XMarkIcon className="h-5 w-5" />
-              </button>
-            </div>
+      <ConfirmDialog
+        open={confirmBirthday && canRunBirthdays}
+        variant="warning"
+        title="Post today’s birthday wishes?"
+        description={'This can mention eligible members in #' + birthdayChannel?.name +
+          ' immediately, even in Rehearsal Mode. It uses today’s date in ' +
+          savedFields.guild_timezone + ' and skips members already celebrated today.'}
+        confirmLabel="Post to Discord"
+        cancelLabel="Cancel"
+        onConfirm={handleRunBirthdaysNow}
+        onCancel={() => setConfirmBirthday(false)}
+      />
 
-            <div className="rounded-xl border border-line overflow-hidden grid grid-cols-2 divide-y divide-x divide-line bg-inset/35 text-xs">
-              <div className="p-3">
-                <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
-                  Pronouns
-                </p>
-                <p className="text-ink font-semibold mt-0.5">
-                  {selectedProfile.profile.pronouns || 'Not set'}
-                </p>
-              </div>
-              <div className="p-3">
-                <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
-                  Birthday
-                </p>
-                <p className="text-ink font-semibold mt-0.5">
-                  {formatBirthday(
-                    selectedProfile.profile.birthday_month,
-                    selectedProfile.profile.birthday_day
-                  )}
-                </p>
-                {selectedProfile.birthday_opted_out && (
-                  <p className="text-ochre-ink font-medium mt-0.5">Opted out of announcements</p>
-                )}
-              </div>
-              <div className="p-3">
-                <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
-                  Location
-                </p>
-                <p className="text-ink font-semibold mt-0.5">
-                  {selectedProfile.profile.location || 'Not set'}
-                </p>
-              </div>
-              <div className="p-3">
-                <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
-                  Timezone
-                </p>
-                <p className="text-ink font-semibold mt-0.5 font-mono">
-                  {selectedProfile.profile.timezone || 'Not set'}
-                </p>
-              </div>
-            </div>
+      <ConfirmDialog
+        open={discardDraft}
+        title="Discard announcement draft?"
+        description="Your unsaved edits will be lost."
+        confirmLabel="Discard draft"
+        cancelLabel="Keep editing"
+        variant="warning"
+        onConfirm={() => {
+          setDiscardDraft(false);
+          setComposerOpen(false);
+        }}
+        onCancel={() => setDiscardDraft(false)}
+      />
 
-            <div className="wlm-inset p-3.5 text-xs">
-              <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted mb-1">
-                Bio
-              </p>
-              <p className="text-ink whitespace-pre-wrap break-words leading-relaxed">
-                {selectedProfile.profile.bio || 'No bio provided.'}
-              </p>
-            </div>
-
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  const uid = selectedProfile.profile.user_id;
-                  const name = selectedProfile.profile.display_name;
-                  setSelectedProfile(null);
-                  openDossier(uid, name);
-                }}
-                className="wlm-pressable px-3.5 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
-              >
-                Open Staff Dossier
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedProfile(null)}
-                className="wlm-pressable px-3.5 py-2 rounded-lg text-xs font-semibold bg-inset hover:bg-hover text-ink border border-line"
-              >
-                Close
-              </button>
-            </div>
-          </div>
-          </div>
-        </ModalPortal>
+      {selectedProfile && activeTab === 'profiles' && (
+        <StaffProfileDialog
+          key={selectedProfile}
+          userId={selectedProfile}
+          onClose={() => setSelectedProfile(null)}
+          onOpenDossier={openDossier}
+        />
       )}
 
       <ConfirmDialog

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getGuildMetadata, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { isSandboxGuildId } from '../sandbox/constants';
-import { subscribeSandboxChanges } from '../sandbox/sandboxEngine';
+import { subscribeSandboxChanges } from '../sandbox/runtime';
 import { DEFAULT_BOT_NAME } from '../utils/format';
 import { GuildMetadataContext } from './GuildMetadataContext';
 

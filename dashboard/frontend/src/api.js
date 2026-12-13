@@ -1,10 +1,4 @@
 import { SANDBOX_GUILD_ID, isSandboxGuildId } from './sandbox/constants';
-import {
-  SandboxHttpError,
-  handleSandboxApiDownload,
-  handleSandboxApiFetch,
-} from './sandbox/sandboxEngine';
-
 export class ApiError extends Error {
   constructor(message, { status = null, code = null, retryAfter = null, data = null } = {}) {
     super(message);
@@ -96,6 +90,17 @@ export function withGuildQuery(path, guildId) {
   return `${pathname}${qs ? `?${qs}` : ''}${hash ? `#${hash}` : ''}`;
 }
 
+// Keep an empty or duplicate selector distinct from an omitted one. Passing
+// null for a malformed link would let member actions target the default server.
+export function portalGuildId(params) {
+  const values = params.getAll('guild_id');
+  return values.length > 1 ? '' : values[0] ?? null;
+}
+
+export function isPortalGuildId(id) {
+  return typeof id === 'string' && /^[1-9]\d{14,18}$/.test(id) && BigInt(id) <= 9223372036854775807n;
+}
+
 /**
  * Resolve a relative API path against the currently selected Discord server when calling
  * guild-scoped staff endpoints, or attach `?guild_id=` when an explicit `guildId` is passed
@@ -108,12 +113,27 @@ export function resolveApiPath(path, options = {}) {
       ? String(guildId).trim()
       : null;
 
+  const portal = path.startsWith('/api/member/') || path.startsWith('/api/public/');
+  if (portal) {
+    const queryId = portalGuildId(new URLSearchParams(path.split('?')[1]?.split('#')[0]));
+    const unsafeNumber = typeof guildId === 'number' && !Number.isSafeInteger(guildId);
+    if (
+      (guildId != null && (!isPortalGuildId(explicitGid) || unsafeNumber)) ||
+      (queryId != null && (!isPortalGuildId(queryId) || (explicitGid && queryId !== explicitGid)))
+    ) {
+      throw new ApiError('The Discord server in this link is invalid. Choose a server and try again.', {
+        status: 400,
+        code: 'invalid_guild_scope',
+      });
+    }
+  }
+
   if (skipGuildScope || !path.startsWith('/api/')) {
     return { resolvedPath: path, headerGuildId: explicitGid };
   }
 
   if (isUnscopedApiPath(path)) {
-    if (explicitGid && (path.startsWith('/api/member/') || path.startsWith('/api/public/'))) {
+    if (explicitGid && portal) {
       return {
         resolvedPath: withGuildQuery(path, explicitGid),
         headerGuildId: explicitGid,
@@ -381,6 +401,7 @@ export async function apiFetch(path, options = {}) {
         parsedBody = rest.body;
       }
     }
+    const { SandboxHttpError, handleSandboxApiFetch } = await import('./sandbox/sandboxEngine');
     try {
       return await handleSandboxApiFetch({
         path,
@@ -457,6 +478,7 @@ export async function apiDownload(path, options = {}) {
     pathGuildMatch?.[1] ||
     (isSandboxGuildId(activeGuildId) ? activeGuildId : null);
   if (isSandboxGuildId(sandboxTargetId)) {
+    const { SandboxHttpError, handleSandboxApiDownload } = await import('./sandbox/sandboxEngine');
     let download;
     try {
       download = await handleSandboxApiDownload({

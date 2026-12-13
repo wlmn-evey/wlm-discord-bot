@@ -2,13 +2,14 @@ use std::collections::HashSet;
 
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Transaction};
 use url::Url;
 
 use crate::db::announcements::{AnnouncementError, validate_iana_timezone_db};
 use crate::db::escape_like_pattern;
 use crate::db::networks;
-use crate::db::privacy::{is_restricted_for_guild_fail_closed, sanitize_control_chars};
+use crate::db::privacy::{self, sanitize_control_chars};
 use crate::serde_snowflake;
 
 pub const DISPLAY_NAME_MAX_LEN: usize = 100;
@@ -22,6 +23,7 @@ pub const MEMBER_SEARCH_MAX_LEN: usize = 100;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileError {
     Validation(String),
+    Conflict(String),
     NotFound(String),
     Database(String),
 }
@@ -30,7 +32,7 @@ impl ProfileError {
     /// User-safe error message suitable for Discord responses (never leaks raw SQL / DB details).
     pub fn user_message(&self) -> String {
         match self {
-            Self::Validation(m) | Self::NotFound(m) => m.clone(),
+            Self::Validation(m) | Self::Conflict(m) | Self::NotFound(m) => m.clone(),
             Self::Database(_) => {
                 "A temporary database error occurred. Please try again in a moment.".to_string()
             }
@@ -41,7 +43,9 @@ impl ProfileError {
 impl std::fmt::Display for ProfileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Validation(m) | Self::NotFound(m) | Self::Database(m) => f.write_str(m),
+            Self::Validation(m) | Self::Conflict(m) | Self::NotFound(m) | Self::Database(m) => {
+                f.write_str(m)
+            }
         }
     }
 }
@@ -268,17 +272,96 @@ pub fn is_leap_year(year: i32) -> bool {
 
 const PROFILE_DATA_PAUSED_ERROR: &str = "Your community profile is currently paused by your privacy settings (Profile details). Re-enable Profile details via /privacy consent, /privacy opt-in, or Privacy Settings before editing your profile.";
 
+/// A tab with a blank draft can outlive the signed-in account or guild.
+pub(crate) fn empty_profile_version(guild_id: u64, user_id: u64) -> String {
+    format!("{:x}", Sha256::digest(format!("{guild_id}:{user_id}:new")))
+}
+
+/// A row's database transaction ID changes even when two edits happen during
+/// the same second. Keep it opaque and bind it to the original profile.
+async fn edit_version(
+    tx: &mut Transaction<'_, Postgres>,
+    guild_id: u64,
+    user_id: u64,
+) -> ProfileResult<(bool, String)> {
+    let revision: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, xmin::text FROM member_profiles WHERE guild_id = $1 AND user_id = $2",
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let exists = revision.is_some();
+    let version = match revision {
+        None => empty_profile_version(guild_id, user_id),
+        Some((id, xid)) => format!(
+            "{:x}",
+            Sha256::digest(format!("{guild_id}:{user_id}:{id}:{xid}"))
+        ),
+    };
+    Ok((exists, version))
+}
+
+async fn check_version(
+    tx: &mut Transaction<'_, Postgres>,
+    guild_id: u64,
+    user_id: u64,
+    expected: Option<&str>,
+) -> ProfileResult<()> {
+    if let Some(expected) = expected
+        && edit_version(tx, guild_id, user_id).await?.1 != expected
+    {
+        return Err(ProfileError::Conflict(
+            "Your profile changed since you opened it. Reopen the latest profile before making changes.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The same lock order is used by erasure, network changes, and privacy settings.
+async fn profile_access(
+    tx: &mut Transaction<'_, Postgres>,
+    guild_id: u64,
+    user_id: u64,
+) -> ProfileResult<(String, bool)> {
+    privacy::erasure::lock_member_privacy(tx, user_id).await?;
+    let scope = networks::resolve_privacy_scope_key_in_tx(tx, guild_id).await?;
+    let paused = privacy::restrictions::is_restricted_in_tx(tx, &scope, user_id, "profile_data")
+        .await
+        .map_err(|e| ProfileError::Database(e.to_string()))?;
+    Ok((scope, paused))
+}
+
 pub async fn upsert_profile(
     pool: &PgPool,
     guild_id: u64,
     user_id: u64,
     input: &UpsertMemberProfileInput,
 ) -> ProfileResult<MemberProfileRow> {
-    if is_restricted_for_guild_fail_closed(pool, guild_id, user_id, "profile_data").await {
-        return Err(ProfileError::Validation(
-            PROFILE_DATA_PAUSED_ERROR.to_string(),
-        ));
-    }
+    let saved = upsert_profile_checked(pool, guild_id, user_id, input, None).await?;
+    saved
+        .profile
+        .ok_or_else(|| ProfileError::Database("Missing saved profile".to_string()))
+}
+
+pub(crate) async fn upsert_profile_checked(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    input: &UpsertMemberProfileInput,
+    expected: Option<&str>,
+) -> ProfileResult<OwnerProfile> {
+    save_profile(pool, guild_id, user_id, input, expected, false).await
+}
+
+async fn save_profile(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    input: &UpsertMemberProfileInput,
+    expected: Option<&str>,
+    preserve_web_fields: bool,
+) -> ProfileResult<OwnerProfile> {
     let display_name = clean_opt_field(
         Some(&input.display_name),
         DISPLAY_NAME_MAX_LEN,
@@ -304,6 +387,14 @@ pub async fn upsert_profile(
         validate_birthday(input.birthday_month, input.birthday_day)?;
     let avatar_url = validate_https_avatar_url(input.avatar_url.as_deref())?;
 
+    let mut tx = pool.begin().await?;
+    let (scope, paused) = profile_access(&mut tx, guild_id, user_id).await?;
+    if paused {
+        return Err(ProfileError::Validation(
+            PROFILE_DATA_PAUSED_ERROR.to_string(),
+        ));
+    }
+    check_version(&mut tx, guild_id, user_id, expected).await?;
     let row: MemberProfileRow = sqlx::query_as(
         r#"
         INSERT INTO member_profiles (
@@ -316,10 +407,10 @@ pub async fn upsert_profile(
             pronouns = EXCLUDED.pronouns,
             bio = EXCLUDED.bio,
             location = EXCLUDED.location,
-            timezone = EXCLUDED.timezone,
+            timezone = CASE WHEN $11 THEN member_profiles.timezone ELSE EXCLUDED.timezone END,
             birthday_month = EXCLUDED.birthday_month,
             birthday_day = EXCLUDED.birthday_day,
-            avatar_url = EXCLUDED.avatar_url,
+            avatar_url = CASE WHEN $11 THEN member_profiles.avatar_url ELSE EXCLUDED.avatar_url END,
             updated_at = utc_now_iso()
         RETURNING
             id, guild_id, user_id, display_name, pronouns, bio, location, timezone,
@@ -336,10 +427,15 @@ pub async fn upsert_profile(
     .bind(birthday_month)
     .bind(birthday_day)
     .bind(&avatar_url)
-    .fetch_one(pool)
+    .bind(preserve_web_fields)
+    .fetch_one(&mut *tx)
     .await?;
 
-    Ok(row)
+    // Build the response before commit so a failed preference lookup cannot
+    // report a save failure after a successful write.
+    let owner = owner_snapshot(&mut tx, guild_id, user_id, &scope, false, Some(row)).await?;
+    tx.commit().await?;
+    Ok(owner)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -352,75 +448,87 @@ pub struct UpsertProfileModalInput {
     pub birthday_day: Option<i16>,
 }
 
-/// Partial upsert for Discord `/profile edit` modal submissions that atomically preserves
-/// existing `timezone` and `avatar_url` values (avoiding data loss on concurrent web edits
-/// or pre-modal read failures).
+/// Partial Discord modal edits must preserve the web-only timezone and avatar.
 pub async fn upsert_profile_modal_fields(
     pool: &PgPool,
     guild_id: u64,
     user_id: u64,
     input: &UpsertProfileModalInput,
 ) -> ProfileResult<MemberProfileRow> {
-    if is_restricted_for_guild_fail_closed(pool, guild_id, user_id, "profile_data").await {
+    upsert_profile_modal_checked(pool, guild_id, user_id, input, None).await
+}
+
+pub async fn upsert_profile_modal_checked(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    input: &UpsertProfileModalInput,
+    expected: Option<&str>,
+) -> ProfileResult<MemberProfileRow> {
+    let input = UpsertMemberProfileInput {
+        display_name: input.display_name.clone(),
+        pronouns: input.pronouns.clone(),
+        bio: input.bio.clone(),
+        location: input.location.clone(),
+        birthday_month: input.birthday_month,
+        birthday_day: input.birthday_day,
+        ..Default::default()
+    };
+    let saved = save_profile(pool, guild_id, user_id, &input, expected, true).await?;
+    saved
+        .profile
+        .ok_or_else(|| ProfileError::Database("Missing saved profile".to_string()))
+}
+
+/// A timezone command changes only that field. Clearing a timezone must never
+/// create a new profile, including when a simultaneous deletion finished first.
+pub async fn set_profile_timezone(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    default_name: &str,
+    timezone: Option<&str>,
+) -> ProfileResult<Option<String>> {
+    let validated = validate_optional_timezone_db(pool, timezone).await?;
+    let mut tx = pool.begin().await?;
+    let (_, paused) = profile_access(&mut tx, guild_id, user_id).await?;
+    if paused {
         return Err(ProfileError::Validation(
             PROFILE_DATA_PAUSED_ERROR.to_string(),
         ));
     }
-    let display_name = clean_opt_field(
-        Some(&input.display_name),
-        DISPLAY_NAME_MAX_LEN,
-        "Display name",
-        false,
-    )?
-    .ok_or_else(|| ProfileError::Validation("Display name is required.".to_string()))?;
-    let pronouns = clean_opt_field(
-        input.pronouns.as_deref(),
-        PRONOUNS_MAX_LEN,
-        "Pronouns",
-        false,
-    )?;
-    let bio = clean_opt_field(input.bio.as_deref(), BIO_MAX_LEN, "Bio", true)?;
-    let location = clean_opt_field(
-        input.location.as_deref(),
-        LOCATION_MAX_LEN,
-        "Location",
-        false,
-    )?;
-    let (birthday_month, birthday_day) =
-        validate_birthday(input.birthday_month, input.birthday_day)?;
-
-    let row: MemberProfileRow = sqlx::query_as(
-        r#"
-        INSERT INTO member_profiles (
-            guild_id, user_id, display_name, pronouns, bio, location, timezone,
-            birthday_month, birthday_day, avatar_url, updated_at
+    if let Some(tz) = &validated {
+        let name = clean_opt_field(
+            Some(default_name),
+            DISPLAY_NAME_MAX_LEN,
+            "Display name",
+            false,
+        )?
+        .ok_or_else(|| ProfileError::Validation("Display name is required.".to_string()))?;
+        sqlx::query(
+            "INSERT INTO member_profiles (guild_id, user_id, display_name, timezone)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (guild_id, user_id) DO UPDATE SET
+               timezone = EXCLUDED.timezone, updated_at = utc_now_iso()",
         )
-        VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, NULL, utc_now_iso())
-        ON CONFLICT (guild_id, user_id) DO UPDATE SET
-            display_name = EXCLUDED.display_name,
-            pronouns = EXCLUDED.pronouns,
-            bio = EXCLUDED.bio,
-            location = EXCLUDED.location,
-            birthday_month = EXCLUDED.birthday_month,
-            birthday_day = EXCLUDED.birthday_day,
-            updated_at = utc_now_iso()
-        RETURNING
-            id, guild_id, user_id, display_name, pronouns, bio, location, timezone,
-            birthday_month, birthday_day, avatar_url, created_at, updated_at
-        "#,
-    )
-    .bind(guild_id as i64)
-    .bind(user_id as i64)
-    .bind(&display_name)
-    .bind(&pronouns)
-    .bind(&bio)
-    .bind(&location)
-    .bind(birthday_month)
-    .bind(birthday_day)
-    .fetch_one(pool)
-    .await?;
-
-    Ok(row)
+        .bind(guild_id as i64)
+        .bind(user_id as i64)
+        .bind(name)
+        .bind(tz)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE member_profiles SET timezone = NULL, updated_at = utc_now_iso()
+             WHERE guild_id = $1 AND user_id = $2 AND timezone IS NOT NULL",
+        )
+        .bind(guild_id as i64)
+        .bind(user_id as i64)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(validated)
 }
 
 pub async fn get_profile(
@@ -428,9 +536,87 @@ pub async fn get_profile(
     guild_id: u64,
     user_id: u64,
 ) -> ProfileResult<Option<MemberProfileRow>> {
-    if is_restricted_for_guild_fail_closed(pool, guild_id, user_id, "profile_data").await {
-        return Ok(None);
-    }
+    let mut tx = pool.begin().await?;
+    let (_, paused) = profile_access(&mut tx, guild_id, user_id).await?;
+    let profile = if paused {
+        None
+    } else {
+        read_visible_profile(&mut tx, guild_id, user_id).await?
+    };
+    tx.commit().await?;
+    Ok(profile)
+}
+
+/// Keep existence and version information private to the owner, including
+/// while paused. No paused display fields are fetched from the database.
+#[derive(Debug)]
+pub struct OwnerProfile {
+    pub paused: bool,
+    pub birthday_opted_out: bool,
+    pub has_saved_profile: bool,
+    pub profile: Option<MemberProfileRow>,
+    pub edit_version: String,
+    pub shared_network_name: Option<String>,
+}
+
+pub async fn get_owner_profile(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+) -> ProfileResult<OwnerProfile> {
+    let mut tx = pool.begin().await?;
+    let (scope, paused) = profile_access(&mut tx, guild_id, user_id).await?;
+    let profile = if paused {
+        None
+    } else {
+        read_visible_profile(&mut tx, guild_id, user_id).await?
+    };
+    let owner = owner_snapshot(&mut tx, guild_id, user_id, &scope, paused, profile).await?;
+    tx.commit().await?;
+    Ok(owner)
+}
+
+async fn owner_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    guild_id: u64,
+    user_id: u64,
+    scope: &str,
+    paused: bool,
+    profile: Option<MemberProfileRow>,
+) -> ProfileResult<OwnerProfile> {
+    let birthday_opted_out =
+        privacy::restrictions::is_restricted_in_tx(tx, scope, user_id, "birthday_announcements")
+            .await
+            .map_err(|e| ProfileError::Database(e.to_string()))?;
+    let shared_network_name = if scope.starts_with("net:") {
+        Some(
+            sqlx::query_scalar::<_, String>(
+                "SELECT n.name FROM guilds g JOIN community_networks n ON n.id = g.network_id
+             WHERE g.guild_id = $1 AND n.share_privacy_preferences",
+            )
+            .bind(guild_id as i64)
+            .fetch_one(&mut **tx)
+            .await?,
+        )
+    } else {
+        None
+    };
+    let (has_saved_profile, edit_version) = edit_version(tx, guild_id, user_id).await?;
+    Ok(OwnerProfile {
+        paused,
+        birthday_opted_out,
+        has_saved_profile,
+        profile,
+        edit_version,
+        shared_network_name,
+    })
+}
+
+async fn read_visible_profile(
+    tx: &mut Transaction<'_, Postgres>,
+    guild_id: u64,
+    user_id: u64,
+) -> ProfileResult<Option<MemberProfileRow>> {
     let row: Option<MemberProfileRow> = sqlx::query_as(
         r#"
         SELECT
@@ -442,17 +628,30 @@ pub async fn get_profile(
     )
     .bind(guild_id as i64)
     .bind(user_id as i64)
-    .fetch_optional(pool)
+    .fetch_optional(&mut **tx)
     .await?;
     Ok(row)
 }
 
 pub async fn delete_profile(pool: &PgPool, guild_id: u64, user_id: u64) -> ProfileResult<bool> {
+    delete_profile_checked(pool, guild_id, user_id, None).await
+}
+
+pub async fn delete_profile_checked(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    expected: Option<&str>,
+) -> ProfileResult<bool> {
+    let mut tx = pool.begin().await?;
+    privacy::erasure::lock_member_privacy(&mut tx, user_id).await?;
+    check_version(&mut tx, guild_id, user_id, expected).await?;
     let res = sqlx::query("DELETE FROM member_profiles WHERE guild_id = $1 AND user_id = $2")
         .bind(guild_id as i64)
         .bind(user_id as i64)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(res.rows_affected() > 0)
 }
 
@@ -659,6 +858,19 @@ pub async fn find_unannounced_birthdays_for_date(
     privacy_scope_key: &str,
     local_date: NaiveDate,
 ) -> ProfileResult<Vec<MemberProfileRow>> {
+    Ok(birthday_candidates(pool, guild_id, privacy_scope_key, local_date, None).await?)
+}
+
+// Reuse the full eligibility criteria during the final claim. A member can
+// change their birthday, pause announcements or erase their profile while
+// we are verifying Discord membership for the initial list.
+pub(crate) async fn birthday_candidates(
+    executor: impl sqlx::PgExecutor<'_>,
+    guild_id: u64,
+    privacy_scope_key: &str,
+    local_date: NaiveDate,
+    batch: Option<&[i64]>,
+) -> sqlx::Result<Vec<MemberProfileRow>> {
     let month = local_date.month() as i16;
     let day = local_date.day() as i16;
     let include_leap_feb29 = month == 2 && day == 28 && !is_leap_year(local_date.year());
@@ -672,6 +884,7 @@ pub async fn find_unannounced_birthdays_for_date(
             mp.avatar_url, mp.created_at, mp.updated_at
         FROM member_profiles mp
         WHERE mp.guild_id = $1
+          AND ($7::bigint[] IS NULL OR mp.user_id = ANY($7))
           AND (
               (mp.birthday_month = $2 AND mp.birthday_day = $3)
               OR ($4 AND mp.birthday_month = 2 AND mp.birthday_day = 29)
@@ -718,7 +931,8 @@ pub async fn find_unannounced_birthdays_for_date(
     .bind(include_leap_feb29)
     .bind(&date_key)
     .bind(privacy_scope_key)
-    .fetch_all(pool)
+    .bind(batch)
+    .fetch_all(executor)
     .await?;
 
     Ok(rows)
@@ -869,6 +1083,14 @@ pub async fn count_profiles_summary(pool: &PgPool, guild_id: u64) -> ProfileResu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_profile_versions_follow_the_account_and_server() {
+        let token = empty_profile_version(1, 23);
+        assert_ne!(token, empty_profile_version(1, 24));
+        assert_ne!(token, empty_profile_version(2, 23));
+        assert_ne!(token, empty_profile_version(12, 3));
+    }
 
     #[test]
     fn birthday_validation_checks_month_lengths() {

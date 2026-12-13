@@ -567,3 +567,335 @@ async fn member_profiles_pii_protection_birthdays_leap_year_and_gdpr_lifecycle()
         .unwrap();
     assert_eq!(retention.scheduled_messages_pruned, 1);
 }
+
+#[tokio::test]
+async fn paused_owner_can_see_existence_and_delete_without_resuming_or_reading_profile() {
+    let pool = test_pool().await;
+    let state = test_state(pool.clone());
+    let uid = 777_100_041;
+    let cookie = create_signed_member_session_cookie(&state, "sess-prof-paused", uid, true).await;
+    let app = api::build_router(state);
+    let profile = |method: &'static str| {
+        Request::builder()
+            .method(method)
+            .uri("/api/member/profile")
+            .header(header::COOKIE, &cookie)
+            .header("x-requested-with", "fetch")
+            .body(Body::empty())
+            .unwrap()
+    };
+    db::profiles::upsert_profile(
+        &pool,
+        TEST_GUILD_ID,
+        uid,
+        &UpsertMemberProfileInput {
+            display_name: "For my eyes".into(),
+            location: Some("Secret city".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    db::privacy::add_restriction_for_guild(&pool, TEST_GUILD_ID, uid, "profile_data", None)
+        .await
+        .unwrap();
+    for expected_exists in [true, false] {
+        let resp = app.clone().oneshot(profile("GET")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["paused"], true);
+        assert_eq!(body["has_saved_profile"], expected_exists);
+        assert!(body["profile"].is_null());
+        assert!(!body.to_string().contains("Secret city"));
+        if expected_exists {
+            let resp = app.clone().oneshot(profile("DELETE")).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+    }
+}
+
+async fn profile_request(
+    app: &axum::Router,
+    cookie: &str,
+    method: &str,
+    query: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(format!("/api/member/profile{query}"))
+                .header(header::COOKIE, cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(if body.is_null() {
+                    Body::empty()
+                } else {
+                    Body::from(body.to_string())
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let json =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    (status, json)
+}
+
+#[tokio::test]
+async fn competing_web_and_discord_edits_do_not_overwrite_or_restore_deleted_profiles() {
+    use db::profiles::{ProfileError, UpsertProfileModalInput, set_profile_timezone};
+    use serde_json::{Value::Null, json};
+    let pool = test_pool().await;
+    let state = test_state(pool.clone());
+    let uid = 777_100_042;
+    let cookie = create_signed_member_session_cookie(&state, "profile-race", uid, true).await;
+    let app = api::build_router(state);
+
+    // Clearing a missing timezone should not create a community profile.
+    set_profile_timezone(&pool, TEST_GUILD_ID, uid, "Fallback", None)
+        .await
+        .unwrap();
+    let (status, initial) = profile_request(&app, &cookie, "GET", "", Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initial["user_id"], uid.to_string());
+    let empty_version = initial["edit_version"].as_str().unwrap();
+    assert_eq!(initial["has_saved_profile"], false);
+    let first = json!({"display_name":"Alice", "bio":"Saved", "edit_version":empty_version});
+    let (status, created) = profile_request(&app, &cookie, "PUT", "", first.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        profile_request(&app, &cookie, "PUT", "", first).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(created["user_id"], uid.to_string());
+    let revision = created["edit_version"].as_str().unwrap();
+    assert_ne!(revision, empty_version);
+
+    set_profile_timezone(&pool, TEST_GUILD_ID, uid, "Fallback", Some("UTC"))
+        .await
+        .unwrap();
+    let stale = json!({"display_name":"Stale", "edit_version":revision});
+    let (status, _) = profile_request(&app, &cookie, "PUT", "", stale).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = profile_request(
+        &app,
+        &cookie,
+        "DELETE",
+        &format!("?edit_version={revision}"),
+        Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, current) = profile_request(&app, &cookie, "GET", "", Null).await;
+    assert_eq!(current["profile"]["bio"], "Saved");
+    assert_eq!(current["profile"]["display_name"], "Alice");
+    assert_eq!(current["profile"]["timezone"], "UTC");
+    let revision = current["edit_version"].as_str().unwrap();
+    let (status, removed) = profile_request(
+        &app,
+        &cookie,
+        "DELETE",
+        &format!("?edit_version={revision}"),
+        Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removed["edit_version"], empty_version);
+    let result = db::profiles::upsert_profile_modal_checked(
+        &pool,
+        TEST_GUILD_ID,
+        uid,
+        &UpsertProfileModalInput {
+            display_name: "Stale".into(),
+            ..Default::default()
+        },
+        Some(revision),
+    )
+    .await;
+    assert!(matches!(result, Err(ProfileError::Conflict(_))));
+    assert!(
+        db::profiles::get_profile(&pool, TEST_GUILD_ID, uid)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn profile_shared_privacy_metadata_and_editability_follow_current_membership() {
+    use serde_json::{Value::Null, json};
+    let pool = test_pool().await;
+    let state = test_state(pool.clone());
+    let uid = 777_100_043;
+    db::guilds::upsert_guild(&pool, TEST_GUILD_ID, "Home", None, true)
+        .await
+        .unwrap();
+    let network = db::networks::create_network(
+        &pool,
+        &db::networks::CreateNetworkInput {
+            name: "Sister servers".into(),
+            slug: None,
+            description: String::new(),
+            share_tomato_economy: false,
+            share_privacy_preferences: true,
+            share_givebutter_supporters: false,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    db::guilds::set_guild_network(&pool, TEST_GUILD_ID, Some(network.id), false)
+        .await
+        .unwrap();
+    let cookie = create_signed_member_session_cookie(&state, "profile-member", uid, true).await;
+    let app = api::build_router(state);
+    let (status, saved) =
+        profile_request(&app, &cookie, "PUT", "", json!({"display_name":"Alice"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["is_guild_member"], true);
+    assert_eq!(saved["network_name"], "Sister servers");
+    assert_eq!(saved["privacy_scope_shared"], true);
+    db::sessions::upsert_session_guild_access(
+        &pool,
+        &db::sessions::hash_session_token("profile-member"),
+        TEST_GUILD_ID,
+        false,
+        false,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let (status, former) = profile_request(&app, &cookie, "GET", "", Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(former["is_guild_member"], false);
+    assert!(former["network_name"].is_null());
+    assert_eq!(former["privacy_scope_shared"], false);
+    let payload = json!({"display_name":"Stale", "birthday_month":4, "birthday_day":3});
+    assert_eq!(
+        profile_request(&app, &cookie, "PUT", "", payload).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        profile_request(&app, &cookie, "DELETE", "", Null).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn broken_birthday_settings_cannot_silently_allow_profile_updates() {
+    let pool = test_pool().await;
+    let state = test_state(pool.clone());
+    let uid = 777_100_044;
+    let cookie =
+        create_signed_member_session_cookie(&state, "profile-failed-settings", uid, true).await;
+    let app = api::build_router(state);
+    sqlx::query("ALTER TABLE profile_birthday_settings RENAME TO temporarily_missing_settings")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _) = profile_request(
+        &app,
+        &cookie,
+        "PUT",
+        "",
+        serde_json::json!({"display_name":"No change"}),
+    )
+    .await;
+    assert!(status.is_server_error());
+    assert!(
+        db::profiles::get_profile(&pool, TEST_GUILD_ID, uid)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn birthday_claim_rechecks_live_profile_opt_out_and_announcement_settings() {
+    use wlm_discord_bot::bot::announcements::claim_birthdays_batch_atomic;
+    let pool = test_pool().await;
+    let gid = TEST_GUILD_ID;
+    let settings = db::announcements::upsert_settings(
+        &pool,
+        gid,
+        &db::announcements::UpdateProfileBirthdaySettings {
+            scheduled_announcements_enabled: true,
+            birthday_announcements_enabled: true,
+            birthday_channel_id: Some(123_401),
+            guild_timezone: "UTC".into(),
+            birthday_announce_hour: 0,
+            birthday_message_template: "Happy birthday {mentions}!".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 2, 28).unwrap();
+    let batch = [
+        777_100_050,
+        777_100_051,
+        777_100_052,
+        777_100_053,
+        777_100_054,
+    ];
+    for uid in batch {
+        db::profiles::upsert_profile(
+            &pool,
+            gid,
+            uid,
+            &UpsertMemberProfileInput {
+                display_name: format!("Member {uid}"),
+                birthday_month: Some(2),
+                birthday_day: Some(29),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    db::privacy::add_restriction_for_guild(&pool, gid, batch[0], "birthday_announcements", None)
+        .await
+        .unwrap();
+    db::privacy::add_restriction_for_guild(&pool, gid, batch[1], "profile_data", None)
+        .await
+        .unwrap();
+    db::profiles::delete_profile(&pool, gid, batch[2])
+        .await
+        .unwrap();
+    db::profiles::upsert_profile(
+        &pool,
+        gid,
+        batch[3],
+        &UpsertMemberProfileInput {
+            display_name: "Changed date".into(),
+            birthday_month: Some(3),
+            birthday_day: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut old = settings.clone();
+    old.birthday_channel_id = Some(123_402);
+    assert!(
+        claim_birthdays_batch_atomic(&pool, gid, &batch, today, &old, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let claimed = claim_birthdays_batch_atomic(&pool, gid, &batch, today, &settings, true)
+        .await
+        .unwrap();
+    assert_eq!(claimed, vec![batch[4]]);
+    assert!(
+        claim_birthdays_batch_atomic(&pool, gid, &batch, today, &settings, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

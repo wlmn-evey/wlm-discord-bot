@@ -1122,6 +1122,11 @@ async fn chaos_08_game_09_persisted_duel_escrows_recover_on_startup_and_honor_gd
     // 3. Mid-duel GDPR erasure deletes `tomato_duel_escrows`, `tomato_splatted_states` (capturing
     //    `splatted_guilds` for post-commit role removal), and erased user's `tomato_stats`:
     //    settling or refunding afterward MUST NOT resurrect `tomato_stats`!
+    let survivor_balance = db::tomato::get_stats(&pool, &scope, USER_A)
+        .await
+        .unwrap()
+        .unwrap()
+        .coins;
     let DuelEscrowResult::Escrowed(Some(eid3)) =
         db::tomato::escrow_duel_wager_persisted(&pool, &scope, GUILD_A, USER_A, USER_B, 100)
             .await
@@ -1187,6 +1192,15 @@ async fn chaos_08_game_09_persisted_duel_escrows_recover_on_startup_and_honor_gd
             .is_none()
     );
     assert!(!db::tomato::refund_duel_escrow(&pool, eid3).await.unwrap());
+    assert_eq!(
+        db::tomato::get_stats(&pool, &scope, USER_A)
+            .await
+            .unwrap()
+            .unwrap()
+            .coins,
+        survivor_balance,
+        "The other player must get their stake back exactly once"
+    );
     assert!(
         db::tomato::get_stats(&pool, &scope, USER_B)
             .await

@@ -865,15 +865,34 @@ async fn priv04_erasure_and_export_completeness() {
         .await
         .unwrap();
 
+    db::moderation::record_action(
+        &pool,
+        GUILD_A,
+        "note",
+        Some(TARGET_UID),
+        None,
+        STAFF_ERASED_UID,
+        "Historical confidential note",
+    )
+    .await
+    .unwrap();
+    db::moderation::record_action(
+        &pool,
+        GUILD_A,
+        "note_deleted",
+        Some(TARGET_UID),
+        None,
+        STAFF_ERASED_UID,
+        "Historical deleted note",
+    )
+    .await
+    .unwrap();
+
     // 1. Verify Export Completeness (scoped to GUILD_A and platform-wide)
     let scope_a = PrivacyScope::for_guild(&pool, GUILD_A).await.unwrap();
     let export_a = db::privacy::export_member_data_scoped(&pool, TARGET_UID, &scope_a)
         .await
         .unwrap();
-    assert_eq!(
-        export_a.sections["levels_and_approval"][0]["notes"],
-        "Legacy member note PII"
-    );
     assert_eq!(
         export_a.sections["channel_flag_reports"]
             .as_array()
@@ -896,6 +915,19 @@ async fn priv04_erasure_and_export_completeness() {
     let export_all = db::privacy::export_member_data(&pool, TARGET_UID)
         .await
         .unwrap();
+    for export in [&export_a, &export_all] {
+        let user = &export.sections["levels_and_approval"][0];
+        assert!(user.get("xp").is_some());
+        assert!(user.get("notes").is_none());
+        let exported = serde_json::to_string(&export.sections).unwrap();
+        for private in [
+            "Legacy member note PII",
+            "Historical confidential note",
+            "Historical deleted note",
+        ] {
+            assert!(!exported.contains(private));
+        }
+    }
     let exported_mg = export_all.sections["sessions"][0]["manageable_guilds_json"]
         .as_str()
         .expect("platform export must include manageable_guilds_json");
@@ -1184,12 +1216,23 @@ async fn priv07_guild_self_erasure_preserves_caller_member_session_and_strips_st
     let router = api::build_router(state.clone());
 
     // 1. Guild-scoped self-erasure via web API
+    let (preview_status, _, preview) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/member/privacy/delete?guild_id={GUILD_A}"),
+        Some(&caller_cookie),
+        Some(json!({ "confirm": false, "scope": "guild" })),
+    )
+    .await;
+    assert_eq!(preview_status, StatusCode::OK, "{preview}");
     let (st_del, hdrs_del, del_json) = send_json(
         &router,
         Method::POST,
         &format!("/api/member/privacy/delete?guild_id={GUILD_A}"),
         Some(&caller_cookie),
-        Some(json!({ "confirm": true, "scope": "guild" })),
+        Some(
+            json!({ "confirm": true, "scope": "guild", "preview_token":preview["preview_token"] }),
+        ),
     )
     .await;
     assert_eq!(st_del, StatusCode::OK, "body={del_json}");
@@ -1243,13 +1286,32 @@ async fn priv07_guild_self_erasure_preserves_caller_member_session_and_strips_st
     .await;
     assert_eq!(st_admin, StatusCode::FORBIDDEN);
 
+    let (replay_status, _, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/member/privacy/delete?guild_id={GUILD_A}"),
+        Some(&caller_cookie),
+        Some(json!({"confirm":true,"scope":"guild","preview_token":preview["preview_token"]})),
+    )
+    .await;
+    assert_eq!(replay_status, StatusCode::CONFLICT);
+
     // 2. All-servers self-erasure deletes the session and returns session_cleared = true + removal cookie!
+    let (preview_status, _, preview) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/member/privacy/delete?guild_id={GUILD_A}"),
+        Some(&caller_cookie),
+        Some(json!({ "confirm": false, "scope": "all" })),
+    )
+    .await;
+    assert_eq!(preview_status, StatusCode::OK, "{preview}");
     let (st_all, hdrs_all, all_json) = send_json(
         &router,
         Method::POST,
         &format!("/api/member/privacy/delete?guild_id={GUILD_A}"),
         Some(&caller_cookie),
-        Some(json!({ "confirm": true, "scope": "all" })),
+        Some(json!({ "confirm": true, "scope": "all", "preview_token":preview["preview_token"] })),
     )
     .await;
     assert_eq!(st_all, StatusCode::OK, "body={all_json}");
@@ -1345,6 +1407,7 @@ async fn chaos01_and_chaos09_erased_appeals_coi_ui_loop_and_tempban_nul() {
     )
     .await;
     assert_eq!(st_my, StatusCode::OK, "body={my_json}");
+    assert_eq!(my_json["guild_id"], GUILD_A.to_string());
     let case_entry = my_json["cases"]
         .as_array()
         .unwrap()
@@ -1488,7 +1551,39 @@ async fn chaos06_ask_mod_closed_on_erasure_and_blocks_post_erasure_ingestion() {
     )
     .await
     .unwrap();
+    assert!(outcome.discord_cleanup_pending);
+    let jobs: Vec<(String, i64)> =
+        sqlx::query_as("SELECT kind, target_id FROM privacy_discord_cleanup WHERE guild_id = $1")
+            .bind(GUILD_A as i64)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        jobs,
+        vec![("ask_thread".to_owned(), THREAD_ID as i64)],
+        "A missing bot must leave a durable thread job and skip native member messages"
+    );
     assert_eq!(outcome.closed_ask_mod_threads, vec![(GUILD_A, THREAD_ID)]);
+
+    // A Discord send that started earlier can finish after the deletion. Its
+    // receipt must create a durable, deduplicated card job without copying text.
+    for _ in 0..2 {
+        db::ask_mod::set_starter_message(&pool, GUILD_A, inq.id, 888_002)
+            .await
+            .unwrap();
+    }
+    let delayed: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT kind, target_id, source_id FROM privacy_discord_cleanup
+         WHERE guild_id = $1 AND kind = 'moderator_message'",
+    )
+    .bind(GUILD_A as i64)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        delayed,
+        vec![("moderator_message".to_owned(), 888_002, inq.id)]
+    );
 
     let closed_inq = db::ask_mod::get_inquiry(&pool, GUILD_A, inq.id)
         .await

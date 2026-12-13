@@ -27,6 +27,13 @@ data/
 *.sqlite-wal
 *.sqlite-shm
 wlm-backup-*.json
+*.dump
+
+# VPS deployment state
+.deploy.lock
+.verified-recovery
+.last-good-tag
+.previous-good-tag
 
 # TLS & private keys
 *.pem

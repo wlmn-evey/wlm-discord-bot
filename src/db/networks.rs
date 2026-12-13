@@ -636,6 +636,44 @@ pub async fn resolve_privacy_scope_key(pool: &PgPool, guild_id: u64) -> sqlx::Re
     }
 }
 
+/// Resolve the write scope without falling back to a cached/default guild on read failure.
+/// Follow set_guild_network's network-before-guild lock order. Hold the shared locks
+/// through commit so a split or merge cannot strand the change on a former key.
+pub async fn resolve_privacy_scope_key_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    guild_id: u64,
+) -> sqlx::Result<String> {
+    let gid = guild_id as i64;
+    let peek: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT network_id FROM guilds WHERE guild_id = $1")
+            .bind(gid)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let network_key = if let Some(Some(network_id)) = peek {
+        let shared: bool = sqlx::query_scalar(
+            "SELECT share_privacy_preferences FROM community_networks WHERE id = $1 FOR SHARE",
+        )
+        .bind(network_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        shared.then(|| network_scope_key(network_id))
+    } else {
+        None
+    };
+    let locked: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT network_id FROM guilds WHERE guild_id = $1 FOR SHARE")
+            .bind(gid)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if locked != peek {
+        return Err(sqlx::Error::Protocol(
+            "Guild network changed during privacy update. Please retry.".into(),
+        ));
+    }
+    // As with resolve_privacy_scope_key, legacy standalone guilds may have no registry row.
+    Ok(network_key.unwrap_or_else(|| guild_scope_key(guild_id)))
+}
+
 /// Resolve the active Tomato Game scope key inside an existing transaction.
 pub(crate) async fn resolve_tomato_scope_key_in_tx(
     tx: &mut Transaction<'_, Postgres>,

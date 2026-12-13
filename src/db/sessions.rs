@@ -532,13 +532,22 @@ pub async fn upsert_session_guild_access(
         INSERT INTO session_guild_access (
             session_id, guild_id, is_admin, is_moderator, is_welcome_wagon, is_guild_member, updated_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, utc_now_iso())
+        SELECT $1, $2, $3, $4, $5, $6, utc_now_iso()
+        WHERE NOT EXISTS (
+            SELECT 1 FROM session_guild_access
+            WHERE session_id = $1 AND guild_id = $2 AND is_admin = $3 AND is_moderator = $4
+              AND is_welcome_wagon = $5 AND is_guild_member = $6
+        )
         ON CONFLICT (session_id, guild_id) DO UPDATE SET
             is_admin = EXCLUDED.is_admin,
             is_moderator = EXCLUDED.is_moderator,
             is_welcome_wagon = EXCLUDED.is_welcome_wagon,
             is_guild_member = EXCLUDED.is_guild_member,
             updated_at = utc_now_iso()
+        WHERE (session_guild_access.is_admin, session_guild_access.is_moderator,
+               session_guild_access.is_welcome_wagon, session_guild_access.is_guild_member)
+              IS DISTINCT FROM
+              (EXCLUDED.is_admin, EXCLUDED.is_moderator, EXCLUDED.is_welcome_wagon, EXCLUDED.is_guild_member)
         "#,
     )
     .bind(hashed_session_id)

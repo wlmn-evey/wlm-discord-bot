@@ -91,7 +91,7 @@ export function AskModCloseModal({ inquiry, busy, onCancel, onSubmit }) {
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className="relative z-10 bg-card border border-line rounded-2xl max-w-lg w-full overflow-hidden focus:outline-none"
+        className="relative z-10 bg-card border border-line rounded-2xl max-w-lg w-full max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain [overflow-wrap:anywhere] focus:outline-none"
         style={{ boxShadow: 'var(--shadow-dialog)' }}
       >
         <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-line bg-card">
@@ -147,13 +147,17 @@ export function AskModCloseModal({ inquiry, busy, onCancel, onSubmit }) {
             <label htmlFor="askmod-close-summary" className="block text-xs font-semibold text-ink-secondary mb-1.5">
               Closing summary (optional)
             </label>
+            <p id="askmod-close-audience" className="text-xs text-ink-secondary mb-2">
+              Members can read this in the thread and may receive it by DM. Use the staff-only note for private details.
+            </p>
             <textarea
+              aria-describedby="askmod-close-audience"
               id="askmod-close-summary"
               rows={3}
               maxLength={1000}
               value={summary}
               onChange={(e) => setSummary(e.target.value)}
-              placeholder="Posted inside the thread (and sent via DM if close DMs are enabled)..."
+              placeholder="Summarize the outcome for the member..."
               className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
             />
           </div>
@@ -199,6 +203,7 @@ export function AskModDetailModal({
   const dialogRef = useRef(null);
   const pageReqRef = useRef(0);
   const [replyText, setReplyText] = useState('');
+  const replyAttempt = useRef(null);
   const [internalNote, setInternalNote] = useState('');
   const [earlierMessages, setEarlierMessages] = useState([]);
   const [laterMessages, setLaterMessages] = useState([]);
@@ -213,8 +218,9 @@ export function AskModDetailModal({
   // Only reset the reply draft when switching to a different inquiry, so saving
   // an internal note never wipes out an in-progress reply.
   useEffect(() => {
+    replyAttempt.current = null;
     setReplyText('');
-  }, [inquiry?.id]);
+  }, [inquiry?.id, inquiry?.guild_id]);
 
   useEffect(() => {
     setInternalNote(inquiry?.internal_note || '');
@@ -235,7 +241,9 @@ export function AskModDetailModal({
     for (const m of [...earlierMessages, ...baseMessages, ...laterMessages]) {
       if (!seen.has(m.id)) {
         seen.add(m.id);
-        combined.push(m);
+        combined.push(String(m.author_id) === '0'
+          ? { id: m.id, created_at: m.created_at, is_staff: m.is_staff, erased: true }
+          : m);
       }
     }
     return combined;
@@ -299,6 +307,7 @@ export function AskModDetailModal({
     }
   };
 
+  const erased = String(inquiry.author_id) === '0';
   const isActive = inquiry.status === 'open' || inquiry.status === 'claimed';
   const claimedByMe =
     currentUserId && inquiry.claimed_by && String(inquiry.claimed_by) === String(currentUserId);
@@ -307,9 +316,17 @@ export function AskModDetailModal({
   const handleReplySubmit = async (e) => {
     e.preventDefault();
     const trimmed = replyText.trim();
-    if (!trimmed) return;
-    const ok = await onReply(inquiry.id, trimmed);
-    if (ok) {
+    if (!trimmed || busy) return;
+    // Reuse one random token for retries of the same draft, never persist the draft.
+    if (replyAttempt.current?.text !== trimmed) {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      const token = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+      replyAttempt.current = { text: trimmed, token };
+    }
+    const attempt = replyAttempt.current;
+    const ok = await onReply(inquiry.id, trimmed, attempt.token);
+    if (ok && attempt === replyAttempt.current) {
+      replyAttempt.current = null;
       setReplyText('');
     }
   };
@@ -331,7 +348,7 @@ export function AskModDetailModal({
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className="relative z-10 bg-card border border-line rounded-2xl max-w-3xl w-full max-h-[92vh] flex flex-col overflow-hidden focus:outline-none"
+        className="relative z-10 bg-card border border-line rounded-2xl max-w-3xl w-full max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain [overflow-wrap:anywhere] focus:outline-none"
         style={{ boxShadow: 'var(--shadow-dialog)' }}
       >
         {/* Header */}
@@ -353,16 +370,17 @@ export function AskModDetailModal({
               )}
             </div>
             <h3 id="askmod-detail-title" className="font-display text-lg font-bold text-ink break-words">
-              {inquiry.subject}
+              {erased ? 'Erased thread' : inquiry.subject}
             </h3>
             <div className="flex flex-wrap items-center gap-3 text-xs text-ink-muted">
               <button
                 type="button"
+                disabled={erased}
                 onClick={() => onOpenDossier(inquiry.author_id)}
-                className="inline-flex items-center gap-1 text-accent-ink hover:underline font-semibold"
+                className="inline-flex items-center gap-1 text-accent-ink enabled:hover:underline disabled:text-ink-muted font-semibold"
               >
                 <UserCircleIcon className="h-4 w-4" aria-hidden="true" />
-                {inquiry.author_name}
+                {erased ? 'Deleted member' : inquiry.author_name}
               </button>
               {inquiry.author_active_warnings > 0 && (
                 <span className="inline-flex items-center gap-1 text-ochre-ink font-semibold font-mono tabular-nums">
@@ -381,6 +399,12 @@ export function AskModDetailModal({
                   </span>
                 </>
               )}
+              {inquiry.sla_delivery_status === 'failed' && (
+                <span role="status">SLA alert delivery failed. The bot retries while this inquiry is open and unclaimed. Check its alert channel permissions.</span>
+              )}
+              {inquiry.sla_delivery_status === 'unconfirmed' && (
+                <span role="status">SLA alert delivery unconfirmed. Check the alert channel in Discord before posting another reminder.</span>
+              )}
               {inquiry.sla_reminded_at && (
                 <>
                   <span>·</span>
@@ -389,7 +413,7 @@ export function AskModDetailModal({
                   </span>
                 </>
               )}
-              {safeThreadUrl && (
+              {!erased && safeThreadUrl && (
                 <>
                   <span>·</span>
                   <a
@@ -416,6 +440,12 @@ export function AskModDetailModal({
           </button>
         </div>
 
+        {erased ? (
+          <p className="p-5 text-sm text-ink-secondary">
+            This thread was erased and cannot be reopened.
+          </p>
+        ) : (
+          <>
         {/* Action Bar */}
         <div className="flex flex-wrap items-center gap-2 px-5 py-3 bg-inset/40 border-b border-line">
           {isActive ? (
@@ -423,7 +453,7 @@ export function AskModDetailModal({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => onClaimToggle(inquiry.id, !claimedByMe)}
+                onClick={() => onClaimToggle(inquiry.id, !claimedByMe, inquiry.claimed_by)}
                 className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent-soft hover:bg-accent-soft-hover text-accent-ink border border-accent-border disabled:opacity-50"
               >
                 <HandRaisedIcon className="h-4 w-4" aria-hidden="true" />
@@ -451,7 +481,7 @@ export function AskModDetailModal({
         </div>
 
         {/* Transcript & Staff Controls */}
-        <div className="overflow-y-auto divide-y divide-line flex-1 bg-card">
+        <div className="divide-y divide-line bg-card">
           {inquiry.close_summary && (
             <div className="bg-sage-bg px-5 py-3.5 text-xs text-sage-ink">
               <strong className="font-semibold">Closing Summary:</strong> {inquiry.close_summary}
@@ -495,7 +525,7 @@ export function AskModDetailModal({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold text-ink">{m.author_name}</span>
+                      <span className="font-semibold text-ink">{m.deleted_at || m.erased ? 'Deleted message' : m.author_name}</span>
                       {m.is_staff ? (
                         <span className="px-1.5 py-0.5 rounded bg-accent-soft text-accent-ink border border-accent-border text-[10px] font-semibold">
                           Staff
@@ -517,12 +547,12 @@ export function AskModDetailModal({
                       <TimeDisplay value={m.created_at} />
                     </span>
                   </div>
-                  {m.content && (
+                  {!m.deleted_at && m.content && (
                     <p className="text-sm text-ink whitespace-pre-wrap break-words leading-relaxed">
                       {m.content}
                     </p>
                   )}
-                  {(m.attachments || []).length > 0 && (
+                  {!m.deleted_at && (m.attachments || []).length > 0 && (
                     <div className="flex flex-wrap gap-2 mt-2">
                       {m.attachments.map((att, idx) => {
                         const attHref = safeHttpsUrl(att.url);
@@ -583,6 +613,7 @@ export function AskModDetailModal({
                   rows={3}
                   maxLength={2000}
                   value={replyText}
+                  disabled={busy}
                   onChange={(e) => setReplyText(e.target.value)}
                   placeholder="Write a moderator reply. It posts straight into the private Discord thread under your staff name..."
                   className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
@@ -616,6 +647,7 @@ export function AskModDetailModal({
               rows={2}
               maxLength={1500}
               value={internalNote}
+              disabled={busy}
               onChange={(e) => setInternalNote(e.target.value)}
               placeholder="Handoff notes, context for other mods, or links to related incidents..."
               className="w-full rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
@@ -632,6 +664,8 @@ export function AskModDetailModal({
             </div>
           </div>
         </div>
+          </>
+        )}
       </div>
       </div>
     </ModalPortal>

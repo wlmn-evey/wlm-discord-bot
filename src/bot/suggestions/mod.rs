@@ -288,7 +288,7 @@ fn should_run_debounced_suggestion_vote_sync(guild_id: u64, suggestion_id: i64) 
     true
 }
 
-fn suggestion_sync_lock_for(guild_id: u64, suggestion_id: i64) -> Arc<Mutex<()>> {
+pub(crate) fn suggestion_sync_lock_for(guild_id: u64, suggestion_id: i64) -> Arc<Mutex<()>> {
     let map = SUGGESTION_SYNC_LOCKS.get_or_init(DashMap::new);
     if map.len() > 1_024 {
         map.retain(|_, v| Arc::strong_count(v) > 1);
@@ -525,7 +525,7 @@ async fn sync_suggestion_board_post_mode(
     else {
         return (None, false);
     };
-    if !is_public_status(&suggestion.status) {
+    if suggestion.author_id <= 0 || !is_public_status(&suggestion.status) {
         return (Some(suggestion), false);
     }
 

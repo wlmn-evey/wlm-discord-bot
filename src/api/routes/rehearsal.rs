@@ -22,7 +22,8 @@ use serenity::model::guild::{GuildMemberFlags, Role};
 use serenity::model::id::{ChannelId, EmojiId, GuildId, RoleId, UserId};
 use serenity::model::permissions::Permissions;
 use serenity::small_fixed_array::FixedString;
-use tracing::{info, warn};
+use sha2::{Digest, Sha256};
+use tracing::info;
 
 use crate::api::auth::{AdminAuth, ApiError};
 use crate::bot::approval::{
@@ -95,6 +96,7 @@ pub struct RehearsalReadinessDto {
 
 #[derive(Debug, Serialize)]
 pub struct RehearsalStatusResponse {
+    pub review_version: String,
     pub guild_id: String,
     pub rehearsal_mode: bool,
     pub rehearsal_started_at: Option<String>,
@@ -376,6 +378,10 @@ pub struct RehearsalEventsResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GoLiveRequest {
+    #[serde(default)]
+    pub review_version: Option<String>,
+    #[serde(default)]
+    pub acknowledge_sweep_warnings: bool,
     #[serde(default = "default_true")]
     pub apply_staged: bool,
     #[serde(default)]
@@ -397,8 +403,9 @@ pub struct GoLiveStepResultDto {
     pub id: String,
     pub action_type: String,
     pub label: String,
-    pub status: String, // "applied" | "reused_existing" | "failed" | "skipped"
+    pub status: String, // "applied" | "reused_existing" | "failed" | "needs_review"
     pub resource_id: Option<String>,
+    pub panel_message_id: Option<String>,
     pub setting_key: Option<String>,
     pub message: String,
 }
@@ -728,10 +735,12 @@ pub async fn get_rehearsal_status(
     State(state): State<AppState>,
 ) -> Result<Json<RehearsalStatusResponse>, ApiError> {
     let gid = staff.require_guild_id()?;
-    let gcfg = state.guild_config(gid).await;
+    let gcfg = db::guilds::load_resolved_guild_config(&state.pool, &state.config, gid)
+        .await
+        .map_err(|err| internal_db_error("load_rehearsal_review_config", err))?;
 
     let (staged_rows, shadow_summary) = tokio::join!(
-        db::rehearsal::list_staged_actions(&state.pool, gid, Some("staged")),
+        db::rehearsal::list_staged_actions(&state.pool, gid, Some("pending")),
         db::rehearsal::summarize_shadow_events(&state.pool, gid),
     );
     let staged_actions: Vec<StagedActionDto> = staged_rows
@@ -758,6 +767,7 @@ pub async fn get_rehearsal_status(
     let readiness = compute_readiness_summary(&state, gid, &gcfg, &staged_actions).await;
 
     Ok(Json(RehearsalStatusResponse {
+        review_version: plan_version(gid, &gcfg, &staged_actions, &readiness)?,
         guild_id: gid.to_string(),
         rehearsal_mode: gcfg.rehearsal_mode,
         rehearsal_started_at: gcfg.rehearsal_started_at.clone(),
@@ -768,6 +778,27 @@ pub async fn get_rehearsal_status(
         shadow_summary,
         readiness,
     }))
+}
+
+// Exclude the observation clock and log feed, but include full action payloads,
+// warning details and the current rehearsal session, even when IDs are unchanged.
+fn plan_version(
+    gid: u64,
+    config: &ResolvedGuildConfig,
+    actions: &[StagedActionDto],
+    readiness: &RehearsalReadinessDto,
+) -> Result<String, ApiError> {
+    let bytes = serde_json::to_vec(&(
+        gid,
+        config.rehearsal_mode,
+        &config.rehearsal_started_at,
+        config.approval_member_role_id,
+        config.approval_unapproved_role_id,
+        actions,
+        readiness,
+    ))
+    .map_err(|err| internal_db_error("rehearsal_review_version", err))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 async fn compute_readiness_summary(
@@ -950,7 +981,8 @@ async fn compute_readiness_summary(
     } else {
         (
             "warn",
-            "Instant grandfathering cutoff will be set automatically on Go Live.".to_string(),
+            "Review the instant grandfathering option before enabling automated handling."
+                .to_string(),
         )
     };
     checks.push(ReadinessCheckDto {
@@ -961,15 +993,27 @@ async fn compute_readiness_summary(
     });
 
     // Fast zero-write sweep dry-run to surface circuit-breaker warnings on status readiness.
-    if bot_connected
-        && let Ok(sim) =
-            run_sweep_simulation(state, gid, gcfg, &SimulateSweepsRequest::default()).await
-    {
-        if let Some(ref reason) = sim.pronoun_enforcement.circuit_breaker_reason {
-            circuit_breaker_warnings.push(format!("Pronoun enforcement: {reason}"));
-        }
-        if let Some(ref reason) = sim.missed_join_reconcile.circuit_breaker_reason {
-            circuit_breaker_warnings.push(format!("Missed-join reconcile: {reason}"));
+    if bot_connected {
+        match run_sweep_simulation(state, gid, gcfg, &SimulateSweepsRequest::default()).await {
+            Ok(sim) => {
+                if let Some(ref reason) = sim.pronoun_enforcement.circuit_breaker_reason {
+                    circuit_breaker_warnings.push(format!(
+                        "Pronoun enforcement ({} potential reversals): {reason}",
+                        sim.pronoun_enforcement.would_revert_count
+                    ));
+                }
+                if let Some(ref reason) = sim.missed_join_reconcile.circuit_breaker_reason {
+                    let missed = &sim.missed_join_reconcile;
+                    circuit_breaker_warnings.push(format!("Missed-join reconcile ({} potentially unapproved, {} auto-approved): {reason}",
+                        missed.would_assign_unapproved, missed.would_auto_approve));
+                }
+            }
+            Err(_) => checks.push(ReadinessCheckDto {
+                key: "sweep_preview".into(),
+                label: "Automated actions".into(),
+                status: "block".into(),
+                detail: "Sweep preview unavailable. Refresh before applying the plan.".into(),
+            }),
         }
     }
 
@@ -996,6 +1040,7 @@ pub async fn set_rehearsal_mode_api(
     Json(payload): Json<SetRehearsalModeRequest>,
 ) -> Result<Json<SetRehearsalModeResponse>, ApiError> {
     let gid = staff.require_guild_id()?;
+    let _guard = lock_rehearsal_plan(&state, gid).await?;
 
     let updated = db::settings::set_rehearsal_mode(&state.pool, gid, payload.enabled)
         .await
@@ -1063,7 +1108,7 @@ pub async fn list_rehearsal_staged_api(
     State(state): State<AppState>,
 ) -> Result<Json<StagedActionsListResponse>, ApiError> {
     let gid = staff.require_guild_id()?;
-    let rows = db::rehearsal::list_staged_actions(&state.pool, gid, Some("staged"))
+    let rows = db::rehearsal::list_staged_actions(&state.pool, gid, Some("pending"))
         .await
         .map_err(|err| internal_db_error("list_staged_actions", err))?;
     let staged_actions: Vec<StagedActionDto> =
@@ -1149,9 +1194,10 @@ pub async fn create_rehearsal_staged_api(
         ));
     }
 
+    let _guard = lock_rehearsal_plan(&state, gid).await?;
     let gcfg = state.guild_config(gid).await;
     let snap = load_readonly_guild_snapshot(&state, gid).await;
-    let existing_staged = db::rehearsal::list_staged_actions(&state.pool, gid, Some("staged"))
+    let existing_staged = db::rehearsal::list_staged_actions(&state.pool, gid, Some("pending"))
         .await
         .map_err(|err| internal_db_error("list_staged_actions", err))?;
 
@@ -1647,29 +1693,45 @@ pub async fn create_rehearsal_staged_api(
                 let cat_name = validate_channel_name(&cat_spec.name)
                     .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
                 let cat_slug = normalize_entity_slug(&cat_name);
-                // Reuse existing live Discord category or existing staged category with same slug.
-                if !cat_slug.is_empty()
-                    && let Some(ref s) = snap
-                    && let Some(existing_cat) = s.channels.values().find(|c| {
-                        c.base.kind == ChannelType::Category
-                            && normalize_entity_slug(&c.base.name) == cat_slug
-                    })
-                {
-                    effective_parent_id = Some(existing_cat.id.get().to_string());
-                    parent_name = Some(existing_cat.base.name.to_string());
-                } else if !cat_slug.is_empty()
-                    && let Some((existing_stg_id, existing_stg_name)) = staged_cats_by_id
-                        .iter()
-                        .find(|(_, cname)| normalize_entity_slug(cname) == cat_slug)
-                {
-                    effective_parent_id = Some(synthetic_staged_id(existing_stg_id));
-                    parent_name = Some(existing_stg_name.clone());
+                let cat_preset = if cat_spec.private_to_staff {
+                    "staff_only"
                 } else {
-                    let cat_preset = if cat_spec.private_to_staff {
-                        "staff_only"
-                    } else {
-                        "public_chat"
-                    };
+                    "public_chat"
+                };
+                // Keep the category's intended overwrites in the plan so Go Live can
+                // verify any same-name Discord category before using it as the parent.
+                let mut matches = existing_staged.iter().filter(|item| {
+                    item.action_type == "create_category"
+                        && normalize_entity_slug(&item.display_name) == cat_slug
+                });
+                if let Some(category) = matches.next() {
+                    let plan: serde_json::Value = serde_json::from_str(&category.payload_json)
+                        .map_err(|_| {
+                            ApiError::new(
+                                StatusCode::CONFLICT,
+                                "The staged category has an unreadable plan.",
+                            )
+                        })?;
+                    let planned_staff: HashSet<&str> = plan["staff_role_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| id.as_str())
+                        .collect();
+                    let requested_staff: HashSet<&str> =
+                        raw_staff_roles.iter().map(String::as_str).collect();
+                    if matches.next().is_some()
+                        || plan["privacy_preset"].as_str() != Some(cat_preset)
+                        || (cat_spec.private_to_staff && planned_staff != requested_staff)
+                    {
+                        return Err(ApiError::new(
+                            StatusCode::CONFLICT,
+                            "Review the same-name category in Staged Plan before using it as a parent.",
+                        ));
+                    }
+                    effective_parent_id = Some(synthetic_staged_id(&category.id));
+                    parent_name = Some(category.display_name.clone());
+                } else {
                     let staff_labels: Vec<String> = raw_staff_roles
                         .iter()
                         .map(|r| resolve_role_label(r, &live_roles, &staged_roles_by_id))
@@ -2013,7 +2075,12 @@ pub async fn create_rehearsal_staged_api(
                     s.channels
                         .get(&ChannelId::new(cid))
                         .map(|c| format!("#{}", c.base.name))
-                        .unwrap_or_else(|| format!("#{cid}"))
+                        .ok_or_else(|| {
+                            ApiError::new(
+                                StatusCode::BAD_REQUEST,
+                                "Select a panel channel in this server.",
+                            )
+                        })?
                 } else {
                     format!("#{cid}")
                 }
@@ -2098,6 +2165,7 @@ pub async fn delete_rehearsal_staged_item_api(
             "Invalid staged action ID.",
         ));
     }
+    let _guard = lock_rehearsal_plan(&state, gid).await?;
     let deleted = db::rehearsal::delete_staged_action(&state.pool, gid, trimmed)
         .await
         .map_err(|err| internal_db_error("delete_staged_action", err))?;
@@ -2115,6 +2183,7 @@ pub async fn clear_rehearsal_staged_api(
     State(state): State<AppState>,
 ) -> Result<Json<DeleteRehearsalResponse>, ApiError> {
     let gid = staff.require_guild_id()?;
+    let _guard = lock_rehearsal_plan(&state, gid).await?;
     let deleted = db::rehearsal::clear_staged_actions(&state.pool, gid)
         .await
         .map_err(|err| internal_db_error("clear_staged_actions", err))?;
@@ -3802,24 +3871,66 @@ pub async fn execute_rehearsal_go_live_api(
     Json(payload): Json<GoLiveRequest>,
 ) -> Result<Json<GoLiveResponse>, ApiError> {
     let gid = actor.require_guild_id()?;
+    let _guard = lock_rehearsal_plan(&state, gid).await?;
+    let pending = db::rehearsal::list_staged_actions(&state.pool, gid, Some("pending"))
+        .await
+        .map_err(|err| internal_db_error("list_staged_actions", err))?;
+    if pending
+        .iter()
+        .any(|r| matches!(r.status.as_str(), "applying" | "needs_review"))
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "A previous Discord action has an unconfirmed outcome. Check Discord, then remove that item in Staged Plan before continuing.",
+        ));
+    }
+    let config = db::guilds::load_resolved_guild_config(&state.pool, &state.config, gid)
+        .await
+        .map_err(|err| internal_db_error("load_rehearsal_review_config", err))?;
+    let actions: Vec<_> = pending.iter().cloned().map(StagedActionDto::from).collect();
+    let readiness = compute_readiness_summary(&state, gid, &config, &actions).await;
+    let current_version = plan_version(gid, &config, &actions, &readiness)?;
+    if payload.review_version.as_deref() != Some(current_version.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "The plan or readiness checks changed. Refresh and review the current plan before applying it.",
+        ));
+    }
+    if readiness.checks.iter().any(|check| check.status == "block") {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Resolve the readiness blockers before applying the plan.",
+        ));
+    }
+    if !readiness.circuit_breaker_warnings.is_empty() && !payload.acknowledge_sweep_warnings {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Review and acknowledge the automated action warnings first.",
+        ));
+    }
     let mut staged_map = db::rehearsal::list_applied_resource_map(&state.pool, gid)
         .await
         .map_err(|err| internal_db_error("list_applied_resource_map", err))?;
 
     let mut staged_to_apply: Vec<StagedActionRow> = if payload.apply_staged {
-        let all_pending = db::rehearsal::list_staged_actions(&state.pool, gid, Some("staged"))
-            .await
-            .map_err(|err| internal_db_error("list_staged_actions", err))?;
+        let all_pending = pending;
         match payload.staged_ids.as_ref() {
             Some(ids) => {
                 let wanted: HashSet<String> = ids
                     .iter()
                     .map(|s| strip_staged_prefix(s).to_string())
                     .collect();
-                all_pending
+                let selected: Vec<_> = all_pending
                     .into_iter()
                     .filter(|r| wanted.contains(&r.id))
-                    .collect()
+                    .collect();
+                if selected.len() != ids.len() {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "A selected step is missing or duplicated. Review the current plan.",
+                    ));
+                }
+                selected
             }
             None => all_pending,
         }
@@ -3827,12 +3938,22 @@ pub async fn execute_rehearsal_go_live_api(
         Vec::new()
     };
 
-    // Strict dependency order: create_category -> create_role -> create_channel -> post_panel
-    staged_to_apply.sort_by(|a, b| {
-        dependency_rank(&a.action_type)
-            .cmp(&dependency_rank(&b.action_type))
-            .then_with(|| a.created_at.cmp(&b.created_at))
-            .then_with(|| a.id.cmp(&b.id))
+    // Categories with role overwrites must wait for their staged roles.
+    staged_to_apply.sort_by_cached_key(|item| {
+        if item.action_type == "create_category"
+            && serde_json::from_str::<serde_json::Value>(&item.payload_json)
+                .ok()
+                .and_then(|plan| {
+                    plan["staff_role_ids"]
+                        .as_array()
+                        .map(|ids| ids.iter().filter_map(|v| v.as_str()).any(is_staged_id))
+                })
+                .unwrap_or(false)
+        {
+            (1, true)
+        } else {
+            (dependency_rank(&item.action_type), false)
+        }
     });
 
     let mut steps: Vec<GoLiveStepResultDto> = Vec::with_capacity(staged_to_apply.len());
@@ -3846,22 +3967,62 @@ pub async fn execute_rehearsal_go_live_api(
         );
 
         for item in staged_to_apply {
+            let claimed = db::rehearsal::claim_staged_action(&state.pool, gid, &item.id)
+                .await
+                .map_err(|e| internal_db_error("claim_staged_action", e))?;
+            if !claimed {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "The staged plan changed. Refresh and review it before continuing.",
+                ));
+            }
             let step_res = execute_single_staged_action(
                 &state,
                 gid,
-                &actor,
                 &mut ctx,
                 &item,
-                &mut staged_map,
+                &staged_map,
                 &audit_reason,
             )
             .await;
-
-            if step_res.status == "failed" {
+            let success = matches!(step_res.status.as_str(), "applied" | "reused_existing");
+            db::rehearsal::mark_staged_action_outcome(
+                &state.pool,
+                gid,
+                &item.id,
+                &step_res.status,
+                step_res.resource_id.as_deref(),
+                step_res.panel_message_id.as_deref(),
+                (!success).then_some(step_res.message.as_str()),
+            )
+            .await
+            .map_err(|e| internal_db_error("record_go_live_outcome", e))?;
+            if success {
+                if let Some(id) = step_res
+                    .resource_id
+                    .as_ref()
+                    .and_then(|id| id.parse::<u64>().ok())
+                {
+                    staged_map.insert(item.id.clone(), id);
+                    staged_map.insert(synthetic_staged_id(&item.id), id);
+                }
+            } else {
                 failed_count += 1;
             }
             steps.push(step_res);
         }
+    }
+
+    if failed_count == 0
+        && (payload.run_instant_cutoff || payload.disable_rehearsal_mode || payload.complete_setup)
+        && db::rehearsal::has_unresolved_go_live(&state.pool, gid)
+            .await
+            .map_err(|e| internal_db_error("check_unresolved_go_live", e))?
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Retry or remove failed steps in Staged Plan before completing the handoff.",
+        ));
     }
 
     // Optional instant grandfathering cutoff (`set_cutoff_only`).
@@ -3874,11 +4035,15 @@ pub async fn execute_rehearsal_go_live_api(
         let resolved_unapp_role =
             resolve_snowflake_or_staged(payload.unapproved_role_id.as_deref(), &staged_map)
                 .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
-        let current_policy = state
-            .guild_config(gid)
-            .await
-            .approval_existing_member_policy
-            .clone();
+        let guild_config = state.guild_config(gid).await;
+        let prior_cutoff = guild_config.approval_grandfathered_before.as_deref();
+        let session_start = parse_rfc3339_utc(guild_config.rehearsal_started_at.as_deref());
+        let cutoff_this_session = prior_cutoff.filter(|_| {
+            parse_rfc3339_utc(prior_cutoff)
+                .zip(session_start)
+                .is_some_and(|(cutoff, start)| cutoff >= start)
+        });
+        let current_policy = &guild_config.approval_existing_member_policy;
         let cutoff_policy = if current_policy == "audit_only" {
             "new_joins_only"
         } else {
@@ -3891,27 +4056,28 @@ pub async fn execute_rehearsal_go_live_api(
             &actor,
             resolved_member_role,
             resolved_unapp_role,
-            None,
+            cutoff_this_session,
             true,
             cutoff_policy,
+            payload.disable_rehearsal_mode,
+            payload.complete_setup,
         )
         .await?;
         cutoff_before = Some(outcome.cutoff_before);
         marked_approved_count = outcome.marked_approved_count;
     }
 
-    // Disable rehearsal mode & mark setup complete only when all staged steps succeeded.
-    if failed_count == 0 {
-        if payload.disable_rehearsal_mode {
-            let _ = db::settings::set_rehearsal_mode(&state.pool, gid, false)
-                .await
-                .map_err(|err| internal_db_error("set_rehearsal_mode", err))?;
-        }
-        if payload.complete_setup {
-            db::guilds::mark_setup_completed(&state.pool, gid)
-                .await
-                .map_err(|err| internal_db_error("mark_setup_completed", err))?;
-        }
+    // A cutoff already commits these settings in the same transaction as approvals.
+    if failed_count == 0 && !payload.run_instant_cutoff {
+        db::onboarding::backfill::commit_handoff(
+            &state.pool,
+            gid,
+            None,
+            payload.disable_rehearsal_mode,
+            payload.complete_setup,
+        )
+        .await
+        .map_err(|err| internal_db_error("commit_go_live", err))?;
         state.invalidate_guild_config(gid);
     }
 
@@ -3965,13 +4131,147 @@ pub async fn execute_rehearsal_go_live_api(
     }))
 }
 
+async fn lock_rehearsal_plan(state: &AppState, gid: u64) -> Result<sqlx::PgConnection, ApiError> {
+    db::rehearsal::try_lock_plan(&state.pool, gid)
+        .await
+        .map_err(|e| internal_db_error("lock_rehearsal_plan", e))?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "Another Go Live operation is in progress. Refresh once it finishes.",
+            )
+        })
+}
+
+fn same_overwrites(actual: &[PermissionOverwrite], expected: &[PermissionOverwrite]) -> bool {
+    actual.len() == expected.len() && expected.iter().all(|overwrite| actual.contains(overwrite))
+}
+
+fn panel_failure(mut step: GoLiveStepResultDto, error: &anyhow::Error) -> GoLiveStepResultDto {
+    // These helpers load panel data first, then return the Discord message directly.
+    // Database preparation failures and definite client rejections can be retried safely.
+    if error.downcast_ref::<sqlx::Error>().is_some() {
+        step.status = "failed".into();
+        step.message =
+            "Could not load the starter panel data. Retry when the database is available.".into();
+        return step;
+    }
+    let rejected = matches!(error.downcast_ref::<serenity::Error>(), Some(serenity::Error::Http(e)) if e.status_code().is_some_and(|s| s.is_client_error()));
+    step.status = if rejected { "failed" } else { "needs_review" }.into();
+    step.message = if rejected {
+        format!("Discord rejected the panel: {error}")
+    } else {
+        format!(
+            "Panel delivery is unconfirmed. Check Discord before removing and restaging this step. {error}"
+        )
+    };
+    step
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_staged_resource(
+    state: &AppState,
+    gid: u64,
+    ctx: &LiveOnboardingGuildContext,
+    item: &StagedActionRow,
+    id: u64,
+    status: &str,
+    post_panel: bool,
+    label: &str,
+) -> GoLiveStepResultDto {
+    let mut step = GoLiveStepResultDto {
+        id: item.id.clone(),
+        action_type: item.action_type.clone(),
+        label: label.to_owned(),
+        status: "failed".into(),
+        resource_id: Some(id.to_string()),
+        panel_message_id: None,
+        setting_key: item.setting_key.clone(),
+        message: String::new(),
+    };
+    // A retry can now resume the settings bind against this exact Discord resource.
+    if let Err(err) = db::rehearsal::mark_staged_action_outcome(
+        &state.pool,
+        gid,
+        &item.id,
+        "binding",
+        step.resource_id.as_deref(),
+        None,
+        None,
+    )
+    .await
+    {
+        step.message = format!("Could not checkpoint Discord resource {id}: {err}");
+        return step;
+    }
+    if let Some(key) = item.setting_key.as_deref() {
+        let bound = if item.action_type == "create_role" {
+            bind_role_to_setting(state, gid, key, id).await
+        } else {
+            bind_channel_to_setting(state, gid, key, id).await
+        };
+        match bound {
+            Ok(true) => {}
+            Ok(false) => {
+                step.message = format!("Unrecognized setting {key} for Discord resource {id}.");
+                return step;
+            }
+            Err(err) => {
+                step.message = format!(
+                    "Could not bind {key} to Discord resource {id}: {}",
+                    err.message
+                );
+                return step;
+            }
+        }
+    }
+    if post_panel {
+        if let Err(err) = db::rehearsal::mark_staged_action_outcome(
+            &state.pool,
+            gid,
+            &item.id,
+            "applying",
+            step.resource_id.as_deref(),
+            None,
+            None,
+        )
+        .await
+        {
+            step.message = format!("Could not reserve the starter panel for channel {id}: {err}");
+            return step;
+        }
+        match post_starter_panel_for_purpose(
+            &ctx.handle.http,
+            state,
+            gid,
+            &ctx.guild_name,
+            ChannelId::new(id),
+            &item.purpose,
+        )
+        .await
+        {
+            Ok(message_id) => step.panel_message_id = message_id.map(|v| v.to_string()),
+            Err(err) => return panel_failure(step, &err),
+        }
+    }
+    step.status = status.into();
+    step.message = format!(
+        "{} {label}.",
+        if status == "applied" {
+            "Created"
+        } else {
+            "Reused"
+        }
+    );
+    step
+}
+
 async fn execute_single_staged_action(
     state: &AppState,
     gid: u64,
-    actor: &crate::api::auth::StaffSession,
     ctx: &mut LiveOnboardingGuildContext,
     item: &StagedActionRow,
-    staged_map: &mut HashMap<String, u64>,
+    staged_map: &HashMap<String, u64>,
     audit_reason: &str,
 ) -> GoLiveStepResultDto {
     let payload: serde_json::Value =
@@ -3988,10 +4288,26 @@ async fn execute_single_staged_action(
         label: label.clone(),
         status: "failed".to_string(),
         resource_id: None,
+        panel_message_id: None,
         setting_key: item.setting_key.clone(),
         message: msg,
     };
 
+    let discord_failure = |err: &serenity::Error| {
+        let mut outcome = fail(format!("Discord could not complete this step: {err}"));
+        if !matches!(err, serenity::Error::Http(e) if e.status_code().is_some_and(|s| s.is_client_error()))
+        {
+            outcome.status = "needs_review".into();
+            outcome.message = format!(
+                "Discord delivery is unconfirmed. Check Discord before removing and restaging this step. {err}"
+            );
+        }
+        outcome
+    };
+    let known_resource = item
+        .applied_resource_id
+        .as_deref()
+        .and_then(|id| id.parse::<u64>().ok());
     match item.action_type.as_str() {
         "create_category" => {
             let name = payload
@@ -4001,78 +4317,16 @@ async fn execute_single_staged_action(
             let clean_name = match validate_channel_name(name) {
                 Ok(n) => n,
                 Err(msg) => {
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(msg),
-                    )
-                    .await;
                     return fail(msg.to_string());
                 }
             };
             let slug = normalize_entity_slug(&clean_name);
-            if !slug.is_empty()
-                && let Some(existing) = ctx.channels.values().find(|c| {
-                    c.base.kind == ChannelType::Category
-                        && normalize_entity_slug(&c.base.name) == slug
-                })
-            {
-                let res_id = existing.id.get();
-                let res_str = res_id.to_string();
-                staged_map.insert(synthetic_staged_id(&item.id), res_id);
-                staged_map.insert(item.id.clone(), res_id);
-                let _ = db::rehearsal::mark_staged_action_outcome(
-                    &state.pool,
-                    gid,
-                    &item.id,
-                    "reused_existing",
-                    Some(&res_str),
-                    None,
-                )
-                .await;
-                return GoLiveStepResultDto {
-                    id: item.id.clone(),
-                    action_type: item.action_type.clone(),
-                    label,
-                    status: "reused_existing".to_string(),
-                    resource_id: Some(res_str),
-                    setting_key: item.setting_key.clone(),
-                    message: format!("Reused existing category '{}'.", existing.base.name),
-                };
-            }
-
             if !(ctx.bot_guild_perms.administrator()
                 || ctx.bot_guild_perms.contains(Permissions::MANAGE_CHANNELS))
             {
                 let msg = "Bot needs Manage Channels permission to create category.".to_string();
-                let _ = db::rehearsal::mark_staged_action_outcome(
-                    &state.pool,
-                    gid,
-                    &item.id,
-                    "failed",
-                    None,
-                    Some(&msg),
-                )
-                .await;
                 return fail(msg);
             }
-            if ctx.channels.len() + 1 > MAX_GUILD_CHANNELS {
-                let msg = format!("Server is at Discord's {MAX_GUILD_CHANNELS}-channel limit.");
-                let _ = db::rehearsal::mark_staged_action_outcome(
-                    &state.pool,
-                    gid,
-                    &item.id,
-                    "failed",
-                    None,
-                    Some(&msg),
-                )
-                .await;
-                return fail(msg);
-            }
-
             let private_to_staff = payload.get("private_to_staff").and_then(|v| v.as_bool())
                 == Some(true)
                 || payload
@@ -4086,7 +4340,11 @@ async fn execute_single_staged_action(
                 "public_chat"
             };
             let gcfg = state.guild_config(gid).await;
-            let staff_roles = resolve_staff_role_ids_for_apply(&payload, &gcfg, ctx, staged_map);
+            let staff_roles =
+                match resolve_staff_role_ids_for_apply(&payload, &gcfg, ctx, staged_map) {
+                    Ok(ids) => ids,
+                    Err(msg) => return fail(msg),
+                };
             let ows = match build_channel_provision_overwrites(
                 gid,
                 ctx.bot_uid.get(),
@@ -4101,15 +4359,6 @@ async fn execute_single_staged_action(
             ) {
                 Ok(o) => o,
                 Err(msg) => {
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(msg),
-                    )
-                    .await;
                     return fail(msg.to_string());
                 }
             };
@@ -4119,15 +4368,45 @@ async fn execute_single_staged_action(
                 "Bot needs Manage Roles to apply category privacy overwrites.",
             ) {
                 let msg = err.message.clone();
-                let _ = db::rehearsal::mark_staged_action_outcome(
-                    &state.pool,
-                    gid,
-                    &item.id,
-                    "failed",
-                    None,
-                    Some(&msg),
-                )
-                .await;
+                return fail(msg);
+            }
+
+            let mut matches = ctx.channels.values().filter(|channel| {
+                channel.base.kind == ChannelType::Category
+                    && normalize_entity_slug(&channel.base.name) == slug
+            });
+            if !payload
+                .get("allow_duplicate")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                && !slug.is_empty()
+                && let Some(existing) = matches.next()
+            {
+                if matches.next().is_some() {
+                    return fail("Multiple categories match this name. Select a category explicitly in Setup or stage a unique name.".into());
+                }
+                if existing.parent_id.is_some()
+                    || !same_overwrites(&existing.permission_overwrites, &ows)
+                {
+                    return fail("A same-name category has different privacy settings. Review it in Discord or stage a different name.".into());
+                }
+                let res_id = existing.id.get();
+                let res_str = res_id.to_string();
+
+                return GoLiveStepResultDto {
+                    id: item.id.clone(),
+                    action_type: item.action_type.clone(),
+                    label,
+                    status: "reused_existing".to_string(),
+                    resource_id: Some(res_str),
+                    panel_message_id: None,
+                    setting_key: item.setting_key.clone(),
+                    message: format!("Reused existing category '{}'.", existing.base.name),
+                };
+            }
+
+            if ctx.channels.len() + 1 > MAX_GUILD_CHANNELS {
+                let msg = format!("Server is at Discord's {MAX_GUILD_CHANNELS}-channel limit.");
                 return fail(msg);
             }
 
@@ -4142,40 +4421,19 @@ async fn execute_single_staged_action(
                     let res_id = created.id.get();
                     let res_str = res_id.to_string();
                     ctx.channels.insert(created.id, created);
-                    staged_map.insert(synthetic_staged_id(&item.id), res_id);
-                    staged_map.insert(item.id.clone(), res_id);
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "applied",
-                        Some(&res_str),
-                        None,
-                    )
-                    .await;
+
                     GoLiveStepResultDto {
                         id: item.id.clone(),
                         action_type: item.action_type.clone(),
                         label,
                         status: "applied".to_string(),
                         resource_id: Some(res_str),
+                        panel_message_id: None,
                         setting_key: item.setting_key.clone(),
                         message: format!("Created category '{clean_name}'."),
                     }
                 }
-                Err(err) => {
-                    let msg = format!("Discord rejected category creation: {err}");
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
-                    fail(msg)
-                }
+                Err(err) => discord_failure(&err),
             }
         }
 
@@ -4187,15 +4445,6 @@ async fn execute_single_staged_action(
             let clean_name = match validate_role_name(raw_name) {
                 Ok(n) => n,
                 Err(msg) => {
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(msg),
-                    )
-                    .await;
                     return fail(msg.to_string());
                 }
             };
@@ -4218,41 +4467,6 @@ async fn execute_single_staged_action(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            // Auto-reuse existing role on duplicate collision unless allow_duplicate=true.
-            if !allow_duplicate
-                && let Some(existing) = ctx
-                    .roles
-                    .values()
-                    .find(|r| r.id.get() != gid && r.name.trim().eq_ignore_ascii_case(&clean_name))
-            {
-                let res_id = existing.id.get();
-                let res_str = res_id.to_string();
-                let existing_name = existing.name.to_string();
-                staged_map.insert(synthetic_staged_id(&item.id), res_id);
-                staged_map.insert(item.id.clone(), res_id);
-                if let Some(ref sk) = item.setting_key {
-                    let _ = bind_role_to_setting(state, gid, sk, res_id).await;
-                }
-                let _ = db::rehearsal::mark_staged_action_outcome(
-                    &state.pool,
-                    gid,
-                    &item.id,
-                    "reused_existing",
-                    Some(&res_str),
-                    None,
-                )
-                .await;
-                return GoLiveStepResultDto {
-                    id: item.id.clone(),
-                    action_type: item.action_type.clone(),
-                    label,
-                    status: "reused_existing".to_string(),
-                    resource_id: Some(res_str),
-                    setting_key: item.setting_key.clone(),
-                    message: format!("Reused existing role @{existing_name} and bound setting."),
-                };
-            }
-
             let actor_access = evaluate_actor_role_access(
                 ctx.actor_is_local_bypass,
                 ctx.actor_is_bot_owner,
@@ -4262,6 +4476,61 @@ async fn execute_single_staged_action(
             );
             let bot_can_manage_roles = ctx.bot_guild_perms.administrator()
                 || ctx.bot_guild_perms.contains(Permissions::MANAGE_ROLES);
+            let existing = if let Some(id) = known_resource {
+                let Some(role) = ctx.roles.get(&RoleId::new(id)) else {
+                    return fail("The previously created role no longer exists. Remove this step and stage a replacement.".into());
+                };
+                Some(role)
+            } else if allow_duplicate {
+                None
+            } else {
+                let mut matches = ctx.roles.values().filter(|r| {
+                    r.id.get() != gid && r.name.trim().eq_ignore_ascii_case(&clean_name)
+                });
+                let first = matches.next();
+                if matches.next().is_some() {
+                    return fail("Multiple roles match this name. Select a role explicitly in Setup or stage a unique name.".into());
+                }
+                first
+            };
+            if let Some(role) = existing {
+                let rank = (role.position, std::cmp::Reverse(role.id.get()));
+                if !actor_access.actor_can_manage_roles
+                    || !bot_can_manage_roles
+                    || role.managed()
+                    || !role.permissions.is_empty()
+                    || ctx.bot_top_rank.is_none_or(|top| rank >= top)
+                    || (!actor_access.actor_unrestricted
+                        && ctx.actor_top_rank.is_none_or(|top| rank >= top))
+                {
+                    return fail("The existing role has different permissions or is outside the actor or bot role hierarchy. Review it in Discord or stage a different name.".into());
+                }
+                if matches!(
+                    item.setting_key.as_deref(),
+                    Some(
+                        "approval_unapproved_role_id"
+                            | "approval_member_role_id"
+                            | "welcome_new_in_town_role_id"
+                    )
+                ) && let Err(err) = super::onboarding_setup::validate_onboarding_role_binding(
+                    ctx,
+                    role,
+                    state.guild_config(gid).await.as_ref(),
+                ) {
+                    return fail(err.message);
+                }
+                return finish_staged_resource(
+                    state,
+                    gid,
+                    ctx,
+                    item,
+                    role.id.get(),
+                    "reused_existing",
+                    false,
+                    &label,
+                )
+                .await;
+            }
             let role_req = CreateRoleRequest {
                 name: clean_name.clone(),
                 color: Some(color),
@@ -4281,15 +4550,6 @@ async fn execute_single_staged_action(
             ) {
                 Ok(v) => v,
                 Err((_, msg)) => {
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
                     return fail(msg);
                 }
             };
@@ -4346,49 +4606,11 @@ async fn execute_single_staged_action(
                     }
 
                     let res_id = created.id.get();
-                    let res_str = res_id.to_string();
                     ctx.roles.insert(created.id, created);
-                    staged_map.insert(synthetic_staged_id(&item.id), res_id);
-                    staged_map.insert(item.id.clone(), res_id);
-
-                    if let Some(ref sk) = item.setting_key
-                        && let Err(err) = bind_role_to_setting(state, gid, sk, res_id).await
-                    {
-                        warn!(guild_id = gid, setting_key = %sk, error = %err.message, "Failed binding role setting on Go Live");
-                    }
-
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "applied",
-                        Some(&res_str),
-                        None,
-                    )
-                    .await;
-                    GoLiveStepResultDto {
-                        id: item.id.clone(),
-                        action_type: item.action_type.clone(),
-                        label,
-                        status: "applied".to_string(),
-                        resource_id: Some(res_str),
-                        setting_key: item.setting_key.clone(),
-                        message: format!("Created role @{} cleanly.", validated.name),
-                    }
+                    finish_staged_resource(state, gid, ctx, item, res_id, "applied", false, &label)
+                        .await
                 }
-                Err(err) => {
-                    let msg = format!("Discord rejected creating role: {err}");
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
-                    fail(msg)
-                }
+                Err(err) => discord_failure(&err),
             }
         }
 
@@ -4400,15 +4622,6 @@ async fn execute_single_staged_action(
             let clean_name = match validate_channel_name(raw_name) {
                 Ok(n) => n,
                 Err(msg) => {
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(msg),
-                    )
-                    .await;
                     return fail(msg.to_string());
                 }
             };
@@ -4419,15 +4632,6 @@ async fn execute_single_staged_action(
             let kind = match parse_provision_channel_kind(raw_kind) {
                 Ok(k) => k,
                 Err(msg) => {
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(msg),
-                    )
-                    .await;
                     return fail(msg.to_string());
                 }
             };
@@ -4440,114 +4644,150 @@ async fn execute_single_staged_action(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            // Auto-reuse existing channel on normalized slug + kind collision unless allow_duplicate=true.
-            let slug = normalize_entity_slug(&clean_name);
-            if !allow_duplicate
-                && !slug.is_empty()
-                && let Some(existing) = ctx
-                    .channels
-                    .values()
-                    .find(|c| c.base.kind == kind && normalize_entity_slug(&c.base.name) == slug)
-            {
-                let res_id = existing.id.get();
-                let res_str = res_id.to_string();
-                let existing_name = existing.base.name.to_string();
-                staged_map.insert(synthetic_staged_id(&item.id), res_id);
-                staged_map.insert(item.id.clone(), res_id);
-                if let Some(ref sk) = item.setting_key {
-                    let _ = bind_channel_to_setting(state, gid, sk, res_id).await;
-                }
-                if post_initial_panel && kind == ChannelType::Text {
-                    let _ = post_starter_panel_for_purpose(
-                        &ctx.handle.http,
-                        state,
-                        gid,
-                        &ctx.guild_name,
-                        existing.id,
-                        &item.purpose,
-                    )
-                    .await;
-                }
-                let _ = db::rehearsal::mark_staged_action_outcome(
-                    &state.pool,
-                    gid,
-                    &item.id,
-                    "reused_existing",
-                    Some(&res_str),
-                    None,
-                )
-                .await;
-                return GoLiveStepResultDto {
-                    id: item.id.clone(),
-                    action_type: item.action_type.clone(),
-                    label,
-                    status: "reused_existing".to_string(),
-                    resource_id: Some(res_str),
-                    setting_key: item.setting_key.clone(),
-                    message: format!("Reused existing channel #{existing_name} and bound setting."),
-                };
-            }
-
             if kind == ChannelType::Forum && !ctx.has_community {
                 let msg = "Forum channel requires Discord Community to be enabled.".to_string();
-                let _ = db::rehearsal::mark_staged_action_outcome(
-                    &state.pool,
-                    gid,
-                    &item.id,
-                    "failed",
-                    None,
-                    Some(&msg),
-                )
-                .await;
                 return fail(msg);
             }
             if !(ctx.bot_guild_perms.administrator()
                 || ctx.bot_guild_perms.contains(Permissions::MANAGE_CHANNELS))
             {
                 let msg = "Bot needs Manage Channels permission to create channel.".to_string();
-                let _ = db::rehearsal::mark_staged_action_outcome(
-                    &state.pool,
-                    gid,
-                    &item.id,
-                    "failed",
-                    None,
-                    Some(&msg),
-                )
-                .await;
                 return fail(msg);
             }
-            if ctx.channels.len() + 1 > MAX_GUILD_CHANNELS {
-                let msg = format!("Server is at Discord's {MAX_GUILD_CHANNELS}-channel limit.");
-                let _ = db::rehearsal::mark_staged_action_outcome(
-                    &state.pool,
-                    gid,
-                    &item.id,
-                    "failed",
-                    None,
-                    Some(&msg),
-                )
-                .await;
-                return fail(msg);
-            }
-
             let resolved_parent_id = match resolve_snowflake_or_staged(
                 payload.get("parent_id").and_then(|v| v.as_str()),
                 staged_map,
             ) {
                 Ok(pid) => pid,
                 Err(msg) => {
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
                     return fail(msg);
                 }
             };
+            let gcfg = state.guild_config(gid).await;
+            let staff_roles =
+                match resolve_staff_role_ids_for_apply(&payload, &gcfg, ctx, staged_map) {
+                    Ok(ids) => ids,
+                    Err(msg) => return fail(msg),
+                };
+            let unapproved_role_id = match resolve_snowflake_or_staged(
+                payload.get("unapproved_role_id").and_then(|v| v.as_str()),
+                staged_map,
+            ) {
+                Ok(v) => v.or(gcfg.approval_unapproved_role_id),
+                Err(msg) => {
+                    return fail(msg);
+                }
+            };
+
+            let member_role_id = match resolve_snowflake_or_staged(
+                payload.get("member_role_id").and_then(|v| v.as_str()),
+                staged_map,
+            ) {
+                Ok(v) => v.or(gcfg.approval_member_role_id),
+                Err(msg) => {
+                    return fail(msg);
+                }
+            };
+
+            let privacy_preset = payload
+                .get("privacy_preset")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_privacy_preset_for_purpose(&item.purpose));
+
+            if privacy_preset.eq_ignore_ascii_case("waiting_room_gated")
+                && [unapproved_role_id, member_role_id]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| id == gid || !ctx.roles.contains_key(&RoleId::new(id)))
+            {
+                return fail("A role used by the waiting-room permissions is unavailable. Review the staged plan.".into());
+            }
+
+            let parent_ows =
+                if let Some(parent_id) = resolved_parent_id {
+                    match ctx.channels.get(&ChannelId::new(parent_id)) {
+                        Some(parent) if parent.base.kind == ChannelType::Category => {
+                            Some(parent.permission_overwrites.as_slice())
+                        }
+                        _ => return fail(
+                            "The staged parent category is unavailable. Review the staged plan."
+                                .into(),
+                        ),
+                    }
+                } else {
+                    None
+                };
+            let ows = match build_channel_provision_overwrites(
+                gid,
+                ctx.bot_uid.get(),
+                &item.purpose,
+                kind,
+                privacy_preset,
+                &staff_roles,
+                unapproved_role_id,
+                member_role_id,
+                parent_ows,
+                ctx.bot_guild_perms,
+            ) {
+                Ok(o) => o,
+                Err(msg) => {
+                    return fail(msg.to_string());
+                }
+            };
+            if let Err(err) = verify_channel_overwrite_guards(
+                ctx,
+                &ows,
+                "Bot needs Manage Roles and required channel permissions to apply privacy overwrites.",
+            ) {
+                let msg = err.message.clone();
+                return fail(msg);
+            }
+
+            let slug = normalize_entity_slug(&clean_name);
+            let existing = if let Some(id) = known_resource {
+                let Some(channel) = ctx.channels.get(&ChannelId::new(id)) else {
+                    return fail("The previously created channel no longer exists. Remove this step and stage a replacement.".into());
+                };
+                Some(channel)
+            } else if allow_duplicate || slug.is_empty() {
+                None
+            } else {
+                let mut matches = ctx
+                    .channels
+                    .values()
+                    .filter(|c| c.base.kind == kind && normalize_entity_slug(&c.base.name) == slug);
+                let first = matches.next();
+                if matches.next().is_some() {
+                    return fail("Multiple channels match this name. Select a channel explicitly in Setup or stage a unique name.".into());
+                }
+                first
+            };
+            if let Some(channel) = existing {
+                if channel.base.kind != kind
+                    || channel.parent_id.map(|id| id.get()) != resolved_parent_id
+                    || !same_overwrites(&channel.permission_overwrites, &ows)
+                {
+                    return fail("The existing channel has a different type, parent or privacy settings. Review it in Discord or stage a different name.".into());
+                }
+                return finish_staged_resource(
+                    state,
+                    gid,
+                    ctx,
+                    item,
+                    channel.id.get(),
+                    "reused_existing",
+                    post_initial_panel && kind == ChannelType::Text,
+                    &label,
+                )
+                .await;
+            }
+            if ctx.channels.len() + 1 > MAX_GUILD_CHANNELS {
+                let msg = format!("Server is at Discord's {MAX_GUILD_CHANNELS}-channel limit.");
+                return fail(msg);
+            }
+
             if let Some(pid) = resolved_parent_id {
                 let child_count = ctx
                     .channels
@@ -4558,113 +4798,8 @@ async fn execute_single_staged_action(
                     let msg = format!(
                         "Parent category already has {MAX_CATEGORY_CHILDREN} channels (Discord limit)."
                     );
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
                     return fail(msg);
                 }
-            }
-
-            let gcfg = state.guild_config(gid).await;
-            let staff_roles = resolve_staff_role_ids_for_apply(&payload, &gcfg, ctx, staged_map);
-            let unapproved_role_id = match resolve_snowflake_or_staged(
-                payload.get("unapproved_role_id").and_then(|v| v.as_str()),
-                staged_map,
-            ) {
-                Ok(v) => v.or(gcfg.approval_unapproved_role_id),
-                Err(msg) => {
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
-                    return fail(msg);
-                }
-            }
-            .filter(|rid| ctx.roles.contains_key(&RoleId::new(*rid)));
-
-            let member_role_id = match resolve_snowflake_or_staged(
-                payload.get("member_role_id").and_then(|v| v.as_str()),
-                staged_map,
-            ) {
-                Ok(v) => v.or(gcfg.approval_member_role_id),
-                Err(msg) => {
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
-                    return fail(msg);
-                }
-            }
-            .filter(|rid| ctx.roles.contains_key(&RoleId::new(*rid)));
-
-            let privacy_preset = payload
-                .get("privacy_preset")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| default_privacy_preset_for_purpose(&item.purpose));
-
-            let parent_ows: Option<Vec<PermissionOverwrite>> = resolved_parent_id
-                .and_then(|pid| ctx.channels.get(&ChannelId::new(pid)))
-                .map(|p| p.permission_overwrites.to_vec());
-            let ows = match build_channel_provision_overwrites(
-                gid,
-                ctx.bot_uid.get(),
-                &item.purpose,
-                kind,
-                privacy_preset,
-                &staff_roles,
-                unapproved_role_id,
-                member_role_id,
-                parent_ows.as_deref(),
-                ctx.bot_guild_perms,
-            ) {
-                Ok(o) => o,
-                Err(msg) => {
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(msg),
-                    )
-                    .await;
-                    return fail(msg.to_string());
-                }
-            };
-            if let Err(err) = verify_channel_overwrite_guards(
-                ctx,
-                &ows,
-                "Bot needs Manage Roles and required channel permissions to apply privacy overwrites.",
-            ) {
-                let msg = err.message.clone();
-                let _ = db::rehearsal::mark_staged_action_outcome(
-                    &state.pool,
-                    gid,
-                    &item.id,
-                    "failed",
-                    None,
-                    Some(&msg),
-                )
-                .await;
-                return fail(msg);
             }
 
             let mut builder = CreateChannel::new(clean_name.clone())
@@ -4714,71 +4849,20 @@ async fn execute_single_staged_action(
             match ctx.guild_id.create_channel(&ctx.handle.http, builder).await {
                 Ok(created) => {
                     let res_id = created.id.get();
-                    let res_str = res_id.to_string();
-                    ctx.channels.insert(created.id, created.clone());
-                    staged_map.insert(synthetic_staged_id(&item.id), res_id);
-                    staged_map.insert(item.id.clone(), res_id);
-
-                    if let Some(ref sk) = item.setting_key
-                        && let Err(err) = bind_channel_to_setting(state, gid, sk, res_id).await
-                    {
-                        warn!(guild_id = gid, setting_key = %sk, error = %err.message, "Failed binding channel setting on Go Live");
-                    }
-
-                    let mut msg = format!("Created #{} cleanly.", created.base.name);
-                    if post_initial_panel && kind == ChannelType::Text {
-                        match post_starter_panel_for_purpose(
-                            &ctx.handle.http,
-                            state,
-                            gid,
-                            &ctx.guild_name,
-                            created.id,
-                            &item.purpose,
-                        )
-                        .await
-                        {
-                            Ok(true) => msg.push_str(" Posted starter panel."),
-                            Ok(false) => {}
-                            Err(e) => {
-                                warn!(guild_id = gid, channel_id = res_id, error = %e, "Starter panel post failed during Go Live");
-                                msg.push_str(" (Channel created; starter panel post failed.)");
-                            }
-                        }
-                    }
-
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
+                    ctx.channels.insert(created.id, created);
+                    finish_staged_resource(
+                        state,
                         gid,
-                        &item.id,
+                        ctx,
+                        item,
+                        res_id,
                         "applied",
-                        Some(&res_str),
-                        None,
+                        post_initial_panel && kind == ChannelType::Text,
+                        &label,
                     )
-                    .await;
-                    let _ = actor;
-                    GoLiveStepResultDto {
-                        id: item.id.clone(),
-                        action_type: item.action_type.clone(),
-                        label,
-                        status: "applied".to_string(),
-                        resource_id: Some(res_str),
-                        setting_key: item.setting_key.clone(),
-                        message: msg,
-                    }
+                    .await
                 }
-                Err(err) => {
-                    let msg = format!("Discord rejected creating channel: {err}");
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
-                    fail(msg)
-                }
+                Err(err) => discord_failure(&err),
             }
         }
 
@@ -4790,30 +4874,16 @@ async fn execute_single_staged_action(
                 Ok(Some(cid)) => cid,
                 Ok(None) => {
                     let msg = "Target channel_id is missing for staged panel.".to_string();
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
                     return fail(msg);
                 }
                 Err(msg) => {
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
                     return fail(msg);
                 }
             };
+
+            if !ctx.channels.contains_key(&ChannelId::new(resolved_cid)) {
+                return fail("The panel target is unavailable in this server. Review its channel in Staged Plan.".into());
+            }
 
             match post_starter_panel_for_purpose(
                 &ctx.handle.http,
@@ -4825,53 +4895,24 @@ async fn execute_single_staged_action(
             )
             .await
             {
-                Ok(true) => {
+                Ok(Some(message_id)) => {
                     let res_str = resolved_cid.to_string();
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "applied",
-                        Some(&res_str),
-                        None,
-                    )
-                    .await;
                     GoLiveStepResultDto {
                         id: item.id.clone(),
                         action_type: item.action_type.clone(),
                         label,
                         status: "applied".to_string(),
                         resource_id: Some(res_str),
+                        panel_message_id: Some(message_id.to_string()),
                         setting_key: item.setting_key.clone(),
                         message: format!("Posted {} panel cleanly.", item.display_name),
                     }
                 }
-                Ok(false) => {
+                Ok(None) => {
                     let msg = format!("Unsupported panel purpose '{}'.", item.purpose);
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
                     fail(msg)
                 }
-                Err(err) => {
-                    let msg = format!("Failed to post starter panel: {err}");
-                    let _ = db::rehearsal::mark_staged_action_outcome(
-                        &state.pool,
-                        gid,
-                        &item.id,
-                        "failed",
-                        None,
-                        Some(&msg),
-                    )
-                    .await;
-                    fail(msg)
-                }
+                Err(err) => panel_failure(fail(err.to_string()), &err),
             }
         }
 
@@ -4884,34 +4925,32 @@ fn resolve_staff_role_ids_for_apply(
     gcfg: &ResolvedGuildConfig,
     ctx: &LiveOnboardingGuildContext,
     staged_map: &HashMap<String, u64>,
-) -> Vec<u64> {
-    let mut out: Vec<u64> = Vec::new();
+) -> Result<Vec<u64>, String> {
+    let mut roles = Vec::new();
     if let Some(list) = payload
         .get("staff_role_ids")
-        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+        .and_then(|value| value.as_array())
     {
         for raw in list {
-            if let Ok(Some(id)) = resolve_snowflake_or_staged(Some(&raw), staged_map)
-                && id != ctx.guild_id.get()
-                && ctx.roles.contains_key(&RoleId::new(id))
-                && !out.contains(&id)
-            {
-                out.push(id);
+            let id = resolve_snowflake_or_staged(raw.as_str(), staged_map)?
+                .ok_or_else(|| "A staged staff role ID is missing.".to_string())?;
+            if id == ctx.guild_id.get() || !ctx.roles.contains_key(&RoleId::new(id)) {
+                return Err(format!(
+                    "Staff role {id} no longer matches a server role. Review the staged plan."
+                ));
             }
+            roles.push(id);
         }
+    } else {
+        roles.extend(
+            gcfg.flag_moderator_role_ids.iter().copied().filter(|id| {
+                *id != ctx.guild_id.get() && ctx.roles.contains_key(&RoleId::new(*id))
+            }),
+        );
     }
-    if out.is_empty() {
-        for &id in &gcfg.flag_moderator_role_ids {
-            if id != ctx.guild_id.get()
-                && ctx.roles.contains_key(&RoleId::new(id))
-                && !out.contains(&id)
-            {
-                out.push(id);
-            }
-        }
-    }
-    out.sort_unstable();
-    out
+    roles.sort_unstable();
+    roles.dedup();
+    Ok(roles)
 }
 
 #[cfg(test)]

@@ -117,6 +117,16 @@ fn evaluate_modundo_issuer_authority(
     }
 }
 
+/// A case-bound reason lets the expiry worker identify the current Discord ban even
+/// after Discord has aged out its audit history.
+pub(crate) fn ban_audit_reason(reason: &str, temp_case_id: Option<i64>) -> String {
+    let reason = match temp_case_id {
+        Some(id) => format!("[WLM temporary case {id}] {reason}"),
+        None => reason.to_owned(),
+    };
+    truncate_discord_audit_reason(&reason, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BanAuditEvent {
     is_ban_add: bool,
@@ -129,6 +139,8 @@ struct BanAuditEvent {
 enum TempBanAuditDisposition {
     /// No newer superseding ban was found; safe to proceed with auto-unban.
     ProceedUnban,
+    AlreadyLifted,
+    Inconclusive,
     /// A newer Discord ban occurred after this temporary ban (e.g. a native permanent re-ban);
     /// skip automatic unbanning so the newer penalty is never lifted prematurely (`MOD-19`).
     SupersededByNewerBan {
@@ -142,41 +154,70 @@ enum TempBanAuditDisposition {
 fn evaluate_temp_ban_audit_events(
     tb_created_unix: i64,
     bot_user_id: u64,
+    expected_reason: &str,
     events: &[BanAuditEvent],
 ) -> TempBanAuditDisposition {
-    let newest_ban = events
+    let Some(ban) = events
         .iter()
         .filter(|e| e.is_ban_add)
-        .max_by_key(|e| e.created_unix);
-    let Some(ban) = newest_ban else {
-        return TempBanAuditDisposition::ProceedUnban;
+        .max_by_key(|e| e.created_unix)
+    else {
+        return TempBanAuditDisposition::Inconclusive;
     };
-
-    // Ignore the original temp-ban's own MemberBanAdd (issued by this bot right at creation time).
-    let is_original_bot_temp_ban =
-        ban.actor_user_id == Some(bot_user_id) && (ban.created_unix - tb_created_unix).abs() <= 15;
-    if is_original_bot_temp_ban {
+    // The live ban still exists. A removal at or after this audit entry means that
+    // the entry cannot establish which ban currently applies.
+    if events
+        .iter()
+        .any(|e| !e.is_ban_add && e.created_unix >= ban.created_unix)
+    {
+        return TempBanAuditDisposition::Inconclusive;
+    }
+    if ban.actor_user_id == Some(bot_user_id)
+        && ban.reason.as_deref() == Some(expected_reason)
+        && (ban.created_unix - tb_created_unix).abs() <= 15
+        && events
+            .iter()
+            .filter(|e| e.is_ban_add && (e.created_unix - tb_created_unix).abs() <= 15)
+            .count()
+            == 1
+        && !events
+            .iter()
+            .any(|e| !e.is_ban_add && e.created_unix >= tb_created_unix.saturating_sub(15))
+    {
         return TempBanAuditDisposition::ProceedUnban;
     }
-
-    let has_intervening_unban = events.iter().any(|e| {
-        !e.is_ban_add
-            && e.created_unix >= tb_created_unix.saturating_sub(5)
-            && e.created_unix <= ban.created_unix
-    });
-    if ban.created_unix > tb_created_unix.saturating_add(5) || has_intervening_unban {
-        let cleared_after_newer_ban = events
-            .iter()
-            .any(|e| !e.is_ban_add && e.created_unix > ban.created_unix);
-        if !cleared_after_newer_ban {
-            return TempBanAuditDisposition::SupersededByNewerBan {
-                actor_user_id: ban.actor_user_id,
-                reason: ban.reason.clone(),
-            };
-        }
+    if ban.created_unix > tb_created_unix
+        && (ban.created_unix - tb_created_unix > 15
+            || ban.actor_user_id.is_some_and(|uid| uid != bot_user_id)
+            || ban.reason.as_deref().is_some_and(|r| r != expected_reason))
+    {
+        return TempBanAuditDisposition::SupersededByNewerBan {
+            actor_user_id: ban.actor_user_id,
+            reason: ban.reason.clone(),
+        };
     }
+    TempBanAuditDisposition::Inconclusive
+}
 
-    TempBanAuditDisposition::ProceedUnban
+/// Unmarked legacy bans require a second check against Discord's audit history.
+fn identify_current_temp_ban(
+    case_id: Option<i64>,
+    reason: &str,
+    current_reason: Option<&str>,
+) -> Option<TempBanAuditDisposition> {
+    if case_id.is_some() && current_reason == Some(ban_audit_reason(reason, case_id).as_str()) {
+        return Some(TempBanAuditDisposition::ProceedUnban);
+    }
+    if case_id.is_none() && current_reason.is_some_and(|r| r.starts_with("[WLM temporary case ")) {
+        return Some(TempBanAuditDisposition::Inconclusive);
+    }
+    if current_reason == Some(ban_audit_reason(reason, None).as_str()) {
+        return None;
+    }
+    Some(TempBanAuditDisposition::SupersededByNewerBan {
+        actor_user_id: None,
+        reason: current_reason.map(str::to_owned),
+    })
 }
 
 async fn check_temp_ban_audit_log_disposition(
@@ -184,10 +225,20 @@ async fn check_temp_ban_audit_log_disposition(
     cache: &serenity::Cache,
     guild_id: GuildId,
     target_uid: UserId,
-    tb_created_at: &str,
+    timer: &moderation_cases::TempBanRow,
 ) -> TempBanAuditDisposition {
-    let Ok(created_dt) = DateTime::parse_from_rfc3339(tb_created_at) else {
-        return TempBanAuditDisposition::ProceedUnban;
+    let current = match http.get_ban(guild_id, target_uid).await {
+        Ok(Some(ban)) => ban,
+        Ok(None) => return TempBanAuditDisposition::AlreadyLifted,
+        Err(_) => return TempBanAuditDisposition::Inconclusive,
+    };
+    if let Some(result) =
+        identify_current_temp_ban(timer.case_id, &timer.reason, current.reason.as_deref())
+    {
+        return result;
+    }
+    let Ok(created_dt) = DateTime::parse_from_rfc3339(&timer.created_at) else {
+        return TempBanAuditDisposition::Inconclusive;
     };
     let tb_created_unix = created_dt.timestamp();
     let bot_user_id = cache.current_user().id.get();
@@ -220,12 +271,55 @@ async fn check_temp_ban_audit_log_disposition(
                     error = %err,
                     "Could not inspect Discord audit logs before temp-ban auto-unban"
                 );
-                return TempBanAuditDisposition::ProceedUnban;
+                return TempBanAuditDisposition::Inconclusive;
             }
         }
     }
 
-    evaluate_temp_ban_audit_events(tb_created_unix, bot_user_id, &events)
+    evaluate_temp_ban_audit_events(
+        tb_created_unix,
+        bot_user_id,
+        &ban_audit_reason(&timer.reason, None),
+        &events,
+    )
+}
+
+/// Manual reversals must prove ownership too. A pending timer alone does not
+/// establish that Discord accepted our ban. False means it is already gone.
+pub(crate) async fn verify_temp_ban_lift(
+    state: &AppState,
+    guild_id: GuildId,
+    target: UserId,
+    timer_id: i64,
+) -> Result<bool, &'static str> {
+    let Some(handle) = state.discord_handle().await else {
+        return Err("The Discord connection is unavailable.");
+    };
+    let read_current =
+        || moderation_cases::get_active_temp_ban(&state.pool, guild_id.get(), target.get());
+    let timer = read_current()
+        .await
+        .ok()
+        .flatten()
+        .filter(|row| row.id == timer_id)
+        .ok_or("The active temporary ban changed. Refresh before retrying.")?;
+    if timer.confirmation_pending {
+        return Err(
+            "The temporary ban is still being verified. Check the current ban in Discord before taking action.",
+        );
+    }
+    let result =
+        check_temp_ban_audit_log_disposition(&handle.http, &handle.cache, guild_id, target, &timer)
+            .await;
+    match result {
+        TempBanAuditDisposition::ProceedUnban if matches!(read_current().await, Ok(Some(row)) if row.id == timer_id) => {
+            Ok(true)
+        }
+        TempBanAuditDisposition::AlreadyLifted => Ok(false),
+        _ => Err(
+            "Could not match the live Discord ban to this case. Check the current ban and audit history before lifting it.",
+        ),
+    }
 }
 
 /// Best-effort reversal of an active Discord penalty (`ban`/`tempban` -> unban, `timeout` -> enable communication)
@@ -319,6 +413,25 @@ pub async fn reverse_case_discord_action_for_case(
     let target = UserId::new(target_user_id);
     match action {
         "ban" | "tempban" => {
+            if let Some(timer_id) = active_temp_ban_id {
+                match verify_temp_ban_lift(state, guild_id, target, timer_id).await {
+                    Err(message) => return message.into(),
+                    Ok(false) => {
+                        if let Err(err) = moderation_cases::mark_temp_ban_lifted_by_id(
+                            &state.pool,
+                            guild_id.get(),
+                            timer_id,
+                            &safe_audit_reason,
+                        )
+                        .await
+                        {
+                            warn!(guild_id=guild_id.get(), timer_id, error=%err, "Could not retire an absent temporary ban");
+                        }
+                        return "User was already unbanned in Discord".into();
+                    }
+                    Ok(true) => {}
+                }
+            }
             mark_bot_ban_event(state, guild_id.get(), target_user_id, false);
             match http
                 .remove_ban(guild_id, target, Some(safe_audit_reason.as_str()))
@@ -1071,6 +1184,7 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
                         if state.shutdown.is_cancelled() {
                             break;
                         }
+                        super::ban_events::reconcile_pending_temp_bans(&state, &handle.http, gid).await;
                         let due = match moderation_cases::list_due_temp_bans(&state.pool, gid).await {
                             Ok(rows) => rows,
                             Err(err) => {
@@ -1093,18 +1207,23 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
                             let uid = UserId::new(uid_nz.get());
                             // Inspect Discord Audit Log before unbanning so an expiring temp-ban
                             // never accidentally lifts a newer native permanent ban (`MOD-19`).
+                            let disposition = check_temp_ban_audit_log_disposition(
+                                &handle.http, &handle.cache, guild_id, uid, &tb,
+                            ).await;
+                            let already_lifted = disposition == TempBanAuditDisposition::AlreadyLifted;
+                            if disposition == TempBanAuditDisposition::Inconclusive {
+                                let attempts = moderation_cases::record_temp_ban_retry_failure(&state.pool, gid, tb.id).await;
+                                if matches!(attempts, Ok(n) if n == 1 || n % 5 == 0) {
+                                    let card = ModLogCard::new("Temporary Ban Expiry Needs Verification", Color::GOLD)
+                                        .field("User", format!("<@{}> (`{}`)", uid.get(), uid.get()))
+                                        .field("Status", "Could not verify that the current ban matches this timer. The ban remains in place. Check the Discord ban and audit history before lifting it manually.");
+                                    send_mod_log_v2(&handle.http, &state, guild_id, card).await;
+                                }
+                                continue;
+                            }
                             if let TempBanAuditDisposition::SupersededByNewerBan {
-                                actor_user_id,
-                                reason: newer_reason,
-                            } = check_temp_ban_audit_log_disposition(
-                                &handle.http,
-                                &handle.cache,
-                                guild_id,
-                                uid,
-                                &tb.created_at,
-                            )
-                            .await
-                            {
+                                actor_user_id, reason: newer_reason,
+                            } = disposition {
                                 let marked = match moderation_cases::mark_temp_ban_lifted_by_id(
                                     &state.pool,
                                     gid,
@@ -1186,13 +1305,28 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
                                 }
                                 continue;
                             }
-                            mark_bot_ban_event(&state, gid, uid.get(), false);
-                            match handle
-                                .http
-                                .remove_ban(guild_id, uid, Some("Temporary ban expired"))
-                                .await
-                            {
-                                Ok(()) => {
+                            let removal = if already_lifted {
+                                Ok(false)
+                            } else {
+                                // The gateway may have retired or replaced the timer while
+                                // we waited for Discord. Recheck before issuing the write.
+                                if !matches!(moderation_cases::get_active_temp_ban(&state.pool, gid, uid.get()).await,
+                                    Ok(Some(current)) if current.id == tb.id)
+                                {
+                                    continue;
+                                }
+                                mark_bot_ban_event(&state, gid, uid.get(), false);
+                                match handle.http.remove_ban(guild_id, uid, Some("Temporary ban expired")).await {
+                                    Ok(()) => Ok(true),
+                                    Err(serenity::Error::Http(ref err)) if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) => {
+                                        clear_bot_ban_event(&state, gid, uid.get(), false);
+                                        Ok(false)
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            };
+                            match removal {
+                                Ok(true) => {
                                     let marked = match moderation_cases::mark_temp_ban_lifted_by_id(
                                         &state.pool,
                                         gid,
@@ -1249,10 +1383,7 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
                                         info!(guild_id = gid, user_id = uid.get(), temp_ban_id = tb.id, "Processed expired temp ban");
                                     }
                                 }
-                                Err(serenity::Error::Http(ref e))
-                                    if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
-                                {
-                                    clear_bot_ban_event(&state, gid, uid.get(), false);
+                                Ok(false) => {
                                     let marked = match moderation_cases::mark_temp_ban_lifted_by_id(
                                         &state.pool,
                                         gid,
@@ -1435,8 +1566,9 @@ mod tests {
     use std::cmp::Reverse;
 
     use super::{
-        BanAuditEvent, ModundoIssuerPresence, TempBanAuditDisposition, clamp_audit_log_reason,
-        evaluate_modundo_issuer_authority, evaluate_temp_ban_audit_events,
+        BanAuditEvent, ModundoIssuerPresence, TempBanAuditDisposition, ban_audit_reason,
+        clamp_audit_log_reason, evaluate_modundo_issuer_authority, evaluate_temp_ban_audit_events,
+        identify_current_temp_ban,
     };
 
     fn encoded_len(s: &str) -> usize {
@@ -1570,6 +1702,32 @@ mod tests {
     }
 
     #[test]
+    fn current_ban_must_match_its_expiring_case() {
+        let reason = "Original moderation reason";
+        let current = ban_audit_reason(reason, Some(42));
+        assert_eq!(
+            identify_current_temp_ban(Some(42), reason, Some(&current)),
+            Some(TempBanAuditDisposition::ProceedUnban)
+        );
+        assert!(matches!(
+            identify_current_temp_ban(Some(41), reason, Some(&current)),
+            Some(TempBanAuditDisposition::SupersededByNewerBan { .. })
+        ));
+        assert_eq!(
+            identify_current_temp_ban(None, reason, Some(&current)),
+            Some(TempBanAuditDisposition::Inconclusive)
+        );
+        assert_eq!(
+            identify_current_temp_ban(Some(42), reason, Some(reason)),
+            None
+        );
+        assert!(matches!(
+            identify_current_temp_ban(Some(42), reason, None),
+            Some(TempBanAuditDisposition::SupersededByNewerBan { .. })
+        ));
+    }
+
+    #[test]
     fn temp_ban_audit_reconciliation_skips_unban_when_newer_ban_exists() {
         let tb_created = 1_700_000_000i64;
         let bot_id = 999u64;
@@ -1579,6 +1737,7 @@ mod tests {
             evaluate_temp_ban_audit_events(
                 tb_created,
                 bot_id,
+                "Temp ban",
                 &[BanAuditEvent {
                     is_ban_add: true,
                     created_unix: tb_created + 2,
@@ -1594,6 +1753,7 @@ mod tests {
             evaluate_temp_ban_audit_events(
                 tb_created,
                 bot_id,
+                "Temp ban",
                 &[
                     BanAuditEvent {
                         is_ban_add: true,
@@ -1621,11 +1781,17 @@ mod tests {
             }
         );
 
-        // Newer ban was already cleared by an even newer unban -> proceed cleanly.
+        assert_eq!(
+            evaluate_temp_ban_audit_events(tb_created, bot_id, "Temp ban", &[]),
+            TempBanAuditDisposition::Inconclusive
+        );
+
+        // A current ban after the last observed unban cannot be attributed to the timer.
         assert_eq!(
             evaluate_temp_ban_audit_events(
                 tb_created,
                 bot_id,
+                "Temp ban",
                 &[
                     BanAuditEvent {
                         is_ban_add: true,
@@ -1641,7 +1807,7 @@ mod tests {
                     },
                 ],
             ),
-            TempBanAuditDisposition::ProceedUnban
+            TempBanAuditDisposition::Inconclusive
         );
     }
 }

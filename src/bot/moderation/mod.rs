@@ -32,6 +32,7 @@ pub use appeals_void::{
     JOB_APPEAL_TIMEOUT, JOB_TEMP_BAN_EXPIRY, appeal, modundo, reverse_case_discord_action,
     spawn_appeal_timeout_task, spawn_temp_ban_expiry_task,
 };
+pub(crate) use appeals_void::{ban_audit_reason, verify_temp_ban_lift};
 pub use auth::{
     BTN_RESOLVE_FLAG_PREFIX, cached_user_is_staff_moderator, format_moderator_mention,
     guild_member_is_staff_moderator, invoker_display_name, is_staff_moderator, member_can_timeout,
@@ -42,7 +43,7 @@ pub(crate) use auth::{
     check_member_hierarchy_in_guild, check_member_hierarchy_in_guild_with_bot,
 };
 pub use ban_events::spawn_native_ban_audit_log;
-pub(crate) use ban_events::{clear_bot_ban_event, mark_bot_ban_event};
+pub(crate) use ban_events::{apply_temporary_ban, clear_bot_ban_event, mark_bot_ban_event};
 pub use channel_ops::{UnlockChannelError, unlock_channel_with_handle};
 pub use channels::{lock, unlock};
 pub use dossier::dossier;

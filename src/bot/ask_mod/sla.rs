@@ -9,16 +9,16 @@ use serenity::{
 };
 use tracing::{info, warn};
 
-use crate::bot::ui::{button_row, container, divider, safe_v2_text, text, v2_channel_message};
+use crate::bot::ui::{button_row, container, divider, text, v2_channel_message};
 use crate::db::ask_mod::{
-    self, AskModSettingsRow, AskModThreadRow, SLA_MINUTES_MAX, SLA_MINUTES_MIN, topic_label,
+    self, AskModSettingsRow, AskModThreadRow, SLA_MINUTES_MAX, SLA_MINUTES_MIN,
 };
 use crate::db::guilds::ResolvedGuildConfig;
-use crate::serde_snowflake::{format_discord_timestamp, from_db_id, truncate_chars};
+use crate::serde_snowflake::{format_discord_timestamp, from_db_id};
 use crate::state::AppState;
 
 use super::cards::THREAD_BTN_CLAIM_PREFIX;
-use super::{resolve_member_label, thread_url};
+use super::thread_url;
 
 pub const EVENT_ASK_MOD_SLA: &str = "ask_mod_sla";
 
@@ -26,14 +26,6 @@ const SLA_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const SLA_INITIAL_DELAY: Duration = Duration::from_secs(20);
 const SLA_REHEARSAL_DEBOUNCE: Duration = Duration::from_secs(15 * 60);
 const SLA_GUILD_CONCURRENCY: usize = 4;
-
-fn escape_md_link_label(raw: &str) -> String {
-    raw.replace('\\', "\\\\")
-        .replace('[', "\\[")
-        .replace(']', "\\]")
-        .replace('(', "\\(")
-        .replace(')', "\\)")
-}
 
 /// Format a minute duration cleanly for SLA alert copy (e.g., `45m`, `2h`, `2h 15m`, `1d 3h`).
 pub fn format_duration_minutes(total_minutes: i64) -> String {
@@ -114,34 +106,20 @@ pub fn build_sla_allowed_mentions(alert_role_id: Option<RoleId>) -> CreateAllowe
 pub fn build_sla_reminder_card<'a>(
     inquiry: &AskModThreadRow,
     guild_id: u64,
-    author_label: &str,
     age_minutes: i64,
     sla_minutes: i32,
     alert_role_id: Option<RoleId>,
 ) -> Vec<CreateComponent<'a>> {
     let url = thread_url(guild_id, inquiry.thread_id as u64);
-    let safe_subject = escape_md_link_label(&truncate_chars(&inquiry.subject, 100));
-    let topic = topic_label(&inquiry.topic);
     let age_label = format_duration_minutes(age_minutes);
     let sla_label = format_duration_minutes(i64::from(sla_minutes));
     let created_rel = format_discord_timestamp(&inquiry.created_at);
 
     let children = vec![
         text("### ⏰ Ask a Mod SLA Reminder: Unclaimed Thread"),
-        text(safe_v2_text(
-            &format!(
-                "**Thread:** **#{id}: [{safe_subject}]({url})**\n\
-                 **Status:** Unclaimed (Open)  ·  **Topic:** {topic}\n\
-                 **Open for:** {age_label} (SLA target: {sla_label})  ·  Opened {created_rel}\n\
-                 **Member:** {author_label}",
-                id = inquiry.id
-            ),
-            1_800,
-        )),
-        divider(),
-        text(safe_v2_text(
-            &truncate_chars(&inquiry.initial_message, 500),
-            600,
+        text(format!(
+            "**Inquiry #{}** · Unclaimed (Open)\nOpen for {age_label} (SLA target: {sla_label}) · Opened {created_rel}",
+            inquiry.id
         )),
         divider(),
         button_row(vec![
@@ -162,15 +140,11 @@ pub fn build_sla_reminder_card<'a>(
     out
 }
 
-/// Returns `true` only when Discord explicitly rejected the HTTP request with a transient
-/// status (`429`, `408`, or `5xx`), proving no message was posted so releasing the atomic
-/// SLA claim is safe and will retry on the next 60-second tick.
-fn is_explicit_transient_discord_error(err: &serenity::Error) -> bool {
-    if let serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp)) = err {
-        let code = resp.status_code.as_u16();
-        return code == 429 || code == 408 || code >= 500;
-    }
-    false
+/// An explicit client-side Discord rejection (including rate limiting or a permission
+/// error) permits a retry. An ambiguous timeout, transport error or 5xx does not.
+pub(super) fn delivery_definitely_rejected(err: &serenity::Error) -> bool {
+    matches!(err, serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp))
+        if resp.status_code.is_client_error() && resp.status_code.as_u16() != 408)
 }
 
 /// Run one Ask a Mod SLA sweep for `guild_id`.
@@ -179,7 +153,7 @@ fn is_explicit_transient_discord_error(err: &serenity::Error) -> bool {
 /// - When `gcfg.rehearsal_mode == true`: performs ZERO Discord posts and ZERO `sla_reminded_at`
 ///   mutations, recording a debounced `warning` shadow event instead.
 /// - In live mode: verifies target channel ownership via `verify_channel_belongs_to_guild`,
-///   atomically claims `sla_reminded_at` before sending to prevent duplicate alerts, and sends
+///   atomically reserves a delivery attempt before sending to prevent duplicate alerts, and sends
 ///   a Components V2 warning card with scoped `CreateAllowedMentions`.
 pub async fn run_ask_mod_sla_sweep_for_guild(state: &AppState, guild_id: u64) -> usize {
     if !state.is_guild_allowed(guild_id) {
@@ -213,7 +187,7 @@ pub async fn run_ask_mod_sla_sweep_for_guild(state: &AppState, guild_id: u64) ->
     let now = Utc::now();
     let cutoff = now - chrono::Duration::minutes(i64::from(sla_minutes));
     let cutoff_iso = cutoff.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let now_iso = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let now_iso = now.to_rfc3339_opts(SecondsFormat::Nanos, true);
 
     let overdue =
         match ask_mod::list_sla_overdue_unclaimed_threads(&state.pool, guild_id, &cutoff_iso).await
@@ -277,9 +251,8 @@ pub async fn run_ask_mod_sla_sweep_for_guild(state: &AppState, guild_id: u64) ->
             .map(|t| {
                 let age = format_duration_minutes(compute_thread_age_minutes(&t.created_at, now));
                 format!(
-                    "Alert {ch_label}{role_suffix} for unclaimed Ask a Mod #{} ({}, open for {age})",
-                    t.id,
-                    truncate_chars(&t.subject, 80)
+                    "Alert {ch_label}{role_suffix} for unclaimed Ask a Mod #{} (open for {age})",
+                    t.id
                 )
             })
             .collect();
@@ -361,40 +334,36 @@ pub async fn run_ask_mod_sla_sweep_for_guild(state: &AppState, guild_id: u64) ->
             continue;
         }
 
-        let author_label = resolve_member_label(Some(&handle.cache), guild_id, thread.author_id);
         let age_minutes = compute_thread_age_minutes(&thread.created_at, now);
-        let card = build_sla_reminder_card(
-            &thread,
-            guild_id,
-            &author_label,
-            age_minutes,
-            sla_minutes,
-            alert_role_id,
-        );
+        let card =
+            build_sla_reminder_card(&thread, guild_id, age_minutes, sla_minutes, alert_role_id);
         let allowed = build_sla_allowed_mentions(alert_role_id);
 
-        match ChannelId::new(target_cid)
+        let message = v2_channel_message(card, allowed)
+            .nonce(serenity::Nonce::Number(rand::random()))
+            .enforce_nonce(true);
+        let delivered = match ChannelId::new(target_cid)
             .widen()
-            .send_message(&handle.http, v2_channel_message(card, allowed))
+            .send_message(&handle.http, message)
             .await
         {
             Ok(_) => {
                 sent += 1;
+                true
             }
             Err(err) => {
-                warn!(
-                    guild_id,
-                    inquiry_id = thread.id,
-                    channel_id = target_cid,
-                    error = %err,
-                    "Failed to post Ask a Mod SLA breach reminder"
-                );
-                if is_explicit_transient_discord_error(&err) {
-                    let _ =
-                        ask_mod::release_sla_reminder(&state.pool, guild_id, thread.id, &now_iso)
-                            .await;
+                warn!(guild_id, inquiry_id = thread.id, channel_id = target_cid, error = %err, "Failed to post Ask a Mod SLA reminder");
+                if !delivery_definitely_rejected(&err) {
+                    continue;
                 }
+                false
             }
+        };
+        if let Err(err) =
+            ask_mod::finish_sla_reminder(&state.pool, guild_id, thread.id, &now_iso, delivered)
+                .await
+        {
+            warn!(guild_id, inquiry_id = thread.id, error = %err, "Could not record Ask a Mod reminder outcome");
         }
     }
 

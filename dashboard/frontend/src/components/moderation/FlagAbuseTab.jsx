@@ -16,6 +16,9 @@ import { useAbortableRequest } from '../../hooks/useAbortableRequest';
 import { formatNumber } from '../../utils/format';
 import ConfirmDialog from '../ConfirmDialog';
 import TimeDisplay from '../TimeDisplay';
+import { DEFAULT_FLAG_POLICY } from './flagPolicyDefaults';
+import { useModerationQueue } from './useModerationQueue';
+import { queueState } from './queueState';
 
 const PAGE_SIZE = 50;
 
@@ -27,28 +30,11 @@ const DURATION_PRESETS = [
   { label: '7d', hours: 168 },
 ];
 
-const DEFAULT_SETTINGS = {
-  daily_flag_cap: 5,
-  velocity_escalation_enabled: true,
-  velocity_window_minutes: 10,
-  velocity_threshold: 3,
-  velocity_distinct_reporters_min: 2,
-  velocity_cooldown_minutes: 15,
-  repeat_pattern_enabled: true,
-  burst_window_minutes: 30,
-  burst_threshold: 3,
-  cross_channel_window_minutes: 60,
-  cross_channel_threshold: 3,
-  false_alarm_window_days: 14,
-  false_alarm_threshold: 3,
-  pattern_alert_cooldown_minutes: 60,
-  auto_restrict_enabled: true,
-  auto_restrict_false_alarm_threshold: 5,
-  auto_restrict_burst_threshold: 5,
-  auto_restrict_duration_hours: 24,
-  default_manual_restriction_hours: 24,
-  dm_on_restriction_change: true,
-};
+function hasCompletePolicy(policy) {
+  return Object.entries(DEFAULT_FLAG_POLICY).every(([key, fallback]) =>
+    typeof policy?.[key] === typeof fallback
+  );
+}
 
 const SOURCE_META = {
   manual: {
@@ -347,15 +333,14 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
   const [restrictionStatus, setRestrictionStatus] = useState('active');
   const [restrictionSearch, setRestrictionSearch] = useState('');
   const [restrictionsOffset, setRestrictionsOffset] = useState(0);
-  const [restrictionsData, setRestrictionsData] = useState(null);
 
   const [eventTypeFilter, setEventTypeFilter] = useState('');
   const [eventsOffset, setEventsOffset] = useState(0);
-  const [eventsData, setEventsData] = useState(null);
 
   const [savedSettings, setSavedSettings] = useState(null);
-  const [settingsForm, setSettingsForm] = useState(DEFAULT_SETTINGS);
+  const [settingsForm, setSettingsForm] = useState(DEFAULT_FLAG_POLICY);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsError, setSettingsError] = useState(null);
 
   const [restrictModalOpen, setRestrictModalOpen] = useState(false);
   const [restrictInitialMember, setRestrictInitialMember] = useState(null);
@@ -365,12 +350,10 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
   const [actionBusy, setActionBusy] = useState(false);
 
   const settingsGuard = useAbortableRequest();
-  const restrictionsGuard = useAbortableRequest();
-  const eventsGuard = useAbortableRequest();
 
   const isSettingsDirty = useMemo(() => {
     if (!savedSettings) return false;
-    return Object.keys(DEFAULT_SETTINGS).some(
+    return Object.keys(DEFAULT_FLAG_POLICY).some(
       (key) => settingsForm[key] !== savedSettings[key]
     );
   }, [settingsForm, savedSettings]);
@@ -379,74 +362,42 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
 
   const loadSettings = useCallback(async () => {
     const { signal, isCurrent } = settingsGuard.begin();
-    const res = await apiFetch('/api/flags/abuse/settings', { signal });
-    if (!isCurrent()) return;
-    setSavedSettings(res);
-    if (!isSettingsDirtyRef.current) {
-      setSettingsForm(res);
+    setSettingsError(null);
+    try {
+      const res = await apiFetch('/api/flags/abuse/settings', { signal });
+      if (!isCurrent()) return;
+      if (!hasCompletePolicy(res)) {
+        setSettingsError('Some flag policy settings are missing.');
+        return;
+      }
+      setSavedSettings(res);
+      if (!isSettingsDirtyRef.current) setSettingsForm(res);
+    } catch (err) {
+      if (!isCurrent() || isAbortError(err)) return;
+      setSettingsError(err.message || 'Could not load flag policy settings.');
     }
   }, [settingsGuard]);
 
-  const loadRestrictions = useCallback(async () => {
-    const { signal, isCurrent } = restrictionsGuard.begin();
-    const params = new URLSearchParams({
-      status: restrictionStatus,
-      limit: String(PAGE_SIZE),
-      offset: String(restrictionsOffset),
-    });
-    const res = await apiFetch(`/api/flags/abuse/restrictions?${params.toString()}`, { signal });
-    if (!isCurrent()) return;
-    setRestrictionsData(res);
-    const total = res.total_count ?? res.restrictions?.length ?? 0;
-    if (restrictionsOffset > 0 && restrictionsOffset >= total) {
-      setRestrictionsOffset(
-        Math.max(0, Math.floor(Math.max(total - 1, 0) / PAGE_SIZE) * PAGE_SIZE)
-      );
-    }
-    if (typeof res.active_count === 'number') {
-      onRestrictionsChanged?.(res.active_count);
-    }
-  }, [restrictionStatus, restrictionsOffset, onRestrictionsChanged, restrictionsGuard]);
-
-  const loadEvents = useCallback(async () => {
-    const { signal, isCurrent } = eventsGuard.begin();
-    const params = new URLSearchParams({
-      limit: String(PAGE_SIZE),
-      offset: String(eventsOffset),
-    });
-    if (eventTypeFilter) params.set('event_type', eventTypeFilter);
-    const res = await apiFetch(`/api/flags/abuse/events?${params.toString()}`, { signal });
-    if (!isCurrent()) return;
-    setEventsData(res);
-    const total = res.total_count ?? res.events?.length ?? 0;
-    if (eventsOffset > 0 && eventsOffset >= total) {
-      setEventsOffset(Math.max(0, Math.floor(Math.max(total - 1, 0) / PAGE_SIZE) * PAGE_SIZE));
-    }
-  }, [eventTypeFilter, eventsOffset, eventsGuard]);
+  const restrictions = useModerationQueue('/api/flags/abuse/restrictions', refreshTick, {
+    query: { status: restrictionStatus, limit: PAGE_SIZE, offset: restrictionsOffset },
+    setOffset: setRestrictionsOffset,
+  });
+  const events = useModerationQueue('/api/flags/abuse/events', refreshTick, {
+    query: { limit: PAGE_SIZE, offset: eventsOffset, event_type: eventTypeFilter },
+    setOffset: setEventsOffset,
+  });
+  const { data: restrictionsData, refresh: loadRestrictions } = restrictions;
+  const { data: eventsData } = events;
 
   useEffect(() => {
-    loadSettings().catch((err) => {
-      if (!isAbortError(err)) {
-        toast.error(err.message || 'Could not load flag abuse policy settings.');
-      }
-    });
-  }, [loadSettings, refreshTick, toast]);
+    loadSettings();
+  }, [loadSettings, refreshTick]);
 
   useEffect(() => {
-    loadRestrictions().catch((err) => {
-      if (!isAbortError(err)) {
-        toast.error(err.message || 'Could not load flag restrictions.');
-      }
-    });
-  }, [loadRestrictions, refreshTick, toast]);
-
-  useEffect(() => {
-    loadEvents().catch((err) => {
-      if (!isAbortError(err)) {
-        toast.error(err.message || 'Could not load abuse signal history.');
-      }
-    });
-  }, [loadEvents, refreshTick, toast]);
+    if (typeof restrictionsData?.active_count === 'number') {
+      onRestrictionsChanged?.(restrictionsData.active_count);
+    }
+  }, [restrictionsData, onRestrictionsChanged]);
 
   const visibleRestrictions = useMemo(() => {
     const rows = restrictionsData?.restrictions || [];
@@ -540,8 +491,9 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
 
   const handleSaveSettings = async (e) => {
     e.preventDefault();
-    if (!isAdmin || savingSettings) return;
+    if (!isAdmin || savingSettings || !savedSettings || settingsError || !isSettingsDirty) return;
     try {
+      settingsGuard.abort();
       setSavingSettings(true);
       const payload = {
         daily_flag_cap: Number(settingsForm.daily_flag_cap),
@@ -571,6 +523,10 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
         method: 'PUT',
         body: JSON.stringify(payload),
       });
+      if (!hasCompletePolicy(updated)) {
+        setSettingsError('Could not verify the saved policy. Reload to check the current settings.');
+        return;
+      }
       setSavedSettings(updated);
       setSettingsForm(updated);
       toast.success('Saved safety flag abuse control policy.');
@@ -585,7 +541,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
     if (savedSettings) {
       setSettingsForm(savedSettings);
     } else {
-      setSettingsForm(DEFAULT_SETTINGS);
+      setSettingsForm(DEFAULT_FLAG_POLICY);
     }
   };
 
@@ -658,7 +614,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
 
         <div className="overflow-x-auto bg-card">
           {!restrictionsData ? (
-            <p className="p-6 text-sm text-ink-muted">Loading flag restrictions...</p>
+            queueState(restrictions, 'flag restrictions')
           ) : visibleRestrictions.length === 0 ? (
             <p className="p-8 text-center text-sm text-ink-muted">
               No safety flag restrictions match this filter.
@@ -830,7 +786,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
 
         <div className="overflow-x-auto bg-card">
           {!eventsData ? (
-            <p className="p-6 text-sm text-ink-muted">Loading abuse signals...</p>
+            queueState(events, 'abuse signals')
           ) : eventsData.events.length === 0 ? (
             <p className="p-8 text-center text-sm text-ink-muted">
               No abuse signals or velocity escalations recorded for this filter.
@@ -989,7 +945,18 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
           </div>
         )}
 
-        <form onSubmit={handleSaveSettings} className="p-4 sm:p-5 space-y-6 bg-inset/25">
+        {settingsError && (
+          <div role="alert" className="p-5 text-sm text-clay-ink space-y-2">
+            <p>{settingsError}</p>
+            <button type="button" onClick={loadSettings} className="text-accent-ink underline font-semibold">
+              Reload policy
+            </button>
+          </div>
+        )}
+        {!savedSettings && !settingsError && (
+          <p role="status" className="p-5 text-sm text-ink-muted">Loading flag policy...</p>
+        )}
+        {savedSettings && <form onSubmit={handleSaveSettings} className="p-4 sm:p-5 space-y-6 bg-inset/25">
           {/* General Caps & Defaults */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <NumberSettingField
@@ -998,7 +965,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
               value={settingsForm.daily_flag_cap}
               min={1}
               max={50}
-              disabled={!isAdmin}
+              disabled={!isAdmin || savingSettings}
               onChange={(v) => updateNumberField('daily_flag_cap', v)}
               helper="Rolling 24-hour channel flag limit per non-staff member (1 to 50)."
             />
@@ -1008,7 +975,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
               value={settingsForm.default_manual_restriction_hours}
               min={1}
               max={720}
-              disabled={!isAdmin}
+              disabled={!isAdmin || savingSettings}
               onChange={(v) => updateNumberField('default_manual_restriction_hours', v)}
               helper="Pre-filled duration in staff restrict modals (1 to 720 hours)."
             />
@@ -1016,7 +983,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
               <label className="flex items-start gap-2.5 text-xs text-ink cursor-pointer">
                 <input
                   type="checkbox"
-                  disabled={!isAdmin}
+                  disabled={!isAdmin || savingSettings}
                   checked={Boolean(settingsForm.dm_on_restriction_change)}
                   onChange={(e) => updateBoolField('dm_on_restriction_change', e.target.checked)}
                   className="mt-0.5 h-4 w-4 rounded border-line-strong bg-card accent-accent disabled:opacity-60"
@@ -1036,7 +1003,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
             <label className="flex items-center gap-2.5 text-sm font-semibold text-ink cursor-pointer">
               <input
                 type="checkbox"
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 checked={Boolean(settingsForm.velocity_escalation_enabled)}
                 onChange={(e) => updateBoolField('velocity_escalation_enabled', e.target.checked)}
                 className="h-4 w-4 rounded border-line-strong bg-card accent-accent disabled:opacity-60"
@@ -1050,7 +1017,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.velocity_window_minutes}
                 min={2}
                 max={60}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('velocity_window_minutes', v)}
               />
               <NumberSettingField
@@ -1059,7 +1026,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.velocity_threshold}
                 min={2}
                 max={20}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('velocity_threshold', v)}
               />
               <NumberSettingField
@@ -1068,7 +1035,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.velocity_distinct_reporters_min}
                 min={1}
                 max={10}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('velocity_distinct_reporters_min', v)}
               />
               <NumberSettingField
@@ -1077,7 +1044,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.velocity_cooldown_minutes}
                 min={1}
                 max={120}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('velocity_cooldown_minutes', v)}
               />
             </div>
@@ -1088,7 +1055,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
             <label className="flex items-center gap-2.5 text-sm font-semibold text-ink cursor-pointer">
               <input
                 type="checkbox"
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 checked={Boolean(settingsForm.repeat_pattern_enabled)}
                 onChange={(e) => updateBoolField('repeat_pattern_enabled', e.target.checked)}
                 className="h-4 w-4 rounded border-line-strong bg-card accent-accent disabled:opacity-60"
@@ -1102,7 +1069,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.burst_window_minutes}
                 min={5}
                 max={240}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('burst_window_minutes', v)}
               />
               <NumberSettingField
@@ -1111,7 +1078,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.burst_threshold}
                 min={2}
                 max={20}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('burst_threshold', v)}
               />
               <NumberSettingField
@@ -1120,7 +1087,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.cross_channel_window_minutes}
                 min={5}
                 max={360}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('cross_channel_window_minutes', v)}
               />
               <NumberSettingField
@@ -1129,7 +1096,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.cross_channel_threshold}
                 min={2}
                 max={15}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('cross_channel_threshold', v)}
               />
               <NumberSettingField
@@ -1138,7 +1105,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.false_alarm_window_days}
                 min={1}
                 max={90}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('false_alarm_window_days', v)}
               />
               <NumberSettingField
@@ -1147,7 +1114,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.false_alarm_threshold}
                 min={2}
                 max={20}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('false_alarm_threshold', v)}
               />
               <NumberSettingField
@@ -1156,7 +1123,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.pattern_alert_cooldown_minutes}
                 min={5}
                 max={1440}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('pattern_alert_cooldown_minutes', v)}
               />
             </div>
@@ -1167,7 +1134,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
             <label className="flex items-center gap-2.5 text-sm font-semibold text-ink cursor-pointer">
               <input
                 type="checkbox"
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 checked={Boolean(settingsForm.auto_restrict_enabled)}
                 onChange={(e) => updateBoolField('auto_restrict_enabled', e.target.checked)}
                 className="h-4 w-4 rounded border-line-strong bg-card accent-accent disabled:opacity-60"
@@ -1181,7 +1148,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.auto_restrict_false_alarm_threshold}
                 min={2}
                 max={30}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('auto_restrict_false_alarm_threshold', v)}
               />
               <NumberSettingField
@@ -1190,7 +1157,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.auto_restrict_burst_threshold}
                 min={3}
                 max={30}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('auto_restrict_burst_threshold', v)}
               />
               <NumberSettingField
@@ -1199,7 +1166,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                 value={settingsForm.auto_restrict_duration_hours}
                 min={1}
                 max={720}
-                disabled={!isAdmin}
+                disabled={!isAdmin || savingSettings}
                 onChange={(v) => updateNumberField('auto_restrict_duration_hours', v)}
               />
             </div>
@@ -1217,14 +1184,14 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
               </button>
               <button
                 type="submit"
-                disabled={savingSettings}
+                disabled={savingSettings || !isSettingsDirty || Boolean(settingsError)}
                 className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
               >
                 {savingSettings ? 'Saving Policy...' : 'Save Policy'}
               </button>
             </div>
           )}
-        </form>
+        </form>}
       </section>
 
       <RestrictFlagModal

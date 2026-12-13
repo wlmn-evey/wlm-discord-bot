@@ -51,6 +51,101 @@ describe('2,500-Member Interactive Sandbox Engine (Northwind Makers)', () => {
     globalThis.fetch = originalFetch;
   });
 
+  it('returns usable member rows, filtered counts, pagination and the dossier contract', async () => {
+    const all = await apiFetch('/api/members/directory?sort=xp&dir=desc&include_bots=true');
+    expect(all.filtered_count).toBe(all.cached_members);
+    expect(all.members[0].xp).toBeGreaterThanOrEqual(all.members[1].xp);
+    const mods = await apiFetch('/api/members/directory?status=staff');
+    expect(mods.members.length).toBeGreaterThan(0);
+    expect(mods.members.every(member => member.staff_tier)).toBe(true);
+    const page = await apiFetch('/api/members/directory?limit=1&offset=1&sort=xp&dir=desc&include_bots=true');
+    expect(page.members[0].id).toBe(all.members[1].id);
+    const alex = await apiFetch('/api/members/directory?q=alex_makes');
+    expect(alex.filtered_count).toBe(1);
+    expect(alex.members[0].account_age_days).toBeGreaterThan(0);
+    const dossier = await apiFetch('/api/members/' + alex.members[0].id);
+    expect(dossier.member.role_ids).toEqual(alex.members[0].role_ids);
+    expect(dossier.recent_mod_logs).toEqual([]);
+    expect(dossier.xp).toBe(alex.members[0].xp);
+    await expect(apiFetch('/api/members/100000000000000001')).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('only returns personal details when explicitly opening a sample profile', async () => {
+    const list = await apiFetch('/api/admin/member-profiles?search=alex');
+    expect(list.pagination).toMatchObject({ total: 1, has_more: false });
+    const [alex] = list.data;
+    expect(alex.display_name).toBe('Alex');
+    for (const key of ['birthday_month', 'birthday_day', 'bio', 'location', 'timezone', 'pronouns']) {
+      expect(alex).not.toHaveProperty(key);
+    }
+    const dossier = await apiFetch('/api/members/' + alex.user_id);
+    expect(dossier.has_community_profile).toBe(true);
+    expect(dossier).not.toHaveProperty('community_profile');
+    const detail = await apiFetch('/api/admin/member-profiles/' + alex.user_id);
+    expect(detail.profile).toMatchObject({ user_id: alex.user_id, pronouns: 'they/them' });
+    const settings = await apiFetch('/api/announcements/settings');
+    expect(settings.total_profiles).toBe((await apiFetch('/api/admin/member-profiles')).data.length);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it('practices the announcement editor and cancellation without sending anything', async () => {
+    const path = '/api/announcements/scheduled';
+    const data = { content: 'Workshop', channel_id: SANDBOX_IDS.CH_ANNOUNCEMENTS,
+      scheduled_at: new Date(Date.now() + 3600000).toISOString() };
+    const created = await apiFetch(path, { method: 'POST', body: JSON.stringify(data) });
+    const entry = path + '/' + created.message.id;
+    await apiFetch(entry, { method: 'PUT', body: JSON.stringify({ ...data, content: 'Moved' }) });
+    expect((await apiFetch(path + '?status=pending')).data[0].content).toBe('Moved');
+    expect((await apiFetch(path + '?status=posted')).data).toEqual([]);
+    expect((await apiFetch('/api/announcements/settings')).scheduled_counts.pending).toBe(1);
+    await apiFetch(entry, { method: 'DELETE' });
+    expect((await apiFetch(path)).counts.pending).toBe(0);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it('persists rule edits and welcome claims and reports unsupported mutations', async () => {
+    const rule = await apiFetch('/api/automod/rules', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'Practice rule',
+        rule_type: 'keyword',
+        pattern: 'fixture',
+        tier: 'shadow',
+        enabled: true,
+      }),
+    });
+    const listed = await apiFetch('/api/automod/rules');
+    expect(listed.rules.find(row => row.id === rule.id)).toMatchObject({ name: 'Practice rule' });
+    await apiFetch('/api/automod/rules/' + rule.id, { method: 'DELETE' });
+    const afterDelete = await apiFetch('/api/automod/rules');
+    expect(afterDelete.rules.some(row => row.id === rule.id)).toBe(false);
+
+    const queue = await apiFetch('/api/welcome-wagon/queue');
+    const member = queue.items.find(item => item.status === 'pending');
+    await apiFetch('/api/welcome-wagon/queue/' + member.user_id + '/claim', { method: 'POST' });
+    const updated = await apiFetch('/api/welcome-wagon/queue');
+    expect(updated.items.find(row => row.user_id === member.user_id)).toMatchObject({
+      claimed_by: SANDBOX_USER.user_id,
+      status: 'claimed',
+    });
+    expect(updated.counts.claimed_by_me).toBe(1);
+
+    await apiFetch('/api/welcome-wagon/checkins/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ checkin_delays_hours: [48] }),
+    });
+    const overview = await apiFetch('/api/welcome-wagon/checkins/overview');
+    expect(overview.settings.checkin_delays_hours).toEqual([48]);
+
+    for (const path of ['/api/unsupported', '/api/qa/settings', '/api/actions/setup-unknown']) {
+      await expect(apiFetch(path, { method: 'POST' })).rejects.toMatchObject({
+        status: 501,
+        code: 'sandbox_action_unavailable',
+      });
+    }
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
   it('initializes realistic 2,500-member Northwind Makers fixtures with exact metrics and hierarchy warning', async () => {
     expect(isSandboxGuildId(SANDBOX_GUILD_ID)).toBe(true);
     expect(isSandboxGuildId('111111111111111111')).toBe(false);
@@ -198,6 +293,8 @@ describe('2,500-Member Interactive Sandbox Engine (Northwind Makers)', () => {
 
     // Execute Go Live
     const goLiveRes = await executeRehearsalGoLive({
+      review_version: (await getRehearsalStatus()).review_version,
+      acknowledge_sweep_warnings: true,
       apply_staged: true,
       run_instant_cutoff: true,
       disable_rehearsal_mode: true,
@@ -323,27 +420,26 @@ describe('2,500-Member Interactive Sandbox Engine (Northwind Makers)', () => {
     expect(regexRes.guild_checked).toBe(2469);
 
     // Supporting console routes render cleanly with 0 network fetch calls
-    const endpoints = [
-      '/api/overview',
-      '/api/members/directory',
-      '/api/welcome-wagon/new-members',
-      '/api/welcome-wagon/queue',
-      '/api/welcome-wagon/waiting-room',
-      '/api/qa/settings',
-      '/api/ask-mod/settings',
-      '/api/suggestions/settings',
-      '/api/xp/settings',
-      '/api/xp/level-rewards',
-      '/api/admin/donations/settings',
-      '/api/goose/settings',
-      '/api/announcements/settings',
-      '/api/automod/rules',
-      '/api/roles/matrix',
-      '/api/channels/studio',
-    ];
-    for (const ep of endpoints) {
-      const res = await apiFetch(ep);
-      expect(res).toBeTruthy();
+    const expectedFields = {
+      '/api/overview': 'bot_logged_in',
+      '/api/members/directory': 'filtered_count',
+      '/api/welcome-wagon/new-members': 'pending_queue',
+      '/api/welcome-wagon/queue': 'counts.claimed',
+      '/api/welcome-wagon/waiting-room': 'members',
+      '/api/qa/settings': 'default_forum_channel_id',
+      '/api/ask-mod/settings': 'sla_minutes',
+      '/api/suggestions/settings': 'require_approval',
+      '/api/xp/settings': 'settings.message_xp_enabled',
+      '/api/xp/level-rewards': 'rewards',
+      '/api/admin/donations/settings': 'supporter_role_id',
+      '/api/goose/settings': 'spawn_min_hours',
+      '/api/announcements/settings': 'settings.birthday_announcements_enabled',
+      '/api/automod/rules': 'rules',
+      '/api/roles/matrix': 'roles',
+      '/api/channels/studio': 'channels',
+    };
+    for (const [path, field] of Object.entries(expectedFields)) {
+      expect(await apiFetch(path), path).toHaveProperty(field);
     }
 
     const status = await getRehearsalStatus();
@@ -490,7 +586,12 @@ describe('2,500-Member Interactive Sandbox Engine (Northwind Makers)', () => {
     expect(realMemberWithoutPronouns.outcome_badge).toBe('Grace Reminder');
 
     // #16: explicit staged_ids: [] applies 0 staged items (does NOT apply all)
+    await expect(executeRehearsalGoLive({ review_version: 'stale' })).rejects.toMatchObject({ status: 409 });
+    await expect(executeRehearsalGoLive({ review_version: breakerStatus.review_version }))
+      .rejects.toThrow(/acknowledge/);
+    const reviewed = { review_version: breakerStatus.review_version, acknowledge_sweep_warnings: true };
     const emptySelectionGoLive = await executeRehearsalGoLive({
+      ...reviewed,
       staged_ids: [],
       run_instant_cutoff: false,
       disable_rehearsal_mode: false,
@@ -499,8 +600,8 @@ describe('2,500-Member Interactive Sandbox Engine (Northwind Makers)', () => {
     expect(emptySelectionGoLive.steps).toHaveLength(0);
     expect((await getRehearsalStaged()).total).toBe(3);
 
-    // #16: empty payload {} defaults all 4 booleans to true and executes inline post_initial_panel
-    const defaultGoLive = await executeRehearsalGoLive({});
+    // #16: a reviewed request defaults all 4 booleans to true and executes the inline panel
+    const defaultGoLive = await executeRehearsalGoLive(reviewed);
     expect(defaultGoLive.ok).toBe(true);
     expect(defaultGoLive.rehearsal_mode).toBe(false);
     expect(defaultGoLive.setup_completed).toBe(true);
@@ -512,7 +613,7 @@ describe('2,500-Member Interactive Sandbox Engine (Northwind Makers)', () => {
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
     try {
       const csvName = await apiDownload('/api/members/directory.csv');
-      expect(csvName).toBe('northwind-makers-members-sandbox.csv');
+      expect(csvName).toBe('northwind-makers-members-sandbox-partial.csv');
     } finally {
       clickSpy.mockRestore();
     }
@@ -535,11 +636,17 @@ describe('2,500-Member Interactive Sandbox Engine (Northwind Makers)', () => {
 
     vi.resetModules();
     const freshEngine = await import('./sandboxEngine');
+    const freshStatus = await freshEngine.handleSandboxApiFetch({
+      path: '/api/rehearsal/status',
+      method: 'GET',
+    });
     const failedGoLive = await freshEngine.handleSandboxApiFetch({
       path: '/api/rehearsal/go-live',
       resolvedPath: `/api/guilds/${SANDBOX_GUILD_ID}/rehearsal/go-live`,
       method: 'POST',
       body: {
+        review_version: freshStatus.review_version,
+        acknowledge_sweep_warnings: true,
         apply_staged: true,
         run_instant_cutoff: true,
         disable_rehearsal_mode: true,

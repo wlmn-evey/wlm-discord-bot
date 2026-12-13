@@ -362,7 +362,7 @@ pub async fn open_ask_mod_inquiry(
             );
         } else {
             let url = thread_url(guild_id, tid.get());
-            let alert_card = cards::build_staff_alert_card(&inquiry, &author_label, None, &url);
+            let alert_card = cards::build_staff_alert_card(&inquiry, &url);
             match ChannelId::new(alert_nz.get())
                 .widen()
                 .send_message(
@@ -414,6 +414,25 @@ pub async fn sync_inquiry_cards(
     guild_id: u64,
     inquiry: &AskModThreadRow,
 ) {
+    let lock = ask_mod_inquiry_lock_for(guild_id, inquiry.id);
+    let _guard = lock.lock().await;
+    let Ok(Some(live)) = ask_mod::get_inquiry(&state.pool, guild_id, inquiry.id).await else {
+        return;
+    };
+    if live.author_id <= 0 || !ask_mod::is_active_status(&live.status) {
+        return;
+    }
+    sync_inquiry_cards_locked(http, cache, state, guild_id, &live).await;
+}
+
+// Close and reopen already own the inquiry lock. Never acquire it twice.
+async fn sync_inquiry_cards_locked(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    state: &AppState,
+    guild_id: u64,
+    inquiry: &AskModThreadRow,
+) {
     let cfg = ask_mod::get_settings(&state.pool, guild_id)
         .await
         .unwrap_or_else(|_| AskModSettingsRow::defaults_for(guild_id));
@@ -456,8 +475,7 @@ pub async fn sync_inquiry_cards(
     ) && crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, ch_nz.get()).await
     {
         let url = thread_url(guild_id, inquiry.thread_id as u64);
-        let components =
-            cards::build_staff_alert_card(inquiry, &author_label, claimed_label.as_deref(), &url);
+        let components = cards::build_staff_alert_card(inquiry, &url);
         let edit = EditMessage::new()
             .flags(MessageFlags::IS_COMPONENTS_V2)
             .components(components)
@@ -533,10 +551,17 @@ pub async fn post_claim_notice_to_discord(
     }
 }
 
+pub struct DashboardReply {
+    pub discord_message_id: u64,
+    pub transcript: Option<ask_mod::AskModMessageRow>,
+    pub replayed: bool,
+}
+
 /// Relay a staff reply written in the Staff Dashboard directly into the private Discord thread
 /// and persist it in `ask_mod_messages`.
 /// Serialized per `(guild_id, inquiry_id)`, verifies guild ownership and live active status, and
 /// NEVER unlocks a closed/locked thread (`QA-16`).
+#[allow(clippy::too_many_arguments)]
 pub async fn post_dashboard_staff_reply(
     http: &serenity::Http,
     state: &AppState,
@@ -545,7 +570,8 @@ pub async fn post_dashboard_staff_reply(
     staff_id: u64,
     staff_display_name: &str,
     content: &str,
-) -> Result<ask_mod::AskModMessageRow, AskModError> {
+    request_id: &str,
+) -> Result<DashboardReply, AskModError> {
     let clean = content.trim();
     if clean.is_empty() || clean.chars().count() > ask_mod::REPLY_MAX_LEN {
         return Err(AskModError::Validation(format!(
@@ -601,17 +627,34 @@ pub async fn post_dashboard_staff_reply(
 
     // Never call `.locked(false)` here: send directly first, and ONLY transiently unarchive on
     // Discord `50083` (inactivity auto-archive) after re-verifying the inquiry is still active.
-    let sent = match ChannelId::new(tid_nz.get())
-        .widen()
-        .send_message(http, build_payload())
-        .await
-    {
-        Ok(msg) => msg,
+    let request = ask_mod::ReplyRequest::new(guild_id, live.id, staff_id, request_id)?;
+    if let Some(mid) = request.claim(&state.pool).await? {
+        let transcript = request.transcript(&state.pool, mid).await?;
+        if transcript.as_ref().is_some_and(|row| row.content != clean) {
+            return Err(AskModError::Conflict(
+                "This reply was already posted. Check the thread before sending a different reply."
+                    .into(),
+            ));
+        }
+        return Ok(DashboardReply {
+            discord_message_id: mid,
+            transcript,
+            replayed: true,
+        });
+    }
+    let payload = || {
+        build_payload()
+            .nonce(serenity::Nonce::Number(request.nonce()))
+            .enforce_nonce(true)
+    };
+    let channel = ChannelId::new(tid_nz.get()).widen();
+    let result = match channel.send_message(http, payload()).await {
         Err(err) if is_thread_archived_error(&err) => {
             let still_active = ask_mod::get_inquiry(&state.pool, guild_id, live.id)
                 .await?
                 .is_some_and(|r| r.author_id > 0 && ask_mod::is_active_status(&r.status));
             if !still_active {
+                request.finish(&state.pool, None).await?;
                 return Err(AskModError::Conflict(
                     "Reopen this inquiry before sending a new reply.".to_string(),
                 ));
@@ -620,36 +663,32 @@ pub async fn post_dashboard_staff_reply(
                 .archived(false)
                 .execute(http, ThreadId::new(tid_nz.get()))
                 .await;
-            ChannelId::new(tid_nz.get())
-                .widen()
-                .send_message(http, build_payload())
-                .await
-                .map_err(|retry_err| {
-                    warn!(
-                        inquiry_id = live.id,
-                        thread_id = tid_nz.get(),
-                        error = %retry_err,
-                        "Failed to relay dashboard staff reply to Ask a Mod thread after unarchive"
-                    );
-                    AskModError::Conflict(
-                        "Couldn't post your reply to Discord. The thread may have been locked, deleted, or permissions changed."
-                            .to_string(),
-                    )
-                })?
+            channel.send_message(http, payload()).await
         }
+        other => other,
+    };
+    let sent = match result {
+        Ok(sent) => sent,
         Err(err) => {
-            warn!(
-                inquiry_id = live.id,
-                thread_id = tid_nz.get(),
-                error = %err,
-                "Failed to relay dashboard staff reply to Ask a Mod thread"
-            );
+            warn!(inquiry_id = live.id, error = %err, "Ask a Mod Discord reply failed");
+            if sla::delivery_definitely_rejected(&err) {
+                request.finish(&state.pool, None).await?;
+                return Err(AskModError::Conflict(
+                    "Discord rejected the reply. Check the thread and bot permissions.".into(),
+                ));
+            }
             return Err(AskModError::Conflict(
-                "Couldn't post your reply to Discord. The thread may have been deleted or permissions changed."
-                    .to_string(),
+                "Delivery is unconfirmed. Check the private Discord thread before trying again."
+                    .into(),
             ));
         }
     };
+
+    let message_id = sent.id.get();
+    if let Err(err) = request.finish(&state.pool, Some(message_id)).await {
+        // The committed claim still blocks retries even if its receipt write failed.
+        warn!(inquiry_id = live.id, message_id, error = %err, "Could not save Ask a Mod Discord receipt");
+    }
 
     let saved = ask_mod::record_message(
         &state.pool,
@@ -665,12 +704,24 @@ pub async fn post_dashboard_staff_reply(
             attachments: vec![],
         },
     )
-    .await?
-    .ok_or_else(|| {
-        AskModError::Conflict("Reopen this inquiry before sending a new reply.".to_string())
-    })?;
-
-    Ok(saved)
+    .await;
+    let transcript = match saved {
+        Ok(Some(row)) => Some(row),
+        // A previous DB commit may have succeeded despite a failed acknowledgement.
+        Ok(None) => request
+            .transcript(&state.pool, message_id)
+            .await
+            .unwrap_or_default(),
+        Err(err) => {
+            warn!(inquiry_id = live.id, message_id, error = %err, "Discord reply posted but transcript write failed");
+            None
+        }
+    };
+    Ok(DashboardReply {
+        discord_message_id: message_id,
+        transcript,
+        replayed: false,
+    })
 }
 
 /// Apply close/resolve state to Discord: update cards, post wrap-up notice, lock & archive thread,
@@ -688,8 +739,8 @@ pub async fn apply_close_to_discord(
 
     // Re-check live DB status so a stale close never re-locks a subsequently reopened thread.
     let live = match ask_mod::get_inquiry(&state.pool, guild_id, inquiry.id).await {
-        Ok(Some(row)) => row,
-        _ => inquiry.clone(),
+        Ok(Some(row)) if row.author_id > 0 => row,
+        _ => return,
     };
     if ask_mod::is_active_status(&live.status) {
         return;
@@ -712,7 +763,7 @@ pub async fn apply_close_to_discord(
     // Unarchive briefly so we can post the closing notice and edit the starter card cleanly.
     let _ = EditThread::new().archived(false).execute(http, tid).await;
 
-    sync_inquiry_cards(http, cache, state, guild_id, &live).await;
+    sync_inquiry_cards_locked(http, cache, state, guild_id, &live).await;
 
     let label = ask_mod::status_label(&live.status);
     let summary_part = live
@@ -810,8 +861,8 @@ pub async fn apply_reopen_to_discord(
 
     // Re-check live DB status so a stale reopen never unlocks a subsequently closed thread.
     let live = match ask_mod::get_inquiry(&state.pool, guild_id, inquiry.id).await {
-        Ok(Some(row)) => row,
-        _ => inquiry.clone(),
+        Ok(Some(row)) if row.author_id > 0 => row,
+        _ => return,
     };
     if !ask_mod::is_active_status(&live.status) {
         return;
@@ -836,7 +887,7 @@ pub async fn apply_reopen_to_discord(
         .execute(http, tid)
         .await;
 
-    sync_inquiry_cards(http, cache, state, guild_id, &live).await;
+    sync_inquiry_cards_locked(http, cache, state, guild_id, &live).await;
 
     let notice = vec![container(
         Color::from_rgb(59, 130, 246),
@@ -994,7 +1045,7 @@ pub async fn on_thread_message_update(ctx: &serenity::Context, msg: &Message, st
         ask_mod::update_recorded_message(&state.pool, guild_id, msg.id.get(), &msg.content).await;
 }
 
-/// Live message deletion sync (soft-deletes so staff keep audit history).
+/// On Discord deletion retain only a marker in the staff transcript.
 pub async fn on_thread_messages_deleted(
     ctx: &serenity::Context,
     guild_id: Option<GuildId>,
@@ -1018,5 +1069,16 @@ pub async fn on_thread_messages_deleted(
         return;
     }
     let raw_ids: Vec<u64> = deleted_ids.iter().map(|id| id.get()).collect();
-    let _ = ask_mod::mark_recorded_messages_deleted(&state.pool, gid, &raw_ids).await;
+    // A failed deletion is a privacy issue. Retry the idempotent update, and
+    // surface exhausted retries without including message bodies or identifiers.
+    for delay in [Some(100), Some(500), None] {
+        match ask_mod::mark_recorded_messages_deleted(&state.pool, gid, &raw_ids).await {
+            Ok(_) => return,
+            Err(err) => match delay {
+                Some(ms) => tokio::time::sleep(std::time::Duration::from_millis(ms)).await,
+                None => warn!(guild_id = gid, count = raw_ids.len(), error = %err,
+                    "Unable to redact deleted Ask a Mod messages after retries"),
+            },
+        }
+    }
 }

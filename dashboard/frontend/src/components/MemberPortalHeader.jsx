@@ -30,14 +30,14 @@ const TAB_TRANSITION = { duration: 0.18, ease: [0.22, 1, 0.36, 1] };
  * Keeps Display & Comfort popovers unclipped (no overflow-hidden on <header>).
  */
 export default function MemberPortalHeader({ activePortal, selectedGuildId = null }) {
-  const { isCalmMotion } = usePreferences();
+  const { isCalmMotion, density } = usePreferences();
 
   return (
-    <header className="bg-card border border-line rounded-2xl relative z-30 p-4 sm:p-5 flex flex-col gap-4">
-      <div className="relative z-20 flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-line">
+    <header className="bg-card border border-line rounded-2xl relative z-30 p-3 sm:p-5 flex flex-col gap-3 sm:gap-4">
+      <div className="relative z-20 flex flex-wrap items-center justify-between gap-2 pb-2.5 sm:pb-3.5 border-b border-line">
         <Link
-          to="/"
-          className="inline-flex items-center gap-2.5 text-ink hover:text-accent-ink transition-colors"
+          to={withGuildQuery('/portal', selectedGuildId)}
+          className="inline-flex min-w-0 items-center gap-2.5 text-ink hover:text-accent-ink transition-colors"
         >
           <BrandBadge size="sm" />
           <div className="leading-tight">
@@ -48,7 +48,7 @@ export default function MemberPortalHeader({ activePortal, selectedGuildId = nul
           </div>
         </Link>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center justify-between gap-2 w-full min-[550px]:w-auto">
           <ComfortControls />
           <Link
             to="/"
@@ -59,10 +59,10 @@ export default function MemberPortalHeader({ activePortal, selectedGuildId = nul
         </div>
       </div>
 
-      <div className="relative z-10 flex flex-wrap items-center justify-between gap-3">
+      <div className="relative z-10 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
         <nav
           aria-label="Member portals"
-          className="flex flex-wrap items-center gap-1 rounded-xl bg-inset/80 border border-line p-1"
+          className="grid w-full min-w-0 grid-cols-2 min-[430px]:grid-cols-3 sm:flex sm:w-auto sm:flex-wrap items-stretch gap-1 rounded-xl bg-inset/80 border border-line p-1"
         >
           {PORTAL_TABS.map((tab) => {
             const Icon = tab.icon;
@@ -72,7 +72,7 @@ export default function MemberPortalHeader({ activePortal, selectedGuildId = nul
                 key={tab.id}
                 to={withGuildQuery(tab.path, selectedGuildId)}
                 aria-current={active ? 'page' : undefined}
-                className={`relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                className={`relative inline-flex min-w-0 items-center justify-center gap-1.5 px-1 sm:px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${density === 'compact' ? 'min-h-8' : 'min-h-11'} ${
                   active ? 'text-accent-ink' : 'text-ink-secondary hover:text-ink'
                 }`}
               >
@@ -99,7 +99,7 @@ export default function MemberPortalHeader({ activePortal, selectedGuildId = nul
           })}
         </nav>
 
-        <div className="flex items-center gap-3 text-xs text-ink-muted">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-3 text-xs text-ink-muted [&>a]:inline-flex [&>a]:items-center [&>a]:min-h-8">
           <Link
             to={withGuildQuery('/legal/privacy', selectedGuildId)}
             aria-current={activePortal === 'policy' ? 'page' : undefined}

@@ -52,6 +52,9 @@ pub struct OverviewResponse {
     pub avg_sam_health_score: Option<f64>,
     pub scheduled_jobs: Vec<ScheduledJobStatusDto>,
     pub recent_flags: Vec<WarningDto>,
+    /// Failed optional reads. Keep legacy numeric fields for older dashboards,
+    /// but never present their fallbacks as verified counts in the staff UI.
+    pub unavailable_sections: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -464,6 +467,18 @@ pub fn sanitize_bot_error_for_staff(
     Some(opaque_status.to_string())
 }
 
+fn overview_section<T: Default, E>(
+    result: Result<T, E>,
+    section: &'static str,
+    unavailable: &mut Vec<&'static str>,
+) -> T {
+    result.unwrap_or_else(|_| {
+        tracing::warn!(section, "Could not load staff overview section");
+        unavailable.push(section);
+        T::default()
+    })
+}
+
 pub async fn get_overview(
     StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
@@ -555,6 +570,7 @@ pub async fn get_overview(
         )
     };
 
+    let mut unavailable_sections = Vec::new();
     let new_in_town_count = new_member_ids.len();
     let ready_for_graduation_count = if let Some(gid) = guild_id_raw
         && !new_member_ids.is_empty()
@@ -563,7 +579,7 @@ pub async fn get_overview(
             new_in_town_count
         } else {
             let new_ids_i64: Vec<i64> = new_member_ids.iter().map(|&id| id as i64).collect();
-            let count: i64 = sqlx::query_scalar(
+            let count = sqlx::query_scalar::<_, i64>(
                 "SELECT COUNT(*)::bigint
                  FROM activity
                  WHERE guild_id = $1
@@ -574,9 +590,12 @@ pub async fn get_overview(
             .bind(&new_ids_i64)
             .bind(threshold)
             .fetch_one(&state.pool)
-            .await
-            .unwrap_or(0);
-            usize::try_from(count).unwrap_or(0)
+            .await;
+            overview_section(
+                count.map(|value| usize::try_from(value).unwrap_or(0)),
+                "graduations",
+                &mut unavailable_sections,
+            )
         }
     } else {
         0
@@ -595,17 +614,25 @@ pub async fn get_overview(
             let open = db::warnings::count_active_flags(&state.pool, gid)
                 .await
                 .map_err(|err| internal_db_error("count_active_flags", err))?;
-            let locks = db::channel_locks::count_locked_channels(&state.pool, gid)
-                .await
-                .unwrap_or(0);
-            let pending_sugs = db::suggestions::count_by_status(&state.pool, gid)
-                .await
-                .map(|c| c.pending)
-                .unwrap_or(0);
-            let active_modq = db::ask_mod::count_inquiries(&state.pool, gid)
-                .await
-                .map(|c| c.active)
-                .unwrap_or(0);
+            let locks = overview_section(
+                db::channel_locks::count_locked_channels(&state.pool, gid).await,
+                "locks",
+                &mut unavailable_sections,
+            );
+            let pending_sugs = overview_section(
+                db::suggestions::count_by_status(&state.pool, gid)
+                    .await
+                    .map(|c| c.pending),
+                "suggestions",
+                &mut unavailable_sections,
+            );
+            let active_modq = overview_section(
+                db::ask_mod::count_inquiries(&state.pool, gid)
+                    .await
+                    .map(|c| c.active),
+                "ask_mod",
+                &mut unavailable_sections,
+            );
             let recent = db::warnings::list_recent_warnings(&state.pool, gid, 10)
                 .await
                 .map_err(|err| internal_db_error("list_recent_warnings", err))?;
@@ -623,18 +650,15 @@ pub async fn get_overview(
     };
 
     let job_rows = if let Some(gid) = guild_id_raw {
-        db::jobs::list_guild_runs(&state.pool, gid)
-            .await
-            .unwrap_or_default()
+        db::jobs::list_guild_runs(&state.pool, gid).await
     } else {
-        db::jobs::list_all_runs(&state.pool)
-            .await
-            .unwrap_or_default()
+        db::jobs::list_all_runs(&state.pool).await
     };
-    let job_map: std::collections::HashMap<String, String> = job_rows
-        .into_iter()
-        .map(|r| (r.job_name, r.last_run_at))
-        .collect();
+    let job_map: std::collections::HashMap<String, String> =
+        overview_section(job_rows, "jobs", &mut unavailable_sections)
+            .into_iter()
+            .map(|r| (r.job_name, r.last_run_at))
+            .collect();
     let known_jobs = [
         ("enforce_pronouns", "Hourly Pronoun Check"),
         ("suggest_graduates", "Daily Graduation Suggestions"),
@@ -700,6 +724,7 @@ pub async fn get_overview(
         avg_sam_health_score,
         scheduled_jobs,
         recent_flags,
+        unavailable_sections,
     }))
 }
 
@@ -930,4 +955,25 @@ pub async fn get_guild_metadata(
         channels,
         roles,
     })
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::overview_section;
+
+    #[test]
+    fn empty_queue_and_unavailable_queue_are_distinguishable() {
+        let mut unavailable = Vec::new();
+        assert_eq!(
+            overview_section(Ok::<_, ()>(0), "locks", &mut unavailable),
+            0
+        );
+        assert!(unavailable.is_empty());
+        assert_eq!(
+            overview_section(Err::<i64, _>("DB error"), "ask_mod", &mut unavailable),
+            0
+        );
+        assert!(overview_section(Err::<Vec<String>, _>(()), "jobs", &mut unavailable).is_empty());
+        assert_eq!(unavailable, ["ask_mod", "jobs"]);
+    }
 }

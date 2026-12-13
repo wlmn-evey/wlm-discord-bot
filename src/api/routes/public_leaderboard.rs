@@ -143,7 +143,7 @@ fn should_prune(last_prune: &Mutex<Option<Instant>>, now: Instant, min_interval:
     }
 }
 
-fn get_cached_leaderboard(key: &PublicLeaderboardCacheKey) -> Option<PublicLeaderboardCacheValue> {
+fn read_cache(key: &PublicLeaderboardCacheKey) -> Option<PublicLeaderboardCacheValue> {
     let store = leaderboard_cache();
     let now = Instant::now();
     if let Some(entry) = store.entries.get(key) {
@@ -154,6 +154,61 @@ fn get_cached_leaderboard(key: &PublicLeaderboardCacheKey) -> Option<PublicLeade
         store.entries.remove(key);
     }
     None
+}
+
+// A page may predate an erasure or a privacy change made on another server,
+// through Discord, or by a different process. Recheck just the cached IDs
+// (at most 100) before reuse. Rebuild the page to keep ranks contiguous.
+async fn get_cached_leaderboard(
+    state: &AppState,
+    key: &PublicLeaderboardCacheKey,
+    privacy_scopes: &[String],
+) -> Result<Option<PublicLeaderboardCacheValue>, ApiError> {
+    let Some(page) = read_cache(key) else {
+        return Ok(None);
+    };
+    let still_visible: bool = match (&page, key) {
+        (PublicLeaderboardCacheValue::Xp { entries, .. }, PublicLeaderboardCacheKey::Xp { guild_id, .. }) => {
+            let ids: Vec<_> = entries.iter().map(|(id, _)| *id as i64).collect();
+            sqlx::query_scalar(
+                "SELECT NOT EXISTS (
+                    SELECT 1 FROM unnest($1::bigint[]) AS cached(id)
+                    WHERE NOT EXISTS (SELECT 1 FROM users WHERE guild_id = $2 AND user_id = cached.id)
+                       OR EXISTS (SELECT 1 FROM processing_restrictions
+                          WHERE scope_key = ANY($3) AND user_id = cached.id
+                            AND restriction_type = 'xp_tracking' AND lifted_at IS NULL)
+                )",
+            )
+            .bind(&ids)
+            .bind(*guild_id as i64)
+            .bind(privacy_scopes)
+            .fetch_one(&state.pool).await
+        }
+        (PublicLeaderboardCacheValue::Tomato { entries, .. }, PublicLeaderboardCacheKey::Tomato { tomato_scope, .. }) => {
+            let ids: Vec<_> = entries.iter().map(|(id, _)| *id as i64).collect();
+            sqlx::query_scalar(
+                "SELECT NOT EXISTS (
+                    SELECT 1 FROM unnest($1::bigint[]) AS cached(id)
+                    WHERE NOT EXISTS (SELECT 1 FROM tomato_stats
+                          WHERE scope_key = $2 AND user_id = cached.id AND opted_out = FALSE)
+                       OR EXISTS (SELECT 1 FROM processing_restrictions
+                          WHERE scope_key = ANY($3) AND user_id = cached.id
+                            AND restriction_type = 'game_participation' AND lifted_at IS NULL)
+                )",
+            )
+            .bind(&ids)
+            .bind(tomato_scope)
+            .bind(privacy_scopes)
+            .fetch_one(&state.pool).await
+        }
+        _ => return Ok(None),
+    }.map_err(|err| internal_db_error("validate_public_leaderboard_cache", err))?;
+
+    if !still_visible {
+        leaderboard_cache().entries.remove(key);
+        return Ok(None);
+    }
+    Ok(Some(page))
 }
 
 fn insert_cached_leaderboard(key: PublicLeaderboardCacheKey, value: PublicLeaderboardCacheValue) {
@@ -270,13 +325,13 @@ async fn resolve_tomato_network_privacy_scopes(
     state: &AppState,
     gid: u64,
     gcfg: &db::guilds::ResolvedGuildConfig,
-) -> (Vec<u64>, Vec<String>) {
+) -> Result<(Vec<u64>, Vec<String>), ApiError> {
     let peer_gids: Vec<u64> = if gcfg.share_tomato_economy
         && let Some(nid) = gcfg.network_id
     {
         db::networks::list_network_guild_ids(&state.pool, nid)
             .await
-            .unwrap_or_default()
+            .map_err(|err| internal_db_error("resolve_leaderboard_peers", err))?
     } else {
         Vec::new()
     };
@@ -300,15 +355,15 @@ async fn resolve_tomato_network_privacy_scopes(
         }
     }
 
-    (peer_gids, scopes)
+    Ok((peer_gids, scopes))
 }
 
-fn attach_public_cache_headers(mut resp: Response, is_authenticated: bool) -> Response {
+fn attach_public_cache_headers(mut resp: Response, private: bool) -> Response {
     resp.headers_mut().insert(
         header::VARY,
         HeaderValue::from_static("Cookie, X-WLM-Guild-Id"),
     );
-    let cc = if is_authenticated {
+    let cc = if private {
         HeaderValue::from_static("private, no-store")
     } else {
         HeaderValue::from_static("public, max-age=30")
@@ -456,35 +511,8 @@ async fn resolve_public_member_identities(
         }
     }
 
-    // Enrich remaining uncached users from opt-in `member_profiles` (never raw IDs).
-    let missing: Vec<i64> = user_ids
-        .iter()
-        .copied()
-        .filter(|uid| !out.contains_key(uid))
-        .map(|uid| uid as i64)
-        .collect();
-    if !missing.is_empty() {
-        let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
-            "SELECT user_id, display_name, avatar_url
-             FROM member_profiles
-             WHERE guild_id = $1 AND user_id = ANY($2)",
-        )
-        .bind(guild_id as i64)
-        .bind(&missing)
-        .fetch_all(&state.pool)
-        .await
-        .unwrap_or_default();
-        for (uid_raw, name, avatar) in rows {
-            if let Some(uid) = from_db_id(uid_raw).map(|n| n.get()) {
-                let trimmed = name.trim();
-                if !trimmed.is_empty() {
-                    let safe_avatar = sanitize_public_avatar_url(avatar.as_deref(), uid);
-                    out.entry(uid).or_insert((trimmed.to_string(), safe_avatar));
-                }
-            }
-        }
-    }
-
+    // Saving an optional community profile does not authorize publishing
+    // its name or avatar. The caller uses "Community Member" on cache misses.
     out
 }
 
@@ -722,7 +750,9 @@ pub async fn get_public_leaderboard_meta(
         ));
     }
 
-    let gcfg = state.guild_config(gid).await;
+    let gcfg = db::guilds::load_resolved_guild_config(&state.pool, &state.config, gid)
+        .await
+        .map_err(|err| internal_db_error("resolve_leaderboard_scopes", err))?;
     let handle = state.discord_handle().await;
     let (live_name, live_icon) = handle
         .as_ref()
@@ -753,7 +783,7 @@ pub async fn get_public_leaderboard_meta(
     };
     let tomato_ranked_count = if settings.show_tomato {
         let (_, tomato_privacy_scopes) =
-            resolve_tomato_network_privacy_scopes(&state, gid, &gcfg).await;
+            resolve_tomato_network_privacy_scopes(&state, gid, &gcfg).await?;
         db::tomato::count_public_leaderboard_players_for_scopes(
             &state.pool,
             &gcfg.tomato_scope_key,
@@ -808,7 +838,9 @@ pub async fn get_public_xp_leaderboard(
         ));
     }
 
-    let gcfg = state.guild_config(gid).await;
+    let gcfg = db::guilds::load_resolved_guild_config(&state.pool, &state.config, gid)
+        .await
+        .map_err(|err| internal_db_error("resolve_leaderboard_scopes", err))?;
     let window = XpLeaderboardWindow::from_raw(query.window.as_deref());
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).clamp(0, 100_000);
@@ -823,7 +855,13 @@ pub async fn get_public_xp_leaderboard(
         offset,
     };
 
-    let (total_ranked, cached_entries) = match get_cached_leaderboard(&cache_key) {
+    let (total_ranked, cached_entries) = match get_cached_leaderboard(
+        &state,
+        &cache_key,
+        std::slice::from_ref(&gcfg.privacy_scope_key),
+    )
+    .await?
+    {
         Some(PublicLeaderboardCacheValue::Xp {
             total_ranked,
             entries,
@@ -954,9 +992,10 @@ pub async fn get_public_xp_leaderboard(
         my_standing,
         my_opted_out,
     };
+    // A browser or proxy cannot recheck the live privacy state.
     Ok(attach_public_cache_headers(
         Json(payload).into_response(),
-        member.is_some(),
+        true,
     ))
 }
 
@@ -983,13 +1022,15 @@ pub async fn get_public_tomato_leaderboard(
         ));
     }
 
-    let gcfg = state.guild_config(gid).await;
+    let gcfg = db::guilds::load_resolved_guild_config(&state.pool, &state.config, gid)
+        .await
+        .map_err(|err| internal_db_error("resolve_leaderboard_scopes", err))?;
     let (cat_key, field, unit) = parse_public_tomato_category(query.category.as_deref());
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).clamp(0, 100_000);
 
     let (peer_gids, privacy_scopes) =
-        resolve_tomato_network_privacy_scopes(&state, gid, &gcfg).await;
+        resolve_tomato_network_privacy_scopes(&state, gid, &gcfg).await?;
 
     let cache_key = PublicLeaderboardCacheKey::Tomato {
         state_scope: state_cache_scope(&state),
@@ -1002,7 +1043,7 @@ pub async fn get_public_tomato_leaderboard(
     };
 
     let (tomato_scope_shared, network_name, total_ranked, cached_entries) =
-        match get_cached_leaderboard(&cache_key) {
+        match get_cached_leaderboard(&state, &cache_key, &privacy_scopes).await? {
             Some(PublicLeaderboardCacheValue::Tomato {
                 tomato_scope_shared,
                 network_name,
@@ -1115,11 +1156,10 @@ pub async fn get_public_tomato_leaderboard(
             uid,
         )
         .await
-        .unwrap_or(false);
+        .map_err(|err| internal_db_error("check_game_participation", err))?;
         let game_opt = db::tomato::get_stats(&state.pool, &gcfg.tomato_scope_key, uid)
             .await
-            .ok()
-            .flatten()
+            .map_err(|err| internal_db_error("check_tomato_opt_out", err))?
             .is_some_and(|s| s.opted_out);
         if privacy_opt || game_opt {
             my_opted_out = true;
@@ -1157,9 +1197,10 @@ pub async fn get_public_tomato_leaderboard(
         my_standing,
         my_opted_out,
     };
+    // A browser or proxy cannot recheck the live privacy state.
     Ok(attach_public_cache_headers(
         Json(payload).into_response(),
-        member.is_some(),
+        true,
     ))
 }
 

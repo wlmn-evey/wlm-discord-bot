@@ -53,6 +53,25 @@ async fn main() -> anyhow::Result<()> {
     );
 
     spawn_signal_handler(shutdown.clone());
+    // Database retention must also run when the Discord gateway is unavailable.
+    bot::privacy::spawn_privacy_retention_task(state.clone());
+    let backup_state = state.clone();
+    state.spawn_tracked(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = backup_state.shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    if let Ok(_guard) = backup_state.backup_lock.try_lock()
+                        && let Err(err) = db::prune_abandoned_backups(&backup_state.config.log_dir).await
+                    {
+                        warn!(error = %err, "Could not clear old backup staging files");
+                    }
+                }
+            }
+        }
+    });
 
     // Launch Discord bot concurrently; if config is incomplete or login fails, Axum stays online.
     let bot_handle = if missing_config.is_empty() {

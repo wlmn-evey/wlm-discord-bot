@@ -17,7 +17,7 @@ const SHARED_DONOR_RETAINED_REASON: &str = "Shared Community Network Givebutter 
 
 /// Controls whether a GDPR export or erasure operates platform-wide (all guilds & scopes),
 /// across an entire Community Network, or strictly bounded to a single Discord guild.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub enum PrivacyScope {
     PlatformAll,
     Guild {
@@ -402,6 +402,8 @@ pub struct ErasureExecutionOptions<'a> {
 #[derive(Debug, Clone)]
 pub struct ErasureExecutionOutcome {
     pub summary: ErasureSummary,
+    /// Queued Discord work is committed atomically with the redaction.
+    pub discord_cleanup_pending: bool,
     /// Guilds where active verified Givebutter Supporter links were deleted (for live role removal).
     pub verified_donor_guilds: Vec<u64>,
     /// Guilds where active `tomato_splatted_states` rows were deleted during erasure so callers
@@ -886,41 +888,83 @@ async fn delete_duel_escrows_in_tx(
     tomato_scopes: Option<&[String]>,
     retain_shared_tomato: bool,
 ) -> PrivacyResult<i64> {
-    let affected = match (guild_filter, tomato_scopes) {
-        (None, _) => sqlx::query(
-            "DELETE FROM tomato_duel_escrows WHERE challenger_id = $1 OR opponent_id = $1",
+    // Claim escrows before touching either balance, in the same order as settlement.
+    // DELETE RETURNING makes a concurrent refund, settlement or erasure a no-op here.
+    let rows: Vec<(String, i64, i64, i64, String)> = sqlx::query_as(
+        r#"
+        DELETE FROM tomato_duel_escrows
+        WHERE id IN (
+            SELECT id FROM tomato_duel_escrows
+            WHERE (challenger_id = $1 OR opponent_id = $1)
+              AND ($2::bigint[] IS NULL OR guild_id = ANY($2) OR scope_key = ANY($3::text[]))
+            ORDER BY id FOR UPDATE
         )
-        .bind(uid)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected(),
-        (Some(gids), _) if retain_shared_tomato => sqlx::query(
-            "DELETE FROM tomato_duel_escrows WHERE (challenger_id = $1 OR opponent_id = $1) AND guild_id = ANY($2)",
+        RETURNING scope_key, challenger_id, opponent_id, wager_coins, status
+        "#,
+    )
+    .bind(uid)
+    .bind(guild_filter)
+    .bind(tomato_scopes.filter(|_| !retain_shared_tomato))
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut credits = std::collections::BTreeMap::<(&str, i64), i64>::new();
+    for (key, challenger, opponent, amount, status) in &rows {
+        if status == "active" {
+            for player in [*challenger, *opponent] {
+                // A local erasure may preserve both participants' shared balances.
+                if player != uid || retain_shared_tomato {
+                    let credit = credits.entry((key, player)).or_default();
+                    *credit = credit
+                        .saturating_add(*amount)
+                        .min(crate::db::tomato::MAX_TOMATO_COINS);
+                }
+            }
+        }
+    }
+    for ((scope, player), amount) in credits {
+        sqlx::query(
+            "UPDATE tomato_stats SET coins = LEAST(coins + $1, $2), updated_at = utc_now_iso()
+             WHERE scope_key = $3 AND user_id = $4",
         )
-        .bind(uid)
-        .bind(gids)
+        .bind(amount)
+        .bind(crate::db::tomato::MAX_TOMATO_COINS)
+        .bind(scope)
+        .bind(player)
         .execute(&mut **tx)
-        .await?
-        .rows_affected(),
-        (Some(gids), Some(sks)) => sqlx::query(
-            "DELETE FROM tomato_duel_escrows WHERE (challenger_id = $1 OR opponent_id = $1) AND (guild_id = ANY($2) OR scope_key = ANY($3))",
-        )
-        .bind(uid)
-        .bind(gids)
-        .bind(sks)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected(),
-        (Some(gids), None) => sqlx::query(
-            "DELETE FROM tomato_duel_escrows WHERE (challenger_id = $1 OR opponent_id = $1) AND guild_id = ANY($2)",
-        )
-        .bind(uid)
-        .bind(gids)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected(),
-    };
-    Ok(affected as i64)
+        .await?;
+    }
+    Ok(rows.len() as i64)
+}
+
+/// Serialize privacy-sensitive writes with erasure, including changes across linked servers.
+/// Take this before any per-member row locks. Postgres releases the lock at transaction end.
+pub async fn lock_member_privacy(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: u64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('member-privacy:' || $1::bigint::text, 0))",
+    )
+    .bind(user_id as i64)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Equivalent to lock_member_privacy for a short announcement batch. Always
+/// take these in member order, before acquiring the network and guild locks.
+pub(crate) async fn lock_member_privacy_batch(
+    tx: &mut Transaction<'_, Postgres>,
+    user_ids: &[i64],
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('member-privacy:' || uid::text, 0))
+         FROM (SELECT DISTINCT uid FROM UNNEST($1::bigint[]) AS member(uid) ORDER BY uid) AS ordered_ids",
+    )
+    .bind(user_ids)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Preview platform-wide row counts that `execute_member_erasure` will delete, anonymize, or keep.
@@ -1984,6 +2028,7 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
     scope: &PrivacyScope,
     options: ErasureExecutionOptions<'_>,
 ) -> PrivacyResult<ErasureExecutionOutcome> {
+    lock_member_privacy(tx, user_id).await?;
     let uid = user_id as i64;
     let guild_filter_vec = scope.guild_filter_i64();
     let guild_filter = guild_filter_vec.as_deref();
@@ -2015,6 +2060,20 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
             ..
         }
     );
+
+    let del_duel_escrows =
+        delete_duel_escrows_in_tx(tx, uid, guild_filter, tomato_scopes, retain_shared_tomato)
+            .await?;
+
+    // An unfinished onboarding batch must not restore the erased approval on retry.
+    exec_guilds(
+        tx,
+        "DELETE FROM onboarding_backfill_targets WHERE user_id = $1",
+        "DELETE FROM onboarding_backfill_targets WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
 
     let del_users = exec_guilds(
         tx,
@@ -2174,10 +2233,6 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-
-    let del_duel_escrows =
-        delete_duel_escrows_in_tx(tx, uid, guild_filter, tomato_scopes, retain_shared_tomato)
-            .await?;
 
     let del_goose_arsenal = exec_guilds(
         tx,
@@ -2797,6 +2852,7 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
         guild_filter,
     )
     .await?;
+    crate::db::onboarding::census::grants::queue_unused_in_tx(tx, uid, guild_filter).await?;
 
     let del_welcome_queue = exec_guilds(
         tx,
@@ -2874,6 +2930,26 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
     )
     .await?;
 
+    // Materialize delivery coordinates before erasing authors. A second erasure on
+    // the same starter card supersedes any in-flight acknowledgement of the first.
+    let queued = sqlx::query(
+        "INSERT INTO privacy_discord_cleanup (guild_id, kind, target_id, channel_id, source_table, source_id)
+         SELECT DISTINCT guild_id, kind, target_id, channel_id, source_table, source_id
+         FROM privacy_discord_targets
+         WHERE author_id = $1 AND guild_id > 0 AND channel_id > 0 AND target_id > 0
+           AND ($2::bigint[] IS NULL OR guild_id = ANY($2))
+         ON CONFLICT (guild_id, kind, target_id, channel_id) DO UPDATE
+         SET id = EXCLUDED.id, next_attempt = NOW(), attempts = 0",
+    )
+    .bind(uid)
+    .bind(guild_filter)
+    .execute(&mut **tx)
+    .await?;
+    let discord_cleanup_pending = queued.rows_affected() > 0 || sqlx::query_scalar::<_,bool>(
+        "SELECT EXISTS(SELECT 1 FROM onboarding_census_role_grants
+          WHERE user_id = $1 AND state <> 'owned' AND ($2::bigint[] IS NULL OR guild_id = ANY($2)))"
+    ).bind(uid).bind(guild_filter).fetch_one(&mut **tx).await?;
+
     let anon_qa_q = exec_guilds(
         tx,
         "UPDATE qa_questions
@@ -2901,6 +2977,18 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
     )
     .await?;
 
+    // Block both edit and reinsert paths, even if a redacted answer is removed later.
+    sqlx::query(
+        "INSERT INTO qa_deleted_forum_messages (guild_id, forum_message_id)
+         SELECT guild_id, forum_message_id FROM qa_answers
+         WHERE author_id = $1 AND source = 'forum' AND forum_message_id IS NOT NULL
+           AND ($2::bigint[] IS NULL OR guild_id = ANY($2))
+         ON CONFLICT (guild_id, forum_message_id) DO NOTHING",
+    )
+    .bind(uid)
+    .bind(guild_filter)
+    .execute(&mut **tx)
+    .await?;
     let anon_qa_a = exec_guilds(
         tx,
         "UPDATE qa_answers
@@ -3920,6 +4008,7 @@ pub(crate) async fn execute_member_erasure_in_tx_with_options(
     ];
 
     Ok(ErasureExecutionOutcome {
+        discord_cleanup_pending,
         summary: finalize_summary(scope.label(), false, steps),
         verified_donor_guilds,
         splatted_guilds,

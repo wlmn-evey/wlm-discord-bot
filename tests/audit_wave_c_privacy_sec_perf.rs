@@ -1125,12 +1125,23 @@ async fn priv14_priv15_retention_completeness_and_self_erasure_pseudonymization(
     let member_cookie =
         grant_member_session(&state, "sess-wc-self-del", TARGET_UID, GUILD_A, true).await;
     let router = api::build_router(state);
+    let (preview_status, preview) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/guilds/{GUILD_A}/member/privacy/delete"),
+        Some(&member_cookie),
+        Some(json!({ "confirm": false, "scope": "guild" })),
+    )
+    .await;
+    assert_eq!(preview_status, StatusCode::OK, "{preview}");
     let (st_del, body_del) = send_json(
         &router,
         Method::POST,
         &format!("/api/guilds/{GUILD_A}/member/privacy/delete"),
         Some(&member_cookie),
-        Some(json!({ "confirm": true, "scope": "guild" })),
+        Some(
+            json!({ "confirm": true, "scope": "guild", "preview_token":preview["preview_token"] }),
+        ),
     )
     .await;
     assert_eq!(st_del, StatusCode::OK, "body={body_del}");

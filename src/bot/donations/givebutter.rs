@@ -62,6 +62,8 @@ impl ParsedGivebutterTransaction {
 pub struct ParsedGivebutterWebhook {
     pub event_id: String,
     pub event_type: String,
+    /// The same refund may arrive in multiple webhook envelopes.
+    pub refund_id: Option<String>,
     pub transaction: Option<ParsedGivebutterTransaction>,
 }
 
@@ -422,9 +424,18 @@ pub fn parse_webhook_payload(raw_body: &[u8]) -> Result<ParsedGivebutterWebhook,
             format!("{event_type}:{hex}")
         });
 
+    let refund_id = transaction
+        .as_ref()
+        .filter(|t| t.is_incremental_refund_delta)
+        .and_then(|t| {
+            read_str(data, &["refund_id"])
+                .or_else(|| payload.get("data").and_then(|item| read_str(item, &["id"])))
+                .filter(|id| id != &t.external_transaction_id)
+        });
     Ok(ParsedGivebutterWebhook {
         event_id,
         event_type,
+        refund_id,
         transaction,
     })
 }

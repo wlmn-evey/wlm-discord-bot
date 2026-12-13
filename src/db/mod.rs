@@ -31,7 +31,7 @@ pub mod tomato;
 pub mod warnings;
 pub mod xp_ledger;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -42,6 +42,47 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use url::Url;
+
+pub(crate) struct TempBackupFile(pub PathBuf);
+
+impl Drop for TempBackupFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub(crate) fn backup_staging_dir(log_dir: &str) -> PathBuf {
+    let base = if log_dir.trim().is_empty() {
+        std::env::temp_dir()
+    } else {
+        PathBuf::from(log_dir)
+    };
+    base.join(".wlm-backups-tmp")
+}
+
+/// Remove old snapshots left by a terminated process from the private backup directory.
+pub async fn prune_abandoned_backups(log_dir: &str) -> std::io::Result<()> {
+    let mut entries = match tokio::fs::read_dir(backup_staging_dir(log_dir)).await {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_snapshot = name.starts_with("wlm-backup-") && name.ends_with(".json");
+        let is_partial = name.starts_with(".wlm-backup-") && name.contains(".json.tmp.");
+        if (is_snapshot || is_partial) && entry.file_type().await?.is_file() {
+            let modified = entry.metadata().await?.modified()?;
+            if modified
+                .elapsed()
+                .is_ok_and(|age| age >= Duration::from_secs(86_400))
+            {
+                tokio::fs::remove_file(entry.path()).await?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Escape SQL `LIKE` / `ILIKE` pattern metacharacters (`\`, `%`, `_`) using `\` as the escape char.
 /// Pair with `ESCAPE '\'` in SQL predicates.
@@ -244,6 +285,11 @@ pub const BACKUP_EXCLUDED_TABLES: &[&str] = &[
     "donation_claim_challenges",
     "xp_guild_reset_tokens",
     "step_up_confirmation_tokens",
+    // Live Discord work and receipts must never be replayed from a dashboard export.
+    "ask_mod_reply_requests",
+    "onboarding_backfill_targets",
+    "onboarding_census_role_grants",
+    "privacy_discord_cleanup",
 ];
 
 /// Stream a consistent logical JSON backup of all [`BACKUP_TABLES`] directly to `dest_path`
@@ -267,124 +313,118 @@ pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Re
         rand::random::<u32>()
     ));
 
-    let write_result: anyhow::Result<()> = async {
-        let mut opts = tokio::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            opts.mode(0o600);
-        }
-        let file = opts
-            .open(&tmp_path)
-            .await
-            .with_context(|| format!("failed to create backup temp file {:?}", tmp_path))?;
+    // Acquire the file and its cleanup guard together, before the first cancellable await.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&tmp_path)
+        .with_context(|| format!("failed to create backup temp file {tmp_path:?}"))?;
+    let _partial = TempBackupFile(tmp_path.clone());
+    let file = tokio::fs::File::from_std(file);
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await
+            .with_context(|| format!("failed to enforce 0600 permissions on {:?}", tmp_path))?;
+    }
+
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .context("failed to start repeatable-read backup transaction")?;
+
+    let exported_at_json = serde_json::to_string(&Utc::now().to_rfc3339())?;
+    let header = format!(
+        "{{\"format\":\"wlm-discord-bot-postgres-backup-v1\",\"exported_at\":{exported_at_json},\"sessions_excluded\":true,\"tables\":{{"
+    );
+    writer
+        .write_all(header.as_bytes())
+        .await
+        .with_context(|| format!("failed to write backup header to {:?}", tmp_path))?;
+
+    for (table_idx, &table) in BACKUP_TABLES.iter().enumerate() {
+        if table_idx > 0 {
+            writer
+                .write_all(b",")
                 .await
-                .with_context(|| format!("failed to enforce 0600 permissions on {:?}", tmp_path))?;
+                .with_context(|| format!("failed to write table separator to {:?}", tmp_path))?;
         }
-
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
-
-        let mut tx = pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .execute(&mut *tx)
-            .await
-            .context("failed to start repeatable-read backup transaction")?;
-
-        let exported_at_json = serde_json::to_string(&Utc::now().to_rfc3339())?;
-        let header = format!(
-            "{{\"format\":\"wlm-discord-bot-postgres-backup-v1\",\"exported_at\":{exported_at_json},\"sessions_excluded\":true,\"tables\":{{"
-        );
+        // Every table name comes from the static allowlist `BACKUP_TABLES` above.
+        let table_key = serde_json::to_string(table)?;
         writer
-            .write_all(header.as_bytes())
+            .write_all(table_key.as_bytes())
             .await
-            .with_context(|| format!("failed to write backup header to {:?}", tmp_path))?;
+            .with_context(|| format!("failed to write table key `{table}` to {:?}", tmp_path))?;
+        writer.write_all(b":[").await.with_context(|| {
+            format!(
+                "failed to write table start for `{table}` to {:?}",
+                tmp_path
+            )
+        })?;
 
-        for (table_idx, &table) in BACKUP_TABLES.iter().enumerate() {
-            if table_idx > 0 {
-                writer.write_all(b",").await.with_context(|| {
-                    format!("failed to write table separator to {:?}", tmp_path)
-                })?;
-            }
-            // Every table name comes from the static allowlist `BACKUP_TABLES` above.
-            let table_key = serde_json::to_string(table)?;
-            writer.write_all(table_key.as_bytes()).await.with_context(|| {
-                format!("failed to write table key `{table}` to {:?}", tmp_path)
-            })?;
-            writer.write_all(b":[").await.with_context(|| {
-                format!("failed to write table start for `{table}` to {:?}", tmp_path)
-            })?;
-
-            let sql = format!("SELECT row_to_json(t)::text FROM \"{table}\" t");
+        let sql = format!("SELECT row_to_json(t)::text FROM \"{table}\" t");
+        {
+            let mut rows = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+                .persistent(false)
+                .fetch(&mut *tx);
+            let mut first_row = true;
+            while let Some(row_json) = rows
+                .try_next()
+                .await
+                .with_context(|| format!("failed to export table `{table}`"))?
             {
-                let mut rows = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
-                    .persistent(false)
-                    .fetch(&mut *tx);
-                let mut first_row = true;
-                while let Some(row_json) = rows
-                    .try_next()
-                    .await
-                    .with_context(|| format!("failed to export table `{table}`"))?
-                {
-                    if !first_row {
-                        writer.write_all(b",").await.with_context(|| {
-                            format!(
-                                "failed to write row separator for table `{table}` to {:?}",
-                                tmp_path
-                            )
-                        })?;
-                    }
-                    first_row = false;
-                    writer.write_all(row_json.as_bytes()).await.with_context(|| {
-                        format!("failed to write row for table `{table}` to {:?}", tmp_path)
+                if !first_row {
+                    writer.write_all(b",").await.with_context(|| {
+                        format!(
+                            "failed to write row separator for table `{table}` to {:?}",
+                            tmp_path
+                        )
                     })?;
                 }
+                first_row = false;
+                writer
+                    .write_all(row_json.as_bytes())
+                    .await
+                    .with_context(|| {
+                        format!("failed to write row for table `{table}` to {:?}", tmp_path)
+                    })?;
             }
-
-            writer.write_all(b"]").await.with_context(|| {
-                format!("failed to write table end for `{table}` to {:?}", tmp_path)
-            })?;
         }
 
-        // Release the REPEATABLE READ snapshot and database connection before syncing disk.
-        tx.commit().await?;
-
-        writer
-            .write_all(b"}}")
-            .await
-            .with_context(|| format!("failed to write backup footer to {:?}", tmp_path))?;
-        writer
-            .flush()
-            .await
-            .with_context(|| format!("failed to flush backup writer for {:?}", tmp_path))?;
-        let file = writer.into_inner();
-        file.sync_all()
-            .await
-            .with_context(|| format!("failed to sync backup temp file {:?}", tmp_path))?;
-        drop(file);
-
-        tokio::fs::rename(&tmp_path, dest_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to atomically move backup file {:?} to {:?}",
-                    tmp_path, dest_path
-                )
-            })?;
-        Ok(())
-    }
-    .await;
-
-    if let Err(err) = write_result {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(err);
+        writer.write_all(b"]").await.with_context(|| {
+            format!("failed to write table end for `{table}` to {:?}", tmp_path)
+        })?;
     }
 
-    Ok(())
+    // Release the REPEATABLE READ snapshot and database connection before syncing disk.
+    tx.commit().await?;
+
+    writer
+        .write_all(b"}}")
+        .await
+        .with_context(|| format!("failed to write backup footer to {:?}", tmp_path))?;
+    writer
+        .flush()
+        .await
+        .with_context(|| format!("failed to flush backup writer for {:?}", tmp_path))?;
+    let file = writer.into_inner();
+    file.sync_all()
+        .await
+        .with_context(|| format!("failed to sync backup temp file {:?}", tmp_path))?;
+    drop(file);
+
+    std::fs::rename(&tmp_path, dest_path)
+        .with_context(|| format!("failed to move backup from {tmp_path:?} to {dest_path:?}"))
 }
 
 #[cfg(test)]

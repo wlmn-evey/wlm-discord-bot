@@ -1,15 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import {
   CheckCircleIcon,
   ClockIcon,
   ScaleIcon,
   ShieldExclamationIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, apiUrl, withGuildQuery } from '../api';
+import { apiFetch, apiUrl, isPortalGuildId, portalGuildId, withGuildQuery } from '../api';
 import { useToast } from '../context/ToastContext';
+import ConfirmDialog from '../components/ConfirmDialog';
+import { useDirtyNavigationBlocker } from '../hooks/useDirtyNavigationBlocker';
 import TimeDisplay from '../components/TimeDisplay';
 import MemberAtlasShell from '../components/MemberAtlasShell';
+import { checkMemberResponse, memberServerForRequest, validateMemberServer } from './memberPageScope';
 import MemberServerPicker from '../components/MemberServerPicker';
 import { humanizeAction } from '../utils/format';
 
@@ -33,7 +36,7 @@ const AUTH_ERROR_MESSAGES = {
 export default function MemberAppeals() {
   const toast = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
-  const selectedGuildId = searchParams.get('guild_id') || null;
+  const selectedGuildId = portalGuildId(searchParams);
   const [loading, setLoading] = useState(true);
   const [member, setMember] = useState(null);
   const [data, setData] = useState(null);
@@ -51,6 +54,40 @@ export default function MemberAppeals() {
   const inFlightGuildIdRef = useRef(null);
   const guildSwitchEpochRef = useRef(0);
   const submitInFlightRef = useRef(false);
+  const reasonRef = useRef(null);
+  const [discard, setDiscard] = useState(null);
+  const location = useLocation();
+  const bypassGuard = useRef(false);
+  const dirty = Boolean(reason.trim()) && !submitting;
+  useDirtyNavigationBlocker(dirty, location, setDiscard, bypassGuard, { watchGuild: true });
+
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
+
+  useEffect(() => {
+    if (selectedCase) reasonRef.current?.focus();
+  }, [selectedCase]);
+
+  const changeCase = (next) => {
+    if (submitInFlightRef.current) return;
+    if (selectedCase?.id === next?.id) {
+      reasonRef.current?.focus();
+      return;
+    }
+    const run = () => {
+      setSelectedCase(next);
+      setReason('');
+    };
+    if (dirty) setDiscard({ run });
+    else run();
+  };
 
   useEffect(() => {
     if (!searchParams.has('auth_error')) return;
@@ -60,10 +97,15 @@ export default function MemberAppeals() {
   }, [searchParams, setSearchParams]);
 
   const resetSessionState = useCallback(() => {
+    requestSeqRef.current += 1;
+    guildSwitchEpochRef.current += 1;
+    abortRef.current?.abort();
+    setLoading(false);
     loadedGuildIdRef.current = null;
     inFlightGuildIdRef.current = null;
     submitInFlightRef.current = false;
     setMember(null);
+    setDiscard(null);
     setData(null);
     setSelectedCase(null);
     setReason('');
@@ -86,17 +128,17 @@ export default function MemberAppeals() {
         setError(null);
       }
 
-      let meResolved = false;
       try {
+        validateMemberServer(targetGuildId);
         const me = await apiFetch('/api/member/me', {
+          guildId: targetGuildId,
           suppressUnauthorized: true,
           signal: controller.signal,
         });
         if (seq !== requestSeqRef.current) return;
-        meResolved = true;
+        const requestedServer = memberServerForRequest(targetGuildId, me);
         setMember(me);
-
-        if (!targetGuildId && me?.guild_id) {
+        if (targetGuildId === null) {
           inFlightGuildIdRef.current = me.guild_id;
           if (!activeGuildRef.current) {
             activeGuildRef.current = me.guild_id;
@@ -105,16 +147,19 @@ export default function MemberAppeals() {
 
         const res = await apiFetch('/api/member/appeals', {
           suppressUnauthorized: true,
-          guildId: targetGuildId,
+          guildId: requestedServer,
           signal: controller.signal,
         });
         if (seq !== requestSeqRef.current) return;
 
-        const resolvedGuildId = res?.guild_id || targetGuildId || me?.guild_id || null;
-        loadedGuildIdRef.current = resolvedGuildId;
+        checkMemberResponse(res, requestedServer, me);
+        if (!Array.isArray(res.cases) || !Array.isArray(res.appeals)) {
+          throw new Error('The list of cases and appeals was incomplete. Try again to check your status.');
+        }
+        loadedGuildIdRef.current = requestedServer;
         inFlightGuildIdRef.current = null;
-        if (resolvedGuildId && !activeGuildRef.current) {
-          activeGuildRef.current = resolvedGuildId;
+        if (!activeGuildRef.current) {
+          activeGuildRef.current = requestedServer;
         }
 
         setData(res);
@@ -123,25 +168,19 @@ export default function MemberAppeals() {
         if (err?.name === 'AbortError' || seq !== requestSeqRef.current) return;
         inFlightGuildIdRef.current = null;
         loadedGuildIdRef.current = null;
-        if (err.status === 401 || (!meResolved && err.status === 403)) {
+        if (err.status === 401) {
           resetSessionState();
-        } else if (err.status === 403) {
-          setData(null);
-          setSelectedCase(null);
-          setReason('');
-          const msg = err.message || 'You do not have access to moderation appeals on this server.';
-          if (!silent) setError(msg);
-          else toast.error(msg);
-        } else if (!silent) {
-          setError(err.message || 'Could not load your moderation appeals right now.');
         } else {
-          toast.error(err.message || 'Could not refresh your moderation appeals.');
+          setData(null);
+          setError(silent
+            ? 'Your appeal was submitted, but the latest records could not load. Retry to check the status.'
+            : err.message || 'Could not load your moderation appeals right now.');
         }
       } finally {
         if (!silent && seq === requestSeqRef.current) setLoading(false);
       }
     },
-    [resetSessionState, toast]
+    [resetSessionState]
   );
 
   const handleSelectGuild = useCallback(
@@ -188,6 +227,7 @@ export default function MemberAppeals() {
     submitInFlightRef.current = false;
 
     setSelectedCase(null);
+    setDiscard(null);
     setReason('');
     setSubmitting(false);
     setData(null);
@@ -204,7 +244,8 @@ export default function MemberAppeals() {
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!selectedCase || submitInFlightRef.current) return;
-    if (reason.trim().length < 10) {
+    if (Array.from(reason.trim()).length < 10) {
+      reasonRef.current?.focus();
       toast.error('Please write at least 10 characters explaining your appeal.');
       return;
     }
@@ -258,12 +299,12 @@ export default function MemberAppeals() {
     }
   };
 
-  const effectiveGuildId = selectedGuildId || member?.guild_id || null;
+  const effectiveGuildId = selectedGuildId ?? member?.guild_id ?? null;
 
   return (
     <MemberAtlasShell activePortal="appeals" selectedGuildId={effectiveGuildId}>
       <MemberServerPicker
-        enabled={Boolean(member)}
+        enabled={Boolean(member) && (selectedGuildId === null || isPortalGuildId(selectedGuildId))}
         selectedGuildId={selectedGuildId}
         onSelectGuild={handleSelectGuild}
         allowExternalSelection
@@ -285,7 +326,7 @@ export default function MemberAppeals() {
             </p>
           </div>
           {member && (
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex flex-wrap items-center gap-3 min-w-0 max-w-full [overflow-wrap:anywhere]">
               <span className="text-xs text-band-lagoon-muted">
                 Signed in as{' '}
                 <strong className="text-band-lagoon-ink">
@@ -294,7 +335,8 @@ export default function MemberAppeals() {
               </span>
               <button
                 type="button"
-                onClick={handleSignOut}
+                onClick={() => dirty ? setDiscard({ run: handleSignOut }) : handleSignOut()}
+                disabled={submitting}
                 className="wlm-pressable rounded-lg bg-band-lagoon-surface hover:opacity-90 border border-band-lagoon-line px-3 py-1.5 text-xs font-semibold text-band-lagoon-ink transition-opacity"
               >
                 Sign Out
@@ -315,22 +357,26 @@ export default function MemberAppeals() {
           )}
 
           {loading ? (
-            <div className="py-12 text-center text-ink-muted text-sm">
+            <div role="status" className="py-12 text-center text-ink-muted text-sm">
               Loading your appeal records...
             </div>
           ) : error ? (
             <div
               role="alert"
-              className="p-4 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm flex items-center justify-between gap-3"
+              className="p-4 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm flex flex-wrap items-center justify-between gap-3"
             >
               <span>{error}</span>
-              <button
-                type="button"
-                onClick={() => loadAll({ guildId: selectedGuildId })}
-                className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent transition-opacity"
-              >
-                Retry
-              </button>
+              {selectedGuildId !== null && !isPortalGuildId(selectedGuildId) ? (
+                <Link to="/portal" className="font-semibold underline">Choose a server in My Hub</Link>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => loadAll({ guildId: selectedGuildId })}
+                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent transition-opacity"
+                >
+                  Retry
+                </button>
+              )}
             </div>
           ) : !member ? (
             <div className="wlm-inset p-6 text-center space-y-4">
@@ -338,8 +384,7 @@ export default function MemberAppeals() {
                 Sign in with Discord to review your cases
               </h2>
               <p className="text-sm text-ink-secondary max-w-lg mx-auto">
-                This portal works even if you were kicked or banned from the server. Appeals are
-                always reviewed by a different moderator within 72 hours.
+                This portal works even if you were kicked or banned from the server. A different moderator can review your appeal for 72 hours. If nobody decides it in time, the original decision is automatically upheld.
               </p>
               <a
                 href={apiUrl(
@@ -399,10 +444,10 @@ export default function MemberAppeals() {
                           ) : (
                             <button
                               type="button"
-                              onClick={() => {
-                                setSelectedCase(c);
-                                setReason('');
-                              }}
+                              onClick={() => changeCase(c)}
+                              disabled={submitting}
+                              aria-expanded={selectedCase?.id === c.id}
+                              aria-controls={selectedCase?.id === c.id ? 'appeal-form' : undefined}
                               className="wlm-pressable rounded-xl bg-accent hover:bg-accent-hover px-3.5 py-1.5 text-xs font-semibold text-on-accent transition-colors"
                             >
                               Appeal Case #{c.id}
@@ -417,6 +462,7 @@ export default function MemberAppeals() {
                 {/* Inline Submit Form */}
                 {selectedCase && (
                   <form
+                    id="appeal-form"
                     onSubmit={handleSubmit}
                     className="rounded-xl bg-accent-soft/60 border border-accent-border p-5 space-y-3"
                   >
@@ -424,24 +470,29 @@ export default function MemberAppeals() {
                       Submit Appeal for Case #{selectedCase.id} (
                       {humanizeAction(selectedCase.action)})
                     </h3>
-                    <p className="text-xs text-ink-secondary">
-                      Explain why you think this action was a mistake or should be reduced. A
-                      different moderator will review your appeal within 72 hours.
+                    <p id="appeal-instructions" className="text-sm text-ink-secondary">
+                      Explain why you think this action was a mistake or should be reduced. A different moderator has 72 hours to decide. If the deadline passes without a decision, your appeal closes and the original action is upheld.
                     </p>
-                    <label htmlFor="appeal-reason-input" className="sr-only">
+                    <label htmlFor="appeal-reason-input" className="block text-sm font-semibold text-ink">
                       Appeal explanation for Case #{selectedCase.id}
                     </label>
                     <textarea
                       id="appeal-reason-input"
+                      ref={reasonRef}
+                      aria-describedby="appeal-instructions appeal-length"
+                      disabled={submitting}
                       rows={4}
                       required
                       minLength={10}
                       maxLength={1500}
                       value={reason}
                       onChange={(e) => setReason(e.target.value)}
-                      placeholder="Provide context or anything you'd like the reviewing staff member to know (10 to 1,500 characters)..."
+                      placeholder="What would you like the reviewing moderator to know?"
                       className="w-full rounded-xl bg-card border border-line-strong px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
                     />
+                    <p id="appeal-length" className="text-xs text-ink-secondary">
+                      10 to 1,500 characters. You have entered {Array.from(reason.trim()).length}.
+                    </p>
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="submit"
@@ -452,7 +503,8 @@ export default function MemberAppeals() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => setSelectedCase(null)}
+                        onClick={() => changeCase(null)}
+                        disabled={submitting}
                         className="wlm-pressable rounded-xl bg-card hover:bg-hover border border-line px-4 py-2 text-xs font-semibold text-ink transition-colors"
                       >
                         Cancel
@@ -490,7 +542,7 @@ export default function MemberAppeals() {
                               {a.status}
                             </span>
                           </div>
-                          <p className="text-sm text-ink">{a.reason}</p>
+                          <p className="text-sm text-ink whitespace-pre-wrap [overflow-wrap:anywhere]">{a.reason}</p>
                           {a.reviewer_reason && (
                             <div className="rounded-lg bg-card border border-line p-3 text-xs text-ink-secondary flex items-start gap-2">
                               <CheckCircleIcon
@@ -499,7 +551,7 @@ export default function MemberAppeals() {
                               />
                               <div>
                                 <p className="font-semibold text-ink mb-0.5">Staff Decision Note</p>
-                                <p>{a.reviewer_reason}</p>
+                                <p className="[overflow-wrap:anywhere]">{a.reviewer_reason}</p>
                               </div>
                             </div>
                           )}
@@ -528,6 +580,19 @@ export default function MemberAppeals() {
           )}
         </div>
       </div>
+      <ConfirmDialog
+        open={Boolean(discard)}
+        title="Discard your appeal draft?"
+        description="Your explanation has not been submitted. You can keep editing or discard it to continue."
+        variant="warning"
+        confirmLabel="Discard draft"
+        cancelLabel="Keep editing"
+        onCancel={() => setDiscard(null)}
+        onConfirm={() => {
+          setDiscard(null);
+          discard?.run();
+        }}
+      />
     </MemberAtlasShell>
   );
 }

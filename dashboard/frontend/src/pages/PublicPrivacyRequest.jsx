@@ -1,15 +1,66 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { CheckCircleIcon, ShieldCheckIcon, InformationCircleIcon } from '@heroicons/react/24/outline';
+import ConfirmDialog from '../components/ConfirmDialog';
+import { useDirtyNavigationBlocker } from '../hooks/useDirtyNavigationBlocker';
 import MemberAtlasShell from '../components/MemberAtlasShell';
-import { apiFetch, withGuildQuery } from '../api';
+import { apiFetch, isPortalGuildId, portalGuildId, withGuildQuery } from '../api';
 
 export default function PublicPrivacyRequest() {
-  const [searchParams] = useSearchParams();
-  const selectedGuildId = searchParams.get('guild_id') || null;
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedGuildId = portalGuildId(searchParams);
+  // A bare request URL (guildId === null) can also have a draft. Keep it
+  // bound to its original destination until the member agrees to discard it.
+  const [draftTarget, setDraftTarget] = useState(null);
+  const formGuildId = draftTarget ? draftTarget.guildId : selectedGuildId;
+  const changingServer = formGuildId !== selectedGuildId;
+  const [discard, setDiscard] = useState(null);
+  const location = useLocation();
+  const bypassGuard = useRef(false);
+  useDirtyNavigationBlocker(Boolean(draftTarget), location, setDiscard, bypassGuard);
+  const keepDraft = () => {
+    const original = new URLSearchParams(searchParams);
+    if (formGuildId === null) original.delete('guild_id');
+    else original.set('guild_id', formGuildId);
+    setSearchParams(original, { replace: true });
+  };
+
+  return (
+    <>
+      <RequestForm
+        key={JSON.stringify(formGuildId)}
+        selectedGuildId={formGuildId}
+        setDraftTarget={setDraftTarget}
+        hidden={changingServer}
+      />
+      <ConfirmDialog
+        open={changingServer || Boolean(discard)}
+        title="Discard your request draft?"
+        description="Leaving this form clears your Discord ID, username, request type and notes."
+        cancelLabel="Keep editing"
+        confirmLabel={changingServer ? 'Discard and switch' : 'Discard draft'}
+        variant="warning"
+        onCancel={() => {
+          setDiscard(null);
+          if (changingServer) keepDraft();
+        }}
+        onConfirm={() => {
+          setDraftTarget(null);
+          setDiscard(null);
+          if (!changingServer) discard?.run();
+        }}
+      />
+    </>
+  );
+}
+
+function RequestForm({ selectedGuildId, setDraftTarget, hidden }) {
   const [schema, setSchema] = useState(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
+  const [revision, setRevision] = useState(0);
+  const invalidServer = selectedGuildId !== null && !isPortalGuildId(selectedGuildId);
+  const feedbackRef = useRef(null);
 
   const [discordUserId, setDiscordUserId] = useState('');
   const [discordUsername, setDiscordUsername] = useState('');
@@ -19,18 +70,40 @@ export default function PublicPrivacyRequest() {
   const [submitError, setSubmitError] = useState(null);
   const [confirmation, setConfirmation] = useState(null);
 
+  useEffect(() => {
+    if (submitError || confirmation) feedbackRef.current?.focus();
+  }, [submitError, confirmation]);
+
   const inFlightRef = useRef(false);
-  const activeGuildRef = useRef(selectedGuildId);
-  const guildEpochRef = useRef(0);
+  const submitController = useRef(null);
+  const dirty = !confirmation && Boolean(
+    discordUserId ||
+    discordUsername ||
+    notes ||
+    (requestType && requestType !== schema?.request_types?.[0]?.value)
+  );
+
+  useEffect(() => {
+    setDraftTarget(dirty && !submitting ? { guildId: selectedGuildId } : null);
+  }, [dirty, submitting, selectedGuildId, setDraftTarget]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const warnBeforeDiscard = (event) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warnBeforeDiscard);
+    return () => window.removeEventListener('beforeunload', warnBeforeDiscard);
+  }, [dirty]);
 
   useEffect(() => {
     document.title = 'Data Rights Request · WLMN';
-    activeGuildRef.current = selectedGuildId;
-    guildEpochRef.current += 1;
-    inFlightRef.current = false;
-    setSubmitting(false);
-    setSubmitError(null);
-    setConfirmation(null);
+    if (invalidServer) {
+      setLoading(false);
+      setLoadError('We could not verify the destination server. Open the request link from your server and try again.');
+      return;
+    }
 
     const controller = new AbortController();
     setLoading(true);
@@ -42,10 +115,21 @@ export default function PublicPrivacyRequest() {
     })
       .then((data) => {
         if (!controller.signal.aborted) {
-          setSchema(data);
-          if (data?.request_types?.length > 0) {
-            setRequestType(data.request_types[0].value);
+          if (
+            !isPortalGuildId(data?.guild_id) ||
+            (selectedGuildId !== null && data.guild_id !== selectedGuildId)
+          ) {
+            setLoadError(
+              'We could not verify the destination server. Open the request link from your server and try again.'
+            );
+            return;
           }
+          if (!Array.isArray(data.request_types) || !data.request_types[0]?.value) {
+            setLoadError('There are no request options available right now.');
+            return;
+          }
+          setSchema(data);
+          setRequestType(data.request_types[0].value);
         }
       })
       .catch((err) => {
@@ -57,12 +141,13 @@ export default function PublicPrivacyRequest() {
       });
     return () => {
       controller.abort();
+      submitController.current?.abort();
     };
-  }, [selectedGuildId]);
+  }, [selectedGuildId, revision, invalidServer]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (inFlightRef.current) return;
+    if (hidden || inFlightRef.current || !schema) return;
 
     setSubmitError(null);
     const cleanedId = discordUserId.trim();
@@ -85,15 +170,16 @@ export default function PublicPrivacyRequest() {
       return;
     }
 
-    const targetGuildId = activeGuildRef.current;
-    const startEpoch = guildEpochRef.current;
+    const controller = new AbortController();
+    submitController.current = controller;
     inFlightRef.current = true;
     setSubmitting(true);
     try {
       const resp = await apiFetch('/api/public/privacy/request', {
         method: 'POST',
         suppressUnauthorized: true,
-        guildId: targetGuildId,
+        guildId: schema.guild_id,
+        signal: controller.signal,
         body: JSON.stringify({
           discord_user_id: cleanedId,
           discord_username: discordUsername.trim() || null,
@@ -101,21 +187,32 @@ export default function PublicPrivacyRequest() {
           notes: notes.trim() || null,
         }),
       });
-      if (targetGuildId !== activeGuildRef.current || startEpoch !== guildEpochRef.current) return;
+      if (controller.signal.aborted) return;
+      if (!resp?.message) {
+        setSubmitError('We could not confirm receipt. Check with your server team before submitting again.');
+        return;
+      }
+      setDiscordUserId('');
+      setDiscordUsername('');
+      setNotes('');
+      setRequestType(schema.request_types[0].value);
       setConfirmation(resp);
     } catch (err) {
-      if (targetGuildId !== activeGuildRef.current || startEpoch !== guildEpochRef.current) return;
+      if (controller.signal.aborted) return;
       setSubmitError(err.message || 'We could not submit your request right now.');
     } finally {
-      if (startEpoch === guildEpochRef.current) {
+      if (!controller.signal.aborted) {
+        submitController.current = null;
         inFlightRef.current = false;
         setSubmitting(false);
       }
     }
   };
 
+  // Do not render or expose the old draft while the address points elsewhere.
+  if (hidden) return null;
   return (
-    <MemberAtlasShell activePortal="request" selectedGuildId={selectedGuildId}>
+    <MemberAtlasShell activePortal="request" selectedGuildId={schema?.guild_id ?? selectedGuildId}>
       <div className="wlm-ledger rounded-2xl overflow-hidden divide-y divide-line">
         <header className="wlm-band-sage px-6 py-7 sm:px-8 sm:py-8 space-y-2">
           <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-band-sage-accent flex items-center gap-1.5">
@@ -133,7 +230,7 @@ export default function PublicPrivacyRequest() {
 
         <div className="bg-card p-6 sm:p-8 space-y-6">
           {loading && (
-            <div className="py-10 text-center text-ink-muted text-sm">
+            <div role="status" className="py-10 text-center text-ink-muted text-sm">
               Loading request options...
             </div>
           )}
@@ -143,12 +240,26 @@ export default function PublicPrivacyRequest() {
               role="alert"
               className="p-4 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm"
             >
-              {loadError}
+              <p>{loadError}</p>
+              {!invalidServer && (
+                <button
+                  type="button"
+                  onClick={() => setRevision((v) => v + 1)}
+                  className="wlm-pressable mt-3 rounded-lg bg-card border border-line px-3 py-2 font-semibold text-ink"
+                >
+                  Retry
+                </button>
+              )}
             </div>
           )}
 
           {confirmation ? (
-            <div className="rounded-xl bg-sage-bg border border-sage-border p-6 space-y-4">
+            <div
+              ref={feedbackRef}
+              tabIndex={-1}
+              role="status"
+              className="rounded-xl bg-sage-bg border border-sage-border p-6 space-y-4"
+            >
               <div className="flex items-start gap-3">
                 <CheckCircleIcon
                   className="h-6 w-6 text-sage-ink shrink-0 mt-0.5"
@@ -173,7 +284,7 @@ export default function PublicPrivacyRequest() {
                   Submit Another Request
                 </button>
                 <Link
-                  to={withGuildQuery('/legal/privacy', selectedGuildId)}
+                  to={withGuildQuery('/legal/privacy', schema.guild_id)}
                   className="wlm-pressable rounded-xl bg-accent-soft hover:bg-accent-soft-hover border border-accent-border px-4 py-2 text-sm font-semibold text-accent-ink transition-colors"
                 >
                   Read Privacy Policy
@@ -182,10 +293,16 @@ export default function PublicPrivacyRequest() {
             </div>
           ) : (
             schema && (
-              <form onSubmit={handleSubmit} className="space-y-5">
+              <form autoComplete="off" onSubmit={handleSubmit} className="space-y-5">
+                <p className="text-sm text-ink-secondary">
+                  This request goes to <strong>{schema.guild_name || 'Discord server'}</strong>{' '}
+                  ({schema.guild_id}). Changing servers clears your draft.
+                </p>
                 {submitError && (
                   <div
                     role="alert"
+                    ref={feedbackRef}
+                    tabIndex={-1}
                     className="p-3.5 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm"
                   >
                     {submitError}
@@ -198,6 +315,7 @@ export default function PublicPrivacyRequest() {
                   </label>
                   <input
                     id="dsr-user-id"
+                    disabled={submitting}
                     type="text"
                     inputMode="numeric"
                     required
@@ -226,6 +344,7 @@ export default function PublicPrivacyRequest() {
                   </label>
                   <input
                     id="dsr-username"
+                    disabled={submitting}
                     type="text"
                     maxLength={100}
                     value={discordUsername}
@@ -235,7 +354,7 @@ export default function PublicPrivacyRequest() {
                   />
                 </div>
 
-                <fieldset className="space-y-2.5">
+                <fieldset disabled={submitting} className="space-y-2.5">
                   <legend className="text-sm font-medium text-ink mb-1">
                     What would you like us to do? <span className="text-clay-ink">*</span>
                   </legend>
@@ -278,6 +397,7 @@ export default function PublicPrivacyRequest() {
                   </label>
                   <textarea
                     id="dsr-notes"
+                    disabled={submitting}
                     rows={4}
                     maxLength={1000}
                     value={notes}
@@ -300,8 +420,12 @@ export default function PublicPrivacyRequest() {
                   </p>
                 </div>
 
+                <p className="text-sm text-ink-secondary" id="request-destination">
+                  Send to <strong>{schema.guild_name || 'Discord server'}</strong> ({schema.guild_id})
+                </p>
                 <button
                   type="submit"
+                  aria-describedby="request-destination"
                   disabled={submitting}
                   className="wlm-pressable w-full rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 px-4 py-3 text-sm font-semibold text-on-accent transition-colors"
                 >

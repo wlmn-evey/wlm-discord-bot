@@ -383,9 +383,12 @@ pub async fn list_bot_nicknames(
 
 /// Atomically persist `onboarding_mode` (`'existing_server'` | `'new_server'`) without
 /// disturbing other guild settings columns.
-pub async fn set_onboarding_mode(pool: &PgPool, guild_id: u64, mode: &str) -> sqlx::Result<()> {
+pub async fn set_onboarding_mode(
+    executor: impl sqlx::PgExecutor<'_>,
+    guild_id: u64,
+    mode: &str,
+) -> sqlx::Result<()> {
     let norm = normalize_onboarding_mode(Some(mode));
-    let mut tx = pool.begin().await?;
     sqlx::query(
         r#"
         INSERT INTO guild_settings (guild_id, onboarding_mode, updated_at)
@@ -397,9 +400,8 @@ pub async fn set_onboarding_mode(pool: &PgPool, guild_id: u64, mode: &str) -> sq
     )
     .bind(guild_id as i64)
     .bind(norm)
-    .execute(&mut *tx)
+    .execute(executor)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -411,8 +413,18 @@ pub async fn set_approval_grandfather_cutoff(
     cutoff_before: Option<&str>,
     policy: Option<&str>,
 ) -> sqlx::Result<()> {
-    let norm_policy = policy.map(|p| normalize_approval_existing_member_policy(Some(p)));
     let mut tx = pool.begin().await?;
+    set_approval_grandfather_cutoff_in_tx(&mut tx, guild_id, cutoff_before, policy).await?;
+    tx.commit().await
+}
+
+pub(crate) async fn set_approval_grandfather_cutoff_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    guild_id: u64,
+    cutoff_before: Option<&str>,
+    policy: Option<&str>,
+) -> sqlx::Result<()> {
+    let norm_policy = policy.map(|p| normalize_approval_existing_member_policy(Some(p)));
     sqlx::query(
         r#"
         INSERT INTO guild_settings (guild_id, updated_at)
@@ -421,12 +433,12 @@ pub async fn set_approval_grandfather_cutoff(
         "#,
     )
     .bind(guild_id as i64)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     sqlx::query("SELECT guild_id FROM guild_settings WHERE guild_id = $1 FOR UPDATE")
         .bind(guild_id as i64)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
     sqlx::query(
@@ -441,10 +453,9 @@ pub async fn set_approval_grandfather_cutoff(
     .bind(guild_id as i64)
     .bind(cutoff_before)
     .bind(norm_policy)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -654,6 +665,18 @@ pub async fn set_rehearsal_mode(
     enabled: bool,
 ) -> sqlx::Result<GuildSettingsRow> {
     let mut tx = pool.begin().await?;
+    set_rehearsal_mode_in_tx(&mut tx, guild_id, enabled).await?;
+    tx.commit().await?;
+    get_guild_settings(pool, guild_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
+pub(crate) async fn set_rehearsal_mode_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    guild_id: u64,
+    enabled: bool,
+) -> sqlx::Result<()> {
     sqlx::query(
         r#"
         INSERT INTO guild_settings (guild_id, updated_at)
@@ -662,12 +685,12 @@ pub async fn set_rehearsal_mode(
         "#,
     )
     .bind(guild_id as i64)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     sqlx::query("SELECT guild_id FROM guild_settings WHERE guild_id = $1 FOR UPDATE")
         .bind(guild_id as i64)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
 
     if enabled {
@@ -685,7 +708,7 @@ pub async fn set_rehearsal_mode(
             "#,
         )
         .bind(guild_id as i64)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     } else {
         sqlx::query(
@@ -698,12 +721,9 @@ pub async fn set_rehearsal_mode(
             "#,
         )
         .bind(guild_id as i64)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     }
 
-    tx.commit().await?;
-    get_guild_settings(pool, guild_id)
-        .await?
-        .ok_or(sqlx::Error::RowNotFound)
+    Ok(())
 }

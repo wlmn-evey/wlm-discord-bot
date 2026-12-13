@@ -498,6 +498,31 @@ async fn qa_01_revision_guard_prevents_pending_bait_and_switch() {
 }
 
 #[tokio::test]
+async fn opted_out_users_do_not_fill_the_q_and_a_award_batch() {
+    let pool = test_pool().await;
+    let cfg = qa::upsert_settings(&pool, GUILD_ID, &default_qa_settings())
+        .await
+        .unwrap();
+    let category = qa::create_category(&pool, GUILD_ID, "Support", None, 1, None, ADMIN_ID)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO qa_questions (guild_id, category_id, author_id, title, body, status, vote_score)
+        SELECT $1, $2, author, 'Question', 'Body', 'approved', 1000 FROM generate_series(1,101) author")
+        .bind(GUILD_ID as i64).bind(category.id).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO processing_restrictions (scope_key, user_id, restriction_type)
+        SELECT $1, author, 'xp_tracking' FROM generate_series(1,100) author",
+    )
+    .bind(format!("guild:{GUILD_ID}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let candidates = qa::list_xp_candidates(&pool, GUILD_ID, &cfg).await.unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].user_id, 101);
+}
+
+#[tokio::test]
 async fn qa_02_blocks_self_accepted_xp_and_deduplicates_per_question() {
     let pool = test_pool().await;
     let state = make_state(pool.clone());
@@ -1575,7 +1600,10 @@ async fn qa_16_qa_17_hyg_03_ask_mod_reply_guards_pagination_and_audit() {
         "POST",
         &format!("/api/ask-mod/inquiries/{}/reply", inq.id),
         &mod_cookie,
-        Some(json!({ "content": "Moderator reply from dashboard." })),
+        Some(json!({
+            "content": "Moderator reply from dashboard.",
+            "request_id": "4895161220b443258404b71b004513b0"
+        })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1591,6 +1619,22 @@ async fn qa_16_qa_17_hyg_03_ask_mod_reply_guards_pagination_and_audit() {
         mock.channel_patches.lock().unwrap().is_empty(),
         "dashboard reply on active thread must not issue unlock PATCH"
     );
+    // A lost HTTP acknowledgement must not cause a second Discord post or audit event.
+    let post_count = mock.message_posts.lock().unwrap().len();
+    let (st, replayed) = send_json(
+        &app,
+        "POST",
+        &format!("/api/ask-mod/inquiries/{}/reply", inq.id),
+        &mod_cookie,
+        Some(json!({
+            "content": "Moderator reply from dashboard.",
+            "request_id": "4895161220b443258404b71b004513b0"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(replayed["content"], "Moderator reply from dashboard.");
+    assert_eq!(mock.message_posts.lock().unwrap().len(), post_count);
     let (audit_count,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM admin_audit_logs WHERE guild_id = $1 AND action = 'moderation.ask_mod_replied'",
     )

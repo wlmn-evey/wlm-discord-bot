@@ -208,22 +208,8 @@ pub async fn action_sync_commands(
     }
 }
 
-struct TempBackupFile(PathBuf);
-
-impl Drop for TempBackupFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 async fn create_private_backup_dir(log_dir: &str) -> std::io::Result<PathBuf> {
-    let base = if !log_dir.trim().is_empty() {
-        PathBuf::from(log_dir)
-    } else {
-        std::env::temp_dir()
-    };
-
-    let staging = base.join(".wlm-backups-tmp");
+    let staging = db::backup_staging_dir(log_dir);
     tokio::fs::create_dir_all(&staging).await?;
     #[cfg(unix)]
     {
@@ -258,7 +244,7 @@ pub async fn download_sqlite_backup(
         })?;
 
     let nonce: u64 = rand::random();
-    let temp_guard = TempBackupFile(staging_dir.join(format!(
+    let temp_guard = db::TempBackupFile(staging_dir.join(format!(
         "wlm-backup-{}-{nonce:x}.json",
         Utc::now().format("%Y%m%dT%H%M%SZ")
     )));

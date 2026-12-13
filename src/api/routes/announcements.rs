@@ -43,6 +43,9 @@ fn map_profile_err(context: &str, err: ProfileError) -> ApiError {
     match err {
         ProfileError::Validation(msg) => ApiError::new(StatusCode::BAD_REQUEST, msg),
         ProfileError::NotFound(msg) => ApiError::new(StatusCode::NOT_FOUND, msg),
+        ProfileError::Conflict(msg) => {
+            ApiError::with_code(StatusCode::CONFLICT, "profile_changed", msg)
+        }
         ProfileError::Database(msg) => internal_db_error(context, msg),
     }
 }
@@ -621,6 +624,14 @@ pub async fn run_birthdays_now_api(
 
 #[derive(Debug, Serialize)]
 pub struct MemberProfileSelfResponse {
+    pub user_id: String,
+    pub guild_id: String,
+    pub is_guild_member: bool,
+    pub privacy_scope_shared: bool,
+    pub network_name: Option<String>,
+    pub edit_version: String,
+    pub paused: bool,
+    pub has_saved_profile: bool,
     pub profile: Option<MemberProfileRow>,
     pub birthday_opted_out: bool,
     pub birthday_announcements_enabled: bool,
@@ -629,6 +640,7 @@ pub struct MemberProfileSelfResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct UpsertMemberProfileRequest {
+    pub edit_version: Option<String>,
     pub display_name: String,
     pub pronouns: Option<String>,
     pub bio: Option<String>,
@@ -648,24 +660,46 @@ pub async fn get_my_profile(
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?
         .get();
 
-    let profile = db::profiles::get_profile(&state.pool, gid, uid)
-        .await
-        .map_err(|e| map_profile_err("get_my_profile", e))?;
-    let privacy_scope = state.privacy_scope_key(gid).await;
-    let birthday_opted_out =
-        db::privacy::is_restricted(&state.pool, &privacy_scope, uid, "birthday_announcements")
-            .await
-            .map_err(|e| internal_db_error("check_birthday_privacy_restriction", e))?;
     let settings = db::announcements::get_settings(&state.pool, gid)
         .await
-        .unwrap_or_else(|_| ProfileBirthdaySettingsRow::defaults_for(gid));
+        .map_err(|err| map_announcement_err("get_profile_settings", err))?;
+    let owner = db::profiles::get_owner_profile(&state.pool, gid, uid)
+        .await
+        .map_err(|e| map_profile_err("get_my_profile", e))?;
+    Ok(member_profile_response(
+        gid,
+        uid,
+        member.is_guild_member,
+        owner,
+        settings,
+    ))
+}
 
-    Ok(Json(MemberProfileSelfResponse {
-        profile,
-        birthday_opted_out,
+fn member_profile_response(
+    gid: u64,
+    uid: u64,
+    is_guild_member: bool,
+    owner: db::profiles::OwnerProfile,
+    settings: ProfileBirthdaySettingsRow,
+) -> Json<MemberProfileSelfResponse> {
+    Json(MemberProfileSelfResponse {
+        user_id: uid.to_string(),
+        guild_id: gid.to_string(),
+        is_guild_member,
+        privacy_scope_shared: is_guild_member && owner.shared_network_name.is_some(),
+        network_name: if is_guild_member {
+            owner.shared_network_name
+        } else {
+            None
+        },
+        edit_version: owner.edit_version,
+        paused: owner.paused,
+        has_saved_profile: owner.has_saved_profile,
+        profile: owner.profile,
+        birthday_opted_out: owner.birthday_opted_out,
         birthday_announcements_enabled: settings.birthday_announcements_enabled,
         guild_timezone: settings.guild_timezone,
-    }))
+    })
 }
 
 pub async fn upsert_my_profile(
@@ -685,7 +719,11 @@ pub async fn upsert_my_profile(
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?
         .get();
 
-    let saved = db::profiles::upsert_profile(
+    // Don't report a successful save as a failure if the settings read fails.
+    let settings = db::announcements::get_settings(&state.pool, gid)
+        .await
+        .map_err(|err| map_announcement_err("get_profile_settings", err))?;
+    let owner = db::profiles::upsert_profile_checked(
         &state.pool,
         gid,
         uid,
@@ -699,41 +737,43 @@ pub async fn upsert_my_profile(
             birthday_day: payload.birthday_day,
             avatar_url: payload.avatar_url,
         },
+        payload.edit_version.as_deref(),
     )
     .await
     .map_err(|e| map_profile_err("upsert_my_profile", e))?;
 
-    let privacy_scope = state.privacy_scope_key(gid).await;
-    let birthday_opted_out =
-        db::privacy::is_restricted(&state.pool, &privacy_scope, uid, "birthday_announcements")
-            .await
-            .map_err(|e| internal_db_error("check_birthday_privacy_restriction", e))?;
-    let settings = db::announcements::get_settings(&state.pool, gid)
-        .await
-        .unwrap_or_else(|_| ProfileBirthdaySettingsRow::defaults_for(gid));
+    Ok(member_profile_response(
+        gid,
+        uid,
+        member.is_guild_member,
+        owner,
+        settings,
+    ))
+}
 
-    Ok(Json(MemberProfileSelfResponse {
-        profile: Some(saved),
-        birthday_opted_out,
-        birthday_announcements_enabled: settings.birthday_announcements_enabled,
-        guild_timezone: settings.guild_timezone,
-    }))
+#[derive(Debug, Deserialize)]
+pub struct DeleteMemberProfileQuery {
+    pub edit_version: Option<String>,
 }
 
 pub async fn delete_my_profile(
     MemberAuth(member): MemberAuth,
     State(state): State<AppState>,
+    Query(query): Query<DeleteMemberProfileQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let gid = member.require_guild_id()?;
     let uid = parse_snowflake(&member.user_id)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?
         .get();
 
-    let deleted = db::profiles::delete_profile(&state.pool, gid, uid)
-        .await
-        .map_err(|e| map_profile_err("delete_my_profile", e))?;
+    let deleted =
+        db::profiles::delete_profile_checked(&state.pool, gid, uid, query.edit_version.as_deref())
+            .await
+            .map_err(|e| map_profile_err("delete_my_profile", e))?;
 
-    Ok(Json(serde_json::json!({ "deleted": deleted })))
+    Ok(Json(serde_json::json!({
+        "deleted": deleted, "edit_version": db::profiles::empty_profile_version(gid, uid)
+    })))
 }
 
 // ── Admin Member Profiles Directory & Detail (PII-Hidden List / Full Detail) ─
@@ -805,7 +845,9 @@ pub async fn get_admin_member_profile_detail(
                 "No community profile found for that member.",
             )
         })?;
-    let privacy_scope = state.privacy_scope_key(gid).await;
+    let privacy_scope = db::networks::resolve_privacy_scope_key(&state.pool, gid)
+        .await
+        .map_err(|err| internal_db_error("resolve_profile_privacy_scope", err))?;
     let birthday_opted_out =
         db::privacy::is_restricted(&state.pool, &privacy_scope, uid, "birthday_announcements")
             .await

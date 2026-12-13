@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowTopRightOnSquareIcon,
   CheckCircleIcon,
@@ -10,11 +10,12 @@ import {
   SparklesIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, apiUrl, withGuildQuery } from '../api';
+import { apiFetch, apiUrl, isPortalGuildId, portalGuildId, withGuildQuery } from '../api';
 import { useToast } from '../context/ToastContext';
 import ConfirmDialog from '../components/ConfirmDialog';
 import TimeDisplay from '../components/TimeDisplay';
 import MemberAtlasShell from '../components/MemberAtlasShell';
+import { checkMemberResponse, memberServerForRequest, validateMemberServer } from './memberPageScope';
 import MemberServerPicker from '../components/MemberServerPicker';
 import { safeHttpsUrl } from '../utils/format';
 
@@ -50,7 +51,7 @@ const LINK_STATUS_BADGES = {
 export default function MemberDonateClaim() {
   const toast = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
-  const selectedGuildId = searchParams.get('guild_id') || null;
+  const selectedGuildId = portalGuildId(searchParams);
   const [loading, setLoading] = useState(true);
   const [member, setMember] = useState(null);
   const [activeGuild, setActiveGuild] = useState(null);
@@ -62,8 +63,14 @@ export default function MemberDonateClaim() {
   const [code, setCode] = useState('');
   const [step, setStep] = useState('email'); // 'email' | 'code'
   const [requestNotice, setRequestNotice] = useState('');
-  const [verifiedBanner, setVerifiedBanner] = useState('');
+  const [verifiedBanner, setVerifiedBanner] = useState(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const codeInputRef = useRef(null);
+
+  useEffect(() => {
+    if (step === 'code' && !submitting) codeInputRef.current?.focus();
+  }, [step, submitting]);
 
   const [unlinkTarget, setUnlinkTarget] = useState(null);
   const [unlinking, setUnlinking] = useState(false);
@@ -86,6 +93,10 @@ export default function MemberDonateClaim() {
   }, [searchParams, setSearchParams]);
 
   const resetSessionState = useCallback(() => {
+    requestSeqRef.current += 1;
+    guildSwitchEpochRef.current += 1;
+    abortRef.current?.abort();
+    setLoading(false);
     loadedGuildIdRef.current = null;
     inFlightGuildIdRef.current = null;
     submitInFlightRef.current = false;
@@ -98,7 +109,7 @@ export default function MemberDonateClaim() {
     setCode('');
     setStep('email');
     setRequestNotice('');
-    setVerifiedBanner('');
+    setVerifiedBanner(null);
     setUnlinkTarget(null);
     setSubmitting(false);
     setUnlinking(false);
@@ -121,17 +132,17 @@ export default function MemberDonateClaim() {
         setError(null);
       }
 
-      let meResolved = false;
       try {
+        validateMemberServer(targetGuildId);
         const me = await apiFetch('/api/member/me', {
+          guildId: targetGuildId,
           suppressUnauthorized: true,
           signal: controller.signal,
         });
         if (seq !== requestSeqRef.current) return;
-        meResolved = true;
+        const requestedServer = memberServerForRequest(targetGuildId, me);
         setMember(me);
-
-        if (!targetGuildId && me?.guild_id) {
+        if (targetGuildId === null) {
           inFlightGuildIdRef.current = me.guild_id;
           if (!activeGuildRef.current) {
             activeGuildRef.current = me.guild_id;
@@ -141,16 +152,19 @@ export default function MemberDonateClaim() {
         try {
           const data = await apiFetch('/api/member/donations/status', {
             suppressUnauthorized: true,
-            guildId: targetGuildId,
+            guildId: requestedServer,
             signal: controller.signal,
           });
           if (seq !== requestSeqRef.current) return;
 
-          const resolvedGuildId = data?.guild_id || targetGuildId || me?.guild_id || null;
-          loadedGuildIdRef.current = resolvedGuildId;
+          checkMemberResponse(data, requestedServer, me);
+          if (!Array.isArray(data.links)) {
+            throw new Error('Your list of donation links was missing. Try again to check your status.');
+          }
+          loadedGuildIdRef.current = requestedServer;
           inFlightGuildIdRef.current = null;
-          if (resolvedGuildId && !activeGuildRef.current) {
-            activeGuildRef.current = resolvedGuildId;
+          if (!activeGuildRef.current) {
+            activeGuildRef.current = requestedServer;
           }
 
           setStatusData(data);
@@ -164,14 +178,6 @@ export default function MemberDonateClaim() {
             setStatusData(null);
             setNotEnabledForGuild(true);
             setError(null);
-          } else if (donErr.status === 403) {
-            loadedGuildIdRef.current = null;
-            setStatusData(null);
-            setNotEnabledForGuild(false);
-            const msg =
-              donErr.message || 'You do not have access to supporter claiming on this server.';
-            if (!silent) setError(msg);
-            else toast.error(msg);
           } else {
             throw donErr;
           }
@@ -180,18 +186,20 @@ export default function MemberDonateClaim() {
         if (err?.name === 'AbortError' || seq !== requestSeqRef.current) return;
         inFlightGuildIdRef.current = null;
         loadedGuildIdRef.current = null;
-        if (err.status === 401 || (!meResolved && err.status === 403)) {
+        if (err.status === 401) {
           resetSessionState();
-        } else if (!silent) {
-          setError(err.message || 'Could not load your supporter claim status right now.');
         } else {
-          toast.error(err.message || 'Could not refresh your supporter status.');
+          setStatusData(null);
+          setNotEnabledForGuild(false);
+          setError(silent
+            ? 'Your change was saved, but the latest supporter status could not load. Retry to check your links.'
+            : err.message || 'Could not load your supporter status right now.');
         }
       } finally {
         if (!silent && seq === requestSeqRef.current) setLoading(false);
       }
     },
-    [resetSessionState, toast]
+    [resetSessionState]
   );
 
   const handleSelectGuild = useCallback(
@@ -247,7 +255,7 @@ export default function MemberDonateClaim() {
     setEmail('');
     setCode('');
     setRequestNotice('');
-    setVerifiedBanner('');
+    setVerifiedBanner(null);
     setUnlinkTarget(null);
     setSubmitting(false);
     setUnlinking(false);
@@ -263,7 +271,7 @@ export default function MemberDonateClaim() {
 
   const handleRequestCode = async (e) => {
     e.preventDefault();
-    if (submitInFlightRef.current) return;
+    if (submitInFlightRef.current || unlinkInFlightRef.current) return;
     const trimmed = email.trim();
     if (!trimmed || !trimmed.includes('@')) {
       toast.error('Please enter the email address you used on Givebutter.');
@@ -274,7 +282,7 @@ export default function MemberDonateClaim() {
     const startEpoch = guildSwitchEpochRef.current;
     submitInFlightRef.current = true;
     setSubmitting(true);
-    setVerifiedBanner('');
+    setVerifiedBanner(null);
     try {
       const res = await apiFetch('/api/member/donations/claim/request', {
         method: 'POST',
@@ -288,7 +296,7 @@ export default function MemberDonateClaim() {
       setRequestNotice(res.message || 'Check your email for a 6-digit verification code.');
       setStep('code');
       setCode('');
-      toast.success('Verification code requested. Check your inbox!');
+      toast.success('Verification code requested.');
     } catch (err) {
       if (targetGuildId !== activeGuildRef.current || startEpoch !== guildSwitchEpochRef.current) {
         return;
@@ -309,7 +317,7 @@ export default function MemberDonateClaim() {
 
   const handleVerifyCode = async (e) => {
     e.preventDefault();
-    if (submitInFlightRef.current) return;
+    if (submitInFlightRef.current || unlinkInFlightRef.current) return;
     const trimmedEmail = email.trim();
     const cleanedCode = code.replace(/[\s-]/g, '');
     if (!/^\d{6}$/.test(cleanedCode)) {
@@ -332,12 +340,15 @@ export default function MemberDonateClaim() {
         return;
       }
       if (res.verified) {
-        setVerifiedBanner(res.message);
+        setVerifiedBanner({
+          granted: Boolean(res.role_granted),
+          message: res.message || 'Your donation has been linked to your Discord account.',
+        });
         setRequestNotice('');
         setCode('');
         setEmail('');
         setStep('email');
-        toast.success('Supporter donation verified!');
+        toast.success('Your donation is linked.');
         await loadAll({ silent: true, guildId: targetGuildId });
       } else {
         toast.error(res.message || 'Verification failed.');
@@ -361,7 +372,7 @@ export default function MemberDonateClaim() {
   };
 
   const handleUnlinkConfirm = async () => {
-    if (!unlinkTarget || unlinkInFlightRef.current) return;
+    if (!unlinkTarget || submitInFlightRef.current || unlinkInFlightRef.current) return;
     const targetGuildId = activeGuildRef.current;
     const startEpoch = guildSwitchEpochRef.current;
     const linkId = unlinkTarget.id;
@@ -376,6 +387,7 @@ export default function MemberDonateClaim() {
       if (targetGuildId !== activeGuildRef.current || startEpoch !== guildSwitchEpochRef.current) {
         return;
       }
+      setVerifiedBanner(null);
       toast.success(res.message || 'Donor link removed.');
       setUnlinkTarget(null);
       await loadAll({ silent: true, guildId: targetGuildId });
@@ -406,7 +418,7 @@ export default function MemberDonateClaim() {
     }
   };
 
-  const effectiveGuildId = selectedGuildId || member?.guild_id || null;
+  const effectiveGuildId = selectedGuildId ?? member?.guild_id ?? null;
   const guildName =
     statusData?.guild_name ||
     (activeGuild && (!selectedGuildId || activeGuild.guild_id === selectedGuildId)
@@ -424,17 +436,18 @@ export default function MemberDonateClaim() {
     <>
       <MemberAtlasShell activePortal="donate" selectedGuildId={effectiveGuildId}>
         <MemberServerPicker
-          enabled={Boolean(member)}
+          enabled={Boolean(member) && (selectedGuildId === null || isPortalGuildId(selectedGuildId))}
           selectedGuildId={selectedGuildId}
           onSelectGuild={handleSelectGuild}
           onActiveGuildChange={setActiveGuild}
           filterGivebutter
+          allowExternalSelection
         />
 
         <div className="wlm-ledger rounded-2xl overflow-hidden divide-y divide-line">
           <header className="wlm-band-apricot px-6 py-7 sm:px-8 sm:py-8 space-y-5">
             <div className="flex flex-wrap items-start justify-between gap-4">
-              <div className="space-y-2 max-w-xl">
+              <div className="space-y-2 min-w-0 max-w-xl [overflow-wrap:anywhere]">
                 <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-band-apricot-accent flex items-center gap-1.5">
                   <HeartIcon className="h-4 w-4" aria-hidden="true" />
                   {orgName ? `${orgName} · Community Supporters` : 'Community Supporters'}
@@ -448,7 +461,7 @@ export default function MemberDonateClaim() {
                 </p>
               </div>
               {member && (
-                <div className="flex items-center gap-3 shrink-0">
+                <div className="flex flex-wrap items-center gap-3 min-w-0 max-w-full [overflow-wrap:anywhere]">
                   <span className="text-xs text-band-apricot-muted">
                     Signed in as{' '}
                     <strong className="text-band-apricot-ink">
@@ -458,6 +471,7 @@ export default function MemberDonateClaim() {
                   <button
                     type="button"
                     onClick={handleSignOut}
+                    disabled={submitting || unlinking}
                     className="wlm-pressable rounded-lg bg-band-apricot-surface hover:opacity-90 border border-band-apricot-line px-3 py-1.5 text-xs font-semibold text-band-apricot-ink transition-opacity"
                   >
                     Sign Out
@@ -472,9 +486,9 @@ export default function MemberDonateClaim() {
                   Anonymous donations are always welcome
                 </p>
                 <p className="text-xs text-band-apricot-muted leading-relaxed">
-                  Claiming your Supporter role is optional. We never save your actual email address;
-                  we only keep a scrambled verification fingerprint so we can match your donation
-                  privately.
+                  Claiming a role is optional. The bot stores a masked address and a code for
+                  matching donations. A Supporter role can make your support visible to others
+                  on participating servers.
                 </p>
               </div>
               {donationUrl && (
@@ -503,35 +517,41 @@ export default function MemberDonateClaim() {
             )}
 
             {verifiedBanner && (
-              <div className="rounded-xl bg-sage-bg border border-sage-border p-4 flex items-start gap-3 text-sage-ink text-sm">
+              <div role="status" className="rounded-xl bg-sage-bg border border-sage-border p-4 flex items-start gap-3 text-sage-ink text-sm">
                 <CheckCircleIcon
                   className="h-5 w-5 shrink-0 mt-0.5 text-sage-ink"
                   aria-hidden="true"
                 />
                 <div>
-                  <p className="font-semibold text-sage-ink">Supporter Role Verified!</p>
-                  <p className="mt-0.5 text-ink-secondary">{verifiedBanner}</p>
+                  <p className="font-semibold text-sage-ink">
+                    {verifiedBanner.granted ? 'Donation verified' : 'Donation linked. Discord role pending.'}
+                  </p>
+                  <p className="mt-0.5 text-ink-secondary">{verifiedBanner.message}</p>
                 </div>
               </div>
             )}
 
             {loading ? (
-              <div className="py-12 text-center text-ink-muted text-sm">
+              <div role="status" className="py-12 text-center text-ink-muted text-sm">
                 Loading your supporter status...
               </div>
             ) : error ? (
               <div
                 role="alert"
-                className="p-4 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm flex items-center justify-between gap-3"
+                className="p-4 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm flex flex-wrap items-center justify-between gap-3"
               >
                 <span>{error}</span>
-                <button
-                  type="button"
-                  onClick={() => loadAll({ guildId: selectedGuildId })}
-                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent transition-opacity"
-                >
-                  Retry
-                </button>
+                {selectedGuildId !== null && !isPortalGuildId(selectedGuildId) ? (
+                  <Link to="/portal" className="font-semibold underline">Choose a server in My Hub</Link>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => loadAll({ guildId: selectedGuildId })}
+                    className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent transition-opacity"
+                  >
+                    Retry
+                  </button>
+                )}
               </div>
             ) : !member ? (
               <div className="wlm-inset p-6 text-center space-y-4">
@@ -583,9 +603,9 @@ export default function MemberDonateClaim() {
                             key={link.id}
                             className="wlm-inset p-4 flex flex-wrap items-center justify-between gap-3"
                           >
-                            <div className="space-y-1">
+                            <div className="space-y-1 min-w-0">
                               <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-mono text-sm text-ink">
+                                <span className="font-mono text-sm text-ink [overflow-wrap:anywhere]">
                                   {link.masked_email}
                                 </span>
                                 <span
@@ -609,6 +629,8 @@ export default function MemberDonateClaim() {
                             {link.status !== 'revoked' && (
                               <button
                                 type="button"
+                                disabled={submitting || unlinking}
+                                aria-label={"Unlink " + link.masked_email}
                                 onClick={() => setUnlinkTarget(link)}
                                 className="wlm-pressable inline-flex items-center gap-1 rounded-lg bg-card hover:bg-clay-bg border border-line hover:border-clay-border px-3 py-1.5 text-xs font-semibold text-ink-secondary hover:text-clay-ink transition-colors"
                               >
@@ -631,19 +653,18 @@ export default function MemberDonateClaim() {
                   </div>
                 ) : !statusData.self_service_claim_enabled ? (
                   <div className="wlm-inset p-5 text-sm text-ink-secondary">
-                    Self-service Supporter claiming is currently paused. Please open{' '}
-                    <code className="text-accent-ink">/ask-a-mod</code> in Discord and share the
-                    email you donated with so an admin can verify your Supporter role.
+                    Self-service claiming is paused. Use{' '}
+                    <code className="text-accent-ink">/ask-a-mod open</code> to ask staff for help.
+                    Keep your donation email and verification code out of public channels.
                   </div>
                 ) : !statusData.claim_ready ? (
                   <div className="rounded-xl bg-ochre-bg/60 border border-ochre-border p-5 text-sm text-ink-secondary space-y-2">
                     <p className="font-semibold text-ochre-ink">
-                      Self-service email verification is almost ready
+                      Email verification is currently unavailable
                     </p>
                     <p>
-                      Automatic email verification isn&apos;t turned on yet. In the meantime, open{' '}
-                      <code className="text-accent-ink">/ask-a-mod</code> in Discord and share your
-                      Givebutter email so an admin can verify your Supporter role manually.
+                      Use <code className="text-accent-ink">/ask-a-mod open</code> in Discord to ask
+                      staff for help. Never share a verification code in a message.
                     </p>
                   </div>
                 ) : (
@@ -675,6 +696,7 @@ export default function MemberDonateClaim() {
                             />
                             <input
                               id="donate-claim-email"
+                              disabled={submitting || unlinking}
                               type="email"
                               required
                               autoComplete="email"
@@ -693,7 +715,7 @@ export default function MemberDonateClaim() {
                         </div>
                         <button
                           type="submit"
-                          disabled={submitting}
+                          disabled={submitting || unlinking}
                           className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 px-5 py-2.5 text-sm font-semibold text-on-accent transition-colors"
                         >
                           {submitting ? 'Sending Code...' : 'Send 6-Digit Verification Code'}
@@ -702,16 +724,17 @@ export default function MemberDonateClaim() {
                     ) : (
                       <form onSubmit={handleVerifyCode} className="space-y-4">
                         {requestNotice && (
-                          <div className="rounded-xl bg-accent-soft border border-accent-border p-3.5 text-xs text-accent-ink">
+                          <div role="status" className="rounded-xl bg-accent-soft border border-accent-border p-3.5 text-xs text-accent-ink">
                             {requestNotice}
                           </div>
                         )}
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-secondary">
                           <span>
-                            Verifying email: <strong className="text-ink">{email}</strong>
+                            Verifying email: <strong className="text-ink [overflow-wrap:anywhere]">{email.trim()}</strong>
                           </span>
                           <button
                             type="button"
+                            disabled={submitting || unlinking}
                             onClick={() => {
                               setStep('email');
                               setCode('');
@@ -735,6 +758,8 @@ export default function MemberDonateClaim() {
                             />
                             <input
                               id="donate-claim-code"
+                              ref={codeInputRef}
+                              disabled={submitting || unlinking}
                               type="text"
                               inputMode="numeric"
                               autoComplete="one-time-code"
@@ -747,22 +772,20 @@ export default function MemberDonateClaim() {
                             />
                           </div>
                           <p className="text-xs text-ink-muted mt-1.5">
-                            Codes expire after {statusData.code_ttl_minutes} minutes. Switching
-                            between laptop and phone works fine as long as you&apos;re signed into
-                            Discord here.
+                            Codes expire after {statusData.code_ttl_minutes} minutes. Enter the latest code here. Staff will never need this code.
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-3">
                           <button
                             type="submit"
-                            disabled={submitting}
+                            disabled={submitting || unlinking}
                             className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-sage-fill hover:opacity-90 disabled:opacity-60 px-5 py-2.5 text-sm font-semibold text-on-accent transition-opacity"
                           >
                             {submitting ? 'Verifying...' : 'Verify & Activate Supporter Role'}
                           </button>
                           <button
                             type="button"
-                            disabled={submitting}
+                            disabled={submitting || unlinking}
                             onClick={handleRequestCode}
                             className="wlm-pressable rounded-xl bg-card hover:bg-hover border border-line disabled:opacity-60 px-4 py-2.5 text-xs font-semibold text-ink transition-colors"
                           >
@@ -780,7 +803,7 @@ export default function MemberDonateClaim() {
                       <p>
                         Didn&apos;t receive an email after a few minutes? Check your spam folder,
                         double-check you entered the same email used on Givebutter, or open{' '}
-                        <code className="text-accent-ink">/ask-a-mod</code> in Discord for manual
+                        <code className="text-accent-ink">/ask-a-mod open</code> in Discord for manual
                         verification.
                       </p>
                     </div>
@@ -798,7 +821,7 @@ export default function MemberDonateClaim() {
         title="Unlink this donation?"
         description={
           unlinkTarget
-            ? `This will remove your link to ${unlinkTarget.masked_email}. If you have no other verified donation links, your Discord Supporter role will also be removed.`
+            ? `This will remove your link to ${unlinkTarget.masked_email}. If this is your last verified link, the bot will also try to remove your Supporter role on every participating server.`
             : ''
         }
         confirmLabel="Unlink Donation"

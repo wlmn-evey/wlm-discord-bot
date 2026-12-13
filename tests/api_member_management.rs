@@ -57,6 +57,60 @@ async fn send_json(
 }
 
 #[tokio::test]
+async fn dossier_only_discloses_visible_profile_availability() {
+    use wlm_discord_bot::db;
+
+    let pool = test_pool().await;
+    let gid = 1_382_491_029_384_756_291_u64;
+    let uid = 999_888_777_222_u64;
+    let state = test_state(pool.clone(), gid);
+    let moderator =
+        create_signed_session_cookie(&state, "mod-profile", 5001, false, true, false).await;
+    let volunteer =
+        create_signed_session_cookie(&state, "vol-profile", 5002, false, false, true).await;
+    let router = api::build_router(state);
+    db::profiles::upsert_profile(
+        &pool,
+        gid,
+        uid,
+        &db::profiles::UpsertMemberProfileInput {
+            display_name: "Profile only".into(),
+            location: Some("Synthetic City".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let dossier = format!("/api/members/{uid}");
+    let profile = format!("/api/admin/member-profiles/{uid}");
+    for uri in [&dossier, &profile] {
+        let (status, _) = send_json(&router, "GET", uri, &volunteer, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, data) =
+        send_json(&router, "GET", &dossier, &moderator, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data["has_community_profile"], true);
+    assert!(data.get("community_profile").is_none());
+    assert!(!data.to_string().contains("Synthetic City"));
+    let (status, data) =
+        send_json(&router, "GET", &profile, &moderator, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data["profile"]["location"], "Synthetic City");
+
+    let scope = db::networks::guild_scope_key(gid);
+    db::privacy::add_restriction(&pool, &scope, uid, "profile_data", None)
+        .await
+        .unwrap();
+    let (status, data) =
+        send_json(&router, "GET", &dossier, &moderator, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data["has_community_profile"], false);
+    let (status, _) = send_json(&router, "GET", &profile, &moderator, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn member_management_rbac_and_validation() {
     let pool = test_pool().await;
     let guild_id: u64 = 1_382_491_029_384_756_290;
@@ -607,6 +661,13 @@ async fn member_directory_stats_csv_and_bulk_roles_rbac_and_validation() {
         .await
         .unwrap();
     assert_eq!(ww_csv_resp.status(), StatusCode::OK);
+    assert_eq!(ww_csv_resp.headers()["x-wlm-truncated"], "true");
+    assert!(
+        ww_csv_resp.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("-partial.csv")
+    );
     assert!(
         ww_csv_resp
             .headers()

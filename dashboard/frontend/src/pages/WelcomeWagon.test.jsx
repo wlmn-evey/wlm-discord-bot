@@ -1,6 +1,6 @@
 import React from 'react';
 import { MemoryRouter } from 'react-router-dom';
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '../api';
 import { DossierContext } from '../context/DossierContext';
@@ -20,7 +20,8 @@ describe('WelcomeWagon paginated KPI and tab counts', () => {
     vi.restoreAllMocks();
   });
 
-  it('uses data.total and queueData.total instead of paginated page lengths', async () => {
+  it('shows paginated totals and distinguishes a failed waiting room from an empty one', async () => {
+    let waitingRoomUnavailable = false;
     vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => {
       if (path === '/api/welcome-wagon/new-members') {
         return {
@@ -46,6 +47,16 @@ describe('WelcomeWagon paginated KPI and tab counts', () => {
           ],
         };
       }
+      if (path === '/api/welcome-wagon/queue?limit=100&offset=1') {
+        return {
+          counts: { pending: 1, falling_off: 0 },
+          total: 2,
+          items: [
+            { user_id: '2', display_name: 'Bob', status: 'claimed' },
+            { user_id: '3', display_name: 'Dee', status: 'pending' },
+          ],
+        };
+      }
       if (path === '/api/welcome-wagon/queue') {
         return {
           bot_connected: true,
@@ -65,6 +76,7 @@ describe('WelcomeWagon paginated KPI and tab counts', () => {
         };
       }
       if (path === '/api/welcome-wagon/waiting-room') {
+        if (waitingRoomUnavailable) throw new Error('Waiting room request failed');
         return { count: 7, members: [] };
       }
       if (path.startsWith('/api/welcome-wagon/history')) {
@@ -130,5 +142,80 @@ describe('WelcomeWagon paginated KPI and tab counts', () => {
 
     const summary = screen.getByRole('region', { name: /Welcome Wagon summary/i });
     expect(within(summary).getByText('142')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    expect(await screen.findByText('Dee')).toBeInTheDocument();
+    expect(screen.getAllByText('Bob')).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+
+    waitingRoomUnavailable = true;
+    fireEvent.click(screen.getByRole('button', { name: /refresh/i }));
+    await within(summary).findByText('Unavailable');
+    expect(within(summary).queryByText('Room empty')).toBeNull();
+    fireEvent.click(screen.getByRole('tab', { name: /waiting room/i }));
+    expect(await screen.findByText('Waiting room request failed')).toBeInTheDocument();
+    waitingRoomUnavailable = false;
+    fireEvent.click(screen.getByRole('button', { name: /retry this section/i }));
+    await waitFor(() => expect(screen.queryByText('Waiting room request failed')).toBeNull());
+    expect(within(summary).getByText('7')).toBeInTheDocument();
+  });
+
+  function openFromDashboard(tab, { offline = false, rehearsalMode = false } = {}) {
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => {
+      if (path === '/api/welcome-wagon/new-members') {
+        return {
+          bot_connected: !offline,
+          ready_count: 2,
+          members: offline ? [] : [
+            { id: '1', name: 'alice', display_name: 'Alice', message_count: 60, ready_for_graduation: true },
+            { id: '2', name: 'bob', display_name: 'Bob', message_count: 30, ready_for_graduation: false },
+            { id: '3', name: 'dee', display_name: 'Dee', message_count: 55, ready_for_graduation: true, graduation_queued: true },
+          ],
+        };
+      }
+      if (path === '/api/welcome-wagon/waiting-room') {
+        return { bot_connected: !offline, members: offline ? [] : [{ id: '4', username: 'ada', display_name: 'Ada' }] };
+      }
+      return {};
+    });
+    render(
+      <MemoryRouter initialEntries={[`/welcome-wagon?tab=${tab}`]}>
+        <PreferencesProvider>
+          <ToastProvider>
+            <DossierContext.Provider value={{ openDossier: vi.fn(), refreshTick: 0 }}>
+              <GuildMetadataContext.Provider value={{ guildId: '555111222333444555', roles: [], rehearsalMode }}>
+                <WelcomeWagon user={{ capabilities: { is_admin: true } }} />
+              </GuildMetadataContext.Provider>
+            </DossierContext.Provider>
+          </ToastProvider>
+        </PreferencesProvider>
+      </MemoryRouter>
+    );
+  }
+
+  it('lands on ready members without selecting queued graduations and can return to all members', async () => {
+    openFromDashboard('ready');
+    const ready = await screen.findByRole('button', { name: /Ready Only/i });
+    expect(ready).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.queryByText('Bob')).toBeNull();
+    expect(screen.getByRole('checkbox', { name: 'Select Dee' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Select all ready' }));
+    expect(screen.getByRole('button', { name: 'Graduate Selected (1)' })).toBeInTheDocument();
+    fireEvent.click(ready);
+    expect(await screen.findByText('Bob')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Graduate Selected/ })).toBeNull();
+  });
+
+  it('opens the waiting room with approvals paused for rehearsal', async () => {
+    openFromDashboard('waiting-room', { rehearsalMode: true });
+    expect(await screen.findByRole('button', { name: 'Quick approve Ada' })).toBeDisabled();
+    expect(screen.getByRole('tab', { name: /Waiting Room/i })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText(/paused during rehearsal/)).toBeInTheDocument();
+  });
+
+  it.each(['ready', 'waiting-room'])('reports a disconnected roster on the %s view', async (tab) => {
+    openFromDashboard(tab, { offline: true });
+    expect(await screen.findByText(/bot is disconnected/)).toBeInTheDocument();
+    expect(screen.queryByText(/Everyone has graduated|Room empty|waiting room is empty|members match that filter/i)).toBeNull();
   });
 });

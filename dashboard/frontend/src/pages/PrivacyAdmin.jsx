@@ -336,9 +336,20 @@ export default function PrivacyAdmin() {
       toast.success(
         `Erasure completed for DSR #${selectedDsr.id} (${res.summary.total_deleted} deleted, ${res.summary.total_anonymized} anonymized).`
       );
+      if (res.discord_cleanup_pending) {
+        toast.warning('Database erasure finished. Discord cleanup is queued.');
+      }
       setErasurePreview(null);
-      await openDsrDetail(selectedDsr.id);
-      await Promise.all([loadDsrs(), refreshSummaryCounts()]);
+      setSelectedDsr(null);
+      const refreshes = await Promise.allSettled([
+        openDsrDetail(selectedDsr.id),
+        loadDsrs(),
+        refreshSummaryCounts(),
+        ...(res.discord_cleanup_pending ? [loadSettings()] : []),
+      ]);
+      if (refreshes.some((result) => result.status === 'rejected')) {
+        toast.warning('Erasure finished. Refresh the page to see the latest status.');
+      }
     } catch (err) {
       toast.error(err.message || 'Erasure failed.');
       throw err;
@@ -544,6 +555,17 @@ export default function PrivacyAdmin() {
             </div>
           </section>
         </div>
+
+        {settings?.discord_cleanup_pending > 0 && (
+          <div role="status" className="wlm-inset px-4 py-3 text-sm text-ink">
+            <p className="font-semibold">Discord cleanup pending</p>
+            <p>{formatNumber(settings.discord_cleanup_pending)} updates remain for this server.
+              {' '}The bot retries when connected. If this count persists, check thread, message and role permissions.</p>
+            {settings.discord_cleanup_retrying > 0 && (
+              <p>{formatNumber(settings.discord_cleanup_retrying)} message or thread updates are awaiting retry.</p>
+            )}
+          </div>
+        )}
 
         {/* Missing Archive Hash Secret Warning Banner (Decision 4A / PRIV-02) */}
         {archiveSecretMissing && (

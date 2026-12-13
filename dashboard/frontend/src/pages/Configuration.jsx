@@ -29,6 +29,7 @@ import { useToast } from '../context/ToastContext';
 import { handleRovingKeyDown } from '../utils/a11y';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
+import ExitRehearsalDialog from '../components/rehearsal/ExitRehearsalDialog';
 import BotIdentityCard from '../components/setup/BotIdentityCard';
 import ConfigPortabilityCard from '../components/setup/ConfigPortabilityCard';
 import DiscordPreviewCard from '../components/setup/DiscordPreviewCard';
@@ -151,6 +152,19 @@ function formFromConfig(cfg) {
   };
 }
 
+// Server responses may arrive after a second edit. Keep just the fields
+// changed since the request began and accept normalized values for the rest.
+function keepNewerEdits(latest, sent, incoming) {
+  if (!latest || !sent || latest === sent) return incoming;
+  const merged = { ...incoming };
+  for (const key of Object.keys(latest)) {
+    if (JSON.stringify(latest[key]) !== JSON.stringify(sent[key])) {
+      merged[key] = latest[key];
+    }
+  }
+  return merged;
+}
+
 function Configuration({
   user,
   activeGuild: activeGuildProp = null,
@@ -169,10 +183,14 @@ function Configuration({
   const [config, setConfig] = useState(null);
   const configRef = useRef(null);
   const [form, setForm] = useState(null);
+  const formRef = useRef(form);
+  formRef.current = form;
   const [discovery, setDiscovery] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [recheckIncomplete, setRecheckIncomplete] = useState(false);
   const [recheckingDiscord, setRecheckingDiscord] = useState(false);
+  const [confirmExit, setConfirmExit] = useState(false);
   const [togglingRehearsal, setTogglingRehearsal] = useState(false);
   const [saving, setSaving] = useState(false);
   const [completing, setCompleting] = useState(false);
@@ -226,7 +244,8 @@ function Configuration({
       return data || null;
     } catch (err) {
       if (isAbortError(err) || !isCurrent()) return null;
-      // Graceful fallback: setup still works from GuildMetadataProvider alone
+      // Discard old suggestions rather than continuing to offer stale mappings.
+      setDiscovery(null);
       return null;
     }
   }, [discoveryGuard, effectiveGuildId]);
@@ -235,6 +254,7 @@ function Configuration({
     async ({ silent = false } = {}) => {
       const { signal, isCurrent } = configGuard.begin();
       const hasConfig = Boolean(configRef.current);
+      const snapshot = formRef.current;
       try {
         if (silent && hasConfig) setRefreshing(true);
         else {
@@ -248,7 +268,8 @@ function Configuration({
         if (!isCurrent()) return;
         configRef.current = data;
         setConfig(data);
-        setForm(hydrateFormWithStagedBindings(formFromConfig(data), stagedBindingsRef.current));
+        const incoming = hydrateFormWithStagedBindings(formFromConfig(data), stagedBindingsRef.current);
+        setForm((latest) => keepNewerEdits(latest, snapshot, incoming));
         setError(null);
       } catch (err) {
         if (isAbortError(err) || !isCurrent()) return;
@@ -331,7 +352,7 @@ function Configuration({
   useEffect(() => {
     const onRehearsalUpdated = () => {
       loadDiscovery();
-      if (!isDirty) {
+      if (!isDirty && !saveInFlightRef.current) {
         loadConfig({ silent: true });
       }
     };
@@ -363,10 +384,15 @@ function Configuration({
         setTogglingRehearsal(true);
         const res = await setRehearsalMode(nextEnabled, effectiveGuildId);
         guildMeta.setRehearsalModeLocal?.(res.rehearsal_mode, res.rehearsal_started_at);
-        await Promise.all([refreshGuilds?.(), loadDiscovery()]);
+        const refreshed = await Promise.allSettled([refreshGuilds?.(), loadDiscovery()]);
+        if (refreshed.some((result) => result.status === 'rejected' || result.value === null)) {
+          toast.warning('Mode changed. Refresh to see the latest server status.');
+        }
         emitRehearsalUpdated();
         if (res?.warning) {
-          toast.warning(res.warning);
+          toast.warning(res.staged_count
+            ? 'Rehearsal is off. Staged items are still pending in Rehearsal Studio.'
+            : res.warning);
         } else if (res.rehearsal_mode) {
           toast.success(
             'Rehearsal Mode is active. Inline creations will stage safely with zero Discord edits.'
@@ -378,6 +404,7 @@ function Configuration({
         toast.error(err?.message || 'Could not update Rehearsal Mode right now.');
       } finally {
         setTogglingRehearsal(false);
+        setConfirmExit(false);
       }
     },
     [effectiveGuildId, togglingRehearsal, guildMeta, refreshGuilds, loadDiscovery, toast]
@@ -386,12 +413,15 @@ function Configuration({
   const handleRecheckDiscord = useCallback(async () => {
     try {
       setRecheckingDiscord(true);
-      await Promise.all([
+      const [metadata, discovered] = await Promise.all([
         guildMeta.refreshMetadata?.({ fresh: true }),
         loadDiscovery(),
       ]);
-      toast.success('Re-checked live Discord channels, roles, and permissions.');
+      const incomplete = !metadata?.bot_connected || !discovered?.preflight;
+      setRecheckIncomplete(incomplete);
+      if (!incomplete) toast.success('Re-checked live Discord channels, roles, and permissions.');
     } catch (err) {
+      setRecheckIncomplete(true);
       toast.error(err?.message || 'Could not re-check Discord right now.');
     } finally {
       setRecheckingDiscord(false);
@@ -401,16 +431,13 @@ function Configuration({
   const handleRefresh = useCallback(async () => {
     try {
       setRefreshing(true);
-      if (isDirty) {
-        await Promise.all([guildMeta.refreshMetadata?.({ fresh: true }), loadDiscovery()]);
-        toast.info('Refreshed live Discord channels and roles. Unsaved edits were kept.');
-      } else {
-        await Promise.all([
-          loadConfig({ silent: true }),
-          guildMeta.refreshMetadata?.({ fresh: true }),
-          loadDiscovery(),
-        ]);
-      }
+      const [metadata, discovered] = await Promise.all([
+        guildMeta.refreshMetadata?.({ fresh: true }),
+        loadDiscovery(),
+        isDirty ? null : loadConfig({ silent: true }),
+      ]);
+      setRecheckIncomplete(!metadata?.bot_connected || !discovered?.preflight);
+      if (isDirty) toast.info('Your unsaved changes were kept.');
     } catch (err) {
       toast.error(err?.message || 'Could not refresh server settings.');
     } finally {
@@ -434,13 +461,24 @@ function Configuration({
     [toast]
   );
 
+  const moveToStep = useCallback((id) => {
+    setActiveStepId(id);
+    // Moving from the bottom of a long step should put the next heading
+    // in view and keyboard focus at the beginning of the new section.
+    window.requestAnimationFrame(() => {
+      const panel = document.getElementById(showAllSettings ? 'setup-step-' + id : tabPrefix + '-panel-' + id);
+      panel?.focus({ preventScroll: true });
+      panel?.scrollIntoView?.({ behavior: isCalmMotion ? 'auto' : 'smooth', block: 'start' });
+    });
+  }, [showAllSettings, tabPrefix, isCalmMotion]);
+
   const handleSave = useCallback(
     async ({ silentSuccess = false } = {}) => {
       if (!form || saveInFlightRef.current) return null;
       const thresholdNum = Number(form.welcome_graduation_threshold);
       if (!Number.isInteger(thresholdNum) || thresholdNum < 1 || thresholdNum > 10000) {
         toast.error('Graduation message goal must be a whole number between 1 and 10,000.');
-        setActiveStepId('welcome');
+        moveToStep('welcome');
         return null;
       }
       if (
@@ -449,7 +487,7 @@ function Configuration({
         form.approval_unapproved_role_id === form.approval_member_role_id
       ) {
         toast.error('Waiting Room role and Approved Member role cannot be the same role.');
-        setActiveStepId('onboarding');
+        moveToStep('onboarding');
         return null;
       }
       if (
@@ -458,11 +496,13 @@ function Configuration({
         form.welcome_wagon_role_id === form.welcome_new_in_town_role_id
       ) {
         toast.error('Welcome Team role and Newcomer role cannot be the same role.');
-        setActiveStepId('welcome');
+        moveToStep('welcome');
         return null;
       }
       saveInFlightRef.current = true;
       try {
+        configGuard.abort();
+        setRefreshing(false);
         setSaving(true);
         // Pass `staged:...` IDs straight through so the backend preserves existing DB
         // bindings without marking fields cleared and honors staged SAM digest channels.
@@ -516,6 +556,7 @@ function Configuration({
         };
         const updated = await apiFetch('/api/config', {
           method: 'PUT',
+          guildId: effectiveGuildId,
           body: JSON.stringify(payload),
         });
         configRef.current = updated;
@@ -537,11 +578,16 @@ function Configuration({
             rehydrated[key] = Array.from(new Set([...(rehydrated[key] || []), ...preservedStaged]));
           }
         }
-        setForm(rehydrated);
+        const editedDuringSave = JSON.stringify(formRef.current) !== JSON.stringify(form);
+        setForm((latest) => keepNewerEdits(latest, form, rehydrated));
         const warnings = Array.isArray(updated?.warnings) ? updated.warnings.filter(Boolean) : [];
         setSaveWarnings(warnings);
         refreshGuilds();
         loadDiscovery();
+        if (editedDuringSave) {
+          toast.info('Earlier changes saved. Review and save your newer edits before continuing.');
+          return null;
+        }
         if (!silentSuccess) {
           if (warnings.length > 0) {
             toast.warning(`Settings saved with ${warnings.length} notice(s) to review.`);
@@ -562,7 +608,7 @@ function Configuration({
         setSaving(false);
       }
     },
-    [form, activeStagedSyntheticIds, guildMeta.rehearsalMode, refreshGuilds, loadDiscovery, toast]
+    [form, moveToStep, configGuard, effectiveGuildId, activeStagedSyntheticIds, guildMeta.rehearsalMode, refreshGuilds, loadDiscovery, toast]
   );
 
   const handleSaveAndPostPanel = useCallback(async () => {
@@ -599,6 +645,7 @@ function Configuration({
       }
       const res = await apiFetch('/api/actions/setup-waiting-room', {
         method: 'POST',
+        guildId: effectiveGuildId,
         body: JSON.stringify({}),
       });
       toast.success(res.message || 'Posted the pronoun panel in the waiting room!');
@@ -619,7 +666,17 @@ function Configuration({
         { onboarding_mode: form?.onboarding_mode || 'existing_server' },
         effectiveGuildId
       );
-      await refreshGuilds();
+      const [refresh] = await Promise.allSettled([refreshGuilds()]);
+      if (refresh.status === 'rejected' || refresh.value === null) {
+        toast.warning('Setup is complete. Refresh the server list to see the latest status.');
+        return;
+      }
+      if (JSON.stringify(formRef.current) !== JSON.stringify(
+        hydrateFormWithStagedBindings(formFromConfig(configRef.current), stagedBindingsRef.current)
+      )) {
+        toast.info('Setup is complete. Save your new edits before leaving this page.');
+        return;
+      }
       toast.success('Server setup completed! Opening your dashboard.');
       if (effectiveGuildId) {
         navigate(`/g/${effectiveGuildId}`);
@@ -667,7 +724,8 @@ function Configuration({
       }
     }
     const preflightIssueCount =
-      (preflight.missingPermissions.length > 0 ? 1 : 0) +
+      (preflight.missingPermissions.length > 0 || preflight.permissionChecks.some((p) => p.granted === null)
+        || recheckIncomplete ? 1 : 0) +
       (guildMeta.botConnected &&
       (preflight.botCeilingCompressed || preflight.rolesAboveBotCount > 0)
         ? 1
@@ -680,7 +738,7 @@ function Configuration({
       preflightIssueCount,
       totalChecksToReview: attentionCount + preflightIssueCount,
     };
-  }, [stepStates, preflight, guildMeta.botConnected]);
+  }, [stepStates, preflight, guildMeta.botConnected, recheckIncomplete]);
 
   const currentReadiness =
     stepStates.find((item) => item.step.id === currentStep.id)?.readiness || null;
@@ -894,7 +952,7 @@ function Configuration({
               )}
               <button
                 type="button"
-                disabled={loading || refreshing}
+                disabled={loading || refreshing || saving || completing}
                 onClick={handleRefresh}
                 className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
               >
@@ -1027,7 +1085,7 @@ function Configuration({
                 <button
                   type="button"
                   onClick={() =>
-                    handleSelectStep(setupStats.firstAttentionStepId || SETUP_STEPS[0].id)
+                    moveToStep(setupStats.firstAttentionStepId || SETUP_STEPS[0].id)
                   }
                   className="min-w-0 text-left px-3.5 sm:px-4 py-4 hover:bg-hover/70 transition-colors flex flex-col justify-between gap-1.5"
                 >
@@ -1059,7 +1117,9 @@ function Configuration({
                 <button
                   type="button"
                   onClick={() =>
-                    handleSelectStep(setupStats.firstAttentionStepId || activeStepId)
+                    setupStats.firstAttentionStepId
+                      ? moveToStep(setupStats.firstAttentionStepId)
+                      : document.getElementById('setup-discord-check')?.focus()
                   }
                   className={`min-w-0 text-left px-3.5 sm:px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
                     setupStats.totalChecksToReview > 0
@@ -1121,11 +1181,11 @@ function Configuration({
                     }`}
                   >
                     {isDirty
-                      ? 'Save to apply live'
+                      ? guildMeta.rehearsalMode ? 'Save for rehearsal' : 'Save to apply live'
                       : isFirstRun
                         ? 'Complete setup below'
                         : config?.updated_at
-                          ? 'Synced with Discord'
+                          ? 'Settings saved'
                           : 'Server defaults'}
                   </span>
                 </div>
@@ -1156,13 +1216,25 @@ function Configuration({
               onChangeMode={(nextMode) => updateField('onboarding_mode', nextMode)}
               preflight={preflight}
               botConnected={guildMeta.botConnected}
-              rechecking={recheckingDiscord}
+              rechecking={recheckingDiscord || refreshing}
+              recheckIncomplete={recheckIncomplete}
               onRecheck={handleRecheckDiscord}
               guildId={effectiveGuildId}
               rehearsalMode={Boolean(guildMeta.rehearsalMode)}
               stagedActionCount={guildMeta.stagedActionCount || 0}
               rehearsalBusy={togglingRehearsal}
-              onToggleRehearsalMode={handleToggleRehearsalMode}
+              onToggleRehearsalMode={(enabled) =>
+                enabled ? handleToggleRehearsalMode(true) : setConfirmExit(true)
+              }
+            />
+            <ExitRehearsalDialog
+              open={confirmExit && Boolean(guildMeta.rehearsalMode)}
+              guildName={activeGuild?.name || guildMeta.guildName}
+              isSandbox={guildMeta.isSandbox}
+              stagedCount={guildMeta.stagedActionCount || 0}
+              busy={togglingRehearsal}
+              onConfirm={() => handleToggleRehearsalMode(false)}
+              onCancel={() => setConfirmExit(false)}
             />
 
             {/* Stage 1: Smart Auto-Discovery Review Bar */}
@@ -1286,6 +1358,7 @@ function Configuration({
                     <section
                       id={`setup-step-${step.id}`}
                       key={step.id}
+                      tabIndex={-1}
                       onClick={() => setActiveStepId(step.id)}
                       onFocus={() => setActiveStepId(step.id)}
                       className={`scroll-mt-20 px-5 sm:px-6 py-6 transition-colors ${
@@ -1340,8 +1413,9 @@ function Configuration({
               <div
                 id={`${tabPrefix}-panel-${currentStep.id}`}
                 role="tabpanel"
+                tabIndex={-1}
                 aria-labelledby={`${tabPrefix}-tab-${currentStep.id}`}
-                className="divide-y divide-line bg-card"
+                className="scroll-mt-24 divide-y divide-line bg-card"
               >
                 <div className="px-5 sm:px-6 py-4 bg-inset/30 flex flex-wrap items-start justify-between gap-3">
                   <div>
@@ -1389,7 +1463,7 @@ function Configuration({
                   <button
                     type="button"
                     disabled={stepIndex <= 0}
-                    onClick={() => setActiveStepId(SETUP_STEPS[stepIndex - 1].id)}
+                    onClick={() => moveToStep(SETUP_STEPS[stepIndex - 1].id)}
                     className="wlm-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-40"
                   >
                     <ArrowLeftIcon className="h-4 w-4" aria-hidden="true" />
@@ -1399,7 +1473,7 @@ function Configuration({
                     {stepIndex < SETUP_STEPS.length - 1 ? (
                       <button
                         type="button"
-                        onClick={() => setActiveStepId(SETUP_STEPS[stepIndex + 1].id)}
+                        onClick={() => moveToStep(SETUP_STEPS[stepIndex + 1].id)}
                         className="wlm-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold bg-accent hover:bg-accent-hover text-on-accent"
                       >
                         Next: {SETUP_STEPS[stepIndex + 1].shortTitle}
@@ -1469,6 +1543,7 @@ function Configuration({
 
           {/* Portable Guild JSON Config Export & Import */}
           <ConfigPortabilityCard
+            key={effectiveGuildId}
             guildId={effectiveGuildId}
             guildName={activeGuild?.name || guildMeta.guildName}
             rehearsalMode={Boolean(guildMeta.rehearsalMode)}

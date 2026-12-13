@@ -12,6 +12,9 @@ pub struct MemberDataExport {
     pub scope: String,
     pub sections: serde_json::Map<String, serde_json::Value>,
     pub warnings: Vec<String>,
+    /// Failed reads only. Intentional scope exclusions are notices, not failures.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_sections: Vec<String>,
 }
 
 /// Authorization and multi-guild tenant-isolation options for GDPR member data exports.
@@ -54,7 +57,7 @@ async fn query_json_array_with_bind(
     user_id: i64,
     bind: ExportBind<'_>,
     section_name: &str,
-    warnings: &mut Vec<String>,
+    failed_sections: &mut Vec<String>,
 ) -> PrivacyResult<serde_json::Value> {
     sqlx::query("SAVEPOINT sp_privacy_export")
         .execute(&mut **tx)
@@ -96,9 +99,7 @@ async fn query_json_array_with_bind(
                         error = %err,
                         "Failed to parse JSON for privacy export section"
                     );
-                    warnings.push(format!(
-                        "Section `{section_name}` could not be formatted due to an internal error."
-                    ));
+                    failed_sections.push(section_name.to_owned());
                     Ok(serde_json::Value::Array(vec![]))
                 }
             }
@@ -115,9 +116,7 @@ async fn query_json_array_with_bind(
                 error = %err,
                 "Failed to read privacy export section"
             );
-            warnings.push(format!(
-                "Section `{section_name}` could not be read due to a temporary server error."
-            ));
+            failed_sections.push(section_name.to_owned());
             Ok(serde_json::Value::Array(vec![]))
         }
     }
@@ -150,6 +149,7 @@ pub async fn export_member_data_scoped_with_options(
     let uid = user_id as i64;
     let mut sections = serde_json::Map::new();
     let mut warnings = Vec::new();
+    let mut failed_sections = Vec::new();
 
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -168,11 +168,11 @@ pub async fn export_member_data_scoped_with_options(
         (
             "levels_and_approval",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT guild_id::text AS guild_id, xp, level, is_approved, notes, last_xp_at, created_at, updated_at
+                SELECT guild_id::text AS guild_id, xp, level, is_approved, last_xp_at, created_at, updated_at
                 FROM users WHERE user_id = $1 ORDER BY created_at DESC
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT guild_id::text AS guild_id, xp, level, is_approved, notes, last_xp_at, created_at, updated_at
+                SELECT guild_id::text AS guild_id, xp, level, is_approved, last_xp_at, created_at, updated_at
                 FROM users WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
@@ -255,11 +255,11 @@ pub async fn export_member_data_scoped_with_options(
             "moderation_history",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, action, reason, voided_at, void_reason, created_at
-                FROM moderation_logs WHERE target_user_id = $1 ORDER BY created_at DESC
+                FROM moderation_logs WHERE target_user_id = $1 AND action NOT IN ('note', 'note_deleted') ORDER BY created_at DESC
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, action, reason, voided_at, void_reason, created_at
-                FROM moderation_logs WHERE target_user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
+                FROM moderation_logs WHERE target_user_id = $1 AND guild_id = ANY($2) AND action NOT IN ('note', 'note_deleted') ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -643,7 +643,7 @@ pub async fn export_member_data_scoped_with_options(
             None => (sql_all, ExportBind::None),
         };
         let value =
-            query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await?;
+            query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut failed_sections).await?;
         sections.insert(name.to_string(), value);
     }
 
@@ -700,7 +700,7 @@ pub async fn export_member_data_scoped_with_options(
         uid,
         sessions_bind,
         "sessions",
-        &mut warnings,
+        &mut failed_sections,
     )
     .await?;
     // Under scoped exports, filter `manageable_guilds_json` to the exported guild(s) so
@@ -856,7 +856,8 @@ pub async fn export_member_data_scoped_with_options(
                 None => (sql_all, ExportBind::None),
             };
             let value =
-                query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await?;
+                query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut failed_sections)
+                    .await?;
             sections.insert(name.to_string(), value);
         }
     } else {
@@ -958,18 +959,24 @@ pub async fn export_member_data_scoped_with_options(
             None => (sql_all, ExportBind::None),
         };
         let value =
-            query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await?;
+            query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut failed_sections).await?;
         sections.insert(name.to_string(), value);
     }
 
     tx.commit().await?;
 
+    warnings.extend(
+        failed_sections
+            .iter()
+            .map(|section| format!("Section `{section}` could not be exported. Please retry.")),
+    );
     Ok(MemberDataExport {
         exported_at: Utc::now().to_rfc3339(),
         discord_user_id: user_id.to_string(),
         scope: scope.label().to_string(),
         sections,
         warnings,
+        failed_sections,
     })
 }
 
@@ -988,6 +995,14 @@ fn csv_escape_cell(raw: &str) -> String {
 /// (`section,record_index,field,value`) with per-cell CSV formula neutralization.
 pub fn render_member_export_csv(export: &MemberDataExport) -> String {
     let mut lines = vec!["section,record_index,field,value".to_string()];
+    // Preserve scope notices for legitimate partial views, including secondary-server admins.
+    for (idx, notice) in export.warnings.iter().enumerate() {
+        lines.push(format!(
+            "export_notice,{},notice,{}",
+            idx + 1,
+            csv_escape_cell(notice)
+        ));
+    }
     for (section, val) in &export.sections {
         if let Some(arr) = val.as_array() {
             for (idx, item) in arr.iter().enumerate() {

@@ -43,11 +43,59 @@ pub async fn grant_consent(
     consent_type: &str,
     source: &str,
 ) -> PrivacyResult<(PrivacyConsentRow, bool)> {
+    grant_consent_at(
+        pool,
+        super::MutationTarget::Explicit(scope_key),
+        user_id,
+        consent_type,
+        source,
+    )
+    .await
+}
+
+/// Resolve and lock the network scope in the same transaction as the preference change.
+pub async fn grant_consent_for_guild(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    consent_type: &str,
+    source: &str,
+) -> PrivacyResult<(PrivacyConsentRow, bool)> {
+    grant_consent_at(
+        pool,
+        super::MutationTarget::Guild(guild_id),
+        user_id,
+        consent_type,
+        source,
+    )
+    .await
+}
+
+async fn grant_consent_at(
+    pool: &PgPool,
+    target: super::MutationTarget<'_>,
+    user_id: u64,
+    consent_type: &str,
+    source: &str,
+) -> PrivacyResult<(PrivacyConsentRow, bool)> {
     let valid_type = validate_consent_type(consent_type)?;
     let clean_source = normalize_source(source);
 
     for _ in 0..2 {
         let mut tx = pool.begin().await?;
+        let scope = target.lock_and_resolve(&mut tx, user_id).await?;
+        let scope_key = scope.as_str();
+
+        // Enrollment may record first consent, never undo a later explicit withdrawal.
+        if valid_type == "census_data"
+            && clean_source == "onboarding"
+            && super::restrictions::is_restricted_in_tx(&mut tx, scope_key, user_id, valid_type)
+                .await?
+        {
+            return Err(PrivacyError::Conflict(
+                "Re-enable the census in Privacy Settings before submitting a new answer.".into(),
+            ));
+        }
 
         let inserted: Option<PrivacyConsentRow> = sqlx::query_as(
             r#"
@@ -126,8 +174,41 @@ pub async fn revoke_consent(
     user_id: u64,
     consent_type: &str,
 ) -> PrivacyResult<bool> {
+    revoke_consent_at(
+        pool,
+        super::MutationTarget::Explicit(scope_key),
+        user_id,
+        consent_type,
+    )
+    .await
+}
+
+/// Resolve and lock the network scope in the same transaction as the preference change.
+pub async fn revoke_consent_for_guild(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    consent_type: &str,
+) -> PrivacyResult<bool> {
+    revoke_consent_at(
+        pool,
+        super::MutationTarget::Guild(guild_id),
+        user_id,
+        consent_type,
+    )
+    .await
+}
+
+async fn revoke_consent_at(
+    pool: &PgPool,
+    target: super::MutationTarget<'_>,
+    user_id: u64,
+    consent_type: &str,
+) -> PrivacyResult<bool> {
     let valid_type = validate_consent_type(consent_type)?;
     let mut tx = pool.begin().await?;
+    let scope = target.lock_and_resolve(&mut tx, user_id).await?;
+    let scope_key = scope.as_str();
 
     let revoked_active = sqlx::query(
         r#"

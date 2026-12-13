@@ -429,7 +429,7 @@ async fn ask_a_mod_full_lifecycle_limits_transcript_and_search() {
     );
 
     // Staff claims and replies
-    let claimed = ask_mod::claim_inquiry(&pool, GUILD_ID, inq.id, Some(MOD_ID))
+    let claimed = ask_mod::claim_inquiry(&pool, GUILD_ID, inq.id, Some(MOD_ID), None)
         .await
         .unwrap();
     assert_eq!(claimed.status, "claimed");
@@ -458,7 +458,7 @@ async fn ask_a_mod_full_lifecycle_limits_transcript_and_search() {
     assert_eq!(counts_after_reply.claimed, 1);
     assert_eq!(counts_after_reply.awaiting_staff, 0);
 
-    // Soft-delete member message preserves transcript row with deleted_at set
+    // Retain only a marker for a Discord-deleted message.
     assert_eq!(
         ask_mod::mark_recorded_messages_deleted(&pool, GUILD_ID, &[500_001])
             .await
@@ -469,7 +469,14 @@ async fn ask_a_mod_full_lifecycle_limits_transcript_and_search() {
         .await
         .unwrap();
     assert_eq!(total_msgs, 3);
-    assert_eq!(msgs[1].content, "Updated portfolio message");
+    assert_eq!(msgs[1].content, "[redacted]");
+    assert_eq!(msgs[1].attachments_json, "[]");
+    assert_eq!(msgs[1].author_id, 0);
+    assert!(
+        !ask_mod::update_recorded_message(&pool, GUILD_ID, 500_001, "Late edit")
+            .await
+            .unwrap()
+    );
     assert!(msgs[1].edited_at.is_some());
     assert!(msgs[1].deleted_at.is_some());
     assert!(msgs[2].is_staff && msgs[2].via_dashboard);
@@ -1084,7 +1091,7 @@ async fn suggestions_and_ask_mod_hardening_guards_wildcards_and_tiebreakers() {
         Err(AskModError::Conflict(_))
     ));
     assert!(matches!(
-        ask_mod::claim_inquiry(&pool, GUILD_ID, inq.id, Some(MOD_ID)).await,
+        ask_mod::claim_inquiry(&pool, GUILD_ID, inq.id, Some(MOD_ID), None).await,
         Err(AskModError::Conflict(_))
     ));
     let reopened = ask_mod::reopen_inquiry(&pool, GUILD_ID, inq.id)
@@ -1092,4 +1099,87 @@ async fn suggestions_and_ask_mod_hardening_guards_wildcards_and_tiebreakers() {
         .unwrap();
     assert_eq!(reopened.status, "open");
     assert_eq!(reopened.close_summary, None);
+}
+
+#[tokio::test]
+async fn ask_mod_concurrent_messages_and_erased_contributor_edits() {
+    let pool = common::test_pool().await;
+    let inq = ask_mod::create_inquiry(
+        &pool,
+        &NewAskModInquiry {
+            guild_id: GUILD_ID,
+            author_id: AUTHOR_ID,
+            author_name: "Member",
+            topic: "question",
+            subject: "Joining a channel",
+            initial_message: "Where can I join?",
+            parent_channel_id: 1003,
+            thread_id: 1004,
+            starter_message_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let first = NewAskModMessage {
+        inquiry_id: inq.id,
+        guild_id: GUILD_ID,
+        discord_message_id: Some(1005),
+        author_id: MOD_ID,
+        author_name: "Moderator",
+        is_staff: true,
+        via_dashboard: false,
+        content: "Use the roles channel.",
+        attachments: vec![],
+    };
+    let second = NewAskModMessage {
+        author_id: AUTHOR_ID,
+        author_name: "Member",
+        discord_message_id: Some(1006),
+        content: "Thanks!",
+        is_staff: false,
+        ..first.clone()
+    };
+    let (one, two) = tokio::join!(
+        ask_mod::record_message(&pool, &first),
+        ask_mod::record_message(&pool, &second),
+    );
+    assert!(one.unwrap().is_some() && two.unwrap().is_some());
+    assert_eq!(
+        ask_mod::get_inquiry(&pool, GUILD_ID, inq.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .message_count,
+        3
+    );
+    wlm_discord_bot::db::privacy::execute_member_erasure(&pool, MOD_ID)
+        .await
+        .unwrap();
+    assert!(
+        !ask_mod::update_recorded_message(&pool, GUILD_ID, 1005, "Content after erasure")
+            .await
+            .unwrap()
+    );
+    assert!(
+        ask_mod::record_message(&pool, &first)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        ask_mod::update_recorded_message(&pool, GUILD_ID, 1006, "Found it!")
+            .await
+            .unwrap()
+    );
+    let (rows, total) = ask_mod::list_messages(&pool, GUILD_ID, inq.id, 50, 0)
+        .await
+        .unwrap();
+    assert_eq!(total, 3);
+    let erased = rows
+        .iter()
+        .find(|row| row.discord_message_id == Some(1005))
+        .unwrap();
+    assert_eq!(erased.author_id, 0);
+    assert_eq!(erased.content, "[redacted]");
+    assert_eq!(erased.attachments_json, "[]");
 }

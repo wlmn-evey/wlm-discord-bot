@@ -86,9 +86,11 @@ npm run build
 
 ## Database Migrations
 
-- All schema migrations live in [`migrations/`](migrations/) using sequential 4-digit zero-padded prefixes: `migrations/00XX_descriptive_name.sql`.
-- The current latest migration is `0029_onboarding_emoji_xp_announcements.sql`, so the next new migration must start at `0030_...sql`.
-- Migrations are embedded into the binary via `sqlx::migrate!("./migrations")` (`src/db/mod.rs`) and applied automatically on startup.
+- Run `bash scripts/migration-manifest.sh --next` from the project root to get the next unused four-digit prefix in the current checkout. Use `migrations/NNNN_descriptive_name.sql`. Recheck after rebasing. Leave historical gaps alone and never reuse a published number.
+- Run `bash scripts/migration-manifest.sh` to validate the filenames and list each version with its SHA-384 checksum. CI rejects empty directories, duplicate prefixes, invalid filenames and symlinks. Run `bash scripts/test-deploy.sh` to exercise deployment failures against local fakes.
+- For a locally built image, `bash scripts/check-image-migrations.sh IMAGE_TAG` runs the isolated PostgreSQL startup check used by CI. It compares the source manifest, packaged manifest and actual database ledger. This requires Docker and the PostgreSQL 17 Alpine image.
+- Before release, inspect `git status --short --untracked-files=all`. Include intended migrations, new modules and tests in the commit. Compare the manifest from the working tree with one from a clean checkout of the proposed commit. Build and test both the bot and dashboard from that checkout.
+- SQLx embeds the migrations via `sqlx::migrate!("./migrations")` in `src/db/mod.rs`. Startup validates the applied versions and checksums, then applies pending files. See [the deployment runbook](docs/DEPLOYMENT_RUNBOOK.md) for the backup and compatibility checks required on upgrades.
 - **Rules for migrations:**
   - **Never modify an already-merged migration file** — `sqlx` verifies migration checksums and will refuse to start against existing databases if a historical migration changes.
   - Store timestamps as UTC RFC3339 `TEXT` strings (`YYYY-MM-DDTHH:MM:SSZ`) to match existing tables and API payloads.

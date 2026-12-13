@@ -1,19 +1,58 @@
-import { SANDBOX_GUILD_ID } from './constants';
+import { SANDBOX_GUILD_ID, SANDBOX_USER } from './constants';
+import { sandboxDirectory, sandboxDossier, sandboxProfiles, sandboxProfileList } from './sandboxMembers';
+import { SandboxHttpError } from './runtime';
+import { handleCommunityRoute } from './sandboxCommunity';
 import { SANDBOX_IDS } from './sandboxFixtures';
 import { computeBotHierarchy } from './sandboxSimulators';
+import { DEFAULT_FLAG_POLICY } from '../components/moderation/flagPolicyDefaults';
 
-/**
- * Handles supporting Staff Console endpoints inside the Sandbox so navigating
- * across Dashboard, Members, Welcome Wagon, Q&A, Ask a Mod, Suggestions, XP,
- * Donations, Goose, Announcements, Automod, Roles Studio, and Channels Studio
- * renders realistic data with zero 404 or network errors.
- *
- * Returns `{ handled: true, data, mutated?: boolean }` or `{ handled: false }`.
- */
+const setupActions = new Set([
+  '/api/actions/setup-waiting-room',
+  '/api/actions/setup-qa-panel',
+  '/api/actions/setup-suggestion-panel',
+  '/api/actions/setup-ask-mod-panel',
+  '/api/actions/setup-roles-panel',
+  '/api/actions/setup-census-panel',
+]);
+
+function sampleNewcomers(state) {
+  const threshold = Number(state.config.welcome_graduation_threshold ?? 50);
+  const members = state.sampleMembers
+    .filter((m) => m.role_ids.includes(SANDBOX_IDS.ROLE_FRESH_FACES))
+    .map((m) => ({
+      id: m.user_id,
+      name: m.username,
+      display_name: m.display_name,
+      avatar_url: '',
+      joined_at: m.joined_at,
+      message_count: m.message_count,
+      ready_for_graduation: m.message_count >= threshold,
+      graduation_queued: false,
+      queued_at: null,
+      queued_by_name: null,
+    }))
+    .sort((a, b) => b.message_count - a.message_count);
+  return {
+    graduation_threshold: threshold,
+    ready_count: members.filter((m) => m.ready_for_graduation).length,
+    total: members.length,
+    members,
+  };
+}
+
+function sampleWaitingRoom(state) {
+  return state.sampleMembers.filter((m) => m.role_ids.includes(SANDBOX_IDS.ROLE_WAITING));
+}
+
 export function handleSupportingSandboxRoute(state, { pathname, searchParams, method, body }) {
+  const settingsRequest = method === 'GET' || (method === 'PUT' && body && typeof body === 'object');
   // 1. Dashboard overview
   if (method === 'GET' && pathname === '/api/overview') {
     const nowIso = new Date().toISOString();
+    // Use the same sample records as the destination queues. Never send staff
+    // looking for synthetic work that does not exist on the next screen.
+    const newcomers = sampleNewcomers(state);
+    const inquiries = state.modules.askMod.inquiries || [];
     return {
       handled: true,
       data: {
@@ -29,15 +68,16 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
         total_members: state.memberStats.total_members,
         cached_members: state.memberStats.total_members,
         online_members: state.memberStats.online_members,
-        new_in_town_count: state.memberStats.holding_fresh_faces_role,
-        ready_for_graduation_count: 14,
-        waiting_room_count: state.memberStats.holding_waiting_role,
+        new_in_town_count: newcomers.total,
+        ready_for_graduation_count: newcomers.ready_count,
+        waiting_room_count: sampleWaitingRoom(state).length,
         active_locks_count: 0,
-        open_flags_count: 1,
-        pending_suggestions_count: 2,
-        active_ask_mod_count: 1,
-        sam_channels_count: state.channels.filter((c) => c.kind !== 'category').length,
-        avg_sam_health_score: 88.4,
+        open_flags_count: 0,
+        pending_suggestions_count: 0,
+        active_ask_mod_count: inquiries.filter((q) => ['open', 'claimed'].includes(q.status)).length,
+        sam_channels_count: 0,
+        avg_sam_health_score: null,
+        unavailable_sections: [],
         scheduled_jobs: [
           { name: 'pronoun_enforcement', label: 'Pronoun Enforcement', last_run_at: nowIso },
           { name: 'welcome_checkins', label: 'Welcome Check-Ins', last_run_at: nowIso },
@@ -89,153 +129,170 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
   }
 
   if (method === 'GET' && pathname === '/api/members/directory') {
-    const q = (searchParams.get('q') || '').trim().toLowerCase();
-    const limit = Math.min(100, Math.max(1, Number(searchParams.get('limit') || 25)));
-    const offset = Math.max(0, Number(searchParams.get('offset') || 0));
-    const filtered = state.sampleMembers.filter((m) => {
-      if (!q) return true;
-      return (
-        m.display_name.toLowerCase().includes(q) ||
-        m.username.toLowerCase().includes(q) ||
-        String(m.user_id).includes(q)
-      );
-    });
-    const roleMap = new Map(state.roles.map((r) => [String(r.id), r]));
+    return { handled: true, data: sandboxDirectory(state, searchParams) };
+  }
+
+  if (method === 'GET' && pathname === '/api/members/stats') {
+    const stats = state.memberStats;
+    const topRoles = state.roles
+      .filter(role => !role.is_everyone && role.member_count > 0)
+      .map(role => ({ ...role, percentage: Math.round(role.member_count * 100 / stats.total_members) }))
+      .sort((a, b) => b.member_count - a.member_count);
     return {
       handled: true,
       data: {
         bot_connected: true,
-        members: filtered.slice(offset, offset + limit).map((m) => ({
-          id: m.user_id,
-          user_id: m.user_id,
-          username: m.username,
-          display_name: m.display_name,
-          avatar_url: '',
-          joined_at: m.joined_at,
-          is_staff: m.is_staff,
-          is_bot: false,
-          roles: m.role_ids
-            .map((id) => roleMap.get(String(id)))
-            .filter(Boolean)
-            .map((r) => ({ id: r.id, name: r.name, color: r.color })),
-          xp: m.xp,
-          level: m.level,
-          message_count: m.message_count,
-          active_warnings: 0,
-        })),
-        total: q ? filtered.length : state.memberStats.human_members,
-        limit,
-        offset,
-      },
-    };
-  }
-
-  if (method === 'GET' && pathname === '/api/members/stats') {
-    return {
-      handled: true,
-      data: {
-        total_members: state.memberStats.total_members,
-        human_members: state.memberStats.human_members,
-        bot_members: state.memberStats.bot_members,
-        online_members: state.memberStats.online_members,
-        staff_members: state.memberStats.staff_members,
-        newcomers: state.memberStats.holding_fresh_faces_role,
-        waiting_room: state.memberStats.holding_waiting_role,
+        guild_name: state.guild.guild_name,
+        total_members: stats.total_members,
+        cached_members: state.sampleMembers.length,
+        human_members: stats.human_members,
+        bot_count: stats.bot_members,
+        graduation_threshold: state.config.welcome_graduation_threshold,
+        presence: { online: stats.online_members, idle: 0, dnd: 0, offline: stats.human_members - stats.online_members },
+        staff: { total: stats.staff_members },
+        onboarding: {
+          approved: stats.holding_member_role,
+          new_in_town: stats.holding_fresh_faces_role,
+          waiting_room: stats.holding_waiting_role,
+          pronoun_compliant: stats.matching_pronoun_regex,
+          pronoun_missing: stats.missing_pronoun_regex,
+        },
+        top_roles: topRoles,
       },
     };
   }
 
   if (method === 'GET' && /^\/api\/members\/\d{15,22}$/.test(pathname)) {
-    const uid = pathname.split('/').pop();
-    const m = state.sampleMembers.find((x) => String(x.user_id) === uid) || state.sampleMembers[0];
-    const roleMap = new Map(state.roles.map((r) => [String(r.id), r]));
-    return {
-      handled: true,
-      data: {
-        member: {
-          user_id: m.user_id,
-          username: m.username,
-          display_name: m.display_name,
-          nick: m.nick,
-          global_name: m.global_name,
-          avatar_url: '',
-          joined_at: m.joined_at,
-          in_guild: true,
-          is_staff: m.is_staff,
-          roles: m.role_ids
-            .map((id) => roleMap.get(String(id)))
-            .filter(Boolean)
-            .map((r) => ({ id: r.id, name: r.name, color: r.color })),
-        },
-        warnings: [],
-        notes: [],
-        xp: { xp: m.xp, level: m.level, message_count: m.message_count },
-      },
-    };
+    return { handled: true, data: sandboxDossier(state, pathname.split('/').pop()) };
   }
 
   // 3. Welcome Wagon
   if (method === 'GET' && pathname === '/api/welcome-wagon/new-members') {
-    const threshold = Number(state.config.welcome_graduation_threshold || 50);
-    const newcomers = state.sampleMembers
-      .filter((m) => m.role_ids.includes(SANDBOX_IDS.ROLE_FRESH_FACES))
-      .map((m) => ({
-        id: m.user_id,
-        name: m.username,
-        display_name: m.display_name,
-        avatar_url: '',
-        joined_at: m.joined_at,
-        message_count: m.message_count,
-        ready_for_graduation: m.message_count >= threshold,
-        graduation_queued: false,
-        queued_at: null,
-        queued_by_name: null,
-      }));
     return {
       handled: true,
       data: {
         bot_connected: true,
-        graduation_threshold: threshold,
-        ready_count: newcomers.filter((n) => n.ready_for_graduation).length,
+        ...sampleNewcomers(state),
         queued_count: 0,
-        total: state.memberStats.holding_fresh_faces_role,
         limit: 100,
         offset: 0,
         pending_queue: [],
-        members: newcomers,
       },
     };
   }
 
-  if (method === 'GET' && pathname === '/api/welcome-wagon/queue') {
-    const newcomers = state.sampleMembers
-      .filter((m) => m.role_ids.includes(SANDBOX_IDS.ROLE_FRESH_FACES))
+  const queueAction = pathname.match(/^\/api\/welcome-wagon\/queue\/(\d+)\/(claim|unclaim|engage|revert|note|escalate|resolve-escalation)$/);
+  if ((method === 'GET' && pathname === '/api/welcome-wagon/queue') || queueAction) {
+    state.welcomeQueue ??= state.sampleMembers
+      .filter(member => member.role_ids.includes(SANDBOX_IDS.ROLE_FRESH_FACES))
       .slice(0, 3)
-      .map((m, idx) => ({
-        id: idx + 1,
-        user_id: m.user_id,
-        username: m.username,
-        display_name: m.display_name,
-        status: idx === 0 ? 'claimed' : 'unclaimed',
-        claimed_by: idx === 0 ? '999999999999990101' : null,
-        claimed_by_name: idx === 0 ? 'Alex (they/them)' : null,
-        notes: idx === 0 ? 'Greeted in #welcome-chat.' : null,
-        joined_at: m.joined_at,
-        created_at: m.joined_at,
+      .map((member, index) => ({
+        id: index + 1,
+        user_id: member.user_id,
+        username: member.username,
+        display_name: member.display_name,
+        status: index === 0 ? 'claimed' : 'pending',
+        claimed_by: index === 0 ? '999999999999990101' : null,
+        claimed_by_name: index === 0 ? 'Alex (they/them)' : null,
+        notes: index === 0 ? 'Greeted in #welcome-chat.' : '',
+        claimed_at: index === 0 ? new Date().toISOString() : null,
+        message_count: member.message_count,
+        xp: member.xp,
+        approved_at: member.joined_at,
+        updated_at: member.joined_at,
+        avatar_url: member.avatar_url || null,
+        checkins_sent: 0,
+        checkins_pending: 0,
+        joined_at: member.joined_at,
+        created_at: member.joined_at,
       }));
+    if (queueAction) {
+      const [, id, action] = queueAction;
+      if (method !== (action === 'note' ? 'PUT' : 'POST')) return { handled: false };
+      const item = state.welcomeQueue.find(row => row.user_id === id);
+      if (!item) throw new SandboxHttpError('Welcome queue member not found.', { status: 404 });
+      const now = new Date().toISOString();
+      switch (action) {
+        case 'claim':
+          if (item.claimed_by && item.claimed_by !== SANDBOX_USER.user_id && !body?.force) {
+            throw new SandboxHttpError('Another volunteer already claimed this member.', { status: 409 });
+          }
+          item.claimed_by = SANDBOX_USER.user_id;
+          item.claimed_by_name = SANDBOX_USER.display_name;
+          item.claimed_at = now;
+          if (item.status === 'pending') item.status = 'claimed';
+          break;
+        case 'unclaim':
+          item.claimed_by = null;
+          item.claimed_by_name = null;
+          item.claimed_at = null;
+          if (item.status === 'claimed') item.status = 'pending';
+          break;
+        case 'engage':
+          item.status = 'engaged';
+          item.engaged_by = SANDBOX_USER.user_id;
+          item.engaged_by_name = SANDBOX_USER.display_name;
+          item.engaged_at = now;
+          item.falling_off_flagged_at = null;
+          break;
+        case 'revert':
+          if (item.status !== 'engaged') throw new SandboxHttpError('Member is not engaged.', { status: 409 });
+          item.status = item.claimed_by ? 'claimed' : 'pending';
+          item.engaged_by = null;
+          item.engaged_by_name = null;
+          item.engaged_at = null;
+          break;
+        case 'escalate': {
+          const reason = String(body?.reason || '').trim();
+          if (!reason || [...reason].length > 500) {
+            throw new SandboxHttpError('Enter an escalation reason of 1 to 500 characters.', { status: 400 });
+          }
+          item.status = 'escalated';
+          item.escalation_reason = reason;
+          item.escalated_by = SANDBOX_USER.user_id;
+          item.escalated_by_name = SANDBOX_USER.display_name;
+          item.escalated_at = now;
+          break;
+        }
+        case 'resolve-escalation': {
+          if (item.status !== 'escalated') throw new SandboxHttpError('Member is not escalated.', { status: 409 });
+          const next = body?.next_status || 'pending';
+          if (!['claimed', 'pending', 'engaged'].includes(next)) {
+            throw new SandboxHttpError('Invalid resolution status.', { status: 400 });
+          }
+          item.status = next === 'claimed' && !item.claimed_by ? 'pending' : next;
+          item.escalation_reason = null;
+          item.escalated_by = null;
+          item.escalated_by_name = null;
+          item.escalated_at = null;
+          break;
+        }
+        case 'note': {
+          const notes = String(body?.notes || '').trim();
+          if ([...notes].length > 1000) throw new SandboxHttpError('Maximum note length is 1,000 characters.', { status: 400 });
+          item.notes = notes;
+          break;
+        }
+      }
+      item.updated_at = now;
+      return { handled: true, mutated: true, data: item };
+    }
+    const counts = { pending: 0, claimed: 0, engaged: 0, escalated: 0, falling_off: 0, claimed_by_me: 0 };
+    for (const item of state.welcomeQueue) {
+      counts[item.status] += 1;
+      if (item.falling_off_flagged_at) counts.falling_off += 1;
+      if (item.claimed_by === SANDBOX_USER.user_id && ['claimed', 'escalated'].includes(item.status)) {
+        counts.claimed_by_me += 1;
+      }
+    }
     return {
       handled: true,
-      data: {
-        items: newcomers,
-        total: newcomers.length,
-        counts: { unclaimed: 2, claimed: 1, engaged: 0 },
-      },
+      data: { bot_connected: true, items: state.welcomeQueue, total: state.welcomeQueue.length, counts },
     };
   }
 
   if (method === 'GET' && pathname === '/api/welcome-wagon/waiting-room') {
-    const waiting = state.sampleMembers
-      .filter((m) => m.role_ids.includes(SANDBOX_IDS.ROLE_WAITING))
+    const waiting = sampleWaitingRoom(state)
       .map((m) => ({
         id: m.user_id,
         username: m.username,
@@ -247,8 +304,8 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
       handled: true,
       data: {
         bot_connected: true,
-        count: state.memberStats.holding_waiting_role,
-        total: state.memberStats.holding_waiting_role,
+        count: waiting.length,
+        total: waiting.length,
         limit: 100,
         offset: 0,
         members: waiting,
@@ -257,7 +314,7 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
   }
 
   if (method === 'GET' && pathname === '/api/welcome-wagon/history') {
-    return { handled: true, data: { logs: [], total: 0, limit: 50, offset: 0 } };
+    return { handled: true, data: { logs: [], total_count: 0, limit: 50, offset: 0 } };
   }
 
   if (method === 'GET' && pathname === '/api/welcome-wagon/checkins/overview') {
@@ -265,20 +322,23 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
       handled: true,
       data: {
         settings: {
-          checkin_dm_enabled: false,
-          checkin_delay_hours: 72,
+          checkin_dms_enabled: false,
+          checkin_delays_hours: [24, 72, 168],
+          checkin_templates: [],
           falling_off_enabled: true,
           falling_off_days: 7,
           falling_off_channel_id: null,
+          ...state.welcomeCheckins,
         },
-        stats: { total_sent: 0, replied: 0, pending: 3 },
-        recent: [],
+        stats: { sent: 0, pending: 3 },
+        recent_deliveries: [],
       },
     };
   }
 
-  if (method === 'PUT' && pathname === '/api/welcome-wagon/checkins/settings') {
-    return { handled: true, data: { ok: true, ...(body || {}) } };
+  if (method === 'PUT' && settingsRequest && pathname === '/api/welcome-wagon/checkins/settings') {
+    state.welcomeCheckins = { ...state.welcomeCheckins, ...body };
+    return { handled: true, mutated: true, data: { ok: true } };
   }
 
   if (method === 'GET' && pathname === '/api/onboarding/self-roles') {
@@ -297,8 +357,8 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
   }
 
   // 4. Q&A
-  if (pathname === '/api/qa/settings') {
-    if (method === 'PUT' && body && typeof body === 'object') {
+  if (settingsRequest && pathname === '/api/qa/settings') {
+    if (method === 'PUT') {
       Object.assign(state.modules.qa, body);
       return { handled: true, mutated: true, data: { ...state.modules.qa } };
     }
@@ -312,8 +372,8 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
   }
 
   // 5. Ask a Mod
-  if (pathname === '/api/ask-mod/settings') {
-    if (method === 'PUT' && body && typeof body === 'object') {
+  if (settingsRequest && pathname === '/api/ask-mod/settings') {
+    if (method === 'PUT') {
       const next = { ...body };
       if (next.sla_minutes !== undefined) {
         const mins = Number(next.sla_minutes);
@@ -377,8 +437,8 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
   }
 
   // 6. Suggestions
-  if (pathname === '/api/suggestions/settings') {
-    if (method === 'PUT' && body && typeof body === 'object') {
+  if (settingsRequest && pathname === '/api/suggestions/settings') {
+    if (method === 'PUT') {
       Object.assign(state.modules.suggestions, body);
       return { handled: true, mutated: true, data: { ...state.modules.suggestions } };
     }
@@ -398,80 +458,13 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
   }
 
   // 7. XP & Community
-  if (pathname === '/api/xp/settings') {
-    if (method === 'PUT' && body && typeof body === 'object') {
-      Object.assign(state.modules.xp.settings, body);
-      return {
-        handled: true,
-        mutated: true,
-        data: {
-          settings: { ...state.modules.xp.settings },
-          excluded_role_ids: state.modules.xp.excluded_role_ids,
-          multipliers: state.modules.xp.multipliers,
-        },
-      };
-    }
-    return {
-      handled: true,
-      data: {
-        settings: { ...state.modules.xp.settings },
-        excluded_role_ids: state.modules.xp.excluded_role_ids,
-        multipliers: state.modules.xp.multipliers,
-      },
-    };
-  }
-  if (pathname === '/api/xp/level-rewards') {
-    if (method === 'PUT' && body && typeof body === 'object') {
-      const lvl = Number(body.level);
-      const role = state.roles.find((r) => String(r.id) === String(body.role_id));
-      const next = state.modules.xp.level_rewards.filter((r) => Number(r.level) !== lvl);
-      const entry = {
-        level: lvl,
-        role_id: body.role_id ? String(body.role_id) : null,
-        role_name: role?.name || null,
-        bonus_coins: Number(body.bonus_coins || 0),
-      };
-      next.push(entry);
-      next.sort((a, b) => a.level - b.level);
-      state.modules.xp.level_rewards = next;
-      return { handled: true, mutated: true, data: { ok: true, reward: entry, rewards: next } };
-    }
-    return { handled: true, data: { rewards: state.modules.xp.level_rewards } };
-  }
-  if (method === 'DELETE' && /^\/api\/xp\/level-rewards\/\d+$/.test(pathname)) {
-    const lvl = Number(pathname.split('/').pop());
-    state.modules.xp.level_rewards = state.modules.xp.level_rewards.filter(
-      (r) => Number(r.level) !== lvl
-    );
-    return { handled: true, mutated: true, data: { ok: true, deleted: true } };
-  }
-  if (method === 'GET' && pathname === '/api/xp/ledger') {
-    return { handled: true, data: { entries: [], total: 0, limit: 25, offset: 0 } };
-  }
-  if (method === 'GET' && pathname === '/api/community/stats') {
-    return {
-      handled: true,
-      data: {
-        leaderboard: state.sampleMembers.slice(0, 10).map((m, idx) => ({
-          rank: idx + 1,
-          user_id: m.user_id,
-          username: m.username,
-          display_name: m.display_name,
-          xp: m.xp,
-          level: m.level,
-          message_count: m.message_count,
-        })),
-        total: state.sampleMembers.length,
-      },
-    };
-  }
-  if (method === 'GET' && pathname === '/api/community/public-leaderboard/settings') {
-    return { handled: true, data: { enabled: false, slug: 'northwind-makers' } };
+  if (pathname.startsWith('/api/community/') || pathname.startsWith('/api/xp/')) {
+    return handleCommunityRoute(state, { pathname, method, searchParams, body, settingsRequest });
   }
 
   // 8. Donations
-  if (pathname === '/api/admin/donations/settings') {
-    if (method === 'PUT' && body && typeof body === 'object') {
+  if (settingsRequest && pathname === '/api/admin/donations/settings') {
+    if (method === 'PUT') {
       Object.assign(state.modules.donations, body);
       return { handled: true, mutated: true, data: { ...state.modules.donations } };
     }
@@ -498,8 +491,8 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
   }
 
   // 9. Goose & Announcements
-  if (pathname === '/api/goose/settings') {
-    if (method === 'PUT' && body && typeof body === 'object') {
+  if (settingsRequest && pathname === '/api/goose/settings') {
+    if (method === 'PUT') {
       Object.assign(state.modules.goose, body);
       return { handled: true, mutated: true, data: { ...state.modules.goose } };
     }
@@ -508,30 +501,80 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
   if (method === 'GET' && pathname === '/api/goose/active') {
     return { handled: true, data: { active: null, history: [] } };
   }
-  if (pathname === '/api/announcements/settings') {
-    if (method === 'PUT' && body && typeof body === 'object') {
-      Object.assign(state.modules.announcements, body);
-      return { handled: true, mutated: true, data: { ...state.modules.announcements } };
+  if (settingsRequest && pathname === '/api/announcements/settings') {
+    const config = state.modules.announcements;
+    if (method === 'PUT') {
+      Object.assign(config, body);
+      config.birthday_enabled = Boolean(body.birthday_announcements_enabled);
+      config.updated_at = new Date().toISOString();
     }
-    return { handled: true, data: { ...state.modules.announcements } };
-  }
-  if (method === 'GET' && pathname === '/api/announcements/scheduled') {
+    const profiles = sandboxProfiles(state);
     return {
       handled: true,
+      mutated: method === 'PUT',
       data: {
-        data: [],
-        counts: { pending: 0, sent: 0, cancelled: 0 },
-        pagination: { total: 0, limit: 20, offset: 0, has_more: false },
+        settings: {
+          guild_id: SANDBOX_GUILD_ID,
+          scheduled_announcements_enabled: config.scheduled_announcements_enabled ?? true,
+          birthday_announcements_enabled: config.birthday_announcements_enabled ?? config.birthday_enabled,
+          birthday_channel_id: config.birthday_channel_id,
+          guild_timezone: config.guild_timezone ?? 'UTC',
+          birthday_announce_hour: config.birthday_announce_hour ?? config.birthday_hour_utc,
+          birthday_message_template: config.birthday_message_template,
+          updated_at: config.updated_at,
+        },
+        scheduled_counts: { pending: state.scheduledMessages?.length || 0, posted: 0, failed: 0 },
+        total_profiles: profiles.length,
+        profiles_with_birthday: profiles.filter(row => row.birthday_month != null).length,
+        last_scheduled_sweep: null,
+        last_birthday_sweep: null,
       },
     };
   }
+  if (method === 'POST' && pathname === '/api/announcements/birthdays/run') {
+    return { handled: true, data: { skipped_reason: 'Practice only. No birthday wishes were posted to Discord.' } };
+  }
+  if (pathname.startsWith('/api/announcements/scheduled')) {
+    return handleScheduledPractice(state, { pathname, searchParams, method, body });
+  }
   if (method === 'GET' && pathname === '/api/admin/member-profiles') {
-    return { handled: true, data: { profiles: [], total: 0 } };
+    return { handled: true, data: sandboxProfileList(state, searchParams) };
+  }
+  const profileMatch = pathname.match(/^\/api\/admin\/member-profiles\/(\d+)$/);
+  if (method === 'GET' && profileMatch) {
+    const profile = sandboxProfiles(state).find(row => row.user_id === profileMatch[1]);
+    if (!profile) throw new SandboxHttpError('No community profile found for that member.', { status: 404 });
+    return { handled: true, data: { profile, birthday_opted_out: profile.id === 3 } };
   }
 
   // 10. Automod & Moderation
-  if (method === 'GET' && pathname === '/api/automod/rules') {
-    return { handled: true, data: { rules: state.modules.automodRules } };
+  const ruleMatch = pathname.match(/^\/api\/automod\/rules(?:\/(\d+)(\/promote)?)?$/);
+  if (ruleMatch) {
+    const rules = state.modules.automodRules;
+    const [, rawId, promote] = ruleMatch;
+    if (!rawId && method === 'GET') return { handled: true, data: { rules } };
+    if (!rawId && method === 'POST') {
+      const id = Math.max(0, ...rules.map(rule => rule.id)) + 1;
+      const rule = { ...body, id, hit_count: 0, last_triggered_at: null, created_by: SANDBOX_USER.user_id };
+      rules.push(rule);
+      return { handled: true, mutated: true, data: rule };
+    }
+    if (rawId) {
+      const index = rules.findIndex(rule => String(rule.id) === rawId);
+      if (index < 0) throw new SandboxHttpError('AutoMod rule not found.', { status: 404 });
+      const rule = rules[index];
+      if (promote && method === 'POST') {
+        if (rule.tier === 'enforce') throw new SandboxHttpError('Rule is already enforcing.', { status: 409 });
+        rule.tier = rule.tier === 'shadow' ? 'soft' : 'enforce';
+      } else if (!promote && method === 'PUT') {
+        Object.assign(rule, body, { id: rule.id });
+      } else if (!promote && method === 'DELETE') {
+        rules.splice(index, 1);
+      } else {
+        return { handled: false };
+      }
+      return { handled: true, mutated: true, data: rule };
+    }
   }
   if (method === 'GET' && pathname === '/api/automod/proposals') {
     return { handled: true, data: { proposals: [], eligible_rules: state.modules.automodRules } };
@@ -557,6 +600,10 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
     return {
       handled: true,
       data: {
+        bot_connected: true,
+        active_count: 0,
+        total_count: 0,
+        available_actions: [],
         locks: [],
         logs: [],
         bans: [],
@@ -571,8 +618,21 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
       },
     };
   }
-  if (method === 'GET' && pathname === '/api/flags/abuse/settings') {
-    return { handled: true, data: { enabled: true, cooldown_minutes: 15, max_open_flags: 3 } };
+  if (settingsRequest && pathname === '/api/flags/abuse/settings') {
+    const policy = {
+      ...DEFAULT_FLAG_POLICY,
+      guild_id: SANDBOX_GUILD_ID,
+      updated_at: '',
+      ...state.modules.flagPolicy,
+    };
+    if (method === 'PUT') {
+      for (const key of Object.keys(DEFAULT_FLAG_POLICY)) {
+        if (typeof body[key] === typeof DEFAULT_FLAG_POLICY[key]) policy[key] = body[key];
+      }
+      policy.updated_at = new Date().toISOString();
+      state.modules.flagPolicy = policy;
+    }
+    return { handled: true, mutated: method === 'PUT', data: policy };
   }
 
   // 11. Roles Matrix & Channels Studio
@@ -701,7 +761,7 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
   if (method === 'GET' && pathname === '/api/admin/sessions') {
     return { handled: true, data: { sessions: [] } };
   }
-  if (method === 'POST' && pathname.startsWith('/api/actions/setup-')) {
+  if (method === 'POST' && setupActions.has(pathname)) {
     return {
       handled: true,
       data: {
@@ -720,4 +780,53 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
   }
 
   return { handled: false };
+}
+
+// Practice scheduling only affects synthetic state in this tab. It has no send worker.
+function handleScheduledPractice(state, { pathname, searchParams, method, body }) {
+  const match = pathname.match(/^\/api\/announcements\/scheduled(?:\/(\d+))?$/);
+  if (!match) return { handled: false };
+  const rows = state.scheduledMessages || [];
+  const id = match[1] ? Number(match[1]) : null;
+  if (id === null && method === 'GET') {
+    const status = searchParams.get('status');
+    const limit = Math.max(1, Math.min(100, Number(searchParams.get('limit') || 20)));
+    const offset = Math.max(0, Number(searchParams.get('offset') || 0));
+    const filtered = status && !['pending', 'all'].includes(status) ? [] : rows;
+    const data = filtered.slice(offset, offset + limit);
+    return { handled: true, data: {
+      data, counts: { pending: rows.length, posted: 0, failed: 0 },
+      pagination: { total: filtered.length, limit, offset, has_more: offset + data.length < filtered.length },
+    } };
+  }
+  if (id === null ? method !== 'POST' : !['PUT', 'DELETE'].includes(method)) return { handled: false };
+  const previous = rows.find(row => row.id === id);
+  if (id !== null && !previous) throw new SandboxHttpError('No pending announcement found.', { status: 404 });
+  if (method === 'DELETE') {
+    state.scheduledMessages = rows.filter(row => row.id !== id);
+    return { handled: true, mutated: true, data: { removed: true } };
+  }
+  const channel = state.channels.find(ch => ch.id === body?.channel_id && ['text', 'news'].includes(ch.kind));
+  const time = Date.parse(body?.scheduled_at);
+  const content = String(body?.content ?? '').trim();
+  if (!channel || !content || Array.from(content).length > 2000) {
+    throw new SandboxHttpError('Choose a text channel and enter a message of up to 2,000 characters.');
+  }
+  const lead = time - Date.now();
+  if (!Number.isFinite(lead) || lead < 60000 || lead > 365 * 86400000) {
+    throw new SandboxHttpError('Choose a time at least one minute and at most 365 days from now.');
+  }
+  const now = new Date().toISOString();
+  const message = {
+    id: id ?? (state.nextScheduledId || 1), channel_id: channel.id, channel_name: channel.name,
+    content, guild_id: SANDBOX_GUILD_ID, mention_mode: body.mention_mode ?? 'none',
+    scheduled_at: new Date(time).toISOString(), created_by: SANDBOX_USER.user_id,
+    created_by_name: SANDBOX_USER.display_name, status: 'pending',
+    created_at: previous?.created_at || now, updated_at: now,
+    posted_at: null, posted_message_id: null, failed_at: null, failure_reason: null,
+  };
+  if (!previous) state.nextScheduledId = message.id + 1;
+  state.scheduledMessages = [...rows.filter(row => row.id !== id), message]
+    .sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at));
+  return { handled: true, mutated: true, data: { message } };
 }

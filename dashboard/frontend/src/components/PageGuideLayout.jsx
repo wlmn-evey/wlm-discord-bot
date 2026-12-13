@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   BookOpenIcon,
@@ -8,6 +8,7 @@ import {
   ShieldCheckIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
+import { usePreferences } from '../context/PreferencesContext';
 import { PAGE_GUIDES } from '../guides/pageGuides';
 
 function readGuidePref(pageKey, defaultOpen = false) {
@@ -23,7 +24,8 @@ function readGuidePref(pageKey, defaultOpen = false) {
 }
 
 function CommandChip({ cmd, desc }) {
-  const [copied, setCopied] = useState(false);
+  const [copyStatus, setCopyStatus] = useState('idle');
+  const copied = copyStatus === 'copied';
   const copyTimerRef = useRef(null);
 
   useEffect(() => {
@@ -36,31 +38,30 @@ function CommandChip({ cmd, desc }) {
   }, []);
 
   const handleCopy = async () => {
+    window.clearTimeout(copyTimerRef.current);
     try {
-      await navigator.clipboard?.writeText(cmd);
-      setCopied(true);
-      if (copyTimerRef.current) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => {
-        setCopied(false);
-        copyTimerRef.current = null;
-      }, 1800);
+      await navigator.clipboard.writeText(cmd);
+      setCopyStatus('copied');
+      copyTimerRef.current = window.setTimeout(() => setCopyStatus('idle'), 1800);
     } catch {
-      // Clipboard API unavailable in restricted contexts
+      setCopyStatus('manual');
     }
   };
 
   return (
     <div className="wlm-inset px-3 py-2.5 flex items-start justify-between gap-2">
       <div className="min-w-0">
-        <code className="text-xs font-semibold text-accent-ink break-all">{cmd}</code>
+        <code className="text-xs font-semibold text-accent-ink break-all select-all">{cmd}</code>
         <p className="text-xs text-ink-muted mt-0.5 leading-relaxed">{desc}</p>
+        <p role="status" className={copied ? 'sr-only' : 'text-xs text-clay-ink'}>
+          {copied && 'Command copied.'}
+          {copyStatus === 'manual' && 'Couldn’t copy. Select the command and copy it manually.'}
+        </p>
       </div>
       <button
         type="button"
         onClick={handleCopy}
-        className="wlm-pressable shrink-0 p-1.5 rounded-lg text-ink-muted hover:text-ink hover:bg-hover"
+        className="wlm-pressable shrink-0 p-2.5 rounded-lg text-ink-muted hover:text-ink hover:bg-hover"
         title={copied ? 'Copied command' : `Copy ${cmd}`}
         aria-label={copied ? `Copied ${cmd}` : `Copy ${cmd}`}
       >
@@ -108,6 +109,11 @@ function PageGuideLayout({
   defaultOpen = false,
   children,
 }) {
+  const { isCalmMotion } = usePreferences();
+  const guideId = useId();
+  const buttonRef = useRef(null);
+  const guideRef = useRef(null);
+  const focusOnOpen = useRef(false);
   const [guideOpen, setGuideOpen] = useState(() => readGuidePref(pageKey, defaultOpen));
   const guide = pageKey ? PAGE_GUIDES[pageKey] : undefined;
   const hasGuidePane = Boolean(customRightPane || guide);
@@ -116,25 +122,33 @@ function PageGuideLayout({
     setGuideOpen(readGuidePref(pageKey, defaultOpen));
   }, [pageKey, defaultOpen]);
 
+  useEffect(() => {
+    if (!guideOpen || !focusOnOpen.current) return;
+    focusOnOpen.current = false;
+    guideRef.current?.focus({ preventScroll: true });
+    guideRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [guideOpen]);
+
   const toggleGuide = () => {
     if (!hasGuidePane) return;
-    setGuideOpen((prev) => {
-      const next = !prev;
-      if (pageKey) {
-        try {
-          window.localStorage.setItem(`wlm_guide_v2_open_${pageKey}`, String(next));
-        } catch {
-          // Ignore storage quota errors in private browsing
-        }
+    focusOnOpen.current = !guideOpen;
+    if (guideOpen) buttonRef.current?.focus();
+    setGuideOpen(!guideOpen);
+    if (pageKey) {
+      try {
+        window.localStorage.setItem('wlm_guide_v2_open_' + pageKey, String(!guideOpen));
+      } catch {
+        // The guide still works when preferences cannot be stored.
       }
-      return next;
-    });
+    }
   };
 
   const guideButton = hasGuidePane ? (
     <button
       type="button"
       onClick={toggleGuide}
+      ref={buttonRef}
+      aria-controls={guideOpen ? guideId : undefined}
       aria-expanded={guideOpen}
       className={`wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border ${
         guideOpen
@@ -176,7 +190,7 @@ function PageGuideLayout({
                 </p>
               )}
             </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 max-w-full">
               {actions}
               {guideButton}
             </div>
@@ -184,16 +198,24 @@ function PageGuideLayout({
         ) : null}
 
         <div className={`flex flex-col xl:flex-row items-start ${flush ? '' : 'gap-6'}`}>
-          <div className="w-full flex-1 min-w-0">{children}</div>
-
-          <AnimatePresence>
+          <AnimatePresence initial={false}>
             {guideOpen && hasGuidePane && (
               <motion.aside
                 key="page-guide-rail"
-                initial={{ opacity: 0, x: 18 }}
+                ref={guideRef}
+                id={guideId}
+                tabIndex={-1}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && !e.defaultPrevented && guideOpen) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    toggleGuide();
+                  }
+                }}
+                initial={isCalmMotion ? false : { opacity: 0, x: 18 }}
                 animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: 14 }}
-                transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                exit={{ opacity: 0, x: isCalmMotion ? 0 : 14 }}
+                transition={{ duration: isCalmMotion ? 0 : 0.24, ease: [0.22, 1, 0.36, 1] }}
                 aria-label={rightPaneTitle || guide?.title || 'Page guide'}
                 className={`w-full xl:w-[360px] 2xl:w-[390px] shrink-0 xl:sticky xl:top-6 space-y-4 ${
                   flush ? 'p-4 border-l border-line bg-canvas' : ''
@@ -219,7 +241,7 @@ function PageGuideLayout({
                     <button
                       type="button"
                       onClick={toggleGuide}
-                      className="wlm-pressable text-ink-muted hover:text-ink p-1 rounded-lg hover:bg-hover"
+                      className="wlm-pressable text-ink-muted hover:text-ink p-2 rounded-lg hover:bg-hover"
                       aria-label="Hide guide panel"
                       title="Hide guide (reopen anytime with Page Guide)"
                     >
@@ -280,6 +302,7 @@ function PageGuideLayout({
               </motion.aside>
             )}
           </AnimatePresence>
+          <div className="w-full flex-1 min-w-0 xl:order-first">{children}</div>
         </div>
       </div>
     </div>

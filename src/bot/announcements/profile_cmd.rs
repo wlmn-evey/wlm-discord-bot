@@ -10,10 +10,7 @@ use crate::bot::ui::{
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::db::profiles::{
-    UpsertMemberProfileInput, UpsertProfileModalInput, format_birthday_display,
-    parse_birthday_mmdd, validate_optional_timezone_db,
-};
+use crate::db::profiles::{UpsertProfileModalInput, format_birthday_display, parse_birthday_mmdd};
 
 const FIELD_DISPLAY_NAME: &str = "prof_display_name";
 const FIELD_PRONOUNS: &str = "prof_pronouns";
@@ -65,14 +62,8 @@ async fn autocomplete_timezone<'a>(
     serenity::CreateAutocompleteResponse::new().set_choices(choices)
 }
 
-fn web_profile_url(
-    state: &crate::state::AppState,
-    guild_id: u64,
-    is_primary: bool,
-) -> Option<String> {
-    let base = state
-        .config
-        .dashboard_origin
+fn web_profile_url(origin: &str, guild_id: u64) -> Option<String> {
+    let base = origin
         .split(',')
         .next()
         .map(str::trim)
@@ -81,11 +72,11 @@ fn web_profile_url(
     parsed.set_path("/profile");
     parsed.set_query(None);
     parsed.set_fragment(None);
-    if !is_primary {
-        parsed
-            .query_pairs_mut()
-            .append_pair("guild_id", &guild_id.to_string());
-    }
+    // A primary server can change and the browser may have a different
+    // server selected. Always keep the member on the originating server.
+    parsed
+        .query_pairs_mut()
+        .append_pair("guild_id", &guild_id.to_string());
     Some(parsed.to_string())
 }
 
@@ -112,7 +103,7 @@ async fn check_profile_community_access(
     )
 }
 
-/// View or manage your private community profile and optional birthday.
+/// View or manage your community profile and optional birthday.
 #[poise::command(
     slash_command,
     guild_only,
@@ -123,7 +114,7 @@ pub async fn profile(_ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// View your saved community profile (private to you).
+/// View your saved community profile in a reply only you can see.
 #[poise::command(slash_command, guild_only)]
 pub async fn view(ctx: BotContext<'_>) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
@@ -146,10 +137,15 @@ pub async fn view(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
 
-    if state
-        .is_privacy_restricted(guild_id.get(), uid, "profile_data")
-        .await
-    {
+    let owner = match db::profiles::get_owner_profile(&state.pool, guild_id.get(), uid).await {
+        Ok(p) => p,
+        Err(err) => {
+            warn!(error = %err, "Could not load profile");
+            ctx.say(err.user_message()).await?;
+            return Ok(());
+        }
+    };
+    if owner.paused {
         let profile_label = humanize_restriction_type("profile_data");
         send_v2_deferred(
             ctx,
@@ -165,12 +161,9 @@ pub async fn view(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
 
-    let existing = db::profiles::get_profile(&state.pool, guild_id.get(), uid).await?;
-    let bday_opted_out = state
-        .is_privacy_restricted(guild_id.get(), uid, "birthday_announcements")
-        .await;
-    let gcfg = state.guild_config(guild_id.get()).await;
-    let web_url = web_profile_url(&state, guild_id.get(), gcfg.is_primary);
+    let existing = owner.profile;
+    let bday_opted_out = owner.birthday_opted_out;
+    let web_url = web_profile_url(&state.config.dashboard_origin, guild_id.get());
 
     let Some(prof) = existing else {
         let mut children = vec![
@@ -178,7 +171,7 @@ pub async fn view(ctx: BotContext<'_>) -> Result<(), BotError> {
             divider(),
             text(
                 "You haven't set up a community profile yet!\n\n\
-                 Use `/profile edit` right here in Discord to add your name, pronouns, bio, location, or optional birthday (month & day only), or open the web editor below.",
+                 Use `/profile edit` right here in Discord to add your name, pronouns, bio, location, or optional birthday (month & day only). Moderators and administrators can see your saved details.",
             ),
         ];
         if let Some(url) = web_url {
@@ -234,7 +227,7 @@ pub async fn view(ctx: BotContext<'_>) -> Result<(), BotError> {
         section_thumb(
             vec![
                 format!("## 🪪 {}", prof.display_name),
-                "Only you can see this card.".to_string(),
+                "Only you see this reply. Moderators and administrators can view your saved details.".to_string(),
             ],
             avatar,
             Some("Profile avatar".into()),
@@ -290,23 +283,7 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
 
-    if state
-        .is_privacy_restricted(guild_id.get(), uid, "profile_data")
-        .await
-    {
-        let profile_label = humanize_restriction_type("profile_data");
-        ctx.send(
-            poise::CreateReply::default()
-                .content(format!(
-                    "🛡️ Profile editing is disabled while **{profile_label}** is paused. Re-enable it via `/privacy consent` or **Privacy Settings** first."
-                ))
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let existing = match db::profiles::get_profile(&state.pool, guild_id.get(), uid).await {
+    let owner = match db::profiles::get_owner_profile(&state.pool, guild_id.get(), uid).await {
         Ok(prof) => prof,
         Err(err) => {
             warn!(user_id = uid, error = %err, "Failed to load member profile before opening edit modal");
@@ -320,6 +297,20 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
     };
 
+    if owner.paused {
+        let profile_label = humanize_restriction_type("profile_data");
+        ctx.send(
+            poise::CreateReply::default()
+                .content(format!(
+                    "🛡️ Profile editing is disabled while **{profile_label}** is paused. Re-enable it via `/privacy consent` or **Privacy Settings** first."
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let existing = owner.profile;
     let default_name = existing
         .as_ref()
         .map(|p| p.display_name.clone())
@@ -344,7 +335,7 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
     let modal = CreateModal::new(&modal_id, "Edit Your Community Profile").components(vec![
         modal_text_input(
             "Display Name",
-            "How you want to be known in the community (1–100 chars).",
+            "Moderators and administrators can see all saved profile details. Choose a name (1–100 chars).",
             FIELD_DISPLAY_NAME,
             InputTextStyle::Short,
             Some("Your preferred name".into()),
@@ -374,7 +365,7 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
         ),
         modal_text_input(
             "Location (optional)",
-            "City, region, or country (kept private from public lists).",
+            "Visible to you, moderators and administrators.",
             FIELD_LOCATION,
             InputTextStyle::Short,
             Some("e.g. Seattle, WA".into()),
@@ -384,7 +375,7 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
         ),
         modal_text_input(
             "Birthday MM/DD (optional)",
-            "Month and day only (e.g. 04/19). Never include your birth year.",
+            "Moderators and administrators can see this date. Birthday posts can announce it to the server.",
             FIELD_BIRTHDAY,
             InputTextStyle::Short,
             Some("MM/DD (leave blank to clear)".into()),
@@ -398,6 +389,48 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     };
     if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
+        return Ok(());
+    }
+
+    // The member's roles and server approval rules may have changed while
+    // the form was open. Recheck both before accepting any profile fields.
+    let Some(member) = crate::bot::moderation::resolve_live_member(
+        ctx,
+        guild_id,
+        ctx.author().id,
+        modal_sub.member.as_deref(),
+    )
+    .await
+    .filter(|_| modal_sub.guild_id == Some(guild_id)) else {
+        reply_modal_ephemeral(
+            ctx.http(), &modal_sub,
+            "Could not verify your membership. Your profile was not changed. Please reopen /profile edit.",
+        ).await;
+        return Ok(());
+    };
+    let access = match db::guilds::load_resolved_guild_config(
+        &state.pool,
+        &state.config,
+        guild_id.get(),
+    )
+    .await
+    {
+        Ok(gcfg) => crate::bot::approval::is_member_approved_for_community(
+            ctx.cache(),
+            guild_id,
+            &member,
+            &state.config,
+            &gcfg,
+        ),
+        Err(err) => {
+            warn!(guild_id = guild_id.get(), error = %err, "Failed to verify server approval settings for profile edit");
+            Err(
+                "Could not verify this server's approval settings. Please reopen /profile edit in a moment.",
+            )
+        }
+    };
+    if let Err(msg) = access {
+        reply_modal_ephemeral(ctx.http(), &modal_sub, msg).await;
         return Ok(());
     }
 
@@ -426,7 +459,14 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
         birthday_day,
     };
 
-    match db::profiles::upsert_profile_modal_fields(&state.pool, guild_id.get(), uid, &input).await
+    match db::profiles::upsert_profile_modal_checked(
+        &state.pool,
+        guild_id.get(),
+        uid,
+        &input,
+        Some(&owner.edit_version),
+    )
+    .await
     {
         Ok(saved) => {
             let bday_note = match (saved.birthday_month, saved.birthday_day) {
@@ -478,64 +518,28 @@ pub async fn timezone(
         return Ok(());
     }
 
-    if state
-        .is_privacy_restricted(guild_id.get(), uid, "profile_data")
-        .await
-    {
-        let profile_label = humanize_restriction_type("profile_data");
-        ctx.say(format!(
-            "🛡️ Profile timezone updates are disabled while **{profile_label}** is paused. Re-enable it via `/privacy consent` or **Privacy Settings** first."
-        ))
-        .await?;
-        return Ok(());
-    }
-
-    let validated = match validate_optional_timezone_db(&state.pool, timezone.as_deref()).await {
-        Ok(tz) => tz,
-        Err(err) => {
-            warn!(user_id = uid, error = %err, "Failed to validate profile timezone");
-            ctx.say(format!("❌ {}", err.user_message())).await?;
-            return Ok(());
-        }
-    };
-
-    let existing = match db::profiles::get_profile(&state.pool, guild_id.get(), uid).await {
-        Ok(p) => p,
-        Err(err) => {
-            warn!(user_id = uid, error = %err, "Failed to load profile for timezone update");
-            ctx.say(format!("❌ {}", err.user_message())).await?;
-            return Ok(());
-        }
-    };
     let fallback_name = ctx
         .author_member()
         .await
         .map(|m| m.display_name().to_string())
         .unwrap_or_else(|| ctx.author().display_name().to_string());
 
-    let input = match existing {
-        Some(p) => UpsertMemberProfileInput {
-            display_name: p.display_name,
-            pronouns: p.pronouns,
-            bio: p.bio,
-            location: p.location,
-            timezone: validated.clone(),
-            birthday_month: p.birthday_month,
-            birthday_day: p.birthday_day,
-            avatar_url: p.avatar_url,
-        },
-        None => UpsertMemberProfileInput {
-            display_name: fallback_name,
-            timezone: validated.clone(),
-            ..Default::default()
-        },
+    let validated = match db::profiles::set_profile_timezone(
+        &state.pool,
+        guild_id.get(),
+        uid,
+        &fallback_name,
+        timezone.as_deref(),
+    )
+    .await
+    {
+        Ok(tz) => tz,
+        Err(err) => {
+            warn!(error = %err, "Failed to save profile timezone");
+            ctx.say(format!("❌ {}", err.user_message())).await?;
+            return Ok(());
+        }
     };
-
-    if let Err(err) = db::profiles::upsert_profile(&state.pool, guild_id.get(), uid, &input).await {
-        warn!(user_id = uid, error = %err, "Failed to save profile timezone");
-        ctx.say(format!("❌ {}", err.user_message())).await?;
-        return Ok(());
-    }
     let msg = match validated {
         Some(tz) => format!("✅ Your profile timezone is now set to `{tz}`."),
         None => "✅ Cleared your saved profile timezone.".to_string(),
@@ -559,6 +563,27 @@ pub async fn clear(ctx: BotContext<'_>) -> Result<(), BotError> {
     let state = ctx.data();
     let uid = ctx.author().id.get();
 
+    let version = match db::profiles::get_owner_profile(&state.pool, guild_id.get(), uid).await {
+        Ok(owner) if owner.has_saved_profile => owner.edit_version,
+        Ok(_) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content("You have no saved profile in this server.")
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(err) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(err.user_message())
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
     let modal_id = format!("profile_clear_modal_{}", ctx.id());
     let modal = CreateModal::new(&modal_id, "Clear Community Profile").components(vec![
         modal_note(
@@ -580,7 +605,8 @@ pub async fn clear(ctx: BotContext<'_>) -> Result<(), BotError> {
     }
 
     let vals = ModalValues::extract(&modal_sub.data.components);
-    if !vals.checkbox(FIELD_CLEAR_CONFIRM).unwrap_or(false) {
+    if modal_sub.guild_id != Some(guild_id) || !vals.checkbox(FIELD_CLEAR_CONFIRM).unwrap_or(false)
+    {
         reply_modal_ephemeral(
             ctx.http(),
             &modal_sub,
@@ -590,7 +616,9 @@ pub async fn clear(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
 
-    match db::profiles::delete_profile(&state.pool, guild_id.get(), uid).await {
+    match db::profiles::delete_profile_checked(&state.pool, guild_id.get(), uid, Some(&version))
+        .await
+    {
         Ok(true) => {
             reply_modal_ephemeral(
                 ctx.http(),
@@ -609,12 +637,8 @@ pub async fn clear(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
         Err(err) => {
             warn!(user_id = uid, error = %err, "Failed to delete member profile");
-            reply_modal_ephemeral(
-                ctx.http(),
-                &modal_sub,
-                "❌ Couldn't remove your profile right now. Please try again in a moment.",
-            )
-            .await;
+            reply_modal_ephemeral(ctx.http(), &modal_sub, format!("❌ {}", err.user_message()))
+                .await;
         }
     }
     Ok(())
@@ -623,6 +647,19 @@ pub async fn clear(ctx: BotContext<'_>) -> Result<(), BotError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_link_pins_the_originating_server_and_removes_old_url_state() {
+        assert_eq!(
+            web_profile_url(
+                "https://dashboard.example.org/old?guild_id=123#old,https://other.example.org",
+                456
+            )
+            .as_deref(),
+            Some("https://dashboard.example.org/profile?guild_id=456")
+        );
+        assert_eq!(web_profile_url("", 456), None);
+    }
 
     #[test]
     fn common_timezones_fit_discord_25_option_limit_including_auckland() {

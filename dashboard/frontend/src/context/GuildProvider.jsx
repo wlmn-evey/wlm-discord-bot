@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch, isAbortError, setActiveGuildId } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
-import { SANDBOX_GUILD_ID, isSandboxGuildId } from '../sandbox/constants';
-import { getSandboxGuildSummary, subscribeSandboxChanges } from '../sandbox/sandboxEngine';
+import { SANDBOX_GUILD_ID, buildSandboxGuildDescriptor, isSandboxGuildId } from '../sandbox/constants';
+import { subscribeSandboxChanges } from '../sandbox/runtime';
 import { GuildContext } from './GuildContext';
 
 const LAST_GUILD_STORAGE_KEY = 'wlm_last_guild_id';
@@ -40,7 +40,7 @@ export function GuildProvider({ user, enabled, children }) {
   const [botClientId, setBotClientId] = useState(() => user?.bot_client_id || null);
   const [allowlistEnabled, setAllowlistEnabled] = useState(() => Boolean(user?.allowlist_enabled));
   const [selectedGuildId, setSelectedGuildIdState] = useState(() => readStoredGuildId());
-  const [sandboxGuild, setSandboxGuild] = useState(() => getSandboxGuildSummary());
+  const [sandboxGuild, setSandboxGuild] = useState(() => buildSandboxGuildDescriptor());
   const [loading, setLoading] = useState(false);
   const [loadedOnce, setLoadedOnce] = useState(false);
   const [error, setError] = useState(null);
@@ -48,17 +48,16 @@ export function GuildProvider({ user, enabled, children }) {
   const selectedGuildIdRef = useRef(selectedGuildId);
   selectedGuildIdRef.current = selectedGuildId;
 
-  // Keep sandbox guild descriptor synced with in-browser Sandbox state mutations
+  useEffect(() => subscribeSandboxChanges(({ summary }) => setSandboxGuild(summary)), []);
+
   useEffect(() => {
-    setSandboxGuild(getSandboxGuildSummary());
-    return subscribeSandboxChanges(({ summary }) => {
-      if (summary) {
-        setSandboxGuild(summary);
-      } else {
-        setSandboxGuild(getSandboxGuildSummary());
-      }
+    if (!isSandboxGuildId(selectedGuildId)) return undefined;
+    let active = true;
+    import('../sandbox/sandboxEngine').then(({ getSandboxGuildSummary }) => {
+      if (active) setSandboxGuild(getSandboxGuildSummary());
     });
-  }, []);
+    return () => { active = false; };
+  }, [selectedGuildId]);
 
   // Sync immediate seed values whenever `user` changes (e.g., fresh login)
   useEffect(() => {
@@ -75,7 +74,6 @@ export function GuildProvider({ user, enabled, children }) {
   }, [user]);
 
   const refreshGuilds = useCallback(async () => {
-    setSandboxGuild(getSandboxGuildSummary());
     if (!enabled) return null;
     const { signal, isCurrent } = guildsGuard.begin();
     try {
@@ -137,7 +135,6 @@ export function GuildProvider({ user, enabled, children }) {
   }, []);
 
   const enterSandbox = useCallback(() => {
-    setSandboxGuild(getSandboxGuildSummary());
     setActiveGuildId(SANDBOX_GUILD_ID);
     setSelectedGuildIdState(SANDBOX_GUILD_ID);
   }, []);

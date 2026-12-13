@@ -1239,6 +1239,11 @@ async fn portable_config_import_preview_and_apply_validate_refs_respect_rehearsa
     // 6. Apply with skip_missing succeeds transactionally, invalidates cache, preserves rehearsal
     //    mode & flag_notify_user_ids, sends ZERO Discord REST mutations, and logs admin audit entry
     mock_discord.clear_requests();
+    let pre_import_rules =
+        wlm_discord_bot::bot::automod::get_cached_enabled_rules(&state, target_guild)
+            .await
+            .unwrap();
+    assert!(pre_import_rules.is_empty());
     let apply_resp = router
         .clone()
         .oneshot(
@@ -1260,6 +1265,12 @@ async fn portable_config_import_preview_and_apply_validate_refs_respect_rehearsa
         .await
         .unwrap();
     assert_eq!(apply_resp.status(), StatusCode::OK);
+    assert!(
+        !wlm_discord_bot::bot::automod::get_cached_enabled_rules(&state, target_guild)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let apply_json = body_json(apply_resp).await;
     assert_eq!(apply_json["ok"], true);
     assert_eq!(apply_json["rehearsal_mode"], true);
@@ -1273,7 +1284,10 @@ async fn portable_config_import_preview_and_apply_validate_refs_respect_rehearsa
 
     // Zero Discord HTTP mutations under Rehearsal Mode (or ever during import)
     assert!(
-        mock_discord.recorded_requests().is_empty(),
+        mock_discord
+            .recorded_requests()
+            .iter()
+            .all(|request| request.method == "GET"),
         "config import must never mutate Discord directly"
     );
 
@@ -1413,6 +1427,7 @@ async fn portable_config_import_enforces_role_safety_automod_enforce_sec02_and_a
     let bot_uid: u64 = 1_440_000_000_000_000_999;
     let owner_uid: u64 = 9001;
     let manage_guild_admin_uid: u64 = 9002;
+    let role_manager_uid: u64 = 9003;
 
     let text_ch: u64 = 1_440_000_000_000_010_201;
     let news_ch: u64 = 1_440_000_000_000_010_202;
@@ -1425,6 +1440,10 @@ async fn portable_config_import_enforces_role_safety_automod_enforce_sec02_and_a
     let muted_role: u64 = 1_440_000_000_000_020_206;
     let xp_reward_role: u64 = 1_440_000_000_000_020_207;
     let safe_self_role: u64 = 1_440_000_000_000_020_208;
+
+    let role_manager: u64 = 1_440_000_000_000_020_209;
+    let above_manager: u64 = 1_440_000_000_000_020_210;
+    let outside_permissions: u64 = 1_440_000_000_000_020_211;
 
     let mut env = HashMap::new();
     env.insert("GUILD_ID".into(), guild_id.to_string());
@@ -1515,6 +1534,30 @@ async fn portable_config_import_enforces_role_safety_automod_enforce_sec02_and_a
                 ),
                 mock_discord_role(
                     guild_id,
+                    role_manager,
+                    "Role Manager",
+                    5,
+                    Permissions::MANAGE_GUILD | Permissions::MANAGE_ROLES,
+                    false,
+                ),
+                mock_discord_role(
+                    guild_id,
+                    above_manager,
+                    "Workshop Lead",
+                    7,
+                    Permissions::empty(),
+                    false,
+                ),
+                mock_discord_role(
+                    guild_id,
+                    outside_permissions,
+                    "Speaker",
+                    1,
+                    Permissions::SPEAK,
+                    false,
+                ),
+                mock_discord_role(
+                    guild_id,
                     safe_self_role,
                     "Knitting",
                     2,
@@ -1523,6 +1566,7 @@ async fn portable_config_import_enforces_role_safety_automod_enforce_sec02_and_a
                 ),
             ],
             members: vec![
+                mock_discord_member(guild_id, role_manager_uid, "role-manager", &[role_manager]),
                 mock_discord_member(guild_id, bot_uid, "wlm-test-bot", &[bot_top_role]),
                 mock_discord_member(guild_id, owner_uid, "guild-owner", &[]),
                 mock_discord_member(
@@ -1568,8 +1612,44 @@ async fn portable_config_import_enforces_role_safety_automod_enforce_sec02_and_a
         false,
     )
     .await;
+    let manager_cookie = create_signed_session_cookie(
+        &state,
+        "sess-role-manager",
+        role_manager_uid,
+        true,
+        false,
+        false,
+    )
+    .await;
     let router = api::build_router(state.clone());
 
+    for (cookie, role, expected) in [
+        (&owner_cookie, admin_role, StatusCode::BAD_REQUEST),
+        (&owner_cookie, above_bot_role, StatusCode::BAD_REQUEST),
+        (&mg_cookie, safe_self_role, StatusCode::FORBIDDEN),
+        (&manager_cookie, above_manager, StatusCode::FORBIDDEN),
+        (&manager_cookie, outside_permissions, StatusCode::FORBIDDEN),
+    ] {
+        let config = json!({ "format": "wlm-guild-config-v1", "guild_settings": {
+            "pronoun_regex": "test", "welcome_graduation_threshold": 50, "approval_member_role_id": role.to_string()
+        } });
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config/import")
+                    .header(header::COOKIE, cookie.as_str())
+                    .header("X-Requested-With", "fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(config.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        assert_eq!(status, expected, "{}", body_json(resp).await);
+    }
     // 1. Privilege-escalation & unsafe-role guardrails on xp.level_rewards, self_roles, and census
     let unsafe_roles_payload = json!({
         "format": "wlm-guild-config-v1",

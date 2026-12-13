@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   ArrowsUpDownIcon,
   MagnifyingGlassIcon,
@@ -35,6 +35,7 @@ function buildQuickChips(stats, canModerate, labels) {
       count: stats?.engagement?.new_accounts_14d,
     },
     { id: 'inactive_30d', label: 'Inactive 30d+', count: stats?.engagement?.inactive_30d },
+    { id: 'activity_unknown', label: 'Activity unknown', count: stats?.engagement?.activity_unknown },
   ];
 
   if (canModerate) {
@@ -78,6 +79,10 @@ function MemberFilterBar({
   const guildMeta = useGuildMetadata();
   const labels = resolveServerLabels({ guildMeta, roles });
   const chips = buildQuickChips(stats, canModerate, labels);
+  const [allViews, setAllViews] = useState(false);
+  const visibleChips = allViews
+    ? chips
+    : chips.filter((chip) => ['all', 'waiting_room', 'ready_to_graduate', status].includes(chip.id));
 
   return (
     <div className="px-5 sm:px-6 py-4 bg-canvas/50 space-y-3.5">
@@ -85,7 +90,7 @@ function MemberFilterBar({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5">
         <div className="relative lg:col-span-5">
           <MagnifyingGlassIcon
-            className="h-4 w-4 text-ink-muted absolute left-3 top-2.5 pointer-events-none"
+            className="h-4 w-4 text-ink-muted absolute left-3 top-3.5 pointer-events-none"
             aria-hidden="true"
           />
           <input
@@ -93,15 +98,15 @@ function MemberFilterBar({
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
             aria-label="Search server members"
-            placeholder="Search by display name, @username, nickname, ID, or role..."
-            className="w-full pl-9 pr-8 py-2 rounded-lg bg-card border border-line text-sm text-ink placeholder:text-ink-muted"
+            placeholder="Name, @username, ID or role"
+            className="w-full min-h-11 pl-9 pr-11 py-2 rounded-lg bg-card border border-line text-sm text-ink placeholder:text-ink-muted"
           />
           {search && (
             <button
               type="button"
               onClick={() => onSearchChange('')}
               aria-label="Clear search"
-              className="absolute right-2.5 top-2.5 text-ink-muted hover:text-ink"
+              className="absolute right-0 top-0 h-11 w-11 inline-flex justify-center items-center text-ink-muted hover:text-ink"
             >
               <XMarkIcon className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -112,7 +117,7 @@ function MemberFilterBar({
           value={roleId}
           onChange={(e) => onRoleIdChange(e.target.value)}
           aria-label="Filter by role"
-          className="lg:col-span-3 rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink"
+          className="lg:col-span-3 min-h-11 min-w-0 rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink"
         >
           <option value="">All Roles</option>
           <option value="none">No Roles (@everyone only)</option>
@@ -127,7 +132,7 @@ function MemberFilterBar({
           value={presence}
           onChange={(e) => onPresenceChange(e.target.value)}
           aria-label="Filter by presence"
-          className="lg:col-span-2 rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink"
+          className="lg:col-span-2 min-h-11 min-w-0 rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink"
         >
           <option value="all">Any Presence</option>
           <option value="online">Online</option>
@@ -136,7 +141,7 @@ function MemberFilterBar({
           <option value="offline">Offline</option>
         </select>
 
-        <div className="lg:col-span-2 flex gap-1.5">
+        <div className="lg:col-span-2 min-h-11 flex gap-1.5">
           <select
             value={sort}
             onChange={(e) => onSortChange(e.target.value)}
@@ -171,7 +176,7 @@ function MemberFilterBar({
         <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-ink-muted mr-1">
           Views:
         </span>
-        {chips.map((chip) => {
+        {visibleChips.map((chip) => {
           const active = status === chip.id;
           return (
             <button
@@ -179,7 +184,7 @@ function MemberFilterBar({
               type="button"
               aria-pressed={active}
               onClick={() => onStatusChange(chip.id)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold border transition-colors ${
+              className={`min-h-11 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold border transition-colors ${
                 active
                   ? 'bg-accent text-on-accent border-accent'
                   : 'bg-card text-ink-secondary border-line hover:border-line-strong hover:text-ink'
@@ -198,6 +203,14 @@ function MemberFilterBar({
             </button>
           );
         })}
+        <button
+          type="button"
+          aria-expanded={allViews}
+          onClick={() => setAllViews((open) => !open)}
+          className="min-h-11 px-2 text-xs font-semibold text-accent-ink hover:underline"
+        >
+          {allViews ? 'Fewer views' : 'More views'}
+        </button>
       </div>
 
       {/* Secondary Footer Strip */}

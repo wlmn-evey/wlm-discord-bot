@@ -53,6 +53,7 @@ pub async fn bulk_update_member_roles(
     Json(payload): Json<BulkMemberRoleRequest>,
 ) -> Result<Json<BulkMemberRoleResponse>, ApiError> {
     let gid = staff.require_guild_id()?;
+    super::require_live_member_actions(&state, gid).await?;
     let gcfg = state.guild_config(gid).await;
 
     let mode = payload.mode.trim().to_ascii_lowercase();

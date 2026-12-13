@@ -369,7 +369,7 @@ async fn member_opt_out_blocks_public_qa_and_self_service_export_and_erasure_wor
         Method::POST,
         "/api/member/privacy/delete",
         Some(&member_cookie),
-        Some(serde_json::json!({ "confirm": false })),
+        Some(serde_json::json!({ "confirm": false, "scope": "all" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -379,13 +379,47 @@ async fn member_opt_out_blocks_public_qa_and_self_service_export_and_erasure_wor
     assert!(prev["summary"]["total_anonymized"].as_i64().unwrap() >= 2);
     assert!(prev["summary"]["total_exempt"].as_i64().unwrap() >= 1);
 
+    for (body, expected) in [
+        (serde_json::json!({"confirm":true}), StatusCode::BAD_REQUEST),
+        (
+            serde_json::json!({"confirm":true,"scope":null}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"confirm":true,"scope":"network"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"confirm":true,"scope":"guld"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"confirm":true,"scope":"all"}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            serde_json::json!({"confirm":true,"scope":"guild","preview_token":prev["preview_token"]}),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let (code, _, _) = send_req(
+            &app,
+            Method::POST,
+            "/api/member/privacy/delete",
+            Some(&member_cookie),
+            Some(body),
+        )
+        .await;
+        assert_eq!(code, expected);
+    }
+
     // Execute self-delete atomically erases personal data, redacts Q&A, preserves safety warning
     let (status, _, del_body) = send_req(
         &app,
         Method::POST,
         "/api/member/privacy/delete",
         Some(&member_cookie),
-        Some(serde_json::json!({ "confirm": true })),
+        Some(serde_json::json!({ "confirm": true, "scope": "all", "preview_token": prev["preview_token"] })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{del_body}");
@@ -1101,4 +1135,100 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
             );
         }
     }
+}
+
+#[tokio::test]
+async fn retention_scrubs_retired_networks_without_touching_active_preferences() {
+    let pool = test_pool().await;
+    let scope = "net:87654";
+    db::privacy::add_restriction(
+        &pool,
+        scope,
+        MEMBER_ID,
+        "xp_tracking",
+        Some("historic reason"),
+    )
+    .await
+    .unwrap();
+    db::privacy::lift_restriction(&pool, scope, MEMBER_ID, "xp_tracking", MOD_ID)
+        .await
+        .unwrap();
+    db::privacy::add_restriction(
+        &pool,
+        scope,
+        MEMBER_ID,
+        "qa_participation",
+        Some("active reason"),
+    )
+    .await
+    .unwrap();
+    db::privacy::grant_consent(&pool, scope, MEMBER_ID, "profile_data", "web_dashboard")
+        .await
+        .unwrap();
+    db::privacy::revoke_consent(&pool, scope, MEMBER_ID, "profile_data")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE processing_restrictions SET lifted_at='2020-01-01T00:00:00Z' WHERE lifted_at IS NOT NULL").execute(&pool).await.unwrap();
+    sqlx::query("UPDATE privacy_consents SET revoked_at='2020-01-01T00:00:00Z' WHERE revoked_at IS NOT NULL").execute(&pool).await.unwrap();
+    db::privacy::retention::scrub_historical_preferences(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db::privacy::retention::scrub_historical_preferences(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let scrubbed: (i64,Option<i64>,Option<String>) = sqlx::query_as(
+        "SELECT user_id, lifted_by, reason FROM processing_restrictions WHERE restriction_type = 'xp_tracking'"
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(scrubbed, (0, None, None));
+    assert!(
+        db::privacy::is_restricted(&pool, scope, MEMBER_ID, "qa_participation")
+            .await
+            .unwrap()
+    );
+    let revoked: i64 = sqlx::query_scalar(
+        "SELECT user_id FROM privacy_consents WHERE consent_type = 'profile_data'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(revoked, 0);
+}
+
+#[tokio::test]
+async fn failed_section_is_explicit_in_json_and_blocks_csv() {
+    let state = test_state().await;
+    let cookie =
+        create_signed_member_session_cookie(&state, "partial-export-session", MEMBER_ID, true)
+            .await;
+    let router = build_router(state.clone());
+    // This test runs in a disposable database managed by the integration harness.
+    sqlx::query("ALTER TABLE member_profiles RENAME TO unavailable_profiles")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (status, _, body) = send_req(
+        &router,
+        Method::GET,
+        "/api/member/privacy/export?format=csv",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("export_incomplete"));
+    let (status, _, body) = send_req(
+        &router,
+        Method::GET,
+        "/api/member/privacy/export?format=json",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let export: Value = serde_json::from_str(&body).unwrap();
+    assert!(!export["failed_sections"].as_array().unwrap().is_empty());
+    assert!(!export["warnings"].as_array().unwrap().is_empty());
 }

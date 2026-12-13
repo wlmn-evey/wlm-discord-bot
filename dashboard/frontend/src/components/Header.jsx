@@ -64,18 +64,18 @@ function Header({
 
   return (
     <>
-      <header className="bg-card/88 backdrop-blur-md border-b border-line text-ink px-4 md:px-6 py-2.5 flex items-center justify-between gap-3 shrink-0 z-40">
+      <header className="bg-card/88 backdrop-blur-md border-b border-line text-ink px-2 sm:px-4 md:px-6 py-2 flex items-center justify-between gap-1.5 sm:gap-3 shrink-0 z-40">
         {/* Left: Orientation breadcrumb + breathing bot status */}
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-1 sm:gap-2.5 min-w-0">
           <button
             type="button"
             onClick={onOpenMenu}
-            className="wlm-pressable md:hidden text-ink-secondary hover:text-ink p-1.5 rounded-lg hover:bg-hover"
+            className="wlm-pressable md:hidden min-h-10 min-w-10 grid place-items-center text-ink-secondary hover:text-ink p-1.5 rounded-lg hover:bg-hover"
             aria-label="Open navigation menu"
           >
             <Bars3Icon className="h-5 w-5" />
           </button>
-          <BrandBadge size="sm" className="md:hidden" />
+          <BrandBadge size="sm" className="max-sm:!hidden md:hidden" />
 
           <nav aria-label="Current location" className="flex items-center gap-1.5 min-w-0">
             <span className="font-display text-sm font-bold text-ink truncate max-w-[125px] sm:max-w-[220px]">
@@ -116,7 +116,7 @@ function Header({
           )}
 
           <span
-            className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border shrink-0 ${
+            className={`hidden lg:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border shrink-0 max-w-44 ${
               isOnline
                 ? 'bg-sage-bg text-sage-ink border-sage-border'
                 : 'bg-clay-bg text-clay-ink border-clay-border'
@@ -131,12 +131,12 @@ function Header({
             ) : (
               <ExclamationCircleIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             )}
-            <span>{isOnline ? status?.bot_tag || 'Online' : 'Offline'}</span>
+            <span className="truncate">{isOnline ? status?.bot_tag || 'Online' : 'Offline'}</span>
           </span>
         </div>
 
         {/* Right: Quick Jump, Comfort Controls, and Account */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           {onOpenQuickJump && (
             <button
               type="button"
@@ -149,10 +149,10 @@ function Header({
             </button>
           )}
 
-          <ComfortControls />
+          <ComfortControls hideQuickThemeOnMobile />
 
           {user && (
-            <div className="flex items-center gap-2 pl-2 border-l border-line">
+            <div className="flex items-center gap-1 sm:gap-2 sm:pl-2 sm:border-l border-line">
               {badge && (
                 <span
                   className={`hidden xl:inline-flex px-2 py-0.5 rounded-full text-[11px] font-medium border ${badge.cls}`}
@@ -164,7 +164,7 @@ function Header({
                 <img
                   src={user.avatar_url}
                   alt={user.display_name}
-                  className="h-7 w-7 rounded-full border border-line object-cover"
+                  className="hidden sm:block h-7 w-7 rounded-full border border-line object-cover"
                 />
               )}
               <span className="hidden lg:inline text-xs text-ink font-medium max-w-[120px] truncate">
@@ -175,7 +175,7 @@ function Header({
                   <button
                     type="button"
                     onClick={handleOpenSessions}
-                    className="wlm-pressable hidden sm:inline-flex items-center gap-1 text-xs rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 font-medium"
+                    className="wlm-pressable inline-flex min-h-10 min-w-10 justify-center items-center gap-1 text-xs rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 font-medium"
                     title="Manage your signed-in browsers"
                     aria-label="Manage your signed-in browsers"
                   >
@@ -185,7 +185,7 @@ function Header({
                   <button
                     type="button"
                     onClick={onLogout}
-                    className="wlm-pressable text-xs rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 font-medium whitespace-nowrap"
+                    className="wlm-pressable min-h-10 text-xs rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 font-medium whitespace-nowrap"
                   >
                     Sign Out
                   </button>

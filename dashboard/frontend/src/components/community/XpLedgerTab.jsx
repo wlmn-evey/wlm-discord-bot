@@ -16,7 +16,8 @@ const SOURCE_FILTERS = [
   { id: 'reaction', label: 'Reaction' },
   { id: 'admin_award', label: 'Admin' },
   { id: 'system', label: 'System' },
-  { id: 'reset', label: 'Reset' },
+  { id: 'user_reset', label: 'Member Reset' },
+  { id: 'reset', label: 'Server Reset' },
 ];
 
 const SOURCE_BADGE_CLASSES = {
@@ -26,6 +27,7 @@ const SOURCE_BADGE_CLASSES = {
   admin_award: 'bg-sunbeam-bg text-sunbeam-ink border-ochre-border',
   system: 'bg-sky-bg text-sky-ink border-sky-border',
   reset: 'bg-clay-bg text-clay-ink border-clay-border',
+  user_reset: 'bg-clay-bg text-clay-ink border-clay-border',
 };
 
 export default function XpLedgerTab({ canModerate, refreshKey }) {
@@ -43,6 +45,7 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
   const loadLedger = useCallback(async () => {
     const { signal, isCurrent } = ledgerGuard.begin();
     setLoading(true);
+    setData(null);
     setError(null);
     try {
       const params = new URLSearchParams({
@@ -53,6 +56,9 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
       if (appliedUserId.trim()) params.set('user_id', appliedUserId.trim());
       const res = await apiFetch(`/api/xp/ledger?${params.toString()}`, { signal });
       if (!isCurrent()) return;
+      if (!Array.isArray(res?.entries) || !Number.isInteger(res.total)) {
+        throw new Error('The server returned an incomplete XP ledger.');
+      }
       setData(res);
     } catch (err) {
       if (isAbortError(err) || !isCurrent()) return;
@@ -101,6 +107,8 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
               <input
                 type="text"
                 inputMode="numeric"
+                pattern="[0-9]{15,22}"
+                title="Enter a Discord user ID with 15 to 22 digits."
                 value={userIdInput}
                 onChange={(e) => setUserIdInput(e.target.value)}
                 placeholder="Filter by Discord User ID"
@@ -197,8 +205,8 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
       )}
 
       <div className="bg-card overflow-x-auto">
-        {loading && !data ? (
-          <p className="p-8 text-center text-sm text-ink-muted">Loading XP ledger...</p>
+        {error ? null : loading ? (
+          <p role="status" className="p-8 text-center text-sm text-ink-muted">Loading XP ledger...</p>
         ) : entries.length === 0 ? (
           <p className="p-8 text-center text-sm text-ink-muted">
             No XP ledger entries match the current filters yet.
@@ -231,7 +239,7 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
                         {row.user_avatar_url && (
                           <img
                             src={row.user_avatar_url}
-                            alt={row.user_name}
+                            alt=""
                             className="h-6 w-6 rounded-full border border-line shrink-0"
                           />
                         )}
@@ -254,7 +262,7 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
                       <span
                         className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold border ${badgeClasses}`}
                       >
-                        {badge.label}
+                        {SOURCE_FILTERS.find((source) => source.id === row.source)?.label || badge.label}
                       </span>
                     </td>
                     <td

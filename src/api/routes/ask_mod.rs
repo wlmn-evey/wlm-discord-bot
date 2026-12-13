@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serenity::model::channel::ChannelType;
 use serenity::model::id::{ChannelId, GuildId, UserId};
@@ -149,11 +150,14 @@ pub struct SetupAskModPanelRequest {
 #[derive(Debug, Deserialize)]
 pub struct ClaimAskModRequest {
     pub claim: bool,
+    pub expected_owner: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ReplyAskModRequest {
     pub content: String,
+    #[serde(default)]
+    pub request_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,7 +333,14 @@ async fn enrich_inquiry(
         .expect("single inquiry batch always yields one item")
 }
 
-fn to_message_dto(row: AskModMessageRow) -> AskModMessageDto {
+fn to_message_dto(mut row: AskModMessageRow) -> AskModMessageDto {
+    // Also protect imported/backfilled transcripts written by older bots.
+    if row.deleted_at.is_some() || row.author_id == 0 {
+        row.content = "[redacted]".to_string();
+        row.attachments_json = "[]".to_string();
+        row.author_name = "[deleted]".to_string();
+        row.author_id = 0;
+    }
     let attachments: Vec<AskModAttachment> =
         serde_json::from_str(&row.attachments_json).unwrap_or_default();
     AskModMessageDto {
@@ -750,7 +761,10 @@ pub async fn claim_ask_mod_inquiry(
     let actor_id = staff_actor_id(&staff);
     let next_claim = if payload.claim { Some(actor_id) } else { None };
 
-    let updated = ask_mod::claim_inquiry(&state.pool, guild_id, id, next_claim)
+    let expected_owner =
+        parse_optional_snowflake(payload.expected_owner.as_deref(), "expected_owner")?
+            .or_else(|| (!payload.claim).then_some(actor_id));
+    let updated = ask_mod::claim_inquiry(&state.pool, guild_id, id, next_claim, expected_owner)
         .await
         .map_err(map_ask_mod_error)?;
 
@@ -826,7 +840,7 @@ pub async fn reply_ask_mod_inquiry(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(payload): Json<ReplyAskModRequest>,
-) -> Result<Json<AskModMessageDto>, ApiError> {
+) -> Result<Response, ApiError> {
     let guild_id = staff.require_guild_id()?;
     let inquiry = ask_mod::get_inquiry(&state.pool, guild_id, id)
         .await
@@ -848,6 +862,7 @@ pub async fn reply_ask_mod_inquiry(
         staff_actor_id(&staff),
         &staff.display_name,
         &payload.content,
+        &payload.request_id,
     )
     .await
     .map_err(map_ask_mod_error)?;
@@ -866,16 +881,26 @@ pub async fn reply_ask_mod_inquiry(
     )
     .details(serde_json::json!({
         "inquiry_id": inquiry.id,
-        "message_id": saved.id,
-        "discord_message_id": saved.discord_message_id.map(|v| v.to_string()),
+        "message_id": saved.transcript.as_ref().map(|row| row.id),
+        "discord_message_id": saved.discord_message_id.to_string(),
+        "transcript_pending": saved.transcript.is_none(),
         "reply_len": payload.content.trim().chars().count(),
     }));
     if let Some(uid) = from_db_id(inquiry.author_id).map(|nz| nz.get()) {
         reply_entry = reply_entry.target_user_ref(uid);
     }
-    db::admin_audit::record(&state.pool, reply_entry).await;
+    if !saved.replayed {
+        db::admin_audit::record(&state.pool, reply_entry).await;
+    }
 
-    Ok(Json(to_message_dto(saved)))
+    if let Some(row) = saved.transcript {
+        return Ok(Json(to_message_dto(row)).into_response());
+    }
+    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({
+        "discord_message_id": saved.discord_message_id.to_string(),
+        "transcript_pending": true,
+        "message": "Posted to Discord, but the transcript could not be confirmed. Do not resend."
+    }))).into_response())
 }
 
 pub async fn close_ask_mod_inquiry(
@@ -1048,4 +1073,36 @@ pub async fn update_ask_mod_note(
     }
     db::admin_audit::record(&state.pool, note_entry).await;
     Ok(Json(enrich_inquiry(&state, guild_id, updated).await))
+}
+
+#[cfg(test)]
+mod transcript_privacy_tests {
+    use super::*;
+
+    #[test]
+    fn staff_response_hides_legacy_deleted_or_erased_message_fields() {
+        for (author_id, deleted_at) in [(8, Some("2026-12-11".to_string())), (0, None)] {
+            let row = AskModMessageRow {
+                id: 1,
+                inquiry_id: 2,
+                guild_id: 3,
+                discord_message_id: Some(4),
+                author_id,
+                author_name: "Hidden name".into(),
+                is_staff: false,
+                via_dashboard: false,
+                content: "Hidden text".into(),
+                attachments_json:
+                    r#"[{"filename":"Hidden file","url":"https://example.invalid/Hidden"}]"#.into(),
+                edited_at: None,
+                deleted_at,
+                created_at: "2026-12-01".into(),
+            };
+            let dto = to_message_dto(row);
+            assert!(dto.attachments.is_empty());
+            assert_eq!(dto.message.author_id, 0);
+            let serialized = serde_json::to_string(&dto).unwrap();
+            assert!(!serialized.contains("Hidden"));
+        }
+    }
 }

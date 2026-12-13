@@ -36,6 +36,7 @@ describe('MemberPortalHeader & ComfortControls popover', () => {
     expect(header.querySelector('canvas')).toBeNull();
 
     const wordmark = screen.getByText('Wanna Learn More Network');
+    expect(wordmark.closest('a')).toHaveAttribute('href', '/portal?guild_id=123456789012345678');
     expect(wordmark.className).toContain('font-atlas');
     expect(wordmark.className).not.toContain('font-display');
 

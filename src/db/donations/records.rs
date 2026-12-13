@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool};
 
 use super::DonationResult;
@@ -64,6 +65,7 @@ pub struct UpsertDonationRecordOutcome {
     pub inserted: bool,
     pub changed: bool,
     pub transitioned_to_refunded: bool,
+    pub requires_refund_review: bool,
 }
 
 /// Maximum rows upserted inside a single batched Givebutter page transaction.
@@ -131,6 +133,7 @@ struct UpsertedDonationRecordRow {
     #[sqlx(flatten)]
     record: DonationRecordRow,
     was_inserted: bool,
+    requires_refund_review: bool,
 }
 
 /// Age threshold after which an abandoned `'processing'` webhook row (`processed_at IS NULL`)
@@ -160,15 +163,165 @@ pub async fn upsert_donation_record(
     upsert_donation_record_with_refund_mode(pool, input, false).await
 }
 
-/// Upsert a donation record into the ledger, optionally accumulating `input.refunded_cents`
-/// incrementally on conflict when processing a Givebutter `refund.*` webhook that reports only the
-/// per-event refund delta (without an explicit cumulative `refunded_amount` total).
+/// Direct imports have no envelope. Each incremental call represents one distinct refund.
+/// Network callers must use the webhook path so redeliveries are idempotent.
 pub async fn upsert_donation_record_with_refund_mode(
     pool: &PgPool,
     input: &UpsertDonationRecordInput,
     incremental_refund_delta: bool,
 ) -> DonationResult<UpsertDonationRecordOutcome> {
+    apply_donation_record(pool, input, incremental_refund_delta, None, None).await
+}
+
+/// A reclaimed webhook may already have committed its ledger change. The marker and the
+/// balance update share a transaction, while role reconciliation can retry independently.
+pub async fn apply_webhook_donation(
+    pool: &PgPool,
+    event_id: i64,
+    input: &UpsertDonationRecordInput,
+    incremental_refund_delta: bool,
+) -> DonationResult<UpsertDonationRecordOutcome> {
+    apply_webhook_donation_with_refund_id(pool, event_id, input, incremental_refund_delta, None)
+        .await
+}
+
+pub(crate) async fn apply_webhook_donation_with_refund_id(
+    pool: &PgPool,
+    event_id: i64,
+    input: &UpsertDonationRecordInput,
+    incremental_refund_delta: bool,
+    refund_id: Option<&str>,
+) -> DonationResult<UpsertDonationRecordOutcome> {
+    apply_donation_record(
+        pool,
+        input,
+        incremental_refund_delta,
+        Some(event_id),
+        refund_id,
+    )
+    .await
+}
+
+/// A cumulative snapshot and the sum of distinct refund events describe the same total.
+/// Never add one to the other. If some events were never delivered, a later reconciliation
+/// can raise the total without a premature revocation of the supporter role.
+fn merge_refund_delta(
+    evidence: &mut BTreeMap<String, i64>,
+    refund_id: Option<&str>,
+    envelope: Option<&str>,
+    delta: i64,
+    previous: i64,
+    amount: i64,
+) -> DonationResult<i64> {
+    let identity = if let Some(key) = refund_id {
+        format!("refund:{key}")
+    } else if let Some(key) = envelope {
+        format!("event:{key}")
+    } else {
+        format!("import:{}", evidence.len())
+    };
+    let digest = format!("{:x}", Sha256::digest(identity.as_bytes()));
+    if delta <= 0 || evidence.get(&digest).is_some_and(|&v| v != delta) {
+        return Err(super::DonationError::Conflict(
+            "The refund amount is inconsistent. Verify the provider balance before retrying."
+                .into(),
+        ));
+    }
+    evidence.insert(digest, delta);
+    let total = evidence
+        .values()
+        .copied()
+        .try_fold(0i64, i64::checked_add)
+        .ok_or_else(|| super::DonationError::Validation("The refund total is too large.".into()))?;
+    let observed = if amount > 0 { total.min(amount) } else { total };
+    Ok(previous.max(observed))
+}
+
+// Claim ambiguous pre-upgrade events before taking ledger locks, in the same
+// order as live webhook delivery. A provider snapshot supplies cumulative totals.
+async fn resolve_legacy_webhooks(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    guild_ids: &[i64],
+    providers: &[&str],
+    tx_ids: &[&str],
+    refunded_cents: &[i64],
+) -> DonationResult<()> {
+    sqlx::query(
+        r#"UPDATE donation_webhook_events e SET ledger_applied = TRUE, status = 'processed',
+                 processed_at = utc_now_iso(), detail_json = '{"stage":"provider_reconciled"}'
+             FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::bigint[])
+                 AS d(guild_id, provider, tx_id, refunded_cents)
+             WHERE e.ledger_applied IS NULL AND d.refunded_cents > 0 AND e.guild_id = d.guild_id
+               AND e.provider = d.provider AND e.external_transaction_id = d.tx_id"#,
+    )
+    .bind(guild_ids)
+    .bind(providers)
+    .bind(tx_ids)
+    .bind(refunded_cents)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn apply_donation_record(
+    pool: &PgPool,
+    input: &UpsertDonationRecordInput,
+    incremental_refund_delta: bool,
+    event_id: Option<i64>,
+    refund_id: Option<&str>,
+) -> DonationResult<UpsertDonationRecordOutcome> {
     let mut tx = pool.begin().await?;
+    let mut envelope = None;
+    if let Some(event_id) = event_id {
+        let (applied, key): (Option<bool>, String) = sqlx::query_as(
+            "SELECT ledger_applied, idempotency_key FROM donation_webhook_events WHERE id = $1 AND guild_id = $2
+             AND provider = $3 AND external_transaction_id = $4 FOR UPDATE",
+        )
+        .bind(event_id)
+        .bind(input.guild_id as i64)
+        .bind(&input.provider)
+        .bind(&input.external_transaction_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        envelope = Some(key);
+        if applied.is_none() && (incremental_refund_delta || input.refunded_cents <= 0) {
+            return Err(super::DonationError::Conflict(
+                "This historical refund requires a cumulative Givebutter reconciliation before retry.".into(),
+            ));
+        }
+        if applied == Some(true) {
+            let saved = sqlx::query_as::<_, UpsertedDonationRecordRow>(
+                "SELECT *, FALSE AS was_inserted, COALESCE(legacy_refund_review_cents, 0) > 0 AS requires_refund_review
+                 FROM donation_records WHERE guild_id = $1 AND provider = $2 AND external_transaction_id = $3",
+            )
+            .bind(input.guild_id as i64)
+            .bind(&input.provider)
+            .bind(&input.external_transaction_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(UpsertDonationRecordOutcome {
+                record: saved.record,
+                requires_refund_review: saved.requires_refund_review,
+                inserted: false,
+                changed: false,
+                transitioned_to_refunded: false,
+            });
+        }
+        sqlx::query("UPDATE donation_webhook_events SET ledger_applied = TRUE WHERE id = $1")
+            .bind(event_id)
+            .execute(&mut *tx)
+            .await?;
+    } else if input.source == "reconciliation" && !incremental_refund_delta {
+        resolve_legacy_webhooks(
+            &mut tx,
+            &[input.guild_id as i64],
+            &[input.provider.as_str()],
+            &[input.external_transaction_id.as_str()],
+            &[input.refunded_cents],
+        )
+        .await?;
+    }
 
     // Serialize concurrent inserts/updates for the same external transaction across workers.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('donation_tx:' || $1::text), hashtext($2 || ':' || $3))")
@@ -183,9 +336,10 @@ pub async fn upsert_donation_record_with_refund_mode(
         lock_donor_email_xact(&mut tx, input.guild_id, email_hash).await?;
     }
 
-    let existing: Option<(String, i64, i64, Option<String>)> = sqlx::query_as(
+    type ExistingRecord = (String, i64, i64, Option<String>, String);
+    let existing: Option<ExistingRecord> = sqlx::query_as(
         r#"
-        SELECT status, amount_cents, refunded_cents, donor_email_hash
+        SELECT status, amount_cents, refunded_cents, donor_email_hash, refund_delta_evidence::text
         FROM donation_records
         WHERE guild_id = $1 AND provider = $2 AND external_transaction_id = $3
         FOR UPDATE
@@ -198,17 +352,36 @@ pub async fn upsert_donation_record_with_refund_mode(
     .await?;
 
     if input.donor_email_hash.is_none()
-        && let Some((_, _, _, Some(ref existing_hash))) = existing
+        && let Some((_, _, _, Some(ref existing_hash), _)) = existing
     {
         lock_donor_email_xact(&mut tx, input.guild_id, existing_hash).await?;
     }
 
     let was_refunded = existing
         .as_ref()
-        .is_some_and(|(st, amt, ref_c, _)| st == "refunded" || (*amt > 0 && *ref_c >= *amt));
+        .is_some_and(|(st, amt, ref_c, _, _)| st == "refunded" || (*amt > 0 && *ref_c >= *amt));
 
     let clean_amount = input.amount_cents.max(0);
-    let clean_refunded = input.refunded_cents.max(0);
+    let mut clean_refunded = input.refunded_cents.max(0);
+    let mut evidence_json = existing
+        .as_ref()
+        .map(|r| r.4.clone())
+        .unwrap_or_else(|| "{}".into());
+    if incremental_refund_delta {
+        let mut evidence = serde_json::from_str(&evidence_json)
+            .map_err(|_| super::DonationError::Validation("Invalid refund evidence.".into()))?;
+        clean_refunded = merge_refund_delta(
+            &mut evidence,
+            refund_id,
+            envelope.as_deref(),
+            input.refunded_cents,
+            existing.as_ref().map_or(0, |r| r.2),
+            clean_amount.max(existing.as_ref().map_or(0, |r| r.1)),
+        )?;
+        evidence_json = serde_json::to_string(&evidence).map_err(|_| {
+            super::DonationError::Validation("Could not encode refund evidence.".into())
+        })?;
+    }
     let insert_status = if clean_amount > 0 && clean_refunded >= clean_amount {
         "refunded"
     } else {
@@ -220,51 +393,37 @@ pub async fn upsert_donation_record_with_refund_mode(
         INSERT INTO donation_records (
             guild_id, provider, external_transaction_id, donor_email_hash, masked_email,
             amount_cents, refunded_cents, currency, status, is_recurring,
-            campaign_code, donated_at, refunded_at, source, created_at, updated_at
+            campaign_code, donated_at, refunded_at, source, created_at, updated_at, refund_delta_evidence
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, utc_now_iso(), utc_now_iso())
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, utc_now_iso(), utc_now_iso(), $15::text::jsonb)
         ON CONFLICT (guild_id, provider, external_transaction_id) DO UPDATE SET
             donor_email_hash = COALESCE(EXCLUDED.donor_email_hash, donation_records.donor_email_hash),
             masked_email     = COALESCE(EXCLUDED.masked_email, donation_records.masked_email),
             amount_cents     = GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents),
-            refunded_cents   = CASE
-                                 WHEN $15::boolean THEN
-                                     CASE
-                                         WHEN GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents) > 0
-                                             THEN LEAST(
-                                                 donation_records.refunded_cents + EXCLUDED.refunded_cents,
-                                                 GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents)
-                                             )
-                                         ELSE donation_records.refunded_cents + EXCLUDED.refunded_cents
-                                     END
-                                 ELSE GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents)
-                               END,
+            refunded_cents   = GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents),
+            legacy_refund_review_cents = CASE
+                WHEN donation_records.legacy_refund_review_cents IS NULL OR EXCLUDED.status = 'refunded' THEN NULL
+                WHEN EXCLUDED.source = 'reconciliation' AND EXCLUDED.status = 'partially_refunded'
+                     AND EXCLUDED.amount_cents = donation_records.amount_cents
+                     AND EXCLUDED.currency = donation_records.currency
+                     AND EXCLUDED.refunded_cents > 0 AND EXCLUDED.refunded_cents < donation_records.refunded_cents
+                    THEN EXCLUDED.refunded_cents
+                ELSE 0
+            END,
+            refund_delta_evidence = EXCLUDED.refund_delta_evidence,
             currency         = EXCLUDED.currency,
             status           = CASE
                                  WHEN donation_records.status = 'refunded'
                                       OR EXCLUDED.status = 'refunded'
                                       OR (
                                           GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents) > 0
-                                          AND (
-                                              CASE
-                                                  WHEN $15::boolean THEN
-                                                      LEAST(
-                                                          donation_records.refunded_cents + EXCLUDED.refunded_cents,
-                                                          GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents)
-                                                      )
-                                                  ELSE GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents)
-                                              END
-                                          ) >= GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents)
+                                          AND GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents)
+                                              >= GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents)
                                       )
                                      THEN 'refunded'
                                  WHEN donation_records.status = 'partially_refunded'
                                       OR EXCLUDED.status = 'partially_refunded'
-                                      OR (
-                                          CASE
-                                              WHEN $15::boolean THEN donation_records.refunded_cents + EXCLUDED.refunded_cents
-                                              ELSE GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents)
-                                          END
-                                      ) > 0
+                                      OR GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents) > 0
                                      THEN 'partially_refunded'
                                  WHEN donation_records.status = 'succeeded'
                                       OR EXCLUDED.status = 'succeeded'
@@ -281,7 +440,7 @@ pub async fn upsert_donation_record_with_refund_mode(
         RETURNING id, guild_id, provider, external_transaction_id, donor_email_hash, masked_email,
                   amount_cents, refunded_cents, currency, status, is_recurring, campaign_code,
                   donated_at, refunded_at, source, created_at, updated_at,
-                  (xmax = 0) AS was_inserted
+                  COALESCE(legacy_refund_review_cents, 0) > 0 AS requires_refund_review, (xmax = 0) AS was_inserted
         "#,
     )
     .bind(input.guild_id as i64)
@@ -298,7 +457,7 @@ pub async fn upsert_donation_record_with_refund_mode(
     .bind(&input.donated_at)
     .bind(&input.refunded_at)
     .bind(&input.source)
-    .bind(incremental_refund_delta)
+    .bind(evidence_json)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -308,7 +467,7 @@ pub async fn upsert_donation_record_with_refund_mode(
     let record = upserted.record;
     let changed = match &existing {
         None => true,
-        Some((st, amt, ref_c, hash)) => {
+        Some((st, amt, ref_c, hash, _)) => {
             st != &record.status
                 || *amt != record.amount_cents
                 || *ref_c != record.refunded_cents
@@ -316,7 +475,15 @@ pub async fn upsert_donation_record_with_refund_mode(
         }
     };
     let is_now_refunded = record.is_fully_refunded();
+    if upserted.requires_refund_review {
+        tracing::warn!(
+            guild_id = record.guild_id,
+            record_id = record.id,
+            "Historical refund exceeds provider snapshot. Review before correcting the ledger."
+        );
+    }
     Ok(UpsertDonationRecordOutcome {
+        requires_refund_review: upserted.requires_refund_review,
         record,
         inserted,
         changed,
@@ -471,6 +638,8 @@ pub async fn upsert_donation_records_batch(
 
         let mut tx = pool.begin().await?;
 
+        resolve_legacy_webhooks(&mut tx, &guild_ids, &providers, &tx_ids, &refundeds).await?;
+
         // 1. Acquire transaction-scoped advisory locks on all external transactions in canonical order.
         sqlx::query(
             r#"
@@ -598,6 +767,15 @@ pub async fn upsert_donation_records_batch(
                 masked_email     = COALESCE(EXCLUDED.masked_email, donation_records.masked_email),
                 amount_cents     = GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents),
                 refunded_cents   = GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents),
+                legacy_refund_review_cents = CASE
+                    WHEN donation_records.legacy_refund_review_cents IS NULL OR EXCLUDED.status = 'refunded' THEN NULL
+                    WHEN EXCLUDED.source = 'reconciliation' AND EXCLUDED.status = 'partially_refunded'
+                         AND EXCLUDED.amount_cents = donation_records.amount_cents
+                         AND EXCLUDED.currency = donation_records.currency
+                         AND EXCLUDED.refunded_cents > 0 AND EXCLUDED.refunded_cents < donation_records.refunded_cents
+                        THEN EXCLUDED.refunded_cents
+                    ELSE 0
+                END,
                 currency         = EXCLUDED.currency,
                 status           = CASE
                                      WHEN donation_records.status = 'refunded'
@@ -627,7 +805,7 @@ pub async fn upsert_donation_records_batch(
             RETURNING id, guild_id, provider, external_transaction_id, donor_email_hash, masked_email,
                       amount_cents, refunded_cents, currency, status, is_recurring, campaign_code,
                       donated_at, refunded_at, source, created_at, updated_at,
-                      (xmax = 0) AS was_inserted
+                      COALESCE(legacy_refund_review_cents, 0) > 0 AS requires_refund_review, (xmax = 0) AS was_inserted
             "#,
         )
         .bind(&guild_ids)
@@ -677,10 +855,16 @@ pub async fn upsert_donation_records_batch(
             if inserted {
                 out.inserted_count += 1;
             }
-            if changed {
+            if changed || upserted.requires_refund_review {
                 out.drift_count += 1;
             }
-            if is_now_refunded {
+            if upserted.requires_refund_review {
+                tracing::warn!(
+                    guild_id = record.guild_id,
+                    record_id = record.id,
+                    "Historical refund exceeds provider snapshot. Review before correcting the ledger."
+                );
+            } else if is_now_refunded {
                 if transitioned_to_refunded {
                     out.refunds_processed += 1;
                 }
@@ -692,6 +876,7 @@ pub async fn upsert_donation_records_batch(
             }
 
             out.records.push(UpsertDonationRecordOutcome {
+                requires_refund_review: upserted.requires_refund_review,
                 record,
                 inserted,
                 changed,
@@ -820,12 +1005,15 @@ pub async fn record_webhook_event_if_new(
             detail_json             = EXCLUDED.detail_json,
             received_at             = utc_now_iso(),
             processed_at            = CASE WHEN EXCLUDED.status = 'processing' THEN NULL ELSE utc_now_iso() END
-        WHERE donation_webhook_events.status = 'failed'
-           OR (
+        WHERE donation_webhook_events.guild_id = EXCLUDED.guild_id
+          AND donation_webhook_events.provider = EXCLUDED.provider
+          AND (donation_webhook_events.external_transaction_id IS NULL OR
+               donation_webhook_events.external_transaction_id = EXCLUDED.external_transaction_id)
+          AND (donation_webhook_events.status = 'failed' OR (
                donation_webhook_events.status = 'processing'
                AND donation_webhook_events.processed_at IS NULL
                AND donation_webhook_events.received_at < $8
-           )
+           ))
         RETURNING id, guild_id, provider, idempotency_key, event_type, external_transaction_id,
                   status, detail_json, received_at, processed_at
         "#,
@@ -856,7 +1044,7 @@ pub async fn update_webhook_event_status(
         SET status = $2,
             detail_json = $3,
             processed_at = utc_now_iso()
-        WHERE id = $1
+        WHERE id = $1 AND (status <> 'processed' OR $2 = 'processed')
         "#,
     )
     .bind(event_row_id)
@@ -1106,4 +1294,70 @@ pub async fn get_overview_stats(
         net_cents_by_currency,
         failed_webhooks_24h,
     })
+}
+
+#[cfg(test)]
+mod refund_evidence {
+    use super::*;
+
+    #[test]
+    fn snapshot_and_increment_are_overlapping_evidence_in_either_order() {
+        for previous in [0, 2500] {
+            let mut evidence = BTreeMap::new();
+            let first = merge_refund_delta(
+                &mut evidence,
+                Some("refund1"),
+                Some("event1"),
+                2500,
+                previous,
+                5000,
+            )
+            .unwrap();
+            assert_eq!(first, 2500);
+            let next = merge_refund_delta(
+                &mut evidence,
+                Some("refund1"),
+                Some("event2"),
+                2500,
+                first,
+                5000,
+            )
+            .unwrap();
+            assert_eq!(next, 2500);
+            assert!(
+                merge_refund_delta(
+                    &mut evidence,
+                    Some("refund1"),
+                    Some("event3"),
+                    4000,
+                    next,
+                    5000
+                )
+                .is_err()
+            );
+            let last = merge_refund_delta(
+                &mut evidence,
+                Some("refund2"),
+                Some("event4"),
+                2500,
+                next,
+                5000,
+            )
+            .unwrap();
+            assert_eq!(last, 5000);
+            assert_eq!(evidence.len(), 2);
+        }
+    }
+
+    #[test]
+    fn no_refund_identifier_falls_back_to_the_event_key() {
+        let mut evidence = BTreeMap::new();
+        for (key, expected) in [("a", 1000), ("a", 1000), ("b", 2000)] {
+            assert_eq!(
+                merge_refund_delta(&mut evidence, None, Some(key), 1000, 0, 5000).unwrap(),
+                expected
+            );
+        }
+        assert!(evidence.keys().all(|key| key.len() == 64));
+    }
 }

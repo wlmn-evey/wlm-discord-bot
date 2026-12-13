@@ -106,13 +106,14 @@ pub(crate) async fn resolve_requested_guild_id(
         return Ok(Some(gid));
     }
 
-    if let Some(hdr) = parts
-        .headers
-        .get("x-wlm-guild-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(header) = parts.headers.get("x-wlm-guild-id") {
+        let hdr = header.to_str().map(str::trim).map_err(|_| {
+            ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "invalid_guild_id",
+                "Invalid server selection.",
+            )
+        })?;
         let gid = parse_snowflake(hdr)
             .map_err(|msg| {
                 ApiError::with_code(
@@ -134,7 +135,7 @@ pub(crate) async fn resolve_requested_guild_id(
 
     if let Some(query) = parts.uri.query() {
         for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-            if k == "guild_id" && !v.trim().is_empty() {
+            if k == "guild_id" {
                 let gid = parse_snowflake(v.trim())
                     .map_err(|msg| {
                         ApiError::with_code(
@@ -239,6 +240,17 @@ async fn load_cookie_session(
     })
 }
 
+/// An unavailable grant store is not evidence of a legacy session or a lost
+/// staff role. Keep the session intact and ask the client to retry.
+fn grant_lookup_error(err: sqlx::Error) -> ApiError {
+    error!(error = %err, "Unable to read saved server permissions");
+    ApiError::with_code(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "auth_unavailable",
+        "Unable to verify your server permissions right now. Please try again.",
+    )
+}
+
 /// Resolve live (or persisted) capabilities and membership for `(session, guild_id)` with strict
 /// tenant isolation:
 /// - Bot Owners always receive full capabilities on any allowed guild (global session revocation
@@ -318,8 +330,9 @@ async fn resolve_capabilities_for_guild(
         return Ok((fresh_caps, fresh_member));
     }
 
-    if let Ok(Some(row)) =
-        db::sessions::get_session_guild_access(&state.pool, &loaded.session_id, gid).await
+    if let Some(row) = db::sessions::get_session_guild_access(&state.pool, &loaded.session_id, gid)
+        .await
+        .map_err(grant_lookup_error)?
     {
         return Ok((
             StaffCapabilities {
@@ -335,7 +348,7 @@ async fn resolve_capabilities_for_guild(
     // guilds, never leak legacy primary booleans onto an ungranted guild.
     let existing_grants = db::sessions::list_session_guild_access(&state.pool, &loaded.session_id)
         .await
-        .unwrap_or_default();
+        .map_err(grant_lookup_error)?;
     if !existing_grants.is_empty() {
         return Ok((StaffCapabilities::default(), false));
     }
@@ -654,7 +667,7 @@ impl FromRequestParts<AppState> for AnyStaffSessionAuth {
             || has_manageable
             || db::sessions::list_session_guild_access(&state.pool, &loaded.session_id)
                 .await
-                .unwrap_or_default()
+                .map_err(grant_lookup_error)?
                 .into_iter()
                 .any(|g| g.is_admin || g.is_moderator || g.is_welcome_wagon);
 
@@ -740,7 +753,7 @@ impl FromRequestParts<AppState> for StaffAuth {
             let has_other_guild =
                 db::sessions::list_session_guild_access(&state.pool, &loaded.session_id)
                     .await
-                    .unwrap_or_default()
+                    .map_err(grant_lookup_error)?
                     .into_iter()
                     .any(|g| {
                         Some(g.guild_id as u64) != target_guild_id

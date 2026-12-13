@@ -99,8 +99,14 @@ describe('RehearsalStudio (Staged Plan, Sweep & Persona Simulator, Shadow Log, G
     expect(screen.queryByText('#flag-alerts')).not.toBeInTheDocument();
     expect(screen.getByText(/@everyone: Deny View Channel/i)).toBeInTheDocument();
 
-    // Turning off Rehearsal Mode while staged items remain surfaces an explicit warning
+    // Both exit controls must explain what stays pending before changing the mode.
+    await user.click(screen.getByRole('button', { name: 'Exit Rehearsal' }));
+    const exit = await screen.findByRole('dialog', { name: /Turn off Rehearsal Mode/i });
+    expect(within(exit).getByText(/2 staged items will stay pending/)).toBeInTheDocument();
+    await user.click(within(exit).getByRole('button', { name: 'Keep Rehearsing' }));
+    expect((await api.getRehearsalStatus(SANDBOX_GUILD_ID)).rehearsal_mode).toBe(true);
     await user.click(screen.getByRole('button', { name: /Turn Off Rehearsal Mode/i }));
+    await user.click(await screen.findByRole('button', { name: 'Turn Off in Sandbox' }));
     const alerts = await screen.findAllByRole('alert');
     expect(
       alerts.some((el) => /still have 2 unapplied staged items/i.test(el.textContent || ''))
@@ -108,7 +114,7 @@ describe('RehearsalStudio (Staged Plan, Sweep & Persona Simulator, Shadow Log, G
 
     // Re-enable Rehearsal Mode
     await user.click(screen.getAllByRole('button', { name: /^Enable Rehearsal Mode$/i })[0]);
-    expect(await screen.findByText(/Zero Discord Writes/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Policy simulation active/i)).toBeInTheDocument();
 
     // Remove a single staged item
     await user.click(screen.getByRole('button', { name: /Remove staged Verified Crafter/i }));
@@ -159,7 +165,7 @@ describe('RehearsalStudio (Staged Plan, Sweep & Persona Simulator, Shadow Log, G
 
     const nickInput = await screen.findByLabelText(/Simulated New Nickname/i);
     await user.clear(nickInput);
-    await user.type(nickInput, 'Casey (they/them)');
+    await user.paste('Casey (they/them)');
     await user.click(screen.getByRole('button', { name: /Test Nickname/i }));
 
     expect(await screen.findByText('Approved on Nickname Update')).toBeInTheDocument();
@@ -290,6 +296,99 @@ describe('Rehearsal Studio regression coverage (#2, #4, #9, #10, #11)', () => {
     api.setActiveGuildId(null);
   });
 
+  it('preserves exclusions through refresh, leaves changed actions unchecked and discards stale confirmation', async () => {
+    const user = userEvent.setup();
+    const role = id => ({ id, display_name: id, action_type: 'create_role', status: 'staged' });
+    const view = (actions, warnings = []) => (
+      <MemoryRouter>
+        <ToastProvider>
+          <GuildContext.Provider value={{}}>
+            <GuildMetadataContext.Provider value={{}}>
+              <GoLiveTab
+                guildId="111111111111111111"
+                stagedActions={actions}
+                rehearsalStatus={{ review_version: 'test', readiness: { preflight_ok: true, circuit_breaker_warnings: warnings } }}
+              />
+            </GuildMetadataContext.Provider>
+          </GuildContext.Provider>
+        </ToastProvider>
+      </MemoryRouter>
+    );
+    const first = [role('Mentor'), role('Reader')];
+    const { rerender } = render(view(first));
+    const box = name => screen.getByRole('checkbox', { name });
+    await user.click(box(/Mentor/));
+    const open = async () => {
+      await user.click(screen.getByRole('button', { name: /Go Live & Apply Plan/ }));
+      return within(await screen.findByRole('dialog'));
+    };
+    const dialog = await open();
+    expect(dialog.getByText('Skip')).toBeInTheDocument();
+    expect(dialog.getByText('Apply')).toBeInTheDocument();
+    const next = [role('Newcomer'), ...first.reverse()];
+    rerender(view(next));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(box(/Mentor/)).not.toBeChecked();
+    expect(box(/Reader/)).toBeChecked();
+    expect(box(/Newcomer/)).not.toBeChecked();
+    const warning = 'Missed-join reconcile could affect 42 people';
+    const changed = [role('Mentor'), { ...role('Reader'), payload: { color: 'green' } }];
+    rerender(view(changed, [warning]));
+    expect(box(/Reader/)).not.toBeChecked();
+    expect(screen.getByText(warning)).toBeInTheDocument();
+    expect(screen.queryByText('Ready to review')).toBeNull();
+    const review = await open();
+    expect(review.getByText(warning)).toBeInTheDocument();
+    const confirm = review.getByRole('button', { name: 'Confirm Go Live' });
+    expect(confirm).toBeDisabled();
+    await user.click(review.getByRole('checkbox', { name: /I reviewed/ }));
+    expect(confirm).toBeEnabled();
+    rerender(view(changed, ['New warning']));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const updated = await open();
+    expect(updated.getByRole('button', { name: 'Confirm Go Live' })).toBeDisabled();
+  });
+
+  it('requires a selection, names the target, and preserves success when a refresh fails', async () => {
+    const user = userEvent.setup();
+    const execute = vi.spyOn(api, 'executeRehearsalGoLive').mockResolvedValue({
+      failed_count: 0, rehearsal_mode: true, setup_completed: false, steps: [],
+    });
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <GuildContext.Provider value={{ refreshGuilds: vi.fn().mockRejectedValue(new Error('Offline')) }}>
+            <GuildMetadataContext.Provider value={{ guildName: 'Oakridge Makers' }}>
+              <GoLiveTab
+                guildId="111111111111111111"
+                rehearsalStatus={{
+                  review_version: 'current', rehearsal_mode: true, readiness: { preflight_ok: true },
+                }}
+                stagedActions={[]}
+              />
+            </GuildMetadataContext.Provider>
+          </GuildContext.Provider>
+        </ToastProvider>
+      </MemoryRouter>
+    );
+    const cutoff = screen.getByRole('checkbox', { name: /Run Instant Grandfathering Cutoff/i });
+    await user.click(cutoff);
+    await user.click(screen.getByRole('checkbox', { name: /Exit Rehearsal Mode/i }));
+    const apply = screen.getByRole('button', { name: /Go Live & Apply Plan/i });
+    expect(apply).toBeDisabled();
+    expect(screen.getByText(/Choose at least one staged item/i)).toBeInTheDocument();
+    await user.click(cutoff);
+    await user.click(apply);
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent(/Oakridge Makers/);
+    await user.click(within(dialog).getByRole('button', { name: 'Confirm Go Live' }));
+    expect(await screen.findByText('Selected Changes Applied')).toBeInTheDocument();
+    expect(screen.getByText('Rehearsal Mode remains active.')).toBeInTheDocument();
+    expect(screen.getByText(/Plan applied. Refresh/i)).toBeInTheDocument();
+    expect(screen.queryByText('Offline')).toBeNull();
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
   it('GoLiveTab maps backend "block" readiness status to Blocker and warns in confirm dialog even when runInstantCutoff is checked', async () => {
     const user = userEvent.setup();
     expect(normalizeReadinessStatus('block').key).toBe('blocker');
@@ -350,6 +449,28 @@ describe('Rehearsal Studio regression coverage (#2, #4, #9, #10, #11)', () => {
     expect(
       within(dialog).getByText(/Note: 1 readiness blocker\(s\) are currently flagged\./i)
     ).toBeInTheDocument();
+  });
+
+  it('shows the existing Discord resource on a binding retry and blocks an unconfirmed panel', () => {
+    const staged = [
+      { id: 'role', action_type: 'create_role', display_name: 'Member', status: 'failed',
+        applied_resource_id: '123', error_message: 'Settings are unavailable.' },
+      { id: 'panel', action_type: 'post_panel', display_name: 'Waiting room', status: 'applying' },
+    ];
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <GuildContext.Provider value={{}}>
+            <GuildMetadataContext.Provider value={{}}>
+              <GoLiveTab guildId="111111111111111111" stagedActions={staged} />
+            </GuildMetadataContext.Provider>
+          </GuildContext.Provider>
+        </ToastProvider>
+      </MemoryRouter>
+    );
+    expect(screen.getByText(/Settings are unavailable.*Discord resource 123/)).toBeInTheDocument();
+    expect(screen.getByText(/Delivery is unconfirmed.*Check Discord/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Go Live & Apply Plan/i })).toBeDisabled();
   });
 
   it('ShadowLogTab safely renders JSON object entries in planned_actions without crashing React', async () => {
@@ -610,7 +731,7 @@ describe('RehearsalBanner (Sandbox & Live Server Rehearsal Mode)', () => {
     );
 
     expect(
-      screen.getByText(/zero Discord changes, role edits, or DMs are sent/i)
+      screen.getByText(/other staff tools can still act on Discord/i)
     ).toBeInTheDocument();
     expect(await screen.findByText(/3 staged · 14 shadow events/i)).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Open Rehearsal Studio/i })).toHaveAttribute(
@@ -656,7 +777,7 @@ describe('RehearsalBanner (Sandbox & Live Server Rehearsal Mode)', () => {
     );
 
     expect(
-      screen.getByText(/zero Discord changes, role edits, or DMs are sent/i)
+      screen.getByText(/other staff tools can still act on Discord/i)
     ).toBeInTheDocument();
     expect(screen.getByText(/2 staged/i)).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Open Rehearsal Studio/i })).not.toBeInTheDocument();

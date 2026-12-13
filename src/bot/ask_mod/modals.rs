@@ -44,7 +44,7 @@ pub fn build_ask_mod_modal<'a>() -> CreateModal<'a> {
     .required(true);
 
     CreateModal::new(MODAL_OPEN, "Ask a Mod").components(vec![
-        modal_note("Submitting creates a **private Discord thread** visible only to you and server moderators."),
+        modal_note("You and moderators can use this **private thread**. The staff dashboard keeps the transcript after closure until erasure. When the bot receives a deletion for a thread reply, it removes that reply’s text and attachment links. To erase the original inquiry, use Privacy Settings."),
         modal_select_menu("Topic", "Helps route your question to the right moderator.", topic_menu),
         modal_text_input_with_min(
             "Subject",

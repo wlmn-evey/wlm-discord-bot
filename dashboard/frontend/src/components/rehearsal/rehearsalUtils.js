@@ -71,6 +71,19 @@ export function getActionTypeMeta(actionType) {
   );
 }
 
+export function orderedStagedActions(actions) {
+  const rank = (action) => {
+    if (action.action_type === 'create_category' && Array.isArray(action.payload?.staff_role_ids) &&
+        action.payload.staff_role_ids.some((id) => String(id).startsWith('staged:'))) {
+      return getActionTypeMeta('create_role').order + 0.5;
+    }
+    return getActionTypeMeta(action.action_type).order;
+  };
+  return [...(Array.isArray(actions) ? actions : [])].sort((a, b) =>
+    rank(a) - rank(b) || String(a.created_at || '').localeCompare(String(b.created_at || ''))
+  );
+}
+
 export function normalizeReadinessStatus(status) {
   const key = String(status || '').toLowerCase();
   if (key === 'pass' || key === 'ok' || key === 'ready') {
@@ -105,6 +118,18 @@ export function normalizeReadinessStatus(status) {
   };
 }
 
+export function stagedRecoveryMessage(action) {
+  if (action.status === 'applying' || action.status === 'needs_review') {
+    return action.error_message || 'Delivery is unconfirmed. Check Discord before removing this item or staging it again.';
+  }
+  if (action.status === 'binding' || (action.status === 'failed' && action.applied_resource_id)) {
+    return [action.error_message, `Go Live will retry using Discord resource ${action.applied_resource_id}.`]
+      .filter(Boolean).join(' ');
+  }
+  if (action.status === 'failed') return action.error_message || 'This step failed. Correct the issue and retry Go Live.';
+  return null;
+}
+
 export function normalizeGoLiveStepStatus(status) {
   const key = String(status || '').toLowerCase();
   if (key === 'applied' || key === 'created' || key === 'ok') {
@@ -119,6 +144,13 @@ export function normalizeGoLiveStepStatus(status) {
       key: 'reused_existing',
       label: 'Reused Existing',
       badgeClass: 'bg-sky-bg text-sky-ink border-sky-border',
+    };
+  }
+  if (key === 'needs_review' || key === 'applying') {
+    return {
+      key: 'needs_review',
+      label: 'Check Discord',
+      badgeClass: 'bg-ochre-bg text-ochre-ink border-ochre-border',
     };
   }
   if (key === 'failed' || key === 'error') {

@@ -31,14 +31,14 @@ export const PAGE_GUIDES = {
       'Schedule Discord posts in advance, send daily birthday wishes in your server timezone, and view member profiles while keeping personal details private.',
     whatYouCanDo: [
       'Schedule Discord announcements for any Text or Announcement channel at least 1 minute in advance, with explicit mention controls and a live character count.',
-      'See which posts are waiting, sent, or failed (for example, if a channel was deleted) and reschedule or cancel them anytime.',
-      'Set your server timezone, daily birthday post hour, channel, and greeting message, or run today’s birthday check on demand without duplicate posts.',
+      'Check delivery status and edit or cancel pending posts before delivery starts.',
+      'Set the time zone, posting hour, destination channel and greeting. Posting manually can mention members immediately, even in Rehearsal Mode.',
       'Search member profiles by display name or Discord user ID. Personal details stay hidden in the list and only appear when you inspect one member.',
     ],
     safetyNotes: [
       'Scheduled announcements default to No Mentions so accidental @everyone pings never happen unless an admin explicitly chooses them.',
       'Daily birthday posts honor each member’s birthday opt-out, verify current server membership, celebrate Feb 29 birthdays on Feb 28 in non-leap years, and ensure nobody is announced twice on the same day.',
-      'Member profiles are private in Discord via /profile and are fully included in self-service data exports and deletion.',
+      'Only the member can edit their profile. Moderators and admins can inspect saved personal details, including birthdays, unless the member has paused profile sharing.',
     ],
     discordCommands: [
       { cmd: '/profile view', desc: 'Privately view your saved community profile and birthday opt-out status' },
@@ -117,12 +117,12 @@ export const PAGE_GUIDES = {
     tagline: 'Give members a simple way to ask moderators a question in a private Discord thread.',
     whatYouCanDo: [
       'View all active private threads in one list, spot questions waiting on a staff reply, and coordinate claims across moderators.',
-      'Open any thread to read the live Discord transcript (including edits, attachments, and deleted messages) and send replies directly from the dashboard.',
-      'Mark threads Resolved or Closed (automatically locking and archiving the private thread in Discord) or reopen archived threads anytime.',
+      'Read transcripts and reply from the dashboard. Once the bot receives a Discord deletion, only a deletion marker remains in place of the message text and attachment links.',
+      'Mark threads Resolved or Closed (automatically locking and archiving the private thread in Discord) or reopen archived threads that have not been erased.',
     ],
     safetyNotes: [
       'Ask a Mod threads are private between the member and server moderators. Welcome Wagon volunteers cannot view Ask a Mod threads.',
-      'Staff-only internal notes stay strictly inside this dashboard and are never posted to the Discord thread or DMs.',
+      'Internal notes stay out of Discord. Replies and panel posts can reach Discord even in Rehearsal Mode.',
       'Remember to choose a Private Thread Host Channel in Settings & Panel and confirm the bot has Create Private Threads and Manage Threads permissions there.',
     ],
     discordCommands: [
@@ -405,11 +405,11 @@ export const PAGE_GUIDES = {
     whatYouCanDo: [
       'Review every staged category, role, channel, and starter panel in Staged Plan, inspect its planned permission overwrites, and remove or clear items anytime.',
       'Use Simulator to dry-run server-wide Pronoun Enforcement, Missed-Join Reconciliation, and Welcome Wagon sweeps, or test individual personas and real members across five scenarios.',
-      'Open Shadow Log to see what automated bot handlers would have done during live traffic while Rehearsal Mode kept Discord untouched.',
+      'Open Shadow Log to review the automatic actions that Rehearsal Mode simulated during live activity.',
       'Check preflight readiness in Go Live, choose which staged items and grandfathering options to apply, and confirm once to execute everything in dependency order.',
     ],
     safetyNotes: [
-      'While Rehearsal Mode is active, the bot makes zero Discord role edits, channel changes, deletions, or member DMs.',
+      'Rehearsal simulates automatic onboarding checks and AutoMod. Dashboard member removals, timeouts, warnings and direct role edits are paused. Slash commands and other staff tools can still act on Discord. Use the sandbox for fully simulated staff actions.',
       'Go Live executes staged resources in strict order (categories, roles, channels, then panels), reuses matching existing channels or roles cleanly instead of duplicating them, and leaves Rehearsal Mode active if any step fails.',
       'Turning on the Instant Grandfathering Cutoff protects all existing non-staff members in the database with zero Discord API calls.',
     ],

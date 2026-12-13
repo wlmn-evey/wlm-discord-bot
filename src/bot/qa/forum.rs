@@ -92,7 +92,7 @@ pub fn forum_tag_patch_lock(forum_channel_id: u64) -> Arc<Mutex<()>> {
         .clone()
 }
 
-fn question_forum_sync_lock(guild_id: u64, question_id: i64) -> Arc<Mutex<()>> {
+pub(crate) fn question_forum_sync_lock(guild_id: u64, question_id: i64) -> Arc<Mutex<()>> {
     if QUESTION_FORUM_SYNC_LOCKS.len() > 2_000 {
         QUESTION_FORUM_SYNC_LOCKS.retain(|_, lock| Arc::strong_count(lock) > 1);
     }
@@ -102,7 +102,7 @@ fn question_forum_sync_lock(guild_id: u64, question_id: i64) -> Arc<Mutex<()>> {
         .clone()
 }
 
-fn answer_forum_sync_lock(guild_id: u64, answer_id: i64) -> Arc<Mutex<()>> {
+pub(crate) fn answer_forum_sync_lock(guild_id: u64, answer_id: i64) -> Arc<Mutex<()>> {
     if ANSWER_FORUM_SYNC_LOCKS.len() > 2_000 {
         ANSWER_FORUM_SYNC_LOCKS.retain(|_, lock| Arc::strong_count(lock) > 1);
     }
@@ -113,14 +113,14 @@ fn answer_forum_sync_lock(guild_id: u64, answer_id: i64) -> Arc<Mutex<()>> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChannelGuildStatus {
+pub(crate) enum ChannelGuildStatus {
     MatchesGuild,
     DifferentGuild,
     NotFound,
     TransientError,
 }
 
-fn is_discord_not_found(err: &serenity::Error) -> bool {
+pub(crate) fn is_discord_not_found(err: &serenity::Error) -> bool {
     match err {
         serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp)) => {
             resp.status_code == serenity::http::StatusCode::NOT_FOUND
@@ -133,7 +133,7 @@ fn is_discord_not_found(err: &serenity::Error) -> bool {
     }
 }
 
-fn is_thread_archived_error(err: &serenity::Error) -> bool {
+pub(crate) fn is_thread_archived_error(err: &serenity::Error) -> bool {
     matches!(
         err,
         serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp))
@@ -141,7 +141,7 @@ fn is_thread_archived_error(err: &serenity::Error) -> bool {
     )
 }
 
-async fn inspect_channel_guild_status(
+pub(crate) async fn inspect_channel_guild_status(
     http: &serenity::Http,
     cache: Option<&serenity::Cache>,
     guild_id: u64,
@@ -656,6 +656,7 @@ pub async fn sync_question_forum_post_checked(
     let question = qa::get_question(pool, guild_id, question_id)
         .await
         .map_err(|err| QaForumSyncError::Database(err.to_string()))?
+        .filter(|question| question.author_id > 0)
         .ok_or(QaForumSyncError::QuestionNotFound)?;
     let settings = qa::get_settings(pool, guild_id)
         .await
@@ -1011,7 +1012,7 @@ pub async fn sync_answer_forum_message(
     let _sync_guard = sync_lock.lock().await;
 
     let answer = qa::get_answer(pool, guild_id, answer_id).await.ok()??;
-    if answer.status != "approved" {
+    if answer.author_id <= 0 || answer.status != "approved" {
         return None;
     }
     // Direct Forum text replies are authored directly by members inside the thread;

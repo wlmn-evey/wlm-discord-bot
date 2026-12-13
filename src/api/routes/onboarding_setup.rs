@@ -1,6 +1,5 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::Json;
@@ -8,7 +7,6 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use dashmap::DashMap;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serenity::builder::{CreateChannel, CreateForumTag, EditRole};
@@ -20,7 +18,6 @@ use serenity::model::guild::{GuildMemberFlags, Role};
 use serenity::model::id::{ChannelId, EmojiId, GuildId, RoleId, UserId};
 use serenity::model::permissions::Permissions;
 use serenity::small_fixed_array::FixedString;
-use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::api::auth::{
@@ -43,11 +40,13 @@ use crate::db::donations::DonationSettingsUpdate;
 use crate::db::goose::UpdateGooseSettings;
 use crate::db::guilds::ResolvedGuildConfig;
 use crate::db::onboarding::OnboardingError;
-use crate::db::onboarding::backfill::{NewBackfillJob, OnboardingBackfillJobRow};
+use crate::db::onboarding::backfill::{
+    self, BackfillTarget, GrantOutcome, NewBackfillJob, OnboardingBackfillJobRow,
+};
 use crate::db::onboarding::checkins::UpdateCheckinSettingsInput;
 use crate::db::qa::settings::QaSettingsUpdate;
 use crate::db::suggestions::settings::SuggestionSettingsUpdate;
-use crate::serde_snowflake::{from_db_id, parse_snowflake, truncate_chars};
+use crate::serde_snowflake::{from_db_id, parse_snowflake};
 use crate::state::AppState;
 
 use super::audit_log::staff_audit_entry;
@@ -65,13 +64,6 @@ use super::roles_studio::{
     validate_role_name,
 };
 use super::{internal_db_error, parse_optional_snowflake};
-
-/// In-memory cancellation registry for active per-guild onboarding role backfill jobs.
-static ACTIVE_BACKFILL_TOKENS: OnceLock<DashMap<String, CancellationToken>> = OnceLock::new();
-
-fn active_backfill_tokens() -> &'static DashMap<String, CancellationToken> {
-    ACTIVE_BACKFILL_TOKENS.get_or_init(DashMap::new)
-}
 
 // ── Shared Types ──────────────────────────────────────────────────────────────
 
@@ -1937,6 +1929,50 @@ pub(crate) struct LiveOnboardingGuildContext {
     pub(crate) role_member_counts: HashMap<u64, u64>,
 }
 
+/// Validate a role before binding it to a slot that can grant it automatically.
+pub(crate) fn validate_onboarding_role_binding(
+    ctx: &LiveOnboardingGuildContext,
+    role: &Role,
+    gcfg: &ResolvedGuildConfig,
+) -> Result<(), ApiError> {
+    crate::bot::approval::validate_onboarding_role_attrs(
+        ctx.guild_id.get(),
+        role.id.get(),
+        role.managed(),
+        role.permissions,
+        role.position,
+        ctx.bot_top_rank,
+        gcfg,
+    )
+    .map_err(|reason| ApiError::new(StatusCode::BAD_REQUEST, reason))?;
+
+    if !ctx
+        .bot_guild_perms
+        .intersects(Permissions::ADMINISTRATOR | Permissions::MANAGE_ROLES)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "The bot needs Manage Roles to assign onboarding roles.",
+        ));
+    }
+    if ctx.actor_is_guild_owner || ctx.actor_is_bot_owner || ctx.actor_is_local_bypass {
+        return Ok(());
+    }
+    let perms = ctx.actor_guild_perms.unwrap_or_else(Permissions::empty);
+    if !perms.intersects(Permissions::ADMINISTRATOR | Permissions::MANAGE_ROLES)
+        || (!perms.administrator() && !perms.contains(role.permissions))
+        || ctx
+            .actor_top_rank
+            .is_none_or(|rank| rank <= (role.position, Reverse(role.id.get())))
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "You need Manage Roles and authority over this role to bind it for automatic assignment.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn load_live_onboarding_context(
     state: &AppState,
     gid: u64,
@@ -2763,7 +2799,7 @@ pub(crate) fn verify_channel_overwrite_guards(
 }
 
 /// Shared starter-panel poster used by both inline onboarding provisioning and Rehearsal Go-Live.
-/// Returns `Ok(true)` when a recognized panel was posted, `Ok(false)` when `purpose` has no
+/// Returns the posted message ID, `Ok(None)` when `purpose` has no
 /// interactive starter panel, or `Err(reason)` if Discord rejected posting.
 pub(crate) async fn post_starter_panel_for_purpose(
     http: &serenity::http::Http,
@@ -2772,47 +2808,42 @@ pub(crate) async fn post_starter_panel_for_purpose(
     guild_name: &str,
     channel_id: ChannelId,
     purpose: &str,
-) -> Result<bool, String> {
+) -> anyhow::Result<Option<u64>> {
     let gcfg = state.guild_config(gid).await;
     match purpose.trim().to_ascii_lowercase().as_str() {
         "waiting_room" | "approval_waiting_room_channel_id" => {
             let format_hint = gcfg.pronoun_format_hint.clone();
             post_waiting_room_panel(http, channel_id.widen(), guild_name, format_hint.as_deref())
                 .await
-                .map(|_| true)
-                .map_err(|e| e.to_string())
+                .map_err(|e| anyhow::Error::from(*e))
+                .map(|message| Some(message.id.get()))
         }
         "qa_forum" | "qa_helper" | "qa_panel" | "qa_default_forum_channel_id" => {
             post_qa_hub_panel(http, state, gid, channel_id)
                 .await
-                .map(|_| true)
-                .map_err(|e| e.to_string())
+                .map(|message| Some(message.id.get()))
         }
         "suggestion_board" | "suggestion_panel" | "suggestion_board_channel_id" => {
             post_suggestion_hub_panel(http, state, gid, channel_id)
                 .await
-                .map(|_| true)
-                .map_err(|e| e.to_string())
+                .map(|message| Some(message.id.get()))
         }
         "ask_mod_parent" | "ask_mod_panel" | "ask_mod_parent_channel_id" => {
             post_ask_mod_hub_panel(http, state, gid, channel_id)
                 .await
-                .map(|_| true)
-                .map_err(|e| e.to_string())
+                .map(|message| Some(message.id.get()))
         }
         "roles_panel" | "self_roles" => {
             post_roles_panel(http, &state.pool, gid, channel_id, guild_name, None, None)
                 .await
-                .map(|_| true)
-                .map_err(|e| e.to_string())
+                .map(|message| Some(message.id.get()))
         }
         "census_panel" | "census" => {
             post_census_panel(http, &state.pool, gid, channel_id, guild_name)
                 .await
-                .map(|_| true)
-                .map_err(|e| e.to_string())
+                .map(|message| Some(message.id.get()))
         }
-        _ => Ok(false),
+        _ => Ok(None),
     }
 }
 
@@ -3327,7 +3358,7 @@ pub async fn provision_channel_api(
         .await
         {
             Ok(posted) => {
-                panel_posted = posted;
+                panel_posted = posted.is_some();
             }
             Err(err) => {
                 warn!(guild_id = gid, channel_id = created.id.get(), error = %err, "Failed posting starter panel in provisioned channel");
@@ -3577,10 +3608,23 @@ pub async fn provision_role_api(
         .as_ref()
         .and_then(|param| param.resolve(default_setting));
     let mut bound_setting: Option<String> = None;
-    if let Some(setting_key) = target_setting
-        && bind_role_to_setting(&state, gid, setting_key, created.id.get()).await?
-    {
-        bound_setting = Some(setting_key.to_string());
+    if let Some(setting_key) = target_setting {
+        let onboarding_grant = matches!(
+            setting_key,
+            "approval_unapproved_role_id"
+                | "approval_member_role_id"
+                | "welcome_new_in_town_role_id"
+        );
+        if onboarding_grant
+            && let Err(err) = validate_onboarding_role_binding(&ctx, &created, &gcfg)
+        {
+            position_warning = Some(format!(
+                "Role created but not bound to onboarding. {}",
+                err.message
+            ));
+        } else if bind_role_to_setting(&state, gid, setting_key, created.id.get()).await? {
+            bound_setting = Some(setting_key.to_string());
+        }
     }
 
     let role_meta_gcfg = if bound_setting.is_some() {
@@ -3845,6 +3889,14 @@ async fn compute_grandfather_plan(
         }
     }
 
+    if mode == "grant_member_role" && guild.members.len() < guild.member_count.get() as usize {
+        plan.hierarchy_ok = false;
+        plan.hierarchy_warning = Some(format!(
+            "Only {} of {} members are loaded. Refresh before granting roles.",
+            guild.members.len(),
+            guild.member_count.get()
+        ));
+    }
     plan.affected_user_ids.sort_unstable();
     plan
 }
@@ -3945,6 +3997,8 @@ pub(crate) async fn execute_instant_grandfather_cutoff(
     cutoff_before: Option<&str>,
     exclude_unapproved: bool,
     policy: &str,
+    disable_rehearsal: bool,
+    complete_setup: bool,
 ) -> Result<InstantCutoffOutcome, ApiError> {
     let (cutoff_dt, cutoff_iso) = parse_cutoff_or_now(cutoff_before)?;
     let gcfg = state.guild_config(gid).await;
@@ -3960,22 +4014,15 @@ pub(crate) async fn execute_instant_grandfather_cutoff(
     )
     .await;
 
-    db::settings::set_approval_grandfather_cutoff(
+    let marked = db::onboarding::backfill::commit_handoff(
         &state.pool,
         gid,
-        Some(&cutoff_iso),
-        Some(policy),
+        Some((&cutoff_iso, policy, &plan.affected_user_ids)),
+        disable_rehearsal,
+        complete_setup,
     )
     .await
-    .map_err(|err| internal_db_error("set_approval_grandfather_cutoff", err))?;
-
-    let marked = db::onboarding::backfill::bulk_mark_users_approved(
-        &state.pool,
-        gid,
-        &plan.affected_user_ids,
-    )
-    .await
-    .map_err(|err| internal_db_error("bulk_mark_users_approved", err))?;
+    .map_err(|err| internal_db_error("commit_onboarding_cutoff", err))?;
 
     state.invalidate_guild_config(gid);
 
@@ -4051,6 +4098,8 @@ pub async fn execute_onboarding_grandfather_api(
             payload.cutoff_before.as_deref(),
             payload.exclude_unapproved,
             policy,
+            false,
+            false,
         )
         .await?;
 
@@ -4075,6 +4124,7 @@ pub async fn execute_onboarding_grandfather_api(
         ));
     }
 
+    super::require_live_member_actions(&state, gid).await?;
     let (cutoff_dt, cutoff_iso) = parse_cutoff_or_now(payload.cutoff_before.as_deref())?;
     let gcfg = state.guild_config(gid).await;
 
@@ -4091,7 +4141,7 @@ pub async fn execute_onboarding_grandfather_api(
     .await;
 
     // mode == "grant_member_role"
-    let Some(handle) = state.discord_handle().await else {
+    if state.discord_handle().await.is_none() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "Discord bot must be connected to backfill member roles.",
@@ -4113,16 +4163,15 @@ pub async fn execute_onboarding_grandfather_api(
         ));
     }
 
-    // Persist grandfather cutoff + policy right away so hourly enforcement respects it immediately.
-    db::settings::set_approval_grandfather_cutoff(
-        &state.pool,
-        gid,
-        Some(&cutoff_iso),
-        Some(policy),
-    )
-    .await
-    .map_err(|err| internal_db_error("set_approval_grandfather_cutoff", err))?;
-    state.invalidate_guild_config(gid);
+    let ctx = load_live_onboarding_context(&state, gid, &staff).await?;
+    let role = ctx.roles.get(&RoleId::new(target_role_id)).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "The selected backfill role is unavailable.",
+        )
+    })?;
+    validate_onboarding_role_binding(&ctx, role, &gcfg)?;
+    drop(ctx);
 
     let job_id = format!(
         "bf_{:016x}{:016x}",
@@ -4130,7 +4179,7 @@ pub async fn execute_onboarding_grandfather_api(
         rand::random::<u64>()
     );
     let total_targets = i32::try_from(plan.affected_user_ids.len()).unwrap_or(i32::MAX);
-    let created_job = db::onboarding::backfill::create_job(
+    let created_job = backfill::enqueue_backfill(
         &state.pool,
         &NewBackfillJob {
             id: &job_id,
@@ -4141,6 +4190,10 @@ pub async fn execute_onboarding_grandfather_api(
             total_targets,
             created_by: Some(&staff.user_id),
         },
+        policy,
+        &plan.affected_user_ids,
+        payload.exclude_unapproved,
+        unapproved_role_override,
     )
     .await
     .map_err(|err| match err {
@@ -4150,140 +4203,7 @@ pub async fn execute_onboarding_grandfather_api(
         other => internal_db_error("backfill::create_job", other),
     })?;
 
-    let cancel_token = state.shutdown.child_token();
-    active_backfill_tokens().insert(job_id.clone(), cancel_token.clone());
-
-    let state_bg = state.clone();
-    let job_id_bg = job_id.clone();
-    let targets_bg = plan.affected_user_ids;
-    let role_name_bg = plan
-        .target_role_name
-        .unwrap_or_else(|| format!("Role {target_role_id}"));
-    let actor_name_bg = staff.username.clone();
-    let mod_log_channel_id = gcfg.mod_log_channel_id;
-
-    tokio::spawn(async move {
-        let audit_reason = crate::bot::automod::clamp_discord_audit_reason(
-            &format!("Existing-server onboarding backfill started by {actor_name_bg}."),
-            512,
-        );
-        let guild_id = GuildId::new(gid);
-        let role_id = RoleId::new(target_role_id);
-
-        let mut processed = 0i32;
-        let mut succeeded = 0i32;
-        let mut skipped = 0i32;
-        let mut failed = 0i32;
-        let mut last_error: Option<String> = None;
-        let mut approved_chunk: Vec<u64> = Vec::with_capacity(20);
-        let mut cancelled = false;
-
-        for uid in targets_bg {
-            if cancel_token.is_cancelled() {
-                cancelled = true;
-                break;
-            }
-            match handle
-                .http
-                .add_member_role(guild_id, UserId::new(uid), role_id, Some(&audit_reason))
-                .await
-            {
-                Ok(()) => {
-                    succeeded += 1;
-                    approved_chunk.push(uid);
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    if msg.contains("Unknown Member") || msg.contains("10007") {
-                        skipped += 1;
-                    } else {
-                        failed += 1;
-                        last_error = Some(truncate_chars(&msg, 240));
-                    }
-                }
-            }
-            processed += 1;
-
-            if approved_chunk.len() >= 10 {
-                let _ = db::onboarding::backfill::bulk_mark_users_approved(
-                    &state_bg.pool,
-                    gid,
-                    &approved_chunk,
-                )
-                .await;
-                approved_chunk.clear();
-            }
-            if processed % 10 == 0 {
-                let _ = db::onboarding::backfill::update_job_progress(
-                    &state_bg.pool,
-                    &job_id_bg,
-                    processed,
-                    succeeded,
-                    skipped,
-                    failed,
-                    last_error.as_deref(),
-                )
-                .await;
-            }
-
-            // Gentle pacing (~1.3 req/sec) to avoid starving guild rate-limit buckets.
-            tokio::select! {
-                _ = cancel_token.cancelled() => {
-                    cancelled = true;
-                    break;
-                }
-                _ = tokio::time::sleep(Duration::from_millis(750)) => {}
-            }
-        }
-
-        if !approved_chunk.is_empty() {
-            let _ = db::onboarding::backfill::bulk_mark_users_approved(
-                &state_bg.pool,
-                gid,
-                &approved_chunk,
-            )
-            .await;
-        }
-
-        let final_status = if cancelled { "cancelled" } else { "completed" };
-        let _ = db::onboarding::backfill::finish_job(
-            &state_bg.pool,
-            &job_id_bg,
-            final_status,
-            processed,
-            succeeded,
-            skipped,
-            failed,
-            last_error.as_deref(),
-        )
-        .await;
-        active_backfill_tokens().remove(&job_id_bg);
-
-        if mod_log_channel_id.is_some() {
-            let title = if cancelled {
-                "Onboarding Member Role Backfill Cancelled"
-            } else {
-                "Onboarding Member Role Backfill Complete"
-            };
-            let card = ModLogCard::new(
-                title,
-                if cancelled {
-                    Colour::ORANGE
-                } else {
-                    Colour::DARK_GREEN
-                },
-            )
-            .field("Role", format!("@{role_name_bg}"))
-            .field("Started By", actor_name_bg)
-            .field(
-                "Summary",
-                format!(
-                    "Processed {processed} members: {succeeded} granted, {skipped} skipped, {failed} failed."
-                ),
-            );
-            send_mod_log_v2(&handle.http, &state_bg, guild_id, card).await;
-        }
-    });
+    state.invalidate_guild_config(gid);
 
     db::admin_audit::record(
         &state.pool,
@@ -4321,6 +4241,185 @@ pub async fn execute_onboarding_grandfather_api(
     ))
 }
 
+/// Recover unfinished grants after restart. The queue owns the work, so the
+/// shutdown path only stops claiming new targets, never cancels a running job.
+pub fn spawn_onboarding_backfill_worker(state: AppState) {
+    state.clone().spawn_tracked(async move {
+        loop {
+            let delay = match process_backfill_target(&state).await {
+                Ok(true) => Duration::from_millis(750),
+                Ok(false) => Duration::from_secs(5),
+                Err(err) => {
+                    warn!(error=%err, "Could not persist onboarding progress. Pending grants will be reconciled.");
+                    Duration::from_secs(5)
+                }
+            };
+            tokio::select! {
+                _ = state.shutdown.cancelled() => break,
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+    });
+}
+
+async fn process_backfill_target(state: &AppState) -> Result<bool, OnboardingError> {
+    let Some(handle) = state.discord_handle().await else {
+        return Ok(false);
+    };
+    let finished = if let Some(target) = backfill::claim_target(&state.pool).await? {
+        let Some(outcome) = reconcile_backfill_target(state, &handle, &target).await? else {
+            // Transient Discord errors leave the lease to expire before retry.
+            return Ok(true);
+        };
+        backfill::record_target(&state.pool, &target, outcome).await?
+    } else {
+        let Some(job) = backfill::finish_empty_job(&state.pool).await? else {
+            return Ok(false);
+        };
+        Some(job)
+    };
+    if let Some(job) = finished {
+        let gid = job.guild_id as u64;
+        if state.guild_config(gid).await.mod_log_channel_id.is_some()
+            && super::require_live_member_actions(state, gid).await.is_ok()
+        {
+            let (title, color) = if job.failed > 0 {
+                (
+                    "Onboarding Member Role Backfill Needs Review",
+                    Colour::ORANGE,
+                )
+            } else {
+                (
+                    "Onboarding Member Role Backfill Complete",
+                    Colour::DARK_GREEN,
+                )
+            };
+            let card = ModLogCard::new(title, color)
+                .field("Role ID", job.role_id.to_string())
+                .field(
+                    "Started By",
+                    job.created_by.unwrap_or_else(|| "Unknown".into()),
+                )
+                .field(
+                    "Summary",
+                    format!(
+                        "Processed {} members. {} approved, {} skipped, {} failed.",
+                        job.processed, job.succeeded, job.skipped, job.failed
+                    ),
+                );
+            send_mod_log_v2(&handle.http, state, GuildId::new(gid), card).await;
+        }
+    }
+    Ok(true)
+}
+
+#[allow(deprecated)]
+async fn reconcile_backfill_target(
+    state: &AppState,
+    handle: &crate::state::DiscordHandle,
+    target: &BackfillTarget,
+) -> Result<Option<GrantOutcome>, OnboardingError> {
+    let gid = target.guild_id as u64;
+    let guild_id = GuildId::new(gid);
+    let uid = UserId::new(target.user_id as u64);
+    let role = RoleId::new(target.role_id as u64);
+    // A crash can follow Discord success but precede either local write. Read
+    // the current grant from Discord, even if the cache still has the old role.
+    let member = match handle.http.get_member(guild_id, uid).await {
+        Ok(member) => member,
+        Err(serenity::Error::Http(err))
+            if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+        {
+            return Ok(Some(GrantOutcome::Skipped));
+        }
+        Err(_) if target.attempts < 3 => return Ok(None),
+        Err(_) => {
+            return Ok(Some(GrantOutcome::Failed(
+                "Member lookup failed. Verify pending grants in Discord.",
+            )));
+        }
+    };
+    let cfg = db::guilds::load_resolved_guild_config(&state.pool, &state.config, gid).await?;
+    if !cfg.is_active
+        || member.user.bot()
+        || member.pending()
+        || member.flags.contains(GuildMemberFlags::IS_GUEST)
+    {
+        return Ok(Some(GrantOutcome::Skipped));
+    }
+    let cutoff = crate::bot::approval::parse_rfc3339_utc(target.cutoff_before.as_deref());
+    if member
+        .joined_at
+        .zip(cutoff)
+        .is_none_or(|(joined, cutoff)| joined.unix_timestamp() > cutoff.timestamp())
+    {
+        return Ok(Some(GrantOutcome::Skipped));
+    }
+    {
+        let Some(guild) = handle.cache.guild(guild_id) else {
+            return Ok(None);
+        };
+        let staff = guild.owner_id == uid
+            || is_staff_member(
+                &state.config,
+                &cfg,
+                uid.get(),
+                &member.roles,
+                guild.member_permissions(&member),
+            );
+        let excluded = target.exclude_unapproved
+            && member.roles.iter().any(|id| {
+                target.unapproved_role_id == Some(id.get() as i64)
+                    || cfg.approval_unapproved_role_id == Some(id.get())
+                    || cfg.restricted_role_ids.contains(&id.get())
+                    || guild
+                        .roles
+                        .get(id)
+                        .is_some_and(|r| crate::bot::approval::is_restricted_role_name(&r.name))
+            });
+        if staff || excluded {
+            return Ok(Some(GrantOutcome::Skipped));
+        }
+    }
+    if member.roles.contains(&role) {
+        return Ok(Some(GrantOutcome::Granted));
+    }
+    if target.role_confirmed
+        || target.cancelled
+        || !backfill::can_dispatch(&state.pool, target).await?
+    {
+        return Ok(Some(GrantOutcome::Skipped));
+    }
+    if db::rehearsal::guild_is_rehearsing(&state.pool, gid).await? {
+        backfill::cancel_job(&state.pool, gid, &target.job_id).await?;
+        return Ok(Some(GrantOutcome::Skipped));
+    }
+    if let Err(reason) =
+        crate::bot::approval::check_onboarding_grant(&handle.cache, guild_id, role, &cfg)
+    {
+        return Ok(Some(GrantOutcome::Failed(reason)));
+    }
+    if target.attempts > 3 {
+        return Ok(Some(GrantOutcome::Failed(
+            "Discord grant could not be confirmed. Review the member role.",
+        )));
+    }
+    let reason = format!("Existing-member onboarding backfill {}", target.job_id);
+    match handle
+        .http
+        .add_member_role(guild_id, uid, role, Some(&reason))
+        .await
+    {
+        Ok(()) => Ok(Some(GrantOutcome::Granted)),
+        Err(serenity::Error::Http(err))
+            if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+        {
+            Ok(Some(GrantOutcome::Skipped))
+        }
+        Err(_) => Ok(None), // Recheck Discord before retrying an uncertain delivery.
+    }
+}
+
 pub async fn get_onboarding_grandfather_job_api(
     AdminAuth(staff): AdminAuth,
     State(state): State<AppState>,
@@ -4354,17 +4453,19 @@ pub async fn cancel_onboarding_grandfather_job_api(
         .map_err(|err| internal_db_error("backfill::get_job", err))?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Backfill job not found."))?;
 
-    if let Some((_, token)) = active_backfill_tokens().remove(trimmed) {
-        token.cancel();
-    }
-
     let updated = db::onboarding::backfill::cancel_job(&state.pool, gid, trimmed)
         .await
         .map_err(|err| internal_db_error("backfill::cancel_job", err))?;
 
     let (cancelled, job) = match updated {
         Some(row) => (true, row),
-        None => (false, existing),
+        None => (
+            false,
+            backfill::get_job(&state.pool, gid, trimmed)
+                .await
+                .map_err(|err| internal_db_error("backfill::get_job", err))?
+                .unwrap_or(existing),
+        ),
     };
 
     if cancelled {
@@ -4410,15 +4511,23 @@ pub async fn complete_onboarding_setup_api(
         }
     };
 
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|err| internal_db_error("begin_onboarding_setup", err))?;
     if let Some(mode) = validated_mode {
-        db::settings::set_onboarding_mode(&state.pool, gid, mode)
+        db::settings::set_onboarding_mode(&mut *tx, gid, mode)
             .await
             .map_err(|err| internal_db_error("set_onboarding_mode", err))?;
     }
 
-    db::guilds::mark_setup_completed(&state.pool, gid)
+    db::guilds::mark_setup_completed(&mut *tx, gid)
         .await
         .map_err(|err| internal_db_error("mark_setup_completed", err))?;
+    tx.commit()
+        .await
+        .map_err(|err| internal_db_error("commit_onboarding_setup", err))?;
     state.invalidate_guild_config(gid);
 
     let refreshed = state.guild_config(gid).await;

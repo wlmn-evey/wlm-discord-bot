@@ -293,7 +293,9 @@ describe('discoveryUtils & dynamic resolveServerLabels', () => {
         patch.approval_member_role_id &&
         patch.approval_unapproved_role_id === patch.approval_member_role_id
     ).toBeFalsy();
-    expect(appliedFields.length).toBeGreaterThanOrEqual(2);
+    expect(patch.approval_unapproved_role_id).toBeUndefined();
+    expect(patch.approval_member_role_id).toBeUndefined();
+    expect(appliedFields.map((field) => field.key)).toEqual(['approval_waiting_room_channel_id']);
     expect(skippedWarnings.length).toBeGreaterThanOrEqual(1);
   });
 
@@ -398,8 +400,9 @@ describe('discoveryUtils & dynamic resolveServerLabels', () => {
     expect(sug.alreadyBoundId).toBe('202');
 
     // Also verifies buildAutoFillPatch flags unmanageable BE candidate when guildMeta is null
-    const { skippedWarnings } = buildAutoFillPatch(makeBaseForm(), discovery, null);
-    expect(skippedWarnings.some((w) => w.includes('sits above the bot role'))).toBe(true);
+    const { patch, skippedWarnings } = buildAutoFillPatch(makeBaseForm(), discovery, null);
+    expect(patch.approval_member_role_id).toBeUndefined();
+    expect(skippedWarnings.some((w) => w.includes('cannot be assigned by the bot'))).toBe(true);
   });
 
   it('normalizes backend OnboardingModuleReadinessDto payloads (issues, ready, xp/birthdays routes, filters core steps)', () => {
