@@ -1826,7 +1826,8 @@ impl AppState {
                     tomato_enabled: is_env_primary,
                     sam_enabled: is_env_primary,
                     organization_name: None,
-                    rehearsal_mode: false,
+                    // Suppress live side effects until the guild configuration is available.
+                    rehearsal_mode: true,
                     rehearsal_started_at: None,
                     rehearsal_ended_at: None,
                 })

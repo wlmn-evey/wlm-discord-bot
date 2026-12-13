@@ -493,6 +493,26 @@ async fn session_updates_pruning_and_unconditional_logout_cookie_clear() {
     .await
     .unwrap();
 
+    let hash = db::sessions::hash_session_token("sess-active");
+    db::sessions::upsert_session_guild_access(&pool, &hash, 321, false, true, false, true)
+        .await
+        .unwrap();
+    let tuple_id =
+        || {
+            sqlx::query_scalar::<_, String>(
+        "SELECT ctid::text FROM session_guild_access WHERE session_id = $1 AND guild_id = 321"
+    ).bind(&hash).fetch_one(&pool)
+        };
+    let original = tuple_id().await.unwrap();
+    db::sessions::upsert_session_guild_access(&pool, &hash, 321, false, true, false, true)
+        .await
+        .unwrap();
+    assert_eq!(tuple_id().await.unwrap(), original);
+    db::sessions::upsert_session_guild_access(&pool, &hash, 321, false, false, false, true)
+        .await
+        .unwrap();
+    assert_ne!(tuple_id().await.unwrap(), original);
+
     db::sessions::create_session(
         &pool,
         &NewSession {

@@ -1,7 +1,6 @@
 import React, {
   Suspense,
   lazy,
-  useContext,
   useState,
   useEffect,
   useLayoutEffect,
@@ -14,7 +13,6 @@ import {
   Route,
   Navigate,
   Link,
-  UNSAFE_NavigationContext,
   useLocation,
   useNavigate,
   useParams,
@@ -38,6 +36,7 @@ import ModalPortal from './components/ModalPortal';
 import RehearsalBanner from './components/rehearsal/RehearsalBanner';
 import { hasOpenModal, useModalEscape } from './components/modalStack';
 import { useFocusTrap } from './hooks/useFocusTrap';
+import { resolveTargetPathname, useDirtyNavigationBlocker } from './hooks/useDirtyNavigationBlocker';
 import { useToast } from './context/ToastContext';
 import { ToastProvider } from './context/ToastProvider';
 import { PreferencesProvider } from './context/PreferencesProvider';
@@ -49,7 +48,7 @@ import { useDossier } from './context/DossierContext';
 import { DossierProvider } from './context/DossierProvider';
 import { PAGE_TITLES, findNavMeta } from './navigation';
 import { apiFetch, apiUrl, setActiveGuildId, setUnauthorizedHandler } from './api';
-import { SANDBOX_GUILD_ID, SANDBOX_USER, isSandboxGuildId } from './sandbox';
+import { SANDBOX_GUILD_ID, SANDBOX_USER, isSandboxGuildId } from './sandbox/constants';
 
 const Sidebar = lazy(() => import('./components/Sidebar'));
 const Header = lazy(() => import('./components/Header'));
@@ -184,22 +183,6 @@ function buildStaffLoginHref(pathname, search = '') {
   return apiUrl('/api/auth/login');
 }
 
-function resolveTargetPathname(to, currentPathname) {
-  if (typeof to === 'string') {
-    if (!to) return currentPathname;
-    try {
-      const base = new URL(currentPathname || '/', 'http://localhost');
-      return new URL(to, base).pathname.replace(/\/+$/, '') || '/';
-    } catch {
-      return to.split(/[?#]/)[0].replace(/\/+$/, '') || '/';
-    }
-  }
-  if (to && typeof to === 'object' && typeof to.pathname === 'string') {
-    return to.pathname.replace(/\/+$/, '') || '/';
-  }
-  return currentPathname;
-}
-
 function useQuickJumpShortcut(onOpen, isQuickJumpOpen = false) {
   useEffect(() => {
     const onKeyDown = (e) => {
@@ -214,108 +197,6 @@ function useQuickJumpShortcut(onOpen, isQuickJumpOpen = false) {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onOpen, isQuickJumpOpen]);
-}
-
-function useDirtyNavigationBlocker(isDirty, location, onBlock, bypassGuardRef) {
-  const navCtx = useContext(UNSAFE_NavigationContext);
-  const navigator = navCtx?.navigator;
-  const onBlockRef = useRef(onBlock);
-  onBlockRef.current = onBlock;
-
-  const currentPathname = (location.pathname || '/').replace(/\/+$/, '') || '/';
-  const currentFullUrl = `${location.pathname}${location.search || ''}${location.hash || ''}`;
-  const lastHistoryStateRef = useRef(
-    typeof window !== 'undefined' ? window.history.state : null
-  );
-
-  useEffect(() => {
-    if (typeof window !== 'undefined') {
-      lastHistoryStateRef.current = window.history.state;
-    }
-  }, [location.pathname, location.search, location.hash]);
-
-  useEffect(() => {
-    if (!isDirty || !navigator) return undefined;
-
-    const origPush = typeof navigator.push === 'function' ? navigator.push : null;
-    const origReplace = typeof navigator.replace === 'function' ? navigator.replace : null;
-    const origGo = typeof navigator.go === 'function' ? navigator.go : null;
-
-    if (origPush) {
-      navigator.push = function guardedPush(to, state, opts) {
-        if (bypassGuardRef.current) {
-          return origPush.call(navigator, to, state, opts);
-        }
-        const nextPath = resolveTargetPathname(to, currentPathname);
-        if (nextPath === currentPathname) {
-          return origPush.call(navigator, to, state, opts);
-        }
-        onBlockRef.current({
-          run: () => origPush.call(navigator, to, state, opts),
-        });
-        return undefined;
-      };
-    }
-
-    if (origReplace) {
-      navigator.replace = function guardedReplace(to, state, opts) {
-        if (bypassGuardRef.current) {
-          return origReplace.call(navigator, to, state, opts);
-        }
-        const nextPath = resolveTargetPathname(to, currentPathname);
-        if (nextPath === currentPathname) {
-          return origReplace.call(navigator, to, state, opts);
-        }
-        onBlockRef.current({
-          run: () => origReplace.call(navigator, to, state, opts),
-        });
-        return undefined;
-      };
-    }
-
-    if (origGo) {
-      navigator.go = function guardedGo(delta) {
-        if (bypassGuardRef.current || delta === 0) {
-          return origGo.call(navigator, delta);
-        }
-        onBlockRef.current({
-          run: () => origGo.call(navigator, delta),
-        });
-        return undefined;
-      };
-    }
-
-    const handlePopState = (e) => {
-      if (bypassGuardRef.current) return;
-      const nextPath = (window.location.pathname || '/').replace(/\/+$/, '') || '/';
-      if (nextPath === currentPathname) return;
-      const targetUrl = `${window.location.pathname}${window.location.search || ''}${window.location.hash || ''}`;
-      e.stopImmediatePropagation();
-      try {
-        window.history.pushState(lastHistoryStateRef.current, '', currentFullUrl);
-      } catch {
-        // Ignore restricted history API contexts
-      }
-      onBlockRef.current({
-        run: () => {
-          if (origReplace) {
-            origReplace.call(navigator, targetUrl);
-          } else if (origPush) {
-            origPush.call(navigator, targetUrl);
-          }
-        },
-      });
-    };
-
-    window.addEventListener('popstate', handlePopState, true);
-
-    return () => {
-      window.removeEventListener('popstate', handlePopState, true);
-      if (origPush) navigator.push = origPush;
-      if (origReplace) navigator.replace = origReplace;
-      if (origGo) navigator.go = origGo;
-    };
-  }, [isDirty, navigator, currentPathname, currentFullUrl, bypassGuardRef]);
 }
 
 function SessionReauthModal({ open, detail, loginHref, onRecovered, onSignOutToLogin }) {
@@ -476,6 +357,20 @@ function SessionReauthModal({ open, detail, loginHref, onRecovered, onSignOutToL
   );
 }
 
+function usePageStart(mainRef, pathname) {
+  const lastPath = useRef(pathname);
+  useEffect(() => {
+    const changed = lastPath.current !== pathname;
+    lastPath.current = pathname;
+    const main = mainRef.current;
+    if (!main) return;
+    main.scrollTop = 0;
+    if (changed && !main.contains(document.activeElement) && !document.querySelector('[aria-modal="true"]')) {
+      main.focus({ preventScroll: true });
+    }
+  }, [mainRef, pathname]);
+}
+
 function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentSection, children }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
@@ -487,11 +382,7 @@ function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentS
   const toggleQuickJump = useCallback(() => setQuickJumpOpen((v) => !v), []);
   useQuickJumpShortcut(toggleQuickJump, quickJumpOpen);
 
-  useEffect(() => {
-    if (mainRef.current) {
-      mainRef.current.scrollTop = 0;
-    }
-  }, [location.pathname]);
+  usePageStart(mainRef, location.pathname);
 
   const openSessions = status?.auth_required ? () => setSessionsOpen(true) : null;
 
@@ -536,7 +427,7 @@ function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentS
             The bot is currently reconnecting to Discord. Live server actions will wait until it returns online.
           </div>
         )}
-        <main ref={mainRef} id="main-content" className="flex-1 overflow-y-auto">
+        <main ref={mainRef} id="main-content" tabIndex={-1} className="flex-1 min-w-0 overflow-y-auto">
           <ErrorBoundary
             key={location.pathname}
             variant="section"
@@ -583,9 +474,7 @@ function GuildScopedInner({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
   const [sessionsOpen, setSessionsOpen] = useState(false);
-  const [hasUnsavedConfig, setHasUnsavedConfig] = useState(false);
-  const [hasUnsavedRoles, setHasUnsavedRoles] = useState(false);
-  const [hasUnsavedChannels, setHasUnsavedChannels] = useState(false);
+  const [dirtyPath, setDirtyPath] = useState(null);
   const [pendingNav, setPendingNav] = useState(null);
   const bypassGuardRef = useRef(false);
   const mainRef = useRef(null);
@@ -599,11 +488,7 @@ function GuildScopedInner({
   const toggleQuickJump = useCallback(() => setQuickJumpOpen((v) => !v), []);
   useQuickJumpShortcut(toggleQuickJump, quickJumpOpen);
 
-  useEffect(() => {
-    if (mainRef.current) {
-      mainRef.current.scrollTop = 0;
-    }
-  }, [location.pathname]);
+  usePageStart(mainRef, location.pathname);
 
   const openSessions = status?.auth_required ? () => setSessionsOpen(true) : null;
 
@@ -623,21 +508,21 @@ function GuildScopedInner({
     const section = PAGE_TITLES[subPath] || 'Dashboard';
     const label = activeGuild?.name || guildName || 'Staff Console';
     document.title = `${section} · ${label}`;
-    if (subPath !== '/configuration') {
-      setHasUnsavedConfig(false);
-    }
-    if (subPath !== '/roles-permissions') {
-      setHasUnsavedRoles(false);
-    }
-    if (subPath !== '/channels') {
-      setHasUnsavedChannels(false);
-    }
   }, [subPath, activeGuild?.name, guildName]);
 
-  const isDirty =
-    (hasUnsavedConfig && subPath === '/configuration') ||
-    (hasUnsavedRoles && subPath === '/roles-permissions') ||
-    (hasUnsavedChannels && subPath === '/channels');
+  // Only the current editor can clear its draft, even if a previous page
+  // finishes unmounting while a new lazy route is becoming active.
+  const { pathname } = location;
+  const handleDirtyChange = useCallback((dirty) => {
+    setDirtyPath((previous) => {
+      if (dirty) return pathname;
+      return previous === pathname ? null : previous;
+    });
+  }, [pathname]);
+  useEffect(() => {
+    setDirtyPath((previous) => previous === pathname ? previous : null);
+  }, [pathname]);
+  const isDirty = dirtyPath === pathname;
 
   useEffect(() => {
     if (!isDirty) return undefined;
@@ -760,7 +645,7 @@ function GuildScopedInner({
             activeGuild={activeGuild}
             currentSection={navMeta.name}
             currentGroup={navMeta.groupLabel}
-            onLogout={onLogout}
+            onLogout={isDirty ? () => setPendingNav({ run: onLogout }) : onLogout}
             onSignedOutEverywhere={onSignedOutEverywhere}
             onOpenMenu={() => setMobileMenuOpen(true)}
             onOpenQuickJump={() => setQuickJumpOpen(true)}
@@ -815,7 +700,7 @@ function GuildScopedInner({
             </Link>
           </div>
         )}
-        <main ref={mainRef} id="main-content" className="flex-1 overflow-y-auto">
+        <main ref={mainRef} id="main-content" tabIndex={-1} className="flex-1 min-w-0 overflow-y-auto">
           <ErrorBoundary
             key={location.pathname}
             variant="section"
@@ -866,7 +751,7 @@ function GuildScopedInner({
                 }
               />
               <Route path="/sam-reports" element={<SamReports user={effectiveUser} />} />
-              <Route path="/community" element={<Community user={effectiveUser} />} />
+              <Route path="/community" element={<Community user={effectiveUser} onDirtyChange={handleDirtyChange} />} />
               <Route path="/goose" element={<GooseEvents user={effectiveUser} />} />
               <Route path="/qa" element={<CommunityQa user={effectiveUser} />} />
               <Route path="/suggestions" element={<SuggestionBox user={effectiveUser} />} />
@@ -874,7 +759,7 @@ function GuildScopedInner({
                 path="/ask-a-mod"
                 element={
                   canModerate ? (
-                    <AskAMod user={effectiveUser} />
+                    <AskAMod user={effectiveUser} onDirtyChange={handleDirtyChange} />
                   ) : (
                     <Navigate to={guildHome} replace />
                   )
@@ -883,14 +768,14 @@ function GuildScopedInner({
               <Route
                 path="/roles-permissions"
                 element={
-                  <RolesPermissions user={effectiveUser} onDirtyChange={setHasUnsavedRoles} />
+                  <RolesPermissions user={effectiveUser} onDirtyChange={handleDirtyChange} />
                 }
               />
               <Route
                 path="/channels"
                 element={
                   isAdmin ? (
-                    <ChannelsStudio user={effectiveUser} onDirtyChange={setHasUnsavedChannels} />
+                    <ChannelsStudio user={effectiveUser} onDirtyChange={handleDirtyChange} />
                   ) : (
                     <Navigate to={guildHome} replace />
                   )
@@ -900,7 +785,7 @@ function GuildScopedInner({
                 path="/announcements"
                 element={
                   canModerate ? (
-                    <AnnouncementsProfiles user={effectiveUser} />
+                    <AnnouncementsProfiles user={effectiveUser} onDirtyChange={handleDirtyChange} />
                   ) : (
                     <Navigate to={guildHome} replace />
                   )
@@ -944,7 +829,7 @@ function GuildScopedInner({
                       user={effectiveUser}
                       activeGuild={activeGuild}
                       onSkipSetup={handleSkipSetup}
-                      onDirtyChange={setHasUnsavedConfig}
+                      onDirtyChange={handleDirtyChange}
                       onBeforeNavigate={handleGuardedNavigate}
                     />
                   ) : (
@@ -1004,22 +889,21 @@ function GuildScopedInner({
         open={Boolean(pendingNav)}
         variant="warning"
         title="Leave without saving changes?"
-        description={
-          subPath === '/roles-permissions'
-            ? 'You have unsaved role priority changes. If you leave now, those changes will be discarded.'
-            : subPath === '/channels'
-              ? 'You have unsaved channel changes. If you leave now, those edits or order changes will be discarded.'
-              : 'You have unsaved changes in Setup & Settings. If you leave now, those edits will be discarded.'
-        }
+        description={{
+          '/roles-permissions': 'You have unsaved role priority changes. If you leave now, those changes will be discarded.',
+          '/channels': 'You have unsaved channel changes. If you leave now, those edits or order changes will be discarded.',
+          '/ask-a-mod': 'You have unsaved Ask a Mod settings. Leaving will discard those edits.',
+          '/community': 'Leaving will discard your changes to XP settings.',
+          '/announcements': 'Leaving will discard unsaved changes in Announcements & Profiles.',
+        }[subPath] || 'You have unsaved changes in Setup & Settings. If you leave now, those edits will be discarded.'}
         confirmLabel="Discard Changes"
         cancelLabel="Stay Here"
         onConfirm={() => {
           const action = pendingNav;
           setPendingNav(null);
           bypassGuardRef.current = true;
-          setHasUnsavedConfig(false);
-          setHasUnsavedRoles(false);
-          setHasUnsavedChannels(false);
+          // The page clears its own dirty state on unmount. A failed sign-out
+          // must leave the draft protected while the editor stays open.
           setMobileMenuOpen(false);
           try {
             action?.run?.();

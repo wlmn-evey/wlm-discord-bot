@@ -362,6 +362,7 @@ async fn graduate_member_inner(
     let user_id = user_id_nz.get();
 
     let guild_id_raw = staff.require_guild_id()?;
+    super::require_live_member_actions(&state, guild_id_raw).await?;
     let gcfg = state.guild_config(guild_id_raw).await;
     let Some(role_id_raw) = gcfg
         .welcome_new_in_town_role_id
@@ -571,6 +572,7 @@ pub async fn graduate_members_batch(
     }
 
     let gid = staff.require_guild_id()?;
+    super::require_live_member_actions(&state, gid).await?;
     let gcfg = state.guild_config(gid).await;
     if !gcfg.welcome_wagon_ready() {
         return Err(ApiError::new(
@@ -630,6 +632,7 @@ pub async fn graduate_members_batch(
                 "queued" | "already_queued" => queued.push(res.user_id),
                 _ => skipped.push(res.user_id),
             },
+            Err(err) if err.code == Some("live_member_actions_paused") => failed.push(canonical),
             Err(err) if err.status == StatusCode::CONFLICT => skipped.push(canonical),
             Err(_) => failed.push(canonical),
         }
@@ -638,6 +641,9 @@ pub async fn graduate_members_batch(
     let mut announced = false;
     if let (Some(cid), Some(h)) = (announce_channel, &handle)
         && !graduated.is_empty()
+        && super::require_live_member_actions(&state, gid)
+            .await
+            .is_ok()
     {
         let guild_id = GuildId::new(gid);
         let mut grad_entries: Vec<(UserId, String)> = Vec::with_capacity(graduated.len());
@@ -731,6 +737,7 @@ pub async fn ungraduate_member(
     let user_id = uid_nz.get();
 
     let guild_id_raw = staff.require_guild_id()?;
+    super::require_live_member_actions(&state, guild_id_raw).await?;
     let gcfg = state.guild_config(guild_id_raw).await;
     let Some(role_id_raw) = gcfg
         .welcome_new_in_town_role_id
@@ -790,6 +797,8 @@ pub async fn ungraduate_member(
         ));
     }
 
+    crate::bot::approval::check_onboarding_grant(&handle.cache, guild_id, role_id, &gcfg)
+        .map_err(|reason| ApiError::new(StatusCode::FORBIDDEN, reason))?;
     let reason = format!(
         "Returned to New In Town via Web Dashboard by {}",
         staff.display_name

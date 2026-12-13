@@ -146,7 +146,7 @@ const SAMPLE_INQUIRIES = [
   },
 ];
 
-function renderAskAMod({ isAdmin = true } = {}) {
+function renderAskAMod({ isAdmin = true, onDirtyChange } = {}) {
   const guildCtx = {
     activeGuild: { guild_id: GUILD_ID, name: 'Northwind Makers', is_primary: true },
     connectedGuilds: [
@@ -221,7 +221,7 @@ function renderAskAMod({ isAdmin = true } = {}) {
           <GuildContext.Provider value={guildCtx}>
             <GuildMetadataContext.Provider value={metaCtx}>
               <DossierContext.Provider value={{ openDossier: vi.fn() }}>
-                <AskAMod user={user} />
+                <AskAMod user={user} onDirtyChange={onDirtyChange} />
               </DossierContext.Provider>
             </GuildMetadataContext.Provider>
           </GuildContext.Provider>
@@ -230,6 +230,96 @@ function renderAskAMod({ isAdmin = true } = {}) {
     </MemoryRouter>
   );
 }
+
+describe('Ask a Mod queue and settings recovery', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('hides stale results, recovers from a failed search, and clears the filtered empty state', async () => {
+    const user = userEvent.setup();
+    let fail = true;
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => {
+      if (path === '/api/ask-mod/settings') return makeSettingsResponse({ parent_channel_id: null });
+      if (path.includes('q=other')) {
+        if (fail) throw new Error('Search unavailable');
+        return makeInquiriesResponse([]);
+      }
+      return makeInquiriesResponse(SAMPLE_INQUIRIES);
+    });
+
+    renderAskAMod({ isAdmin: false });
+    const subject = SAMPLE_INQUIRIES[0].subject;
+    expect(await screen.findByText(subject)).toBeInTheDocument();
+    expect(screen.getByText(/Ask a server admin/)).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /Settings/ })).toBeNull();
+    const search = screen.getByLabelText(/Search Ask a Mod threads/);
+    await user.type(search, 'other');
+    expect(screen.queryByText(subject)).toBeNull();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Search unavailable/);
+    expect(screen.queryByText(/Loading Ask a Mod threads/)).toBeNull();
+    fail = false;
+    await user.click(screen.getByRole('button', { name: /Try again/i }));
+    expect(await screen.findByText(/No threads match these filters/)).toBeInTheDocument();
+    expect(screen.queryByText(/All caught up/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Clear filters' }));
+    expect(search).toHaveValue('');
+    expect(await screen.findByText(subject)).toBeInTheDocument();
+  });
+
+  it('retries failed settings and keeps only edited fields across refresh and tab changes', async () => {
+    const user = userEvent.setup();
+    const onDirtyChange = vi.fn();
+    let latest = null;
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => {
+      if (path === '/api/ask-mod/settings') {
+        if (!latest) throw new Error('Settings unavailable');
+        return latest;
+      }
+      return makeInquiriesResponse([]);
+    });
+
+    renderAskAMod({ onDirtyChange });
+    await user.click(screen.getByRole('tab', { name: /Settings & Panel/ }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Settings unavailable/);
+    expect(screen.queryByText(/Loading Ask a Mod settings/)).toBeNull();
+    latest = makeSettingsResponse();
+    await user.click(screen.getByRole('button', { name: 'Retry settings' }));
+    const note = await screen.findByLabelText(/Custom Welcome Note/);
+    await user.clear(note);
+    await user.type(note, 'Local draft');
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    await user.click(screen.getByRole('tab', { name: /Active Threads/ }));
+    latest = makeSettingsResponse({ welcome_message: 'Remote change', max_open_per_user: 4 });
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await user.click(screen.getByRole('tab', { name: /Settings & Panel \(unsaved\)/ }));
+    expect(screen.getByLabelText(/Custom Welcome Note/)).toHaveValue('Local draft');
+    expect(screen.getByLabelText(/Max Open Threads/)).toHaveValue(4);
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+    expect(screen.getByLabelText(/Custom Welcome Note/)).toHaveValue('Remote change');
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it('withholds erased thread content and the actions that can no longer be used', async () => {
+    const user = userEvent.setup();
+    const inquiry = { ...SAMPLE_INQUIRIES[0], author_id: '0', status: 'closed', internal_note: 'Old note' };
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => {
+      if (path === '/api/ask-mod/settings') return makeSettingsResponse();
+      if (path.endsWith('/inquiries/101')) {
+        return { inquiry, messages: [{ id: 1, content: 'Old content' }] };
+      }
+      return makeInquiriesResponse(path.includes('closed_all') ? [inquiry] : []);
+    });
+
+    renderAskAMod();
+    await user.click(screen.getByRole('tab', { name: /Archive/ }));
+    await user.click(await screen.findByRole('button', { name: 'Erased thread' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent(/cannot be reopened/);
+    expect(dialog).not.toHaveTextContent(/Old content|Old note|Reopen Thread|Save Internal Note/);
+    expect(screen.queryByText(inquiry.subject)).toBeNull();
+    expect(screen.queryByText(inquiry.author_name)).toBeNull();
+    expect(screen.queryByRole('link', { name: /Discord/ })).toBeNull();
+  });
+});
 
 describe('AskAMod SLA Breach Reminders UI', () => {
   beforeEach(() => {
@@ -240,7 +330,11 @@ describe('AskAMod SLA Breach Reminders UI', () => {
     vi.restoreAllMocks();
   });
 
-  it('displays the non-color Over SLA badge only on overdue unclaimed threads and inside the detail modal', async () => {
+  it.each([
+    ['sent', /SLA alert sent/i],
+    ['failed', /SLA alert delivery failed/i],
+    ['unconfirmed', /SLA alert delivery unconfirmed/i],
+  ])('shows overdue badges and reports the %s delivery state', async (status, deliveryText) => {
     const user = userEvent.setup();
     vi.spyOn(api, 'apiFetch').mockImplementation(async (path, options = {}) => {
       const method = (options.method || 'GET').toUpperCase();
@@ -252,7 +346,11 @@ describe('AskAMod SLA Breach Reminders UI', () => {
       }
       if (path === '/api/ask-mod/inquiries/101' && method === 'GET') {
         return {
-          inquiry: SAMPLE_INQUIRIES[0],
+          inquiry: {
+            ...SAMPLE_INQUIRIES[0],
+            sla_delivery_status: status,
+            sla_reminded_at: status === 'sent' ? SAMPLE_INQUIRIES[0].sla_reminded_at : null,
+          },
           messages: [
             {
               id: 1,
@@ -287,11 +385,13 @@ describe('AskAMod SLA Breach Reminders UI', () => {
     expect(slaBadges).toHaveLength(1);
     expect(slaBadges[0].parentElement?.textContent).toContain('⏰');
 
-    // Opening thread #101 shows Over SLA badge and SLA alert sent timestamp in detail dialog.
     await user.click(screen.getByText('Overdue unclaimed event rule question'));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText('Over SLA')).toBeInTheDocument();
-    expect(within(dialog).getByText(/SLA alert sent/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(deliveryText)).toBeInTheDocument();
+    if (status !== 'sent') {
+      expect(within(dialog).queryByText(/SLA alert sent/i)).not.toBeInTheDocument();
+    }
   });
 
   it('saves SLA reminder settings using shared ChannelPicker and RolePicker controls', async () => {
@@ -369,5 +469,63 @@ describe('AskAMod SLA Breach Reminders UI', () => {
       sla_alert_channel_id: CH_SLA_ALERTS,
       sla_alert_role_id: ROLE_ONCALL,
     });
+  });
+});
+
+describe('Ask a Mod transcript and reply privacy', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('hides deleted content and retries an unconfirmed draft with the original request ID', async () => {
+    const user = userEvent.setup();
+    const attempts = [];
+    vi.spyOn(api, 'apiFetch').mockImplementation(async (path, options = {}) => {
+      if (path === '/api/ask-mod/settings') return makeSettingsResponse();
+      if (path.startsWith('/api/ask-mod/inquiries?')) return makeInquiriesResponse(SAMPLE_INQUIRIES);
+      if (path === '/api/ask-mod/inquiries/101') {
+        return {
+          inquiry: SAMPLE_INQUIRIES[0],
+          messages: [{
+            id: 2,
+            author_name: 'Deleted contributor',
+            content: 'Deleted original text',
+            attachments: [{ filename: 'private.txt', url: 'https://example.invalid/private.txt' }],
+            deleted_at: '2026-12-09T10:01:00Z',
+            created_at: '2026-12-09T10:00:00Z',
+          }],
+          messages_total: 1,
+          total_count: 1,
+          offset: 0,
+        };
+      }
+      if (path === '/api/ask-mod/inquiries/101/reply') {
+        attempts.push(JSON.parse(options.body));
+        if (attempts.length === 1) throw new Error('Lost response');
+        return { transcript_pending: true, discord_message_id: '123456789012345678' };
+      }
+      throw new Error('Unexpected route');
+    });
+
+    renderAskAMod();
+    await user.click(await screen.findByText(SAMPLE_INQUIRIES[0].subject));
+    const dialog = within(await screen.findByRole('dialog'));
+    expect(dialog.getByText(/deleted in Discord/i)).toBeInTheDocument();
+    expect(dialog.queryByText('Deleted original text')).not.toBeInTheDocument();
+    expect(dialog.queryByText('Deleted contributor')).not.toBeInTheDocument();
+    expect(dialog.queryByRole('link', { name: 'private.txt' })).not.toBeInTheDocument();
+    const input = dialog.getByLabelText('Reply into Private Discord Thread');
+    const send = dialog.getByRole('button', { name: 'Send Reply to Thread' });
+    await user.type(input, 'Thanks for letting us know.');
+    await user.click(send);
+    expect(await screen.findByText(/Delivery is unconfirmed/)).toBeInTheDocument();
+    expect(input).toHaveValue('Thanks for letting us know.');
+    await user.click(send);
+    expect(await screen.findByText(/Posted to Discord.*Do not resend/)).toBeInTheDocument();
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0].request_id).toMatch(/^[0-9a-f]{32}$/);
+    expect(attempts[1]).toEqual(attempts[0]);
+    expect(input).toHaveValue('');
+    await user.type(input, 'A new reply.');
+    await user.click(send);
+    expect(attempts[2].request_id).not.toEqual(attempts[1].request_id);
   });
 });

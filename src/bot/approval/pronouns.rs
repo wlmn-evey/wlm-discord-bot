@@ -687,16 +687,16 @@ pub async fn post_waiting_room_panel(
     channel_id: GenericChannelId,
     guild_name: &str,
     format_hint: Option<&str>,
-) -> Result<(), Box<serenity::Error>> {
+) -> Result<serenity::model::channel::Message, Box<serenity::Error>> {
     let card = build_waiting_room_card(guild_name, format_hint);
-    channel_id
+    let message = channel_id
         .send_message(
             http,
             v2_channel_message(vec![card], CreateAllowedMentions::new()),
         )
         .await
         .map_err(Box::new)?;
-    Ok(())
+    Ok(message)
 }
 
 pub(super) struct PronounApplyResult {

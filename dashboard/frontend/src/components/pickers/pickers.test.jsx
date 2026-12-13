@@ -1027,9 +1027,9 @@ describe('Rehearsal Mode staged pickers, GuildProvider sandbox, and ServerPicker
       </MemoryRouter>
     );
 
-    expect(screen.getByText('Try a 2,500-Member Sandbox Server')).toBeInTheDocument();
-    expect(screen.getByText(/Northwind Makers · 2,500 members · Zero Discord risk/i)).toBeInTheDocument();
-    const launchLink = screen.getByRole('link', { name: /Launch 2,500-Member Sandbox/i });
+    expect(screen.getByRole('heading', { name: 'Practice in the 2,500-Member Sandbox' })).toBeInTheDocument();
+    expect(screen.getByText(/Northwind Makers, a sample server in this browser. Changes stay in the sandbox/i)).toBeInTheDocument();
+    const launchLink = screen.getByRole('link', { name: /Launch Sandbox/i });
     expect(launchLink).toHaveAttribute('href', `/g/${SANDBOX_GUILD_ID}/configuration`);
     expect(screen.getByText('Rehearsal')).toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/[—–]/);

@@ -11,10 +11,6 @@ import { getRehearsalStatus, guildPath, isAbortError } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { useAbortableRequest } from '../../hooks/useAbortableRequest';
-import {
-  resetSandboxState,
-  simulateSandboxDragBotRoleUp,
-} from '../../sandbox';
 import { formatNumber, pluralize } from '../../utils/format';
 import { REHEARSAL_UPDATED_EVENT, emitRehearsalUpdated } from './rehearsalUtils';
 
@@ -83,7 +79,8 @@ export default function RehearsalBanner({
 
   if (!shouldShow) return null;
 
-  const handleDragBotRoleUp = () => {
+  const handleDragBotRoleUp = async () => {
+    const { simulateSandboxDragBotRoleUp } = await import('../../sandbox/sandboxEngine');
     const result = simulateSandboxDragBotRoleUp();
     emitRehearsalUpdated();
     toast.success(
@@ -91,7 +88,8 @@ export default function RehearsalBanner({
     );
   };
 
-  const handleResetSandbox = () => {
+  const handleResetSandbox = async () => {
+    const { resetSandboxState } = await import('../../sandbox/sandboxEngine');
     resetSandboxState();
     emitRehearsalUpdated();
     toast.info('Reset Northwind Makers Sandbox to its 2,500-member starting state.');
@@ -118,7 +116,7 @@ export default function RehearsalBanner({
         ) : (
           <p className="text-ink leading-snug">
             <strong className="font-semibold text-ochre-ink">Rehearsal Mode active:</strong>{' '}
-            <span>zero Discord changes, role edits, or DMs are sent</span>
+            <span>automatic onboarding checks and AutoMod are simulated. Dashboard member removals, timeouts, warnings and direct role edits are paused. Slash commands and other staff tools can still act on Discord.</span>
             {isAdmin ? (
               <>
                 {' '}
@@ -139,7 +137,7 @@ export default function RehearsalBanner({
       </div>
 
       {(isSandbox || isAdmin) && (
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
           {isSandbox ? (
             <>
               {showDragBotRole && (

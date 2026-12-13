@@ -1,3 +1,4 @@
+import { isSandboxGuildId } from '../sandbox/constants';
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
@@ -13,7 +14,7 @@ import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
-import { actionBadgeClasses, formatNumber, humanizeAction, roleColorHex } from '../utils/format';
+import { actionBadgeClasses, formatNumber, humanizeAction, resolveServerLabels, roleColorHex } from '../utils/format';
 import { handleRovingKeyDown } from '../utils/a11y';
 import TimeDisplay from './TimeDisplay';
 import ConfirmDialog from './ConfirmDialog';
@@ -21,6 +22,7 @@ import { SkeletonLine } from './Skeleton';
 import { useModalEscape } from './modalStack';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import ModalPortal from './ModalPortal';
+import StaffProfileDialog from './members/StaffProfileDialog';
 import { DossierRolesTab } from './dossier/DossierRolesTab';
 import { DossierTomatoXpTab } from './dossier/DossierTomatoXpTab';
 import { DossierModerationTab } from './dossier/DossierModerationTab';
@@ -37,11 +39,16 @@ const TAB_SPRING = { type: 'spring', stiffness: 520, damping: 38, mass: 0.7 };
 
 function MemberDossierDrawer({ user, activeGuild = null }) {
   const { target, closeDossier, notifyMutation } = useDossier();
-  const { getRole, guildId } = useGuildMetadata();
+  const guildMeta = useGuildMetadata();
+  const { getRole, guildId, rehearsalMode } = guildMeta;
+  const labels = resolveServerLabels({ guildMeta });
+  const liveActionsPaused = rehearsalMode && !isSandboxGuildId(guildId);
   const toast = useToast();
   const navigate = useNavigate();
 
-  const [dossier, setDossier] = useState(null);
+  const [loadedDossier, setDossier] = useState(null);
+  const dossier = loadedDossier?.user_id === target?.userId ? loadedDossier : null;
+  const [profileViewerId, setProfileViewerId] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [activeTab, setActiveTab] = useState('overview');
@@ -76,6 +83,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
         }
         const data = await apiFetch(`/api/members/${encodeURIComponent(userId)}`, { signal });
         if (!isCurrent()) return;
+        if (data?.user_id !== userId) throw new Error('Could not verify the selected member.');
         setDossier(data);
         setError(null);
       } catch (err) {
@@ -100,6 +108,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
     setDeleteNoteTarget(null);
     setResolvingWarnId(null);
     setDossier(null);
+    setProfileViewerId(null);
     setError(null);
     if (target?.userId && canModerate) {
       loadDossier(target.userId);
@@ -109,7 +118,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
     return () => {
       dossierGuard.abort();
     };
-  }, [target?.userId, canModerate, loadDossier, dossierGuard]);
+  }, [target?.userId, guildId, canModerate, loadDossier, dossierGuard]);
 
   const isOpen = Boolean(target && canModerate);
   useFocusTrap(drawerRef, isOpen);
@@ -227,13 +236,13 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
               className="relative z-10 w-full max-w-xl bg-card border-l border-line shadow-2xl h-full flex flex-col overflow-hidden focus:outline-none"
             >
               {/* Header */}
-              <div className="px-6 pt-4 pb-3.5 bg-rail border-b border-line space-y-3.5">
+              <div className="px-4 sm:px-6 pt-4 pb-3.5 bg-rail border-b border-line space-y-3.5 max-h-[55dvh] overflow-y-auto shrink-0 [overflow-wrap:anywhere]">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
                     {dossier?.member?.avatar_url ? (
                       <img
                         src={dossier.member.avatar_url}
-                        alt={displayName}
+                        alt=""
                         className="h-12 w-12 rounded-full border border-line shrink-0 object-cover"
                       />
                     ) : (
@@ -253,12 +262,12 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                                   : 'bg-inset text-ink-secondary border-line'
                             }`}
                           >
-                            {dossier.in_guild ? 'In Server' : isBanned ? 'Banned' : 'Not in Server'}
+                            {dossier.in_guild ? 'In Server' : isBanned ? 'Banned' : 'Membership unconfirmed'}
                           </span>
                         )}
                         {dossier?.is_new_in_town && (
                           <span className="px-2 py-0.5 rounded-full font-medium bg-sage-bg text-sage-ink border border-sage-border">
-                            New In Town
+                            {labels.newcomerRole}
                           </span>
                         )}
                         {isTimedOut && (
@@ -277,7 +286,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                   <button
                     type="button"
                     onClick={closeDossier}
-                    className="wlm-pressable inline-flex items-center justify-center min-h-[40px] min-w-[40px] text-ink-muted hover:text-ink p-2 rounded-lg hover:bg-hover"
+                    className="wlm-pressable inline-flex items-center justify-center shrink-0 min-h-11 min-w-11 text-ink-muted hover:text-ink p-2 rounded-lg hover:bg-hover"
                     aria-label="Close member dossier"
                   >
                     <XMarkIcon className="h-5 w-5" aria-hidden="true" />
@@ -287,7 +296,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                 {/* Spring Shared-Element Segmented Tab Bar */}
                 {dossier && (
                   <div
-                    className="relative grid grid-cols-4 rounded-xl bg-inset border border-line p-1"
+                    className="relative grid grid-cols-2 sm:grid-cols-4 rounded-xl bg-inset border border-line p-1"
                     role="tablist"
                     aria-label="Dossier sections"
                   >
@@ -315,7 +324,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                             )
                           }
                           onClick={() => setActiveTab(t.id)}
-                          className={`relative px-2 py-1.5 rounded-lg text-xs font-semibold truncate transition-colors ${
+                          className={`relative min-h-11 px-2 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                             selected ? 'text-on-accent' : 'text-ink-secondary hover:text-ink'
                           }`}
                         >
@@ -336,9 +345,10 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
               </div>
 
               {/* Body */}
-              <div className="flex-1 overflow-y-auto p-6 space-y-6">
+              <div key={activeTab} className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6 space-y-6 [overflow-wrap:anywhere]">
                 {loading && !dossier ? (
-                  <div className="space-y-4">
+                  <div className="space-y-4" role="status">
+                    <span className="sr-only">Loading staff dossier…</span>
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                       <SkeletonLine className="h-20 rounded-xl" />
                       <SkeletonLine className="h-20 rounded-xl" />
@@ -349,7 +359,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                     <SkeletonLine className="h-28 rounded-xl" />
                   </div>
                 ) : error && !dossier ? (
-                  <div className="rounded-xl bg-clay-bg border border-clay-border p-4 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3">
+                  <div role="alert" className="rounded-xl bg-clay-bg border border-clay-border p-4 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3">
                     <span>Could not load this member&apos;s dossier: {error}</span>
                     <button
                       type="button"
@@ -413,9 +423,25 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                       </div>
                     </div>
 
+                    {dossier.has_community_profile && (
+                      <section className="flex flex-wrap items-center justify-between gap-3 border-y border-line py-3">
+                        <div className="flex-1 min-w-40">
+                          <h3 className="font-semibold text-sm text-ink">Community profile</h3>
+                          <p className="text-sm text-ink-secondary">May include their birthday and location.</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setProfileViewerId(dossier.user_id)}
+                          className="wlm-pressable min-h-11 rounded-lg border border-accent-border bg-accent-soft hover:bg-hover text-accent-ink px-3 py-2 text-sm font-semibold"
+                        >
+                          View profile details
+                        </button>
+                      </section>
+                    )}
+
                     {dossier.in_guild && (
                       <div>
-                        <div className="flex items-center justify-between gap-2 mb-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                           <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
                             Server Roles
                           </h3>
@@ -425,7 +451,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                               onClick={() => setActiveTab('roles')}
                               className="text-xs font-medium text-sage-ink hover:underline"
                             >
-                              Edit / Promote →
+                              Manage roles
                             </button>
                             <button
                               type="button"
@@ -442,7 +468,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                               className="inline-flex items-center gap-1 text-xs font-medium text-accent-ink hover:underline"
                             >
                               <ShieldCheckIcon className="h-3.5 w-3.5" />
-                              Debug Perms →
+                              Inspect permissions
                             </button>
                           </div>
                         </div>
@@ -473,76 +499,23 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                       </div>
                     )}
 
-                    {dossier.community_profile && (
-                      <section className="rounded-xl bg-accent-soft/50 border border-accent-border p-3.5 space-y-2 text-xs">
-                        <div className="flex items-center justify-between gap-2">
-                          <h3 className="font-semibold uppercase tracking-wider text-accent-ink">
-                            Community Profile
-                          </h3>
-                          {dossier.community_profile.pronouns && (
-                            <span className="px-2 py-0.5 rounded-full bg-card text-accent-ink border border-accent-border font-medium">
-                              {dossier.community_profile.pronouns}
-                            </span>
-                          )}
-                        </div>
-                        <div className="grid grid-cols-2 gap-2 text-ink-secondary">
-                          <div>
-                            <span className="text-ink-muted">Name:</span>{' '}
-                            <span className="text-ink font-medium">
-                              {dossier.community_profile.display_name}
-                            </span>
-                          </div>
-                          {dossier.community_profile.birthday_month &&
-                            dossier.community_profile.birthday_day && (
-                              <div>
-                                <span className="text-ink-muted">Birthday:</span>{' '}
-                                <span className="text-ochre-ink font-medium tabular-nums">
-                                  {String(dossier.community_profile.birthday_month).padStart(
-                                    2,
-                                    '0'
-                                  )}
-                                  /
-                                  {String(dossier.community_profile.birthday_day).padStart(2, '0')}
-                                </span>
-                              </div>
-                            )}
-                          {dossier.community_profile.location && (
-                            <div>
-                              <span className="text-ink-muted">Location:</span>{' '}
-                              {dossier.community_profile.location}
-                            </div>
-                          )}
-                          {dossier.community_profile.timezone && (
-                            <div>
-                              <span className="text-ink-muted">Timezone:</span>{' '}
-                              <code>{dossier.community_profile.timezone}</code>
-                            </div>
-                          )}
-                        </div>
-                        {dossier.community_profile.bio && (
-                          <p className="text-ink-secondary pt-1.5 border-t border-line whitespace-pre-wrap break-words">
-                            {dossier.community_profile.bio}
-                          </p>
-                        )}
-                      </section>
-                    )}
-
                     <section>
-                      <div className="flex items-center justify-between mb-2">
+                      <div className="flex flex-wrap gap-1 items-center justify-between mb-2">
                         <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
-                          Private Staff Notes ({dossier.notes.length})
+                          Private Staff Notes
                         </h3>
-                        <span className="text-[11px] text-ink-muted">Never visible to members</span>
+                        <span className="text-[11px] text-ink-muted">Access depends on staff role</span>
                       </div>
                       <form onSubmit={handleAddNote} className="flex gap-2 mb-3">
                         <input
                           type="text"
                           maxLength={450}
                           value={noteText}
+                          readOnly={savingNote}
                           onChange={(e) => setNoteText(e.target.value)}
                           aria-label="Add a private staff note"
                           placeholder="Add a private note for other moderators..."
-                          className="flex-1 rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
+                          className="min-w-0 min-h-11 flex-1 rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
                         />
                         <button
                           type="submit"
@@ -560,7 +533,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                         </div>
                       )}
                       {dossier.notes.length === 0 ? (
-                        <p className="text-xs text-ink-muted">No private staff notes yet.</p>
+                        <p className="text-xs text-ink-muted">No staff notes to display.</p>
                       ) : (
                         <div className="space-y-2">
                           {dossier.notes.map((n) => (
@@ -577,7 +550,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                               <button
                                 type="button"
                                 onClick={() => setDeleteNoteTarget(n)}
-                                className="text-ink-muted hover:text-clay-ink p-1 rounded-lg hover:bg-hover shrink-0 transition-colors"
+                                className="text-ink-muted hover:text-clay-ink inline-flex items-center justify-center min-h-11 min-w-11 rounded-lg hover:bg-hover shrink-0 transition-colors"
                                 aria-label={`Delete staff note ${n.id}`}
                               >
                                 <TrashIcon className="h-4 w-4" />
@@ -667,13 +640,16 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                 )}
 
                 {activeTab === 'roles' && (
-                  <DossierRolesTab
-                    key={`roles-${target.userId}`}
-                    dossier={dossier}
-                    userId={target.userId}
-                    displayName={displayName}
-                    onSuccess={refreshAfterAction}
-                  />
+                  <fieldset disabled={liveActionsPaused} className="min-w-0">
+                    {liveActionsPaused && <legend className="mb-3 text-sm text-ochre-ink">Member role changes are paused during rehearsal.</legend>}
+                    <DossierRolesTab
+                      key={`roles-${target.userId}`}
+                      dossier={dossier}
+                      userId={target.userId}
+                      displayName={displayName}
+                      onSuccess={refreshAfterAction}
+                    />
+                  </fieldset>
                 )}
 
                 {activeTab === 'tomato' && (
@@ -688,14 +664,17 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                 )}
 
                 {activeTab === 'moderation' && (
-                  <DossierModerationTab
-                    key={`mod-${target.userId}`}
-                    dossier={dossier}
-                    userId={target.userId}
-                    displayName={displayName}
-                    isTimedOut={isTimedOut}
-                    onSuccess={refreshAfterAction}
-                  />
+                  <fieldset disabled={liveActionsPaused} className="min-w-0">
+                    {liveActionsPaused && <legend className="mb-3 text-sm text-ochre-ink">Member moderation is paused during rehearsal.</legend>}
+                    <DossierModerationTab
+                      key={`mod-${target.userId}`}
+                      dossier={dossier}
+                      userId={target.userId}
+                      displayName={displayName}
+                      isTimedOut={isTimedOut}
+                      onSuccess={refreshAfterAction}
+                    />
+                  </fieldset>
                 )}
                   </motion.div>
                 ) : null}
@@ -705,6 +684,14 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
         )}
         </AnimatePresence>
       </ModalPortal>
+
+      {isOpen && profileViewerId && profileViewerId === dossier?.user_id && (
+        <StaffProfileDialog
+          key={profileViewerId}
+          userId={profileViewerId}
+          onClose={() => setProfileViewerId(null)}
+        />
+      )}
 
       <ConfirmDialog
         open={Boolean(deleteNoteTarget)}

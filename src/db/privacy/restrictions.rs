@@ -56,6 +56,41 @@ pub async fn add_restriction(
     restriction_type: &str,
     reason: Option<&str>,
 ) -> PrivacyResult<(ProcessingRestrictionRow, bool)> {
+    add_restriction_at(
+        pool,
+        super::MutationTarget::Explicit(scope_key),
+        user_id,
+        restriction_type,
+        reason,
+    )
+    .await
+}
+
+/// Resolve and lock the network scope in the same transaction as the preference change.
+pub async fn add_restriction_for_guild(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    restriction_type: &str,
+    reason: Option<&str>,
+) -> PrivacyResult<(ProcessingRestrictionRow, bool)> {
+    add_restriction_at(
+        pool,
+        super::MutationTarget::Guild(guild_id),
+        user_id,
+        restriction_type,
+        reason,
+    )
+    .await
+}
+
+async fn add_restriction_at(
+    pool: &PgPool,
+    target: super::MutationTarget<'_>,
+    user_id: u64,
+    restriction_type: &str,
+    reason: Option<&str>,
+) -> PrivacyResult<(ProcessingRestrictionRow, bool)> {
     let valid_type = validate_active_restriction_type(restriction_type)?;
     let clean_reason = reason
         .map(sanitize_control_chars)
@@ -64,6 +99,8 @@ pub async fn add_restriction(
 
     for _ in 0..2 {
         let mut tx = pool.begin().await?;
+        let scope = target.lock_and_resolve(&mut tx, user_id).await?;
+        let scope_key = scope.as_str();
         let inserted: Option<ProcessingRestrictionRow> = sqlx::query_as(
             r#"
             INSERT INTO processing_restrictions (scope_key, user_id, restriction_type, reason)
@@ -138,8 +175,45 @@ pub async fn lift_restriction(
     restriction_type: &str,
     lifted_by: u64,
 ) -> PrivacyResult<bool> {
+    lift_restriction_at(
+        pool,
+        super::MutationTarget::Explicit(scope_key),
+        user_id,
+        restriction_type,
+        lifted_by,
+    )
+    .await
+}
+
+/// Resolve and lock the network scope in the same transaction as the preference change.
+pub async fn lift_restriction_for_guild(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    restriction_type: &str,
+    lifted_by: u64,
+) -> PrivacyResult<bool> {
+    lift_restriction_at(
+        pool,
+        super::MutationTarget::Guild(guild_id),
+        user_id,
+        restriction_type,
+        lifted_by,
+    )
+    .await
+}
+
+async fn lift_restriction_at(
+    pool: &PgPool,
+    target: super::MutationTarget<'_>,
+    user_id: u64,
+    restriction_type: &str,
+    lifted_by: u64,
+) -> PrivacyResult<bool> {
     let valid_type = validate_restriction_type(restriction_type)?;
     let mut tx = pool.begin().await?;
+    let scope = target.lock_and_resolve(&mut tx, user_id).await?;
+    let scope_key = scope.as_str();
     let lifted_restr = sqlx::query(
         r#"
         UPDATE processing_restrictions
@@ -236,6 +310,25 @@ pub async fn is_restricted(
     user_id: u64,
     restriction_type: &str,
 ) -> PrivacyResult<bool> {
+    let mut conn = pool.acquire().await?;
+    is_restricted_on(&mut conn, scope_key, user_id, restriction_type).await
+}
+
+pub async fn is_restricted_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope_key: &str,
+    user_id: u64,
+    restriction_type: &str,
+) -> PrivacyResult<bool> {
+    is_restricted_on(tx, scope_key, user_id, restriction_type).await
+}
+
+async fn is_restricted_on(
+    conn: &mut sqlx::PgConnection,
+    scope_key: &str,
+    user_id: u64,
+    restriction_type: &str,
+) -> PrivacyResult<bool> {
     let valid_type = validate_restriction_type(restriction_type)?;
     let found: Option<(i64,)> = sqlx::query_as(
         r#"
@@ -248,7 +341,7 @@ pub async fn is_restricted(
     .bind(scope_key)
     .bind(user_id as i64)
     .bind(valid_type)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     if found.is_some() {
         return Ok(true);
@@ -276,7 +369,7 @@ pub async fn is_restricted(
         .bind(scope_key)
         .bind(user_id as i64)
         .bind(valid_type)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *conn)
         .await?;
         return Ok(revoked_without_active.is_some());
     }

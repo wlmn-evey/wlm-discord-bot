@@ -192,18 +192,18 @@ fn canonicalize_json_choice_value(val: &serde_json::Value) -> String {
 }
 
 fn parse_permissions_bits(val: Option<&serde_json::Value>) -> Option<u64> {
-    let bits = match val {
+    match val {
         Some(serde_json::Value::String(s)) => s.trim().parse::<u64>().ok(),
         Some(serde_json::Value::Number(n)) => n.as_u64(),
         _ => None,
-    }?;
-    (bits != 0).then_some(bits)
+    }
 }
 
 /// Render a Discord permission bitfield in readable form (e.g. `ADMINISTRATOR` or `None (everyone)`).
 pub fn format_permissions(bits: Option<u64>) -> String {
     match bits {
-        None | Some(0) => "None (everyone)".to_string(),
+        None => "None (everyone)".to_string(),
+        Some(0) => "Administrators only by default".to_string(),
         Some(raw) => {
             let perms = Permissions::from_bits_retain(raw);
             let names: Vec<String> = perms.iter_names().map(|(n, _)| n.to_string()).collect();
@@ -421,10 +421,7 @@ pub fn specs_from_live_commands(commands: &[Command]) -> Vec<CommandSpec> {
             } else {
                 String::new()
             };
-            let default_member_permissions = cmd
-                .default_member_permissions
-                .map(|p| p.bits())
-                .filter(|&bits| bits != 0);
+            let default_member_permissions = cmd.default_member_permissions.map(|p| p.bits());
             let options = cmd.options.iter().map(option_spec_from_live).collect();
             CommandSpec {
                 name: cmd.name.to_string(),
@@ -729,10 +726,12 @@ pub fn render_diff_v2_card<'a>(report: &CommandDiffReport) -> Vec<CreateComponen
                 text("## ✅ Slash Command Sync Preview (Dry Run)"),
                 divider(),
                 text(format!(
-                    "**Status:** In sync\nAll **{}** compiled global command(s) already match Discord's live registry. Zero changes would be made.",
+                    "**Status:** In sync\nAll **{}** compiled global command(s) already match Discord's live registry.",
                     s.compiled_count
                 )),
-                text("-# Dry run only: no changes were written to Discord."),
+                text(
+                    "-# This preview covers global commands. Running /sync also clears guild-specific registrations.",
+                ),
             ],
         )];
     }
@@ -821,7 +820,7 @@ pub fn render_diff_v2_card<'a>(report: &CommandDiffReport) -> Vec<CreateComponen
     }
 
     sections.push(
-        "-# Dry run only: no changes were written to Discord. Run `/sync` without `dry_run` to apply."
+        "-# This preview covers global commands. Running /sync also clears guild-specific registrations. Run `/sync` without `dry_run` to apply."
             .to_string(),
     );
 
@@ -840,6 +839,16 @@ pub fn render_diff_v2_card<'a>(report: &CommandDiffReport) -> Vec<CreateComponen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_zero_permissions_are_distinct_from_an_absent_default() {
+        assert_eq!(
+            parse_permissions_bits(Some(&serde_json::json!("0"))),
+            Some(0)
+        );
+        assert_eq!(parse_permissions_bits(None), None);
+        assert_ne!(format_permissions(Some(0)), format_permissions(None));
+    }
 
     fn sample_slash(name: &str, desc: &str) -> CommandSpec {
         CommandSpec {

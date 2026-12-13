@@ -58,6 +58,7 @@ function extractJob(res) {
     total_targets: Number(job.total_targets ?? 0),
     processed: Number(job.processed ?? 0),
     succeeded: Number(job.succeeded ?? 0),
+    pending_approvals: Number(job.pending_approvals ?? 0),
     skipped: Number(job.skipped ?? 0),
     failed: Number(job.failed ?? 0),
     cutoff_before: job.cutoff_before || null,
@@ -319,10 +320,14 @@ export default function ExistingMemberSafetyCard({
     if (!activeJob?.id) return;
     try {
       setCancellingJob(true);
-      await cancelOnboardingGrandfatherJob(activeJob.id, guildId);
+      const result = await cancelOnboardingGrandfatherJob(activeJob.id, guildId);
       stopPolling();
-      setActiveJob((prev) => (prev ? { ...prev, status: 'cancelled' } : prev));
-      toast.info('Requested cancellation for the role backfill job.');
+      const saved = extractJob(result);
+      if (saved) setActiveJob(saved);
+      else await pollJob(activeJob.id);
+      toast.info(result?.cancelled === false
+        ? 'The job already finished. Check the saved result.'
+        : 'Further grants stopped. The bot will verify any grants already in progress.');
     } catch (err) {
       toast.error(err.message || 'Could not cancel the role backfill job.');
     } finally {
@@ -668,6 +673,12 @@ export default function ExistingMemberSafetyCard({
               Granted {formatNumber(activeJob.succeeded)} · Skipped {formatNumber(activeJob.skipped)} · Failed{' '}
               {formatNumber(activeJob.failed)}
             </p>
+            {activeJob.pending_approvals > 0 && (
+              <p role="status" className="text-xs text-ochre-ink">
+                Discord grants awaiting saved approval records: {formatNumber(activeJob.pending_approvals)}.
+                The bot will retry automatically.
+              </p>
+            )}
             {activeJob.last_error && (
               <p className="text-[11px] text-clay-ink">{activeJob.last_error}</p>
             )}

@@ -9,7 +9,7 @@ use regex::RegexBuilder;
 use serenity::model::id::{GuildId, RoleId, UserId};
 use tracing::info;
 
-use crate::api::auth::{AdminAuth, ApiError};
+use crate::api::auth::{AdminAuth, ApiError, StaffSession};
 use crate::bot::tomato_game::{is_reserved_splatted_role, spawn_old_splatted_role_cleanup};
 use crate::db;
 use crate::db::settings::UpdateGuildSettings;
@@ -178,6 +178,53 @@ pub(crate) async fn validate_guild_role_strict(
         }
     }
 
+    Ok(())
+}
+
+/// Validate role bindings against the resulting staff configuration and the operator's Discord authority.
+async fn validate_onboarding_bindings(
+    state: &AppState,
+    gid: u64,
+    staff: &StaffSession,
+    effective: &db::guilds::ResolvedGuildConfig,
+    role_ids_to_bind: &[u64],
+) -> Result<(), ApiError> {
+    for id in [
+        effective.approval_unapproved_role_id,
+        effective.approval_member_role_id,
+        effective.welcome_new_in_town_role_id,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if id == gid {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Onboarding requires a regular Discord role.",
+            ));
+        }
+        if effective.welcome_wagon_role_id == Some(id)
+            || effective.flag_moderator_role_ids.contains(&id)
+        {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "An automatically granted onboarding role cannot also be a staff role.",
+            ));
+        }
+    }
+    if role_ids_to_bind.is_empty() {
+        return Ok(());
+    }
+    let ctx = super::onboarding_setup::load_live_onboarding_context(state, gid, staff).await?;
+    for &id in role_ids_to_bind {
+        let role = ctx.roles.get(&RoleId::new(id)).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("Onboarding role {id} was not found on this server."),
+            )
+        })?;
+        super::onboarding_setup::validate_onboarding_role_binding(&ctx, role, effective)?;
+    }
     Ok(())
 }
 
@@ -887,6 +934,16 @@ pub async fn update_config(
             "Approved Member role and New In Town role cannot be the same role.",
         ));
     }
+
+    let newly_bound_roles: Vec<_> = [
+        (eff_unapproved, current_gcfg.approval_unapproved_role_id),
+        (eff_member, current_gcfg.approval_member_role_id),
+        (eff_nit, current_gcfg.welcome_new_in_town_role_id),
+    ]
+    .into_iter()
+    .filter_map(|(next, prev)| next.filter(|id| Some(*id) != prev))
+    .collect();
+    validate_onboarding_bindings(&state, gid, &staff, &candidate_gcfg, &newly_bound_roles).await?;
 
     // Validate submitted roles against live guild cache (with single REST fallback on cache miss)
     // and collect non-blocking hierarchy/permission warnings for the dashboard response.

@@ -282,7 +282,7 @@ export function ObservatoryStage({
         </aside>
       ) : (
         /* Compact Pinned Mobile Strip (< lg) */
-        <div className="sticky top-0 z-20 wlm-band-lagoon border-b border-band-lagoon-line">
+        <div data-section-bar="" className="sticky top-0 z-20 wlm-band-lagoon border-b border-band-lagoon-line">
           <button
             type="button"
             aria-expanded={mobileExpanded}

@@ -448,12 +448,13 @@ export default function OwnerNetworks() {
       setEraseDone({
         networkName: erasePreview.networkName,
         userId: erasePreview.userId,
+        discordPending: Boolean(res?.discord_cleanup_pending),
         summary,
       });
       setErasePreview(null);
       setConfirmNetworkErase(false);
       toast.success(
-        `Completed network-wide GDPR erasure for ${erasePreview.userId} in ${erasePreview.networkName}.`
+        `Completed network database erasure for ${erasePreview.userId} in ${erasePreview.networkName}.`
       );
     } catch (err) {
       toast.error(err.message || 'Network-wide GDPR erasure failed.');
@@ -1742,9 +1743,15 @@ export default function OwnerNetworks() {
               {eraseDone && (
                 <div className="bg-sage-bg/70 px-5 py-4 text-xs text-sage-ink space-y-1">
                   <p className="font-semibold">
-                    Network-Wide Erasure Completed ({eraseDone.networkName} · User{' '}
+                    Network Database Erasure Completed ({eraseDone.networkName} · User{' '}
                     <span className="font-mono">{eraseDone.userId}</span>)
                   </p>
+                  {eraseDone.discordPending && (
+                    <p role="status">
+                      Discord cleanup is queued. Check each server’s Privacy settings for
+                      pending updates. Members’ original Discord posts remain under their control.
+                    </p>
+                  )}
                   <p className="text-ink-secondary">
                     Deleted {formatNumber(eraseDone.summary?.total_deleted ?? 0)} record(s),
                     anonymized {formatNumber(eraseDone.summary?.total_anonymized ?? 0)}{' '}

@@ -219,7 +219,19 @@ pub async fn record_shadow_event_best_effort(
         blocked_reason: payload.blocked_reason.as_deref(),
     };
     match rehearsal::record_shadow_event(pool, &event).await {
-        Ok(id) => Some(id),
+        Ok(id) => {
+            if try_claim_shadow_debounce(
+                payload.guild_id,
+                "_retention",
+                None,
+                Duration::from_secs(60),
+            ) && let Err(err) =
+                rehearsal::prune_shadow_events_for_guild(pool, payload.guild_id).await
+            {
+                warn!(guild_id = payload.guild_id, error = %err, "Failed to trim rehearsal shadow log");
+            }
+            Some(id)
+        }
         Err(err) => {
             warn!(
                 guild_id = payload.guild_id,

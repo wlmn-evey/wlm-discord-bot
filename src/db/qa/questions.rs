@@ -112,6 +112,12 @@ pub async fn ask_question(
 
     let mut tx = pool.begin().await?;
 
+    if !super::write_allowed(&mut tx, guild_id, author_id, "qa_participation").await? {
+        return Err(QaError::Forbidden(
+            "Q&A participation is paused.".to_string(),
+        ));
+    }
+
     // Serialize daily quota checks per (feature, guild, author) (`QA-08`).
     let lock_key = format!("qa_q:{guild_id}:{author_id}");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0::bigint))")

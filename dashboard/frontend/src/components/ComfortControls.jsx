@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AdjustmentsHorizontalIcon,
@@ -31,7 +31,7 @@ const SPRING_SNAPPY = { type: 'spring', stiffness: 460, damping: 34, mass: 0.7 }
  * - 1-click circular View-Transition Light / Dark switch with animated icon swap
  * - Spring popover for Theme (Light/Dark/Auto), Calm Motion, and Spacing Density
  */
-export default function ComfortControls({ compact = false, align = 'right' }) {
+export default function ComfortControls({ compact = false, align = 'right', hideQuickThemeOnMobile = false }) {
   const {
     themePreference,
     resolvedTheme,
@@ -58,6 +58,35 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
   };
 
   useModalEscape(open, closeAndRestoreFocus, false);
+
+  // The trigger can sit well away from the viewport edge in both headers.
+  useLayoutEffect(() => {
+    if (!open) return undefined;
+    const positionPanel = () => {
+      const panel = popoverRef.current;
+      const anchor = rootRef.current?.getBoundingClientRect();
+      if (!panel || !anchor) return;
+      const gutter = 12;
+      const gap = 8;
+      const width = document.documentElement.clientWidth || window.innerWidth;
+      const x = align === 'left' ? anchor.left : anchor.right - panel.offsetWidth;
+      const left = Math.max(gutter, Math.min(x, width - gutter - panel.offsetWidth));
+      const below = window.innerHeight - anchor.bottom - gap - gutter;
+      const above = anchor.top - gap - gutter;
+      const flip = above > below && below < panel.scrollHeight;
+      panel.style.left = (left - anchor.left) + 'px';
+      panel.style.maxHeight = Math.max(0, flip ? above : below) + 'px';
+      panel.style.top = flip ? 'auto' : 'calc(100% + 8px)';
+      panel.style.bottom = flip ? 'calc(100% + 8px)' : 'auto';
+    };
+    positionPanel();
+    window.addEventListener('resize', positionPanel);
+    window.addEventListener('scroll', positionPanel, true);
+    return () => {
+      window.removeEventListener('resize', positionPanel);
+      window.removeEventListener('scroll', positionPanel, true);
+    };
+  }, [open, align, density]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -105,7 +134,8 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
       <button
         type="button"
         onClick={quickFlipTheme}
-        className="wlm-pressable inline-flex items-center justify-center gap-1.5 rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 text-xs font-medium shadow-2xs"
+        className={(hideQuickThemeOnMobile ? 'hidden sm:inline-flex ' : 'inline-flex ') +
+          'wlm-pressable min-h-10 min-w-10 items-center justify-center gap-1.5 rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 text-xs font-medium shadow-2xs'}
         title={
           resolvedTheme === 'dark'
             ? 'Switch to Light mode'
@@ -125,7 +155,7 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
                 initial={{ opacity: 0, rotate: -45, scale: 0.7 }}
                 animate={{ opacity: 1, rotate: 0, scale: 1 }}
                 exit={{ opacity: 0, rotate: 45, scale: 0.7 }}
-                transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                transition={{ duration: isCalmMotion ? 0 : 0.2, ease: [0.22, 1, 0.36, 1] }}
                 className="inline-flex"
               >
                 <SunIcon className="h-4 w-4 text-ochre-ink" aria-hidden="true" />
@@ -136,7 +166,7 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
                 initial={{ opacity: 0, rotate: 45, scale: 0.7 }}
                 animate={{ opacity: 1, rotate: 0, scale: 1 }}
                 exit={{ opacity: 0, rotate: -45, scale: 0.7 }}
-                transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                transition={{ duration: isCalmMotion ? 0 : 0.2, ease: [0.22, 1, 0.36, 1] }}
                 className="inline-flex"
               >
                 <MoonIcon className="h-4 w-4 text-accent-ink" aria-hidden="true" />
@@ -160,7 +190,7 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
         aria-haspopup="dialog"
         aria-label="Display and sensory comfort settings"
         title="Display, motion, and spacing comfort"
-        className={`wlm-pressable inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium shadow-2xs ${
+        className={`wlm-pressable inline-flex min-h-10 min-w-10 items-center justify-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium shadow-2xs ${
           open || isCalmMotion || density === 'compact'
             ? 'border-accent-border bg-accent-soft text-accent-ink'
             : 'border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink'
@@ -177,12 +207,12 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
             tabIndex={-1}
             role="dialog"
             aria-label="Display and sensory comfort settings"
-            initial={{ opacity: 0, y: -6, scale: 0.97 }}
+            initial={isCalmMotion ? false : { opacity: 0, y: -6, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -4, scale: 0.98 }}
-            transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-            className={`wlm-popover absolute top-full mt-2 z-50 w-76 max-w-[calc(100vw-2rem)] rounded-2xl p-4 space-y-4 focus:outline-none ${
-              align === 'left' ? 'left-0 origin-top-left' : 'right-0 origin-top-right'
+            transition={{ duration: isCalmMotion ? 0 : 0.2, ease: [0.22, 1, 0.36, 1] }}
+            className={`wlm-popover absolute overflow-y-auto overscroll-contain z-50 w-76 max-w-[calc(100vw-2rem)] rounded-2xl p-4 space-y-4 focus:outline-none ${
+              align === 'left' ? 'origin-top-left' : 'origin-top-right'
             }`}
           >
             <div>
@@ -231,7 +261,7 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
                       {active && (
                         <motion.span
                           layoutId="wlm-comfort-theme-pill"
-                          transition={SPRING_SNAPPY}
+                          transition={isCalmMotion ? { duration: 0 } : SPRING_SNAPPY}
                           className="absolute inset-0 rounded-lg bg-card border border-line shadow-xs"
                           aria-hidden="true"
                         />
@@ -277,7 +307,7 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
                 <span className="sr-only">Toggle Calm Motion</span>
                 <motion.span
                   layout
-                  transition={SPRING_SNAPPY}
+                  transition={isCalmMotion ? { duration: 0 } : SPRING_SNAPPY}
                   aria-hidden="true"
                   className={`inline-block h-4 w-4 rounded-full ${
                     isCalmMotion ? 'bg-on-accent' : 'bg-ink-secondary'

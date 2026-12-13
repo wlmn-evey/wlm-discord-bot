@@ -101,7 +101,7 @@ export function buildSandboxPortableConfigExport(state) {
       reaction_xp_max: Number(xpMod.settings?.reaction_xp_max ?? 5),
       reaction_cooldown_seconds: Number(xpMod.settings?.reaction_cooldown_seconds ?? 30),
       reaction_daily_cap: Number(xpMod.settings?.reaction_daily_cap ?? 300),
-      admin_daily_award_cap: 50000,
+      admin_daily_award_cap: Number(xpMod.settings?.admin_daily_award_cap ?? 50000),
       excluded_role_ids: [...(xpMod.excluded_role_ids || [])].sort(),
     },
     level_rewards: (xpMod.level_rewards || []).map((r) => ({

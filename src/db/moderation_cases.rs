@@ -138,6 +138,8 @@ pub struct TempBanRow {
     pub expires_at: String,
     pub lifted_at: Option<String>,
     pub lifted_reason: Option<String>,
+    #[sqlx(default)]
+    pub confirmation_pending: bool,
     pub created_at: String,
 }
 
@@ -1294,6 +1296,161 @@ pub async fn expire_overdue_appeals(pool: &PgPool, guild_id: u64) -> ModCaseResu
 
 // ── Temporary Bans ──────────────────────────────────────────────────────────
 
+/// A Discord-bound case with an already committed expiry. Neither identifier is optional.
+#[derive(Debug)]
+pub struct PreparedTempBan {
+    pub case_id: i64,
+    pub timer_id: i64,
+    pub expires_at: DateTime<Utc>,
+    pub reason: String,
+}
+
+/// Record intent before contacting Discord. Pending attempts carry no disciplinary weight,
+/// and never replace an existing timer before the original ban is resolved.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_temp_ban(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    channel_id: Option<u64>,
+    moderator_id: u64,
+    reason: &str,
+    case_reason: &str,
+    duration_minutes: i64,
+) -> ModCaseResult<PreparedTempBan> {
+    if !(1..=MAX_TEMP_BAN_MINUTES).contains(&duration_minutes) {
+        return Err(ModCaseError::Validation(
+            "Invalid temporary ban duration.".into(),
+        ));
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(temp_ban_advisory_key(guild_id, user_id))
+        .execute(&mut *tx)
+        .await?;
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM temp_bans WHERE guild_id=$1 AND user_id=$2 AND lifted_at IS NULL)",
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active {
+        return Err(ModCaseError::Conflict(
+            "A temporary ban or pending attempt already exists. Check that case before trying again.".into(),
+        ));
+    }
+    let case_id: i64 = sqlx::query_scalar(
+        "INSERT INTO moderation_logs
+         (guild_id, action, target_user_id, channel_id, moderator_id, reason, duration_minutes, severity_weight)
+         VALUES ($1, 'tempban_pending', $2, $3, $4, $5, $6, 0) RETURNING id",
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .bind(channel_id.map(|id| id as i64))
+    .bind(moderator_id as i64)
+    .bind(sanitize_control_chars(case_reason))
+    .bind(duration_minutes)
+    .fetch_one(&mut *tx)
+    .await?;
+    let expires_at = Utc::now() + Duration::minutes(duration_minutes);
+    let reason = sanitize_control_chars(reason);
+    let timer_id: i64 = sqlx::query_scalar(
+        "INSERT INTO temp_bans (guild_id, user_id, case_id, moderator_id, reason, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .bind(case_id)
+    .bind(moderator_id as i64)
+    .bind(&reason)
+    .bind(expires_at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(PreparedTempBan {
+        case_id,
+        timer_id,
+        expires_at,
+        reason,
+    })
+}
+
+/// Finish only the original pending attempt. An absent or different live ban must never
+/// cause us to cancel a different timer or count this attempt as a confirmed sanction.
+pub async fn finish_pending_temp_ban(
+    pool: &PgPool,
+    guild_id: u64,
+    timer_id: i64,
+    case_id: i64,
+    confirmed: bool,
+) -> ModCaseResult<bool> {
+    let mut tx = pool.begin().await?;
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT m.action FROM temp_bans t
+         JOIN moderation_logs m ON m.id=t.case_id AND m.guild_id=t.guild_id
+            AND m.target_user_id=t.user_id
+         WHERE t.guild_id=$1 AND t.id=$2 AND t.case_id=$3 AND t.lifted_at IS NULL
+         FOR UPDATE OF t, m",
+    )
+    .bind(guild_id as i64)
+    .bind(timer_id)
+    .bind(case_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if row.as_deref() != Some("tempban_pending") {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let action = if confirmed {
+        "tempban"
+    } else {
+        "tempban_unconfirmed"
+    };
+    sqlx::query("UPDATE moderation_logs SET action=$1, severity_weight=$2 WHERE id=$3")
+        .bind(action)
+        .bind(moderation::default_severity_weight(action))
+        .bind(case_id)
+        .execute(&mut *tx)
+        .await?;
+    if !confirmed {
+        sqlx::query(
+            "UPDATE temp_bans SET lifted_at=utc_now_iso(), lifted_reason='Temporary ban not confirmed'
+             WHERE id=$1 AND case_id=$2",
+        )
+        .bind(timer_id)
+        .bind(case_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Allow time for the initial DM and Discord request. A crash or a lost response can
+/// leave a pending case even though the timer itself is already ready for expiry.
+pub async fn list_pending_temp_bans(
+    pool: &PgPool,
+    guild_id: u64,
+) -> ModCaseResult<Vec<TempBanRow>> {
+    let cutoff = (Utc::now() - Duration::seconds(60))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let rows = sqlx::query_as(
+        "SELECT t.id, t.guild_id, t.user_id, t.case_id, t.moderator_id, t.reason,
+                t.expires_at, t.lifted_at, t.lifted_reason, t.created_at
+         FROM moderation_logs m JOIN temp_bans t ON t.case_id=m.id AND t.guild_id=m.guild_id
+         WHERE m.guild_id=$1 AND m.action='tempban_pending' AND t.lifted_at IS NULL
+           AND t.created_at <= $2
+         ORDER BY t.expires_at, t.id LIMIT 100",
+    )
+    .bind(guild_id as i64)
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn create_temp_ban(
     pool: &PgPool,
@@ -1362,7 +1519,10 @@ pub async fn get_active_temp_ban(
     let row: Option<TempBanRow> = sqlx::query_as(
         r#"
         SELECT id, guild_id, user_id, case_id, moderator_id, reason, expires_at,
-               lifted_at, lifted_reason, created_at
+               lifted_at, lifted_reason, created_at,
+               EXISTS (SELECT 1 FROM moderation_logs m
+                       WHERE m.id=temp_bans.case_id AND m.guild_id=temp_bans.guild_id
+                         AND m.action='tempban_pending') AS confirmation_pending
         FROM temp_bans
         WHERE guild_id = $1 AND user_id = $2 AND lifted_at IS NULL
         LIMIT 1
@@ -1379,7 +1539,10 @@ pub async fn list_active_temp_bans(pool: &PgPool, guild_id: u64) -> ModCaseResul
     let rows: Vec<TempBanRow> = sqlx::query_as(
         r#"
         SELECT id, guild_id, user_id, case_id, moderator_id, reason, expires_at,
-               lifted_at, lifted_reason, created_at
+               lifted_at, lifted_reason, created_at,
+               EXISTS (SELECT 1 FROM moderation_logs m
+                       WHERE m.id=temp_bans.case_id AND m.guild_id=temp_bans.guild_id
+                         AND m.action='tempban_pending') AS confirmation_pending
         FROM temp_bans
         WHERE guild_id = $1 AND lifted_at IS NULL
         ORDER BY expires_at ASC

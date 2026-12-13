@@ -458,6 +458,18 @@ pub async fn onboard_unapproved_member(
         return OnboardOutcome::Skipped;
     };
 
+    if let Err(reason) =
+        super::check_onboarding_grant(cache, member.guild_id, unapproved_role, &gcfg)
+    {
+        warn!(
+            guild_id = gid,
+            role_id = unapproved_role_id,
+            reason,
+            "Skipping unsafe waiting room assignment"
+        );
+        return OnboardOutcome::Failed;
+    }
+
     if let Err(err) = http
         .add_member_role(
             member.guild_id,

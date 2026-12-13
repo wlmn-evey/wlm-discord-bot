@@ -21,7 +21,7 @@ use serenity::model::permissions::Permissions;
 use sqlx::{Postgres, Transaction};
 use tracing::info;
 
-use crate::api::auth::{AdminAuth, ApiError};
+use crate::api::auth::{AdminAuth, ApiError, StaffSession};
 use crate::api::routes::audit_log::staff_audit_entry;
 use crate::api::routes::internal_db_error;
 use crate::api::routes::public_leaderboard::invalidate_public_leaderboard_cache_for_guild;
@@ -1959,6 +1959,23 @@ struct PreparedImport {
     required_automod_enforce_actions: Vec<String>,
 }
 
+impl PreparedImport {
+    fn requires_discord_connection(&self, state: &AppState) -> bool {
+        let has_onboarding_grants = self
+            .resolved
+            .guild_settings
+            .as_ref()
+            .is_some_and(|settings| {
+                settings.approval_unapproved_role_id.is_some()
+                    || settings.approval_member_role_id.is_some()
+                    || settings.welcome_new_in_town_role_id.is_some()
+            });
+        !self.discord_cache_available
+            && (has_onboarding_grants
+                || self.has_any_discord_refs && state.config.discord_bot_token.is_some())
+    }
+}
+
 fn diff_json_object_section(
     section: &str,
     before_val: Value,
@@ -2025,6 +2042,7 @@ fn diff_keyed_collection<T: Serialize, F: Fn(&T) -> String>(
 async fn validate_and_prepare_import(
     state: &AppState,
     gid: u64,
+    staff: &StaffSession,
     incoming: PortableGuildConfigV1,
     policy: MissingRefPolicy,
 ) -> Result<PreparedImport, ApiError> {
@@ -2358,6 +2376,20 @@ async fn validate_and_prepare_import(
         effective_gcfg.tomato_splatted_role_id = opt_str_to_u64(&gs.tomato_splatted_role_id);
         effective_gcfg.flag_moderator_role_ids = parse_u64_set(&gs.flag_moderator_role_ids);
         effective_gcfg.restricted_role_ids = parse_u64_set(&gs.restricted_role_ids);
+        // RefChecker reports missing IDs in preview; evaluate assignability for the roles that actually exist.
+        let role_ids: Vec<_> = [
+            effective_gcfg.approval_unapproved_role_id,
+            effective_gcfg.approval_member_role_id,
+            effective_gcfg.welcome_new_in_town_role_id,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|id| {
+            live.as_ref()
+                .is_some_and(|snap| snap.roles.contains_key(id))
+        })
+        .collect();
+        super::validate_onboarding_bindings(state, gid, staff, &effective_gcfg, &role_ids).await?;
     }
     let (supporter_role_id, _) = resolve_reserved_extra_roles(state, gid).await;
 
@@ -3473,10 +3505,12 @@ pub async fn preview_guild_config_import(
     let gid = staff.require_guild_id()?;
     let env = parse_import_envelope(raw)?;
     let prepared =
-        validate_and_prepare_import(&state, gid, env.config, env.missing_ref_policy).await?;
+        validate_and_prepare_import(&state, gid, &staff, env.config, env.missing_ref_policy)
+            .await?;
 
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let mut blocked_by_enforce_auth = false;
+    let blocked_by_offline = prepared.requires_discord_connection(&state);
     let mut warnings = prepared.warnings;
     for action in &prepared.required_automod_enforce_actions {
         if let Err(err) = crate::api::routes::automod::verify_automod_enforce_authority(
@@ -3489,9 +3523,6 @@ pub async fn preview_guild_config_import(
         }
     }
 
-    let blocked_by_offline = !prepared.discord_cache_available
-        && prepared.has_any_discord_refs
-        && state.config.discord_bot_token.is_some();
     let blocked_by_policy =
         env.missing_ref_policy == MissingRefPolicy::Reject && !prepared.missing_refs.is_empty();
     let can_apply = !blocked_by_offline && !blocked_by_policy && !blocked_by_enforce_auth;
@@ -4624,12 +4655,10 @@ pub async fn apply_guild_config_import(
     let gid = staff.require_guild_id()?;
     let env = parse_import_envelope(raw)?;
     let prepared =
-        validate_and_prepare_import(&state, gid, env.config, env.missing_ref_policy).await?;
+        validate_and_prepare_import(&state, gid, &staff, env.config, env.missing_ref_policy)
+            .await?;
 
-    if !prepared.discord_cache_available
-        && prepared.has_any_discord_refs
-        && state.config.discord_bot_token.is_some()
-    {
+    if prepared.requires_discord_connection(&state) {
         return Err(ApiError::with_code(
             StatusCode::SERVICE_UNAVAILABLE,
             "bot_offline",
@@ -4736,6 +4765,9 @@ pub async fn apply_guild_config_import(
 
     // Invalidate all per-guild config caches after transactional commit
     state.invalidate_guild_config(gid);
+    if resolved.automod.is_some() {
+        crate::bot::automod::invalidate_automod_rules_cache(gid);
+    }
     state.invalidate_xp_settings(gid);
     state.invalidate_xp_role_multipliers(gid);
     state.invalidate_goose_settings(gid);

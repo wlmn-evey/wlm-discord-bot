@@ -67,6 +67,12 @@ pub async fn submit_answer(
 
     let mut tx = pool.begin().await?;
 
+    if !super::write_allowed(&mut tx, guild_id, author_id, "qa_participation").await? {
+        return Err(QaError::Forbidden(
+            "Q&A participation is paused.".to_string(),
+        ));
+    }
+
     // Serialize daily quota checks per (feature, guild, author) (`QA-08`).
     let lock_key = format!("qa_a:{guild_id}:{author_id}");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0::bigint))")
@@ -827,6 +833,10 @@ pub async fn record_forum_reply(
 
     let mut tx = pool.begin().await?;
 
+    if !super::write_allowed(&mut tx, guild_id, author_id, "qa_participation").await? {
+        return Ok(None);
+    }
+
     // Lock parent question and confirm guild ownership & approved status.
     let q_status: Option<(String,)> = sqlx::query_as(
         "SELECT status FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE",
@@ -942,6 +952,23 @@ pub async fn update_forum_reply_body(
     }
     let clean_body = truncate_chars(trimmed, BODY_MAX_LEN);
 
+    // Resolve the author from the stored row, including on the snapshot path.
+    // Do not lock the answer before the member lock. Recheck its owner in the UPDATE.
+    let mut tx = pool.begin().await?;
+    let author: Option<i64> = sqlx::query_scalar(
+        "SELECT author_id FROM qa_answers
+         WHERE guild_id = $1 AND forum_message_id = $2 AND source = 'forum' AND author_id > 0",
+    )
+    .bind(guild_id as i64)
+    .bind(forum_message_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(author) = author else {
+        return Ok(None);
+    };
+    if !super::write_allowed(&mut tx, guild_id, author as u64, "qa_participation").await? {
+        return Ok(None);
+    }
     let updated_id: Option<(i64,)> = sqlx::query_as(
         r#"
         UPDATE qa_answers
@@ -950,6 +977,11 @@ pub async fn update_forum_reply_body(
         WHERE guild_id = $2
           AND forum_message_id = $3
           AND source = 'forum'
+          AND author_id = $4 AND author_id > 0
+          AND NOT EXISTS (
+              SELECT 1 FROM qa_deleted_forum_messages
+              WHERE guild_id = $2 AND forum_message_id = $3
+          )
           AND body IS DISTINCT FROM $1
         RETURNING id
         "#,
@@ -957,8 +989,10 @@ pub async fn update_forum_reply_body(
     .bind(&clean_body)
     .bind(guild_id as i64)
     .bind(forum_message_id as i64)
-    .fetch_optional(pool)
+    .bind(author)
+    .fetch_optional(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     match updated_id {
         Some((answer_id,)) => get_answer(pool, guild_id, answer_id).await,
@@ -1156,6 +1190,12 @@ where
     }
 
     let mut tx = pool.begin().await?;
+
+    if !super::write_allowed(&mut tx, guild_id, voter_id, "qa_participation").await? {
+        return Err(QaError::Forbidden(
+            "Q&A participation is paused.".to_string(),
+        ));
+    }
 
     // Lock the target question/answer row FOR UPDATE so concurrent voters cannot lose score updates
     // and status/ownership checks are atomic with the vote write.

@@ -1,6 +1,6 @@
-use std::sync::OnceLock;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{OnceLock, RwLock};
 
-use dashmap::DashMap;
 use regex::Regex;
 use serde::Serialize;
 
@@ -10,20 +10,38 @@ use crate::bot::rehearsal::{
 use crate::db::automod::{AutomodRuleRow, compile_safe_automod_regex};
 
 const MAX_REGEX_CACHE_ENTRIES: usize = 256;
-static REGEX_CACHE: OnceLock<DashMap<String, Regex>> = OnceLock::new();
+#[derive(Default)]
+struct RegexCache {
+    entries: HashMap<String, Regex>,
+    insertion_order: VecDeque<String>,
+}
+static REGEX_CACHE: OnceLock<RwLock<RegexCache>> = OnceLock::new();
 static URL_EXTRACT_RE: OnceLock<Regex> = OnceLock::new();
 static MARKDOWN_LINK_RE: OnceLock<Regex> = OnceLock::new();
 
 fn get_or_compile_regex(pattern: &str) -> Option<Regex> {
-    let cache = REGEX_CACHE.get_or_init(DashMap::new);
-    if let Some(existing) = cache.get(pattern) {
-        return Some(existing.clone());
+    let cache = REGEX_CACHE.get_or_init(Default::default);
+    if let Some(regex) = cache
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .entries
+        .get(pattern)
+        .cloned()
+    {
+        return Some(regex);
     }
     let compiled = compile_safe_automod_regex(pattern).ok()?;
-    if cache.len() >= MAX_REGEX_CACHE_ENTRIES {
-        cache.clear();
+    let mut cache = cache.write().unwrap_or_else(|err| err.into_inner());
+    if let Some(existing) = cache.entries.get(pattern) {
+        return Some(existing.clone());
     }
-    cache.insert(pattern.to_string(), compiled.clone());
+    if cache.entries.len() >= MAX_REGEX_CACHE_ENTRIES
+        && let Some(oldest) = cache.insertion_order.pop_front()
+    {
+        cache.entries.remove(&oldest);
+    }
+    cache.insertion_order.push_back(pattern.to_owned());
+    cache.entries.insert(pattern.to_owned(), compiled.clone());
     Some(compiled)
 }
 
@@ -316,7 +334,7 @@ pub fn extract_domains(raw: &str) -> Vec<String> {
     hosts
 }
 
-fn domain_matches(host: &str, rule_domain: &str) -> bool {
+fn normalized_rule_domain(rule_domain: &str) -> String {
     let lower = rule_domain.trim().to_ascii_lowercase();
     let clean_rule = lower
         .trim_start_matches("https://")
@@ -326,10 +344,15 @@ fn domain_matches(host: &str, rule_domain: &str) -> bool {
         .next()
         .unwrap_or("")
         .trim_end_matches('.');
-    if clean_rule.is_empty() {
-        return false;
-    }
-    host == clean_rule || host.ends_with(&format!(".{clean_rule}"))
+    clean_rule.to_string()
+}
+
+fn domain_matches(host: &str, domain: &str) -> bool {
+    !domain.is_empty()
+        && (host == domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|suffix| suffix.ends_with('.')))
 }
 
 fn contains_word_or_phrase(haystack: &str, needle: &str) -> bool {
@@ -391,11 +414,8 @@ fn is_strong_token_boundary(c: char) -> bool {
 /// and punctuated (`s.c.a.m`, `hi,s.c.a.m`, `free/s-c-a-m`) evasions while preventing Scunthorpe
 /// false positives (`"hell"` inside `"hello"`/`"shell"`, `"cunt"` inside `"Scunthorpe"`, or
 /// `"scam"` across `"this camera"`).
-fn contains_token_aligned_collapsed(normalized: &str, target_collapsed: &str) -> bool {
-    if target_collapsed.is_empty() {
-        return false;
-    }
-    let tokens: Vec<String> = normalized
+fn collapsed_tokens(normalized: &str) -> Vec<String> {
+    normalized
         .split(is_strong_token_boundary)
         .map(|tok| {
             tok.chars()
@@ -403,8 +423,13 @@ fn contains_token_aligned_collapsed(normalized: &str, target_collapsed: &str) ->
                 .collect::<String>()
         })
         .filter(|tok| !tok.is_empty())
-        .collect();
+        .collect()
+}
 
+fn contains_token_aligned_collapsed(tokens: &[String], target_collapsed: &str) -> bool {
+    if target_collapsed.is_empty() {
+        return false;
+    }
     for i in 0..tokens.len() {
         let mut combined = String::new();
         for tok in &tokens[i..] {
@@ -445,7 +470,89 @@ pub struct RuleMatch {
     pub matched_detail: String,
 }
 
-/// Returns `true` if `rule` is exempt for the given channel, parent channel, category, or member roles.
+/// Matching data derived from a rule when its guild snapshot is loaded.
+pub(super) struct PreparedRule {
+    matcher: Matcher,
+    pub(super) exempt_channels: Vec<u64>,
+    exempt_roles: Vec<u64>,
+}
+
+enum Matcher {
+    Keywords(Vec<(String, NormalizedMessage)>),
+    Regex(Option<Regex>),
+    Mentions(usize),
+    Spam(usize, u64),
+    Links {
+        allowlist: bool,
+        domains: Vec<String>,
+    },
+    Unsupported,
+}
+
+impl PreparedRule {
+    pub(super) fn new(row: &AutomodRuleRow) -> Self {
+        let matcher = match row.rule_type.as_str() {
+            "keyword" => Matcher::Keywords(
+                row.pattern
+                    .split([',', '\n'])
+                    .filter_map(|term| {
+                        let norm = normalize_content(term);
+                        (!norm.normalized.is_empty()).then(|| (term.trim().to_owned(), norm))
+                    })
+                    .collect(),
+            ),
+            "regex" => Matcher::Regex(get_or_compile_regex(&row.pattern)),
+            "mention_limit" => Matcher::Mentions(
+                row.parsed_config()
+                    .get("max_mentions")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5) as usize,
+            ),
+            "spam_rate" => {
+                let (max, seconds) = spam_rate_rule_params(row);
+                Matcher::Spam(max, seconds)
+            }
+            "link_filter" => Matcher::Links {
+                allowlist: row.parsed_config().get("mode").and_then(|v| v.as_str())
+                    == Some("allowlist"),
+                domains: row
+                    .pattern
+                    .split([',', '\n'])
+                    .map(normalized_rule_domain)
+                    .filter(|d| !d.is_empty())
+                    .collect(),
+            },
+            _ => Matcher::Unsupported,
+        };
+        Self {
+            matcher,
+            exempt_channels: row.parsed_exempt_channels(),
+            exempt_roles: row.parsed_exempt_roles(),
+        }
+    }
+
+    pub(super) fn spam_params(&self) -> Option<(usize, u64)> {
+        match self.matcher {
+            Matcher::Spam(count, seconds) => Some((count, seconds)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn exempt(
+        &self,
+        channel: Option<u64>,
+        parent: Option<u64>,
+        category: Option<u64>,
+        roles: &[u64],
+    ) -> bool {
+        [channel, parent, category]
+            .into_iter()
+            .flatten()
+            .any(|id| self.exempt_channels.contains(&id))
+            || roles.iter().any(|id| self.exempt_roles.contains(id))
+    }
+}
+
 pub fn is_rule_exempt_for_context(
     rule: &AutomodRuleRow,
     channel_id: Option<u64>,
@@ -453,22 +560,9 @@ pub fn is_rule_exempt_for_context(
     category_id: Option<u64>,
     role_ids: &[u64],
 ) -> bool {
-    let exempt_channels = rule.parsed_exempt_channels();
-    if !exempt_channels.is_empty()
-        && [channel_id, parent_channel_id, category_id]
-            .into_iter()
-            .flatten()
-            .any(|cid| exempt_channels.contains(&cid))
-    {
-        return true;
-    }
-    let exempt_roles = rule.parsed_exempt_roles();
-    !exempt_roles.is_empty() && role_ids.iter().any(|r| exempt_roles.contains(r))
+    PreparedRule::new(rule).exempt(channel_id, parent_channel_id, category_id, role_ids)
 }
 
-/// Returns `true` only when at least one enabled, non-exempt `spam_rate` rule applies to this
-/// message context, preventing messages sent in exempt channels/categories/roles from bleeding
-/// into a user's `spam_rate` bucket in non-exempt channels.
 pub fn should_record_spam_sample(
     rules: &[AutomodRuleRow],
     is_edit: bool,
@@ -477,133 +571,99 @@ pub fn should_record_spam_sample(
     category_id: Option<u64>,
     role_ids: &[u64],
 ) -> bool {
-    if is_edit {
-        return false;
-    }
-    rules.iter().any(|r| {
-        r.enabled
-            && r.rule_type == "spam_rate"
-            && !is_rule_exempt_for_context(r, channel_id, parent_channel_id, category_id, role_ids)
-    })
+    !is_edit
+        && rules.iter().any(|r| {
+            r.enabled
+                && r.rule_type == "spam_rate"
+                && !is_rule_exempt_for_context(
+                    r,
+                    channel_id,
+                    parent_channel_id,
+                    category_id,
+                    role_ids,
+                )
+        })
 }
 
-/// Parse `(max_messages, window_seconds)` parameters from a `spam_rate` rule's config JSON.
 pub fn spam_rate_rule_params(rule: &AutomodRuleRow) -> (usize, u64) {
     let cfg = rule.parsed_config();
-    let max_messages = cfg
-        .get("max_messages")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(5) as usize;
-    let window_secs = cfg
-        .get("window_seconds")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(10);
-    (max_messages, window_secs)
+    (
+        cfg.get("max_messages")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5) as usize,
+        cfg.get("window_seconds")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10),
+    )
 }
 
-/// Evaluate a single automod rule against a message (skipping exempt channels/parents/categories/roles).
-pub fn evaluate_rule(
+// Built only if some applicable rule needs them. Shared by all rules for this event.
+#[derive(Default)]
+pub(super) struct MessageParts {
+    tokens: OnceLock<Vec<String>>,
+    domains: OnceLock<Vec<String>>,
+}
+
+pub(super) fn evaluate_prepared_rule(
     rule: &AutomodRuleRow,
+    prepared: &PreparedRule,
     ctx: &MessageEvalContext<'_>,
     norm: &NormalizedMessage,
+    parts: &MessageParts,
 ) -> Option<RuleMatch> {
-    if !rule.enabled {
+    if !rule.enabled
+        || prepared.exempt(
+            ctx.channel_id,
+            ctx.parent_channel_id,
+            ctx.category_id,
+            ctx.role_ids,
+        )
+    {
         return None;
     }
-    if is_rule_exempt_for_context(
-        rule,
-        ctx.channel_id,
-        ctx.parent_channel_id,
-        ctx.category_id,
-        ctx.role_ids,
-    ) {
-        return None;
-    }
-
-    let cfg = rule.parsed_config();
-    let detail: Option<String> = match rule.rule_type.as_str() {
-        "keyword" => {
-            let mut hit = None;
-            for raw_term in rule.pattern.split([',', '\n']) {
-                let term_norm = normalize_content(raw_term);
-                if term_norm.normalized.is_empty() {
-                    continue;
-                }
-                if contains_word_or_phrase(&norm.normalized, &term_norm.normalized)
-                    || (!term_norm.collapsed.is_empty()
-                        && contains_token_aligned_collapsed(&norm.normalized, &term_norm.collapsed))
-                {
-                    hit = Some(format!("Matched keyword `{}`", raw_term.trim()));
-                    break;
-                }
-            }
-            hit
+    let matched_detail = match &prepared.matcher {
+        Matcher::Keywords(terms) => terms.iter().find_map(|(label, term)| {
+            (contains_word_or_phrase(&norm.normalized, &term.normalized)
+                || (!term.collapsed.is_empty()
+                    && contains_token_aligned_collapsed(
+                        parts
+                            .tokens
+                            .get_or_init(|| collapsed_tokens(&norm.normalized)),
+                        &term.collapsed,
+                    )))
+            .then(|| format!("Matched keyword `{label}`"))
+        }),
+        Matcher::Regex(regex) => {
+            let re = regex.as_ref()?;
+            (re.is_match(ctx.raw_content) || re.is_match(&norm.normalized))
+                .then(|| format!("Matched regex `{}`", rule.pattern))
         }
-        "regex" => {
-            let re = get_or_compile_regex(&rule.pattern)?;
-            if re.is_match(ctx.raw_content) || re.is_match(&norm.normalized) {
-                Some(format!("Matched regex `{}`", rule.pattern))
-            } else {
-                None
-            }
+        Matcher::Mentions(max) => (ctx.mention_count > *max)
+            .then(|| format!("{} mentions exceeded limit of {max}", ctx.mention_count)),
+        Matcher::Spam(max, seconds) => {
+            let count = (ctx.spam_window_counts)(*seconds);
+            (count > *max).then(|| format!("Sent {count} messages within {seconds}s (limit {max})"))
         }
-        "mention_limit" => {
-            let max_mentions = cfg
-                .get("max_mentions")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5) as usize;
-            if ctx.mention_count > max_mentions {
-                Some(format!(
-                    "{} mentions exceeded limit of {max_mentions}",
-                    ctx.mention_count
-                ))
-            } else {
-                None
-            }
+        Matcher::Links { allowlist, domains } => {
+            let hosts = parts
+                .domains
+                .get_or_init(|| extract_domains(ctx.raw_content));
+            hosts
+                .iter()
+                .find(|host| {
+                    domains.iter().any(|domain| domain_matches(host, domain)) != *allowlist
+                })
+                .map(|host| {
+                    if *allowlist {
+                        format!("Link domain `{host}` is not on the allowlist")
+                    } else {
+                        format!("Blocked link domain `{host}`")
+                    }
+                })
         }
-        "spam_rate" => {
-            let (max_messages, window_secs) = spam_rate_rule_params(rule);
-            let count = (ctx.spam_window_counts)(window_secs);
-            if count > max_messages {
-                Some(format!(
-                    "Sent {count} messages within {window_secs}s (limit {max_messages})"
-                ))
-            } else {
-                None
-            }
-        }
-        "link_filter" => {
-            let hosts = extract_domains(ctx.raw_content);
-            if hosts.is_empty() {
-                None
-            } else {
-                let mode = cfg
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("blocklist");
-                let listed: Vec<&str> = rule
-                    .pattern
-                    .split([',', '\n'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if mode == "allowlist" {
-                    hosts
-                        .iter()
-                        .find(|h| !listed.iter().any(|d| domain_matches(h, d)))
-                        .map(|h| format!("Link domain `{h}` is not on the allowlist"))
-                } else {
-                    hosts
-                        .iter()
-                        .find(|h| listed.iter().any(|d| domain_matches(h, d)))
-                        .map(|h| format!("Blocked link domain `{h}`"))
-                }
-            }
-        }
-        _ => None,
-    };
-
-    detail.map(|matched_detail| RuleMatch {
+        Matcher::Unsupported => None,
+    }?;
+    Some(RuleMatch {
         rule_id: rule.id,
         rule_name: rule.name.clone(),
         rule_type: rule.rule_type.clone(),
@@ -615,15 +675,30 @@ pub fn evaluate_rule(
     })
 }
 
-/// Evaluate all enabled rules and return every match alongside the normalized message representation.
+pub fn evaluate_rule(
+    rule: &AutomodRuleRow,
+    ctx: &MessageEvalContext<'_>,
+    norm: &NormalizedMessage,
+) -> Option<RuleMatch> {
+    evaluate_prepared_rule(
+        rule,
+        &PreparedRule::new(rule),
+        ctx,
+        norm,
+        &MessageParts::default(),
+    )
+}
+
+/// Evaluate ad-hoc drafts and simulations which are outside the live guild rule cache.
 pub fn evaluate_rules(
     rules: &[AutomodRuleRow],
     ctx: &MessageEvalContext<'_>,
 ) -> (NormalizedMessage, Vec<RuleMatch>) {
     let norm = normalize_content(ctx.raw_content);
+    let parts = MessageParts::default();
     let matches = rules
         .iter()
-        .filter_map(|r| evaluate_rule(r, ctx, &norm))
+        .filter_map(|r| evaluate_prepared_rule(r, &PreparedRule::new(r), ctx, &norm, &parts))
         .collect();
     (norm, matches)
 }

@@ -3,6 +3,7 @@ import ConfirmDialog from '../ConfirmDialog';
 import { ChannelPicker } from '../pickers';
 
 export function GraduateConfirmModal({
+  labels,
   open,
   members,
   threshold,
@@ -25,12 +26,12 @@ export function GraduateConfirmModal({
   const underCount = members.filter((m) => (m.message_count || 0) < threshold).length;
 
   const title = isBatch
-    ? `Graduate ${members.length} members from New In Town?`
+    ? `Graduate ${members.length} members from ${labels.newcomerRole}?`
     : `Graduate ${members[0].display_name}?`;
 
   const description = isBatch
-    ? `This removes the New In Town role from ${members.length} selected members right away.`
-    : `${members[0].display_name} currently has ${members[0].message_count} of ${threshold} messages. Graduating removes their New In Town role right away.`;
+    ? `This removes ${labels.newcomerRole} from ${members.length} selected members.`
+    : `${members[0].display_name} currently has ${members[0].message_count} of ${threshold} messages. Graduating removes ${labels.newcomerRole}.`;
 
   return (
     <ConfirmDialog
@@ -38,12 +39,18 @@ export function GraduateConfirmModal({
       variant={underCount > 0 ? 'warning' : 'success'}
       title={title}
       description={description}
+      confirmDisabled={members.length > 50}
       confirmLabel={isBatch ? `Graduate ${members.length} Members` : 'Graduate Member'}
       busy={busy}
       onConfirm={() => onConfirm({ announce, channelId: channelId || null })}
       onCancel={onCancel}
     >
       <div className="space-y-3">
+        {members.length > 50 && (
+          <p role="alert" className="text-sm text-clay-ink">
+            Select up to 50 members for each graduation.
+          </p>
+        )}
         {underCount > 0 && (
           <div className="rounded-xl bg-ochre-bg border border-ochre-border p-3 text-xs text-ochre-ink">
             {isBatch
@@ -85,7 +92,7 @@ export function GraduateConfirmModal({
   );
 }
 
-export function QuickApproveModal({ open, member, busy, onConfirm, onCancel }) {
+export function QuickApproveModal({ labels, open, member, busy, onConfirm, onCancel }) {
   const [pronouns, setPronouns] = useState('');
   const [preferredName, setPreferredName] = useState('');
 
@@ -101,13 +108,13 @@ export function QuickApproveModal({ open, member, busy, onConfirm, onCancel }) {
       open={open}
       variant="success"
       title={`Approve ${member.display_name}?`}
-      description="This grants the Member role, removes Unapproved, enrolls new arrivals in New In Town, and sends a friendly Welcome DM."
+      description={`Approval grants ${labels.memberRole} and removes ${labels.waitingRoomRole}. New arrivals may also receive ${labels.newcomerRole} and a welcome message.`}
       confirmLabel="Approve Member"
       busy={busy}
       onConfirm={() =>
         onConfirm({
           pronouns: pronouns.trim() || undefined,
-          preferred_name: preferredName.trim() || undefined,
+          preferred_name: pronouns.trim() ? preferredName.trim() || undefined : undefined,
         })
       }
       onCancel={onCancel}
@@ -123,21 +130,22 @@ export function QuickApproveModal({ open, member, busy, onConfirm, onCancel }) {
             maxLength={28}
             value={pronouns}
             onChange={(e) => setPronouns(e.target.value)}
-            placeholder="e.g. she/her, they/them, any, none, or she/her, they/them"
+            placeholder="e.g. she/her, they/them, any or none"
             className="w-full rounded-lg bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
           />
         </div>
         <div>
           <label htmlFor="approve-pref" className="block text-xs font-medium text-ink-secondary mb-1">
-            Shorter Preferred Name (optional)
+            Preferred name (optional when adding pronouns)
           </label>
           <input
             id="approve-pref"
+            disabled={!pronouns.trim()}
             type="text"
             maxLength={24}
             value={preferredName}
             onChange={(e) => setPreferredName(e.target.value)}
-            placeholder="Leave blank to keep their current name"
+            placeholder={pronouns.trim() ? 'Leave blank to keep their current name' : 'Add pronouns to update the nickname'}
             className="w-full rounded-lg bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
           />
         </div>

@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useId, useState } from 'react';
 import { ExclamationTriangleIcon, PaperAirplaneIcon } from '@heroicons/react/24/outline';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { ChannelPicker, RolePicker } from '../pickers';
@@ -12,40 +12,45 @@ const AUTO_ARCHIVE_OPTIONS = [
 
 export default function AskModSettingsTab({
   settings,
+  edits,
+  onEdit,
   busy,
   onSaveSettings,
   onPostHubPanel,
 }) {
   const fieldId = useId();
   const { textChannels } = useGuildMetadata();
-  const [form, setForm] = useState(null);
   const [panelChannelId, setPanelChannelId] = useState('');
 
-  useEffect(() => {
-    if (settings) {
-      setForm({
-        enabled: Boolean(settings.enabled),
-        parent_channel_id: settings.parent_channel_id || '',
-        staff_alert_channel_id: settings.staff_alert_channel_id || '',
-        ping_role_ids: settings.ping_role_ids_list || [],
-        max_open_per_user: settings.max_open_per_user ?? 2,
-        cooldown_minutes: settings.cooldown_minutes ?? 5,
-        auto_archive_minutes: settings.auto_archive_minutes ?? 4320,
-        welcome_message: settings.welcome_message || '',
-        dm_on_close: settings.dm_on_close ?? true,
-        sla_reminder_enabled: Boolean(settings.sla_reminder_enabled),
-        sla_minutes: settings.sla_minutes ?? 60,
-        sla_alert_channel_id: settings.sla_alert_channel_id || '',
-        sla_alert_role_id: settings.sla_alert_role_id || '',
-      });
-    }
-  }, [settings]);
-
-  if (!form) {
-    return <p className="text-sm text-ink-muted py-4">Loading Ask a Mod settings...</p>;
+  if (!settings) {
+    return <p role="status" className="text-sm text-ink-muted py-4">Loading Ask a Mod settings...</p>;
   }
 
-  const update = (key, val) => setForm((prev) => ({ ...prev, [key]: val }));
+  // Keep only local edits across tab changes so a refresh still updates untouched settings.
+  const saved = {
+    enabled: Boolean(settings.enabled),
+    parent_channel_id: settings.parent_channel_id || '',
+    staff_alert_channel_id: settings.staff_alert_channel_id || '',
+    ping_role_ids: settings.ping_role_ids_list || [],
+    max_open_per_user: settings.max_open_per_user ?? 2,
+    cooldown_minutes: settings.cooldown_minutes ?? 5,
+    auto_archive_minutes: settings.auto_archive_minutes ?? 4320,
+    welcome_message: settings.welcome_message || '',
+    dm_on_close: settings.dm_on_close ?? true,
+    sla_reminder_enabled: Boolean(settings.sla_reminder_enabled),
+    sla_minutes: settings.sla_minutes ?? 60,
+    sla_alert_channel_id: settings.sla_alert_channel_id || '',
+    sla_alert_role_id: settings.sla_alert_role_id || '',
+  };
+  const form = { ...saved, ...edits };
+  const update = (key, value) => {
+    onEdit((previous) => {
+      const next = { ...previous, [key]: value };
+      if (JSON.stringify(value) === JSON.stringify(saved[key])) delete next[key];
+      return next;
+    });
+  };
+  const dirty = Object.keys(edits).length > 0;
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -102,7 +107,7 @@ export default function AskModSettingsTab({
           </p>
         </div>
         <div className="bg-card px-5 py-4 flex flex-wrap items-center gap-3">
-          <div className="flex-1 min-w-[240px]">
+          <div className="flex-1 min-w-0 basis-60">
             <ChannelPicker
               ariaLabel="Channel for permanent Ask a Mod panel"
               value={panelChannelId}
@@ -121,13 +126,18 @@ export default function AskModSettingsTab({
             <PaperAirplaneIcon className="h-4 w-4" aria-hidden="true" /> Post Ask a Mod Panel
           </button>
         </div>
+        {(!settings.enabled || !settings.parent_channel_id || dirty) && (
+          <p className="bg-inset px-5 py-3 text-xs text-ink-secondary">
+            {!settings.enabled || !settings.parent_channel_id
+              ? 'Members can use the panel once you enable Ask a Mod and save a private thread host channel.'
+              : 'Posting uses saved settings. Save your edits first to include them.'}
+          </p>
+        )}
       </section>
 
       {/* Main Settings Form */}
-      <form
-        onSubmit={handleSubmit}
-        className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line"
-      >
+      <form onSubmit={handleSubmit}>
+        <fieldset disabled={busy} className="wlm-ledger min-w-0 rounded-xl overflow-hidden divide-y divide-line">
         <div className="bg-card px-5 py-4 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="font-display text-base font-bold text-ink">Ask a Mod Configuration</h2>
@@ -203,7 +213,7 @@ export default function AskModSettingsTab({
             </label>
             <input
               id={`${fieldId}-max-open`}
-              type="number"
+              type="number" required
               min={1}
               max={10}
               value={form.max_open_per_user}
@@ -217,7 +227,7 @@ export default function AskModSettingsTab({
             </label>
             <input
               id={`${fieldId}-cooldown`}
-              type="number"
+              type="number" required
               min={0}
               max={1440}
               value={form.cooldown_minutes}
@@ -304,7 +314,7 @@ export default function AskModSettingsTab({
               </label>
               <input
                 id={`${fieldId}-sla-minutes`}
-                type="number"
+                type="number" required
                 min={5}
                 max={10080}
                 step={1}
@@ -355,15 +365,21 @@ export default function AskModSettingsTab({
           )}
         </div>
 
-        <div className="bg-inset/35 px-5 py-3.5 flex justify-end">
+        <div className="bg-inset/35 px-5 py-3.5 flex flex-wrap items-center gap-4 justify-end">
+          {dirty && (
+            <button type="button" className="text-sm font-semibold text-accent-ink underline" onClick={() => onEdit({})}>
+              Discard changes
+            </button>
+          )}
           <button
             type="submit"
-            disabled={busy}
+            disabled={busy || !dirty}
             className="wlm-pressable px-5 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
           >
             {busy ? 'Saving...' : 'Save Ask a Mod Settings'}
           </button>
         </div>
+        </fieldset>
       </form>
     </div>
   );

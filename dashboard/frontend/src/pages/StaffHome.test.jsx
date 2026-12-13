@@ -1,0 +1,262 @@
+import React from 'react';
+import axe from 'axe-core';
+import { MemoryRouter } from 'react-router-dom';
+import { cleanup, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as api from '../api';
+import { DossierContext } from '../context/DossierContext';
+import { GuildContext } from '../context/GuildContext';
+import { GuildMetadataContext } from '../context/GuildMetadataContext';
+import { ToastProvider } from '../context/ToastProvider';
+import { createInitialSandboxState, SANDBOX_IDS } from '../sandbox/sandboxFixtures';
+import { handleSupportingSandboxRoute } from '../sandbox/sandboxSupportingRoutes';
+import Dashboard from './Dashboard';
+import ServerPicker from './ServerPicker';
+
+const guildId = '555111222333444555';
+const oak = { guild_id: guildId, name: 'Oak', setup_completed: true };
+const overview = {
+  guild_id: guildId,
+  guild_name: oak.name,
+  bot_logged_in: true,
+  uptime_seconds: 420,
+  total_members: 100,
+  cached_members: 100,
+  online_members: 42,
+  waiting_room_count: 3,
+  new_in_town_count: 11,
+  ready_for_graduation_count: 1,
+  open_flags_count: 1,
+  active_locks_count: 2,
+  active_ask_mod_count: 1,
+  pending_suggestions_count: 1,
+  recent_flags: [{
+    id: '1', warning_type: 'red', user_id: '917234567891234567', user_name: 'Sky',
+    moderator_name: 'Captain', is_active: true, reason: 'Private staff note', created_at: '2026-01-10T12:00:00Z',
+  }],
+  scheduled_jobs: [],
+  sam_channels_count: 0,
+  avg_sam_health_score: null,
+};
+
+function renderHome(capabilities, activeGuild = oak) {
+  const openDossier = vi.fn();
+  render(
+    <MemoryRouter initialEntries={['/g/' + guildId]}>
+      <ToastProvider>
+        <GuildMetadataContext.Provider value={{ guildId, roles: [] }}>
+          <DossierContext.Provider value={{ openDossier, refreshTick: 0 }}>
+            <main>
+              <Dashboard user={{ guild_id: guildId, capabilities }} activeGuild={activeGuild} />
+            </main>
+          </DossierContext.Provider>
+        </GuildMetadataContext.Provider>
+      </ToastProvider>
+    </MemoryRouter>
+  );
+  return openDossier;
+}
+
+function picker(value) {
+  return (
+    <MemoryRouter initialEntries={['/servers']}>
+      <ToastProvider>
+        <GuildContext.Provider value={{
+          connectedGuilds: [], invitableGuilds: [], botClientId: '999', loadedOnce: true,
+          ...value,
+        }}>
+          <main><ServerPicker /></main>
+        </GuildContext.Provider>
+      </ToastProvider>
+    </MemoryRouter>
+  );
+}
+
+async function checkAccessibility() {
+  const results = await axe.run(screen.getByRole('main'), {
+    runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'best-practice'] },
+    // jsdom does not paint the theme. Shared token contrast checks live in test/a11y.test.jsx.
+    rules: { 'color-contrast': { enabled: false } },
+  });
+  expect(results.violations.map(({ id, nodes }) => [id, nodes.map((node) => node.target)])).toEqual([]);
+}
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  window.localStorage.clear();
+});
+
+describe('staff overview', () => {
+  it('puts urgent work first, scopes links to the server and keeps all admin shortcuts reachable', async () => {
+    const user = userEvent.setup();
+    const fetch = vi.spyOn(api, 'apiFetch').mockResolvedValue(overview);
+    renderHome({ is_admin: true }, { ...oak, setup_completed: false });
+    expect(screen.getByRole('status', { name: 'Loading server overview' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeDisabled();
+    const triage = await screen.findByRole('region', { name: 'Needs Attention Now' });
+    expect(fetch).toHaveBeenCalledWith('/api/overview', expect.objectContaining({ guildId }));
+    expect(within(triage).getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual([
+      '/moderation?tab=locks', '/moderation', '/ask-a-mod', '/suggestions',
+      '/welcome-wagon?tab=waiting-room', '/welcome-wagon?tab=ready', '/configuration',
+    ].map((path) => '/g/' + guildId + path));
+    const toggle = screen.getByRole('button', { name: /Quick Shortcuts/ });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    toggle.focus();
+    await user.keyboard('{Enter}');
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('link', { name: /Setup & Settings/ })).toHaveAttribute('href', '/g/' + guildId + '/configuration');
+  });
+
+  it('passes accessibility checks with the staff queues and shortcuts open', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'apiFetch').mockResolvedValue({ ...overview, avg_sam_health_score: 67, sam_channels_count: 4 });
+    renderHome({ is_admin: true });
+    await user.click(await screen.findByRole('button', { name: /Quick Shortcuts/ }));
+    await checkAccessibility();
+  });
+
+  it('hides moderation data and actions from the welcome team', async () => {
+    vi.spyOn(api, 'apiFetch').mockResolvedValue(overview);
+    renderHome({ is_welcome_wagon: true });
+    expect(await screen.findByRole('link', { name: /Review Graduations/ })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Find a Member' })).toHaveAttribute('href', '/g/' + guildId + '/members');
+    expect(screen.queryByRole('link', { name: /Member Profiles|Manage Locks|Review Flags|Open Inbox|Review Queue/ })).toBeNull();
+    expect(screen.queryByText('Private staff note')).toBeNull();
+  });
+
+  it('gives moderators access to member profiles and a keyboard path to the flagged member’s dossier', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'apiFetch').mockResolvedValue(overview);
+    const openDossier = renderHome({ is_moderator: true });
+    expect(await screen.findByRole('link', { name: 'Member Profiles' })).toHaveAttribute('href', '/g/' + guildId + '/announcements?tab=profiles');
+    expect(screen.queryByRole('link', { name: /Waiting Room|Graduations|Open Setup/ })).toBeNull();
+    screen.getByRole('button', { name: 'Open staff dossier for Sky' }).focus();
+    await user.keyboard('{Enter}');
+    expect(openDossier).toHaveBeenCalledWith(overview.recent_flags[0].user_id, 'Sky');
+  });
+
+  it('never reports an empty queue when Discord is offline', async () => {
+    vi.spyOn(api, 'apiFetch').mockResolvedValue({ ...overview, bot_logged_in: false, bot_error: 'bot_disconnected' });
+    renderHome({ is_welcome_wagon: true });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Discord is disconnected');
+    expect(screen.queryByText(/bot_disconnected|No actions are waiting/)).toBeNull();
+    expect(screen.queryByRole('link', { name: /Waiting Room|Graduations/ })).toBeNull();
+    expect(screen.getByText(/Some queues may be incomplete/)).toBeInTheDocument();
+  });
+
+  it('labels partial counts, identifies unavailable checks and preserves usable queues', async () => {
+    vi.spyOn(api, 'apiFetch').mockResolvedValue({
+      ...overview, cached_members: 60, unavailable_sections: ['locks', 'ask_mod', 'graduations', 'jobs'],
+    });
+    renderHome({ is_admin: true });
+    const warning = await screen.findByRole('alert');
+    expect(warning).toHaveTextContent('Loaded 60 of 100 members');
+    expect(warning).toHaveTextContent('Could not check channel locks, Ask a Mod, graduations, automation history');
+    expect(screen.queryByRole('link', { name: /Manage Locks|Open Inbox|Review Graduations/ })).toBeNull();
+    expect(screen.getByRole('link', { name: /Open Waiting Room/ })).toBeInTheDocument();
+  });
+
+  it('labels stale data on refresh failure and removes it when access is revoked', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'apiFetch').mockResolvedValueOnce(overview)
+      .mockRejectedValueOnce(new Error('Timed out'))
+      .mockRejectedValueOnce(Object.assign(new Error('Access denied'), { status: 403 }))
+      .mockResolvedValueOnce(overview);
+    renderHome({ is_moderator: true });
+    await screen.findByText('Private staff note');
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Showing the last successful check');
+    expect(screen.getByText('Private staff note')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Access denied');
+    expect(screen.queryByText('Private staff note')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Try Again' }));
+    expect(await screen.findByText('Private staff note')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('rejects a response for a different guild', async () => {
+    vi.spyOn(api, 'apiFetch').mockResolvedValue({ ...overview, guild_id: '555111222333444556' });
+    renderHome({ is_admin: true });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not verify the selected server');
+    expect(screen.queryByText('Private staff note')).toBeNull();
+  });
+
+  it('counts only sandbox records staff can actually act on', () => {
+    const state = createInitialSandboxState();
+    state.config.welcome_graduation_threshold = 80;
+    state.sampleMembers = [
+      { role_ids: [SANDBOX_IDS.ROLE_FRESH_FACES], message_count: 80 },
+      { role_ids: [SANDBOX_IDS.ROLE_FRESH_FACES], message_count: 79 },
+      { role_ids: [SANDBOX_IDS.ROLE_WAITING], message_count: 100 },
+    ];
+    state.modules.askMod.inquiries = ['open', 'claimed', 'resolved'].map((status) => ({ status }));
+    const get = (pathname) => handleSupportingSandboxRoute(state, { pathname, method: 'GET' }).data;
+    const data = get('/api/overview');
+    expect(data).toMatchObject({
+      ready_for_graduation_count: 1, new_in_town_count: 2, waiting_room_count: 1,
+      active_ask_mod_count: 2, open_flags_count: 0, pending_suggestions_count: 0,
+    });
+    const waiting = get('/api/welcome-wagon/waiting-room');
+    expect(waiting.total).toBe(data.waiting_room_count);
+    expect(waiting.members).toHaveLength(waiting.total);
+    const newcomers = get('/api/welcome-wagon/new-members');
+    expect(newcomers.total).toBe(data.new_in_town_count);
+    expect(newcomers.members).toHaveLength(newcomers.total);
+    expect(newcomers.ready_count).toBe(data.ready_for_graduation_count);
+    expect(get('/api/welcome-wagon/history').total_count).toBe(0);
+  });
+});
+
+describe('server picker', () => {
+  it('avoids showing an empty list or generic invite while access is unknown and offers retry on failure', async () => {
+    const user = userEvent.setup();
+    const refreshGuilds = vi.fn().mockResolvedValue({});
+    const { rerender } = render(picker({ refreshGuilds, loadedOnce: false, loading: true }));
+    expect(screen.queryByText('No connected servers yet')).toBeNull();
+    rerender(picker({ refreshGuilds, loadedOnce: true, error: 'Discord timed out' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('Discord timed out');
+    expect(screen.queryByText('No connected servers yet')).toBeNull();
+    expect(screen.queryByRole('link', { name: /Open Discord Invite Link/ })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(refreshGuilds).toHaveBeenCalledOnce();
+    rerender(picker({ refreshGuilds, loadedOnce: true, loading: true }));
+    expect(screen.queryByText('No connected servers yet')).toBeNull();
+    rerender(picker({ refreshGuilds, loadedOnce: true, loading: false }));
+    expect(screen.getByText('No connected servers yet')).toBeInTheDocument();
+  });
+
+  it('links approved servers directly and suppresses unrestricted Discord invites under an allowlist', () => {
+    const invite = { guild_id: '777', name: 'Ash', invite_url: 'https://discord.com/oauth2/authorize?guild_id=777' };
+    render(picker({ connectedGuilds: [oak], invitableGuilds: [invite], allowlistEnabled: true }));
+    expect(screen.getAllByRole('link')[0]).toHaveAccessibleName(/Open Dashboard for Oak/);
+    expect(screen.getByRole('link', { name: /Add Bot for Ash/ })).toHaveAttribute('href', invite.invite_url);
+    expect(screen.queryByRole('link', { name: /Open Discord Invite Link/ })).toBeNull();
+  });
+
+  it('passes accessibility checks with setup, preview, settings and invite choices visible', async () => {
+    const adminOak = { ...oak, capabilities: { is_admin: true } };
+    render(picker({
+      connectedGuilds: [adminOak, { ...adminOak, name: 'Maple', guild_id: '555111222333444556', setup_completed: false }],
+      invitableGuilds: [{ guild_id: '777', name: 'Ash', invite_url: 'https://discord.com/oauth2/authorize?guild_id=777' }],
+    }));
+    await checkAccessibility();
+  });
+
+  it('distinguishes identically named servers by ID and restores focus after clearing the filter', async () => {
+    const user = userEvent.setup();
+    const connectedGuilds = Array.from({ length: 7 }, (_, i) => ({ ...oak, guild_id: '55511122233344455' + i }));
+    render(picker({ connectedGuilds }));
+    const search = screen.getByRole('searchbox', { name: /Find a server/ });
+    await user.type(search, '4556');
+    expect(screen.getAllByRole('link', { name: /Open Dashboard/ })).toHaveLength(1);
+    expect(screen.getByRole('link', { name: /Open Dashboard.*4556/ })).toHaveAttribute('href', '/g/' + connectedGuilds[6].guild_id);
+    await user.type(search, '7');
+    expect(screen.getByText(/No matching servers/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(search).toHaveFocus();
+    expect(screen.getAllByRole('link', { name: /Open Dashboard/ })).toHaveLength(7);
+  });
+});

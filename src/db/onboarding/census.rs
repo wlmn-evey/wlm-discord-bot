@@ -3,7 +3,11 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 
+use crate::db::{networks, privacy};
 use crate::serde_snowflake;
+
+pub(crate) mod grants;
+pub use grants::{forget_removed_roles, pending_role_cleanup_count};
 
 use super::{OnboardingError, OnboardingResult, clean_optional_emoji, validate_selection_mode};
 
@@ -520,9 +524,52 @@ pub async fn get_member_selected_option_ids(
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+/// Bind a picker to the current consent and restriction history. An old picker
+/// must not become writable again after a pause followed by explicit reactivation.
+async fn privacy_revision(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope: &str,
+    user_id: u64,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT hashtextextended(
+            $1::text || ':' || COALESCE((
+              SELECT MAX(id) FROM privacy_consents
+              WHERE scope_key = $1 AND user_id = $2 AND consent_type = 'census_data'
+            ), 0)::text || ':' || COALESCE((
+              SELECT MAX(id) FROM processing_restrictions
+              WHERE scope_key = $1 AND user_id = $2 AND restriction_type = 'census_data'
+            ), 0)::text, 0)",
+    )
+    .bind(scope)
+    .bind(user_id as i64)
+    .fetch_one(&mut **tx)
+    .await
+}
+
+pub async fn picker_snapshot(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+) -> sqlx::Result<(HashSet<i64>, i64)> {
+    let mut tx = pool.begin().await?;
+    privacy::lock_member_privacy(&mut tx, user_id).await?;
+    let scope = networks::resolve_privacy_scope_key_in_tx(&mut tx, guild_id).await?;
+    let revision = privacy_revision(&mut tx, &scope, user_id).await?;
+    let ids = sqlx::query_scalar::<_, i64>(
+        "SELECT option_id FROM onboarding_census_responses WHERE guild_id = $1 AND user_id = $2",
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((ids.into_iter().collect(), revision))
+}
+
 /// Atomically replace a member's selections for one census category inside a single transaction
-/// with per-member advisory locking and parent category `FOR SHARE` locking to eliminate TOCTOU
-/// races against concurrent admin edits or rapid double-clicks.
+/// with its consent grant. All privacy mutations and erasure take the same member lock.
+/// A submission may record the first consent, but can never lift an active pause.
 pub async fn replace_member_category_responses(
     pool: &PgPool,
     guild_id: u64,
@@ -530,18 +577,37 @@ pub async fn replace_member_category_responses(
     category_id: i64,
     option_ids: &[i64],
 ) -> OnboardingResult<Vec<i64>> {
+    replace_responses_at_revision(pool, guild_id, user_id, category_id, option_ids, None).await
+}
+
+pub async fn replace_responses_at_revision(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    category_id: i64,
+    option_ids: &[i64],
+    expected_revision: Option<i64>,
+) -> OnboardingResult<Vec<i64>> {
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(
-            hashtext('census_resp:' || $1::text || ':' || $2::text),
-            hashtext($3::text)
-         )",
-    )
-    .bind(guild_id as i64)
-    .bind(user_id as i64)
-    .bind(category_id)
-    .execute(&mut *tx)
-    .await?;
+    privacy::lock_member_privacy(&mut tx, user_id).await?;
+    let scope = networks::resolve_privacy_scope_key_in_tx(&mut tx, guild_id).await?;
+    if privacy::restrictions::is_restricted_in_tx(&mut tx, &scope, user_id, "census_data")
+        .await
+        .map_err(|e| OnboardingError::Database(e.to_string()))?
+    {
+        return Err(OnboardingError::Conflict(
+            "Census data is paused. Re-enable it in Privacy Settings before submitting a new answer.".into(),
+        ));
+    }
+
+    if let Some(expected) = expected_revision
+        && privacy_revision(&mut tx, &scope, user_id).await? != expected
+    {
+        return Err(OnboardingError::Conflict(
+            "Your privacy settings changed. Reopen `/census` before submitting a new answer."
+                .into(),
+        ));
+    }
 
     let category: Option<CensusCategoryRow> = sqlx::query_as(
         "SELECT id, guild_id, name, prompt, selection_mode, max_selections, sort_order,
@@ -569,7 +635,7 @@ pub async fn replace_member_category_responses(
     let option_rows: Vec<(i64,)> = sqlx::query_as(
         "SELECT id
          FROM onboarding_census_options
-         WHERE guild_id = $1 AND category_id = $2",
+         WHERE guild_id = $1 AND category_id = $2 FOR SHARE",
     )
     .bind(guild_id as i64)
     .bind(category_id)
@@ -601,6 +667,18 @@ pub async fn replace_member_category_responses(
         )));
     }
 
+    if !deduped.is_empty() {
+        sqlx::query(
+            "INSERT INTO privacy_consents (scope_key, user_id, consent_type, source)
+             VALUES ($1, $2, 'census_data', 'onboarding')
+             ON CONFLICT (scope_key, user_id, consent_type) WHERE revoked_at IS NULL DO NOTHING",
+        )
+        .bind(&scope)
+        .bind(user_id as i64)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     sqlx::query(
         "DELETE FROM onboarding_census_responses
          WHERE guild_id = $1 AND user_id = $2 AND category_id = $3",
@@ -625,18 +703,21 @@ pub async fn replace_member_category_responses(
         .await?;
     }
 
+    grants::queue_unused_in_tx(&mut tx, user_id as i64, Some(&[guild_id as i64])).await?;
     tx.commit().await?;
     Ok(deduped)
 }
 
 /// Delete all census responses for `(guild_id, user_id)` and return the distinct Discord `role_id`s
-/// that were previously mapped to their chosen options so the caller can optionally remove them.
+/// that were mapped. Mapping alone does not establish ownership. Only the durable
+/// queue of bot-assigned grants is authorized to remove roles.
 pub async fn clear_member_responses(
     pool: &PgPool,
     guild_id: u64,
     user_id: u64,
 ) -> OnboardingResult<(u64, Vec<u64>)> {
     let mut tx = pool.begin().await?;
+    privacy::lock_member_privacy(&mut tx, user_id).await?;
     let mapped_roles: Vec<(Option<i64>,)> = sqlx::query_as(
         "SELECT DISTINCT o.role_id
          FROM onboarding_census_responses r
@@ -656,6 +737,7 @@ pub async fn clear_member_responses(
             .await?
             .rows_affected();
 
+    grants::queue_unused_in_tx(&mut tx, user_id as i64, Some(&[guild_id as i64])).await?;
     tx.commit().await?;
 
     let roles = mapped_roles

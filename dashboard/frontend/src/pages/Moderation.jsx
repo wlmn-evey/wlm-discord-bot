@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useId, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   ArrowPathIcon,
@@ -38,6 +38,8 @@ import {
 } from '../components/moderation/ModerationExtendedTabs';
 import FlagAbuseTab from '../components/moderation/FlagAbuseTab';
 import CaseDetailModal from '../components/moderation/CaseDetailModal';
+import { useModerationQueue } from '../components/moderation/useModerationQueue';
+import { queueState } from '../components/moderation/queueState';
 
 const PAGE_SIZE = 25;
 const APPEALS_PAGE_SIZE = 50;
@@ -71,6 +73,10 @@ const OUTCOME_BADGE_META = {
   },
 };
 
+function queueCount(value) {
+  return value == null ? '…' : formatNumber(value);
+}
+
 function Moderation({ user }) {
   const toast = useToast();
   const { openDossier, refreshTick } = useDossier();
@@ -79,7 +85,6 @@ function Moderation({ user }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const urlTab = searchParams.get('tab');
   const tab = VALID_TABS.has(urlTab) ? urlTab : 'flags';
-  const [activeRestrictionsCount, setActiveRestrictionsCount] = useState(0);
   const [flagControlsTick, setFlagControlsTick] = useState(0);
   const tabPrefix = useId();
   const primaryTabRefs = useRef([]);
@@ -105,7 +110,6 @@ function Moderation({ user }) {
   );
 
   // Flags & Warnings state
-  const [flagData, setFlagData] = useState(null);
   const [flagStatus, setFlagStatus] = useState('active');
   const [flagSeverity, setFlagSeverity] = useState('');
   const [flagScope, setFlagScope] = useState('');
@@ -116,10 +120,8 @@ function Moderation({ user }) {
   // Member lookup state
   const [memberSearch, setMemberSearch] = useState('');
   const [memberRole, setMemberRole] = useState('');
-  const [memberList, setMemberList] = useState([]);
 
   // Mod logs state
-  const [logData, setLogData] = useState(null);
   const [logAction, setLogAction] = useState('');
   const [logSearch, setLogSearch] = useState('');
   const [logFrom, setLogFrom] = useState('');
@@ -127,21 +129,13 @@ function Moderation({ user }) {
   const [logDisciplinary, setLogDisciplinary] = useState(false);
   const [logOffset, setLogOffset] = useState(0);
 
-  // Channel locks state
-  const [locksData, setLocksData] = useState(null);
-
   // Bans state
-  const [bansData, setBansData] = useState(null);
   const [banSearch, setBanSearch] = useState('');
   const [unbanTarget, setUnbanTarget] = useState(null);
 
   // Appeals, Temp Bans, Templates & Case Detail state
-  const [appealsData, setAppealsData] = useState(null);
   const [appealStatusFilter, setAppealStatusFilter] = useState('pending');
   const [appealOffset, setAppealOffset] = useState(0);
-  const [pendingAppealsTotal, setPendingAppealsTotal] = useState(0);
-  const [tempBans, setTempBans] = useState([]);
-  const [templates, setTemplates] = useState([]);
   const [inspectCaseId, setInspectCaseId] = useState(null);
 
   const [refreshing, setRefreshing] = useState(false);
@@ -152,105 +146,60 @@ function Moderation({ user }) {
   const [unlockTarget, setUnlockTarget] = useState(null);
   const [modalBusy, setModalBusy] = useState(false);
 
-  const loadFlags = useCallback(async (isCancelled = () => false) => {
-    const params = new URLSearchParams({
-      status: flagStatus,
-      limit: String(PAGE_SIZE),
-      offset: String(flagOffset),
-    });
-    if (flagSeverity) params.set('severity', flagSeverity);
-    if (flagScope) params.set('scope', flagScope);
-    if (flagChannel) params.set('channel_id', flagChannel);
-    if (flagSearch.trim()) params.set('q', flagSearch.trim());
-    const res = await apiFetch(`/api/flags?${params.toString()}`);
-    if (isCancelled()) return;
-    const total = res.total_count ?? 0;
-    if (flagOffset > 0 && (total === 0 || flagOffset >= total)) {
-      setFlagOffset(total === 0 ? 0 : Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE);
-      return;
-    }
-    setFlagData(res);
-  }, [flagStatus, flagSeverity, flagScope, flagChannel, flagSearch, flagOffset]);
-
-  const loadMembers = useCallback(async (isCancelled = () => false) => {
-    const params = new URLSearchParams({ limit: '50' });
-    if (memberSearch.trim()) params.set('q', memberSearch.trim());
-    if (memberRole) params.set('role_id', memberRole);
-    const res = await apiFetch(`/api/members?${params.toString()}`);
-    if (!isCancelled()) setMemberList(res.members || []);
-  }, [memberSearch, memberRole]);
-
-  const loadLogs = useCallback(async (isCancelled = () => false) => {
-    const params = new URLSearchParams({
-      limit: String(PAGE_SIZE),
-      offset: String(logOffset),
-    });
-    if (logAction) params.set('action', logAction);
-    if (logSearch.trim()) params.set('q', logSearch.trim());
-    if (logFrom) params.set('from', logFrom);
-    if (logTo) params.set('to', logTo);
-    if (logDisciplinary) params.set('disciplinary_only', 'true');
-    const res = await apiFetch(`/api/moderation/logs?${params.toString()}`);
-    if (isCancelled()) return;
-    const total = res.total_count ?? 0;
-    if (logOffset > 0 && (total === 0 || logOffset >= total)) {
-      setLogOffset(total === 0 ? 0 : Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE);
-      return;
-    }
-    setLogData(res);
-  }, [logAction, logSearch, logFrom, logTo, logDisciplinary, logOffset]);
-
-  const loadLocks = useCallback(async (isCancelled = () => false) => {
-    const res = await apiFetch('/api/moderation/locks');
-    if (!isCancelled()) setLocksData(res);
-  }, []);
-
-  const loadBans = useCallback(async (isCancelled = () => false) => {
-    const params = new URLSearchParams();
-    if (banSearch.trim()) params.set('q', banSearch.trim());
-    const qs = params.toString();
-    const res = await apiFetch(`/api/moderation/bans${qs ? `?${qs}` : ''}`);
-    if (!isCancelled()) setBansData(res);
-  }, [banSearch]);
-
-  const loadPendingAppealsCount = useCallback(async (isCancelled = () => false) => {
-    const res = await apiFetch('/api/moderation/appeals?status=pending&limit=1&offset=0');
-    if (!isCancelled()) setPendingAppealsTotal(res.total ?? 0);
-  }, []);
-
-  const loadAppeals = useCallback(async (isCancelled = () => false) => {
-    const params = new URLSearchParams({
-      limit: String(APPEALS_PAGE_SIZE),
-      offset: String(appealOffset),
-    });
-    if (appealStatusFilter) params.set('status', appealStatusFilter);
-    const res = await apiFetch(`/api/moderation/appeals?${params.toString()}`);
-    if (isCancelled()) return;
-    const total = res.total ?? 0;
-    if (appealOffset > 0 && (total === 0 || appealOffset >= total)) {
-      setAppealOffset(total === 0 ? 0 : Math.floor((total - 1) / APPEALS_PAGE_SIZE) * APPEALS_PAGE_SIZE);
-      return;
-    }
-    setAppealsData(res);
-    if (appealStatusFilter === 'pending') {
-      setPendingAppealsTotal(total);
-    }
-  }, [appealStatusFilter, appealOffset]);
-
-  const loadTempBans = useCallback(async (isCancelled = () => false) => {
-    const res = await apiFetch('/api/moderation/temp-bans');
-    if (!isCancelled()) setTempBans(res.temp_bans || []);
-  }, []);
-
-  const loadTemplates = useCallback(async (isCancelled = () => false) => {
-    const res = await apiFetch('/api/moderation/templates');
-    if (!isCancelled()) setTemplates(res.templates || []);
-  }, []);
-
-  const loadActiveRestrictionsCount = useCallback(async (isCancelled = () => false) => {
-    const res = await apiFetch('/api/flags/abuse/restrictions?status=active&limit=1&offset=0');
-    if (!isCancelled()) setActiveRestrictionsCount(res.active_count ?? 0);
-  }, []);
+  const flags = useModerationQueue('/api/flags', refreshTick, {
+    query: {
+      status: flagStatus, limit: PAGE_SIZE, offset: flagOffset, severity: flagSeverity,
+      scope: flagScope, channel_id: flagChannel, q: flagSearch.trim(),
+    },
+    setOffset: setFlagOffset,
+    delay: flagSearch.trim() ? 200 : 0,
+  });
+  const members = useModerationQueue('/api/members', refreshTick, {
+    active: tab === 'members',
+    query: { limit: 50, q: memberSearch.trim(), role_id: memberRole },
+    delay: memberSearch.trim() ? 200 : 0,
+  });
+  const logs = useModerationQueue('/api/moderation/logs', refreshTick, {
+    active: tab === 'logs',
+    query: {
+      limit: PAGE_SIZE, offset: logOffset, action: logAction, q: logSearch.trim(),
+      from: logFrom, to: logTo, disciplinary_only: logDisciplinary || undefined,
+    },
+    setOffset: setLogOffset,
+    delay: logSearch.trim() ? 200 : 0,
+  });
+  const locks = useModerationQueue('/api/moderation/locks', refreshTick);
+  const bans = useModerationQueue('/api/moderation/bans', refreshTick, {
+    active: tab === 'bans',
+    query: { q: banSearch.trim() },
+    delay: banSearch.trim() ? 200 : 0,
+  });
+  const pendingAppeals = useModerationQueue('/api/moderation/appeals', refreshTick, {
+    active: appealStatusFilter !== 'pending',
+    query: { status: 'pending', limit: 1, offset: 0 },
+  });
+  const appeals = useModerationQueue('/api/moderation/appeals', refreshTick, {
+    query: { limit: APPEALS_PAGE_SIZE, offset: appealOffset, status: appealStatusFilter },
+    setOffset: setAppealOffset,
+  });
+  const tempBans = useModerationQueue('/api/moderation/temp-bans', refreshTick);
+  const templates = useModerationQueue('/api/moderation/templates', refreshTick, { active: tab === 'templates' });
+  const restrictions = useModerationQueue('/api/flags/abuse/restrictions', refreshTick, {
+    query: { status: 'active', limit: 1, offset: 0 },
+  });
+  const { data: flagData, refresh: loadFlags } = flags;
+  const { refresh: loadLocks } = locks;
+  const { refresh: loadLogs } = logs;
+  const { refresh: loadBans } = bans;
+  const { refresh: loadAppeals } = appeals;
+  const { refresh: loadPendingAppealsCount } = pendingAppeals;
+  const { refresh: loadTempBans } = tempBans;
+  const { refresh: loadTemplates } = templates;
+  const { refresh: loadActiveRestrictionsCount, accept: acceptRestrictions } = restrictions;
+  const setActiveRestrictionsCount = useCallback(
+    (count) => acceptRestrictions({ active_count: count }),
+    [acceptRestrictions]
+  );
 
   const safeRefresh = useCallback(
     (promises) =>
@@ -262,148 +211,17 @@ function Moderation({ user }) {
 
   const handleCloseCase = useCallback(() => setInspectCaseId(null), []);
 
-  const refreshActiveTab = useCallback(async () => {
+  const refreshActiveTab = async () => {
+    setRefreshing(true);
     try {
-      setRefreshing(true);
+      if (tab === 'flag_controls') setFlagControlsTick((n) => n + 1);
       await Promise.all([
-        loadFlags(),
-        loadLocks(),
-        loadAppeals(),
-        appealStatusFilter !== 'pending' ? loadPendingAppealsCount() : Promise.resolve(),
-        loadTempBans(),
-        loadActiveRestrictionsCount(),
-        tab === 'logs' ? loadLogs() : Promise.resolve(),
-        tab === 'members' ? loadMembers() : Promise.resolve(),
-        tab === 'bans' ? loadBans() : Promise.resolve(),
-        tab === 'templates' ? loadTemplates() : Promise.resolve(),
-      ]);
-      if (tab === 'flag_controls') {
-        setFlagControlsTick((n) => n + 1);
-      }
-    } catch (err) {
-      toast.error(err.message);
+        flags, locks, appeals, pendingAppeals, tempBans, restrictions, logs, members, bans, templates,
+      ].map((queue) => queue.refresh()));
     } finally {
       setRefreshing(false);
     }
-  }, [
-    appealStatusFilter,
-    loadActiveRestrictionsCount,
-    loadAppeals,
-    loadBans,
-    loadFlags,
-    loadLocks,
-    loadLogs,
-    loadMembers,
-    loadPendingAppealsCount,
-    loadTempBans,
-    loadTemplates,
-    tab,
-    toast,
-  ]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      loadFlags(() => cancelled).catch((err) => {
-        if (!cancelled) toast.error(err.message);
-      });
-    }, flagSearch.trim() ? 200 : 0);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [loadFlags, flagSearch, refreshTick, toast]);
-
-  useEffect(() => {
-    let cancelled = false;
-    loadLocks(() => cancelled).catch((err) => {
-      if (!cancelled) toast.error(`Couldn't load channel locks: ${err.message}`);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [loadLocks, refreshTick, toast]);
-
-  useEffect(() => {
-    if (tab !== 'logs') return undefined;
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      loadLogs(() => cancelled).catch((err) => {
-        if (!cancelled) toast.error(err.message);
-      });
-    }, logSearch.trim() ? 200 : 0);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [tab, loadLogs, logSearch, refreshTick, toast]);
-
-  useEffect(() => {
-    if (tab !== 'members') return undefined;
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      loadMembers(() => cancelled).catch((err) => {
-        if (!cancelled) toast.error(err.message);
-      });
-    }, memberSearch.trim() ? 200 : 0);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [tab, loadMembers, memberSearch, refreshTick, toast]);
-
-  useEffect(() => {
-    if (tab !== 'bans') return undefined;
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      loadBans(() => cancelled).catch((err) => {
-        if (!cancelled) toast.error(err.message);
-      });
-    }, banSearch.trim() ? 200 : 0);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [tab, loadBans, banSearch, refreshTick, toast]);
-
-  useEffect(() => {
-    let cancelled = false;
-    loadAppeals(() => cancelled).catch((err) => {
-      if (!cancelled) toast.error(`Couldn't load appeals: ${err.message}`);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [loadAppeals, refreshTick, toast]);
-
-  useEffect(() => {
-    let cancelled = false;
-    loadTempBans(() => cancelled).catch((err) => {
-      if (!cancelled) toast.error(`Couldn't load temporary bans: ${err.message}`);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [loadTempBans, refreshTick, toast]);
-
-  useEffect(() => {
-    let cancelled = false;
-    loadActiveRestrictionsCount(() => cancelled).catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [loadActiveRestrictionsCount, refreshTick]);
-
-  useEffect(() => {
-    if (tab !== 'templates') return undefined;
-    let cancelled = false;
-    loadTemplates(() => cancelled).catch((err) => {
-      if (!cancelled) toast.error(`Couldn't load reason templates: ${err.message}`);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, loadTemplates, refreshTick, toast]);
+  };
 
   const handleIssueWarning = async (payload) => {
     try {
@@ -523,44 +341,47 @@ function Moderation({ user }) {
     }
   };
 
-  const activeLocksCount = locksData?.locks?.length || 0;
-  const pendingAppealsCount = pendingAppealsTotal;
-  const openFlagsCount = flagData?.active_count ?? 0;
+  const activeLocksCount = locks.data?.locks?.length ?? null;
+  const pendingQueue = appealStatusFilter === 'pending' ? appeals : pendingAppeals;
+  const pendingAppealsCount = pendingQueue.data?.total ?? null;
+  const openFlagsCount = flagData?.active_count ?? null;
+  const activeRestrictionsCount = restrictions.data?.active_count ?? null;
+  const temporaryCount = tempBans.data?.temp_bans?.length ?? null;
 
   const ribbonMetrics = useMemo(
     () => [
       {
         id: 'flags',
         label: 'Open Flags',
-        value: formatNumber(openFlagsCount),
-        tone: openFlagsCount > 0 ? 'warning' : 'success',
+        value: queueCount(openFlagsCount),
+        tone: openFlagsCount == null ? 'neutral' : openFlagsCount > 0 ? 'warning' : 'success',
       },
       {
         id: 'flag_controls',
         label: 'Flag Restrictions',
-        value: formatNumber(activeRestrictionsCount),
+        value: queueCount(activeRestrictionsCount),
         tone: activeRestrictionsCount > 0 ? 'danger' : 'neutral',
       },
       {
         id: 'appeals',
         label: 'Appeals',
-        value: formatNumber(pendingAppealsCount),
+        value: queueCount(pendingAppealsCount),
         tone: pendingAppealsCount > 0 ? 'danger' : 'neutral',
       },
       {
         id: 'tempbans',
         label: 'Temp Bans',
-        value: formatNumber(tempBans.length),
-        tone: tempBans.length > 0 ? 'warning' : 'neutral',
+        value: queueCount(temporaryCount),
+        tone: temporaryCount > 0 ? 'warning' : 'neutral',
       },
       {
         id: 'locks',
         label: 'Locks',
-        value: formatNumber(activeLocksCount),
+        value: queueCount(activeLocksCount),
         tone: activeLocksCount > 0 ? 'danger' : 'neutral',
       },
     ],
-    [openFlagsCount, activeRestrictionsCount, pendingAppealsCount, tempBans.length, activeLocksCount]
+    [openFlagsCount, activeRestrictionsCount, pendingAppealsCount, temporaryCount, activeLocksCount]
   );
 
   const primaryTabGroups = useMemo(
@@ -569,7 +390,7 @@ function Moderation({ user }) {
         id: 'flags_group',
         label: 'Flags & Warnings',
         defaultTab: 'flags',
-        count: openFlagsCount + activeRestrictionsCount,
+        count: openFlagsCount == null || activeRestrictionsCount == null ? null : openFlagsCount + activeRestrictionsCount,
         urgent: openFlagsCount > 0 || activeRestrictionsCount > 0,
         subTabs: [
           { id: 'flags', label: 'Queue & Warnings', count: openFlagsCount, urgent: openFlagsCount > 0 },
@@ -593,10 +414,10 @@ function Moderation({ user }) {
         id: 'restrictions_group',
         label: 'Active Restrictions',
         defaultTab: 'tempbans',
-        count: tempBans.length + activeLocksCount,
+        count: temporaryCount == null || activeLocksCount == null ? null : temporaryCount + activeLocksCount,
         urgent: activeLocksCount > 0,
         subTabs: [
-          { id: 'tempbans', label: 'Temp Bans', count: tempBans.length, urgent: false },
+          { id: 'tempbans', label: 'Temp Bans', count: temporaryCount, urgent: false },
           { id: 'locks', label: 'Channel Locks', count: activeLocksCount, urgent: activeLocksCount > 0 },
           { id: 'bans', label: 'Bans', count: null, urgent: false },
         ],
@@ -621,7 +442,7 @@ function Moderation({ user }) {
         ],
       },
     ],
-    [openFlagsCount, activeRestrictionsCount, pendingAppealsCount, tempBans.length, activeLocksCount]
+    [openFlagsCount, activeRestrictionsCount, pendingAppealsCount, temporaryCount, activeLocksCount]
   );
 
   const primaryGroupIds = useMemo(
@@ -710,44 +531,46 @@ function Moderation({ user }) {
               {
                 id: 'flags',
                 label: 'Open Flags',
-                value: formatNumber(openFlagsCount),
+                value: queueCount(openFlagsCount),
                 hint: openFlagsCount > 0 ? 'Needs review' : 'Queue clear',
                 toneClass: openFlagsCount > 0 ? 'text-ochre-ink' : 'text-sage-ink',
               },
               {
                 id: 'flag_controls',
                 label: 'Flag Restrictions',
-                value: formatNumber(activeRestrictionsCount),
+                value: queueCount(activeRestrictionsCount),
                 hint: activeRestrictionsCount > 0 ? 'Active pauses' : 'None active',
                 toneClass: activeRestrictionsCount > 0 ? 'text-clay-ink' : 'text-sage-ink',
               },
               {
                 id: 'appeals',
                 label: 'Pending Appeals',
-                value: formatNumber(pendingAppealsCount),
+                value: queueCount(pendingAppealsCount),
                 hint: pendingAppealsCount > 0 ? 'Awaiting panel' : 'None pending',
                 toneClass: pendingAppealsCount > 0 ? 'text-clay-ink' : 'text-ink-muted',
               },
               {
                 id: 'tempbans',
                 label: 'Temp Bans',
-                value: formatNumber(tempBans.length),
+                value: queueCount(temporaryCount),
                 hint: 'Auto-expiring',
-                toneClass: tempBans.length > 0 ? 'text-ochre-ink' : 'text-ink-muted',
+                toneClass: temporaryCount > 0 ? 'text-ochre-ink' : 'text-ink-muted',
               },
               {
                 id: 'locks',
                 label: 'Locked Channels',
-                value: formatNumber(activeLocksCount),
+                value: queueCount(activeLocksCount),
                 hint: activeLocksCount > 0 ? 'Permissions held' : 'All open',
                 toneClass: activeLocksCount > 0 ? 'text-clay-ink' : 'text-sage-ink',
               },
             ].map((cell) => {
               const active = tab === cell.id;
+              const summaryQueue = { flags, flag_controls: restrictions, appeals: pendingQueue, tempbans: tempBans, locks }[cell.id];
               return (
                 <button
                   key={cell.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setTab(cell.id)}
                   className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
                     active ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
@@ -759,7 +582,11 @@ function Moderation({ user }) {
                   <span className="font-mono text-2xl font-bold text-ink tabular-nums">
                     {cell.value}
                   </span>
-                  <span className={`text-xs font-medium ${cell.toneClass}`}>{cell.hint}</span>
+                  {summaryQueue.data ? (
+                    <span className={`text-xs font-medium ${cell.toneClass}`}>{cell.hint}</span>
+                  ) : (
+                    <span className="text-xs text-ink-muted">{summaryQueue.error ? 'Unavailable' : 'Checking…'}</span>
+                  )}
                 </button>
               );
             })}
@@ -940,7 +767,7 @@ function Moderation({ user }) {
 
             <div className="bg-card">
               {!flagData ? (
-                <p className="p-6 text-sm text-ink-muted">Loading flags...</p>
+                queueState(flags, 'flags')
               ) : flagData.warnings.length === 0 ? (
                 <p className="p-8 text-center text-sm text-ink-muted">
                   No flags or warnings match these filters.
@@ -1111,7 +938,8 @@ function Moderation({ user }) {
 
         {tab === 'appeals' && (
           <AppealsQueueTab
-            appealsData={appealsData}
+            appealsData={appeals.data}
+            queueState={queueState(appeals, 'appeals')}
             statusFilter={appealStatusFilter}
             onStatusFilterChange={(st) => {
               setAppealStatusFilter(st);
@@ -1130,8 +958,8 @@ function Moderation({ user }) {
         )}
 
         {tab === 'tempbans' && (
-          <TempBansTab
-            tempBans={tempBans}
+          queueState(tempBans, 'temporary bans') || <TempBansTab
+            tempBans={tempBans.data.temp_bans}
             onOpenDossier={openDossier}
             onInspectCase={setInspectCaseId}
             onLifted={() =>
@@ -1145,7 +973,11 @@ function Moderation({ user }) {
         )}
 
         {tab === 'templates' && (
-          <TemplatesTab templates={templates} onChanged={() => safeRefresh([loadTemplates()])} />
+          <TemplatesTab
+            templates={templates.data?.templates}
+            queueState={queueState(templates, 'reason templates')}
+            onChanged={() => safeRefresh([loadTemplates()])}
+          />
         )}
 
         {tab === 'members' && (
@@ -1155,14 +987,16 @@ function Moderation({ user }) {
             memberRole={memberRole}
             onMemberRoleChange={setMemberRole}
             roles={roles}
-            members={memberList}
+            members={members.data?.members}
+            queueState={queueState(members, 'members')}
             onOpenDossier={openDossier}
           />
         )}
 
         {tab === 'logs' && (
           <ModerationLogsTab
-            logData={logData}
+            logData={logs.data}
+            queueState={queueState(logs, 'moderation log')}
             logAction={logAction}
             setLogAction={setLogAction}
             logSearch={logSearch}
@@ -1182,12 +1016,13 @@ function Moderation({ user }) {
         )}
 
         {tab === 'locks' && (
-          <ChannelLocksTab locks={locksData?.locks} onUnlock={setUnlockTarget} />
+          queueState(locks, 'channel locks') || <ChannelLocksTab locks={locks.data.locks} onUnlock={setUnlockTarget} />
         )}
 
         {tab === 'bans' && (
           <BannedUsersTab
-            bansData={bansData}
+            bansData={bans.data}
+            queueState={queueState(bans, 'server ban list')}
             banSearch={banSearch}
             onBanSearchChange={setBanSearch}
             onOpenDossier={openDossier}

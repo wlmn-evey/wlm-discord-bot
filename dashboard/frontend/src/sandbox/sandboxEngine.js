@@ -21,17 +21,12 @@ import {
   buildSandboxPortableConfigExport,
   previewSandboxConfigImport,
 } from './sandboxPortability';
+import { sandboxDirectory } from './sandboxMembers';
 import { handleSupportingSandboxRoute } from './sandboxSupportingRoutes';
+import { sandboxXpRanking } from './sandboxCommunity';
 
-export class SandboxHttpError extends Error {
-  constructor(message, { status = 400, code = null, data = null } = {}) {
-    super(message);
-    this.name = 'SandboxHttpError';
-    this.status = status;
-    this.code = code;
-    this.data = data;
-  }
-}
+import { SandboxHttpError, notifySandboxChange } from './runtime';
+export { SandboxHttpError, subscribeSandboxChanges } from './runtime';
 
 const PURPOSE_TO_SETTING_KEY = Object.freeze({
   waiting_room: 'approval_waiting_room_channel_id',
@@ -63,7 +58,7 @@ const PURPOSE_TO_SETTING_KEY = Object.freeze({
 });
 
 let cachedState = null;
-const changeListeners = new Set();
+
 const sandboxStepUpTokens = new Map();
 let sandboxStepUpCounter = 1;
 
@@ -241,13 +236,7 @@ function emitSandboxChange(state, reason) {
     reason,
     summary: buildCurrentGuildSummary(state),
   };
-  for (const listener of changeListeners) {
-    try {
-      listener(payload);
-    } catch {
-      // Isolate subscriber errors
-    }
-  }
+  notifySandboxChange(payload);
 }
 
 function nextSnowflake(state) {
@@ -561,16 +550,23 @@ function buildRehearsalStatusResponse(state) {
     {
       key: 'existing_member_safety',
       label: 'Existing-member protection',
-      status: grandfathered ? 'ok' : grandfatherSafe ? 'warn' : 'block',
+      status: grandfathered ? 'ok' : 'warn',
       detail: grandfathered
         ? `Existing members joined before ${grandfathered} are grandfathered.`
-        : 'Recommended: run the Instant Grandfathering Cutoff during Go Live so 2,469 existing members stay undisturbed.',
+        : grandfatherSafe
+          ? 'Review the instant grandfathering option to protect existing members.'
+          : 'Existing members may be affected. Review the sweep simulator before Go Live.',
     },
   ];
 
   const hasBlock = checks.some((c) => c.status === 'block');
 
   return {
+    // Local only. Preserve the same reviewed-plan contract as the live API.
+    review_version: JSON.stringify([
+      SANDBOX_GUILD_ID, state.rehearsal.rehearsal_mode, state.rehearsal.rehearsal_started_at,
+      activeStaged, checks, policy, grandfathered, circuitBreakerWarnings
+    ]),
     guild_id: SANDBOX_GUILD_ID,
     rehearsal_mode: Boolean(state.rehearsal.rehearsal_mode),
     rehearsal_started_at: state.rehearsal.rehearsal_started_at,
@@ -1101,6 +1097,16 @@ function handleStageAction(state, body) {
 }
 
 function handleGoLive(state, body = {}) {
+  const plan = buildRehearsalStatusResponse(state);
+  if (body.review_version !== plan.review_version) {
+    throw new SandboxHttpError('Refresh and review the current plan before applying it.', { status: 409 });
+  }
+  if (plan.readiness.checks.some((check) => check.status === 'block')) {
+    throw new SandboxHttpError('Resolve the readiness blockers before applying the plan.', { status: 409 });
+  }
+  if (plan.readiness.circuit_breaker_warnings.length && !body.acknowledge_sweep_warnings) {
+    throw new SandboxHttpError('Review and acknowledge the automated action warnings first.', { status: 409 });
+  }
   const applyStaged = body.apply_staged !== false;
   const runInstantCutoff = body.run_instant_cutoff !== false;
   const disableRehearsal = body.disable_rehearsal_mode !== false;
@@ -1127,6 +1133,10 @@ function handleGoLive(state, body = {}) {
         filterIds.has(String(a.id)) ||
         filterIds.has(String(a.synthetic_id).replace(/^staged:/, ''))
     );
+
+    if (filterIds && pending.length !== body.staged_ids.length) {
+      throw new SandboxHttpError('A selected step is missing or duplicated. Review the current plan.', { status: 409 });
+    }
 
     const priorityOrder = {
       create_category: 1,
@@ -2071,11 +2081,10 @@ export async function handleSandboxApiFetch({
   if (verb === 'GET') {
     return { ok: true, sandbox: true, items: [], total: 0 };
   }
-  return {
-    ok: true,
-    sandbox: true,
-    message: 'Simulated safely inside the Northwind Makers Sandbox.',
-  };
+  throw new SandboxHttpError('This action is unavailable in the training sandbox.', {
+    status: 501,
+    code: 'sandbox_action_unavailable',
+  });
 }
 
 function escapeSandboxCsvCell(value) {
@@ -2112,13 +2121,14 @@ export async function handleSandboxApiDownload({
   }
 
   const state = loadState();
-  const { pathname } = normalizeSandboxPath(resolvedPath || path);
+  const { pathname, searchParams } = normalizeSandboxPath(resolvedPath || path);
 
   if (pathname === '/api/members/directory.csv') {
+    const directory = sandboxDirectory(state, searchParams, { exportAll: true });
     const csv = buildCsvRows(
       ['user_id', 'username', 'display_name', 'joined_at', 'message_count', 'level'],
-      state.sampleMembers.map((m) => [
-        m.user_id,
+      directory.members.map((m) => [
+        m.id,
         m.username,
         m.display_name,
         m.joined_at,
@@ -2129,16 +2139,18 @@ export async function handleSandboxApiDownload({
     return {
       blob: new Blob([csv], { type: 'text/csv;charset=utf-8' }),
       contentType: 'text/csv;charset=utf-8',
-      filename: 'northwind-makers-members-sandbox.csv',
-      truncated: false,
+      filename: directory.cached_members < directory.total_guild_members
+        ? 'northwind-makers-members-sandbox-partial.csv'
+        : 'northwind-makers-members-sandbox.csv',
+      truncated: directory.cached_members < directory.total_guild_members,
     };
   }
 
   if (pathname === '/api/xp/export.csv') {
-    const sorted = [...state.sampleMembers].sort((a, b) => Number(b.xp || 0) - Number(a.xp || 0));
+    const { rows, window } = sandboxXpRanking(state, searchParams.get('window'));
     const csv = buildCsvRows(
-      ['rank', 'user_id', 'display_name', 'level', 'xp'],
-      sorted.map((m, idx) => [idx + 1, m.user_id, m.display_name, m.level, m.xp])
+      ['rank', 'user_id', 'display_name', 'level', 'total_xp', 'period_xp', 'window'],
+      rows.map((m) => [m.rank, "'" + m.user_id, m.display_name, m.level, m.xp, m.period_xp, window])
     );
     return {
       blob: new Blob([csv], { type: 'text/csv;charset=utf-8' }),
@@ -2229,17 +2241,6 @@ export async function handleSandboxApiDownload({
 }
 
 // ── Exported Direct Sandbox Helper Actions ───────────────────────────────────
-
-/**
- * Subscribe to sandbox state mutations (used by GuildProvider & GuildMetadataProvider).
- */
-export function subscribeSandboxChanges(listener) {
-  if (typeof listener !== 'function') return () => {};
-  changeListeners.add(listener);
-  return () => {
-    changeListeners.delete(listener);
-  };
-}
 
 /**
  * Return the current connected-guild descriptor for Northwind Makers Sandbox.

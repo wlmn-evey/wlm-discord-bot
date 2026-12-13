@@ -371,6 +371,26 @@ async fn member_portal_aggregates_stats_and_supports_non_members() {
     let guilds_body = json_body(guilds_resp).await;
     let first_guild = &guilds_body["guilds"][0];
     assert!(first_guild["share_tomato_economy"].is_boolean());
+
+    // The hub distinguishes a paused profile from a profile the member never created.
+    db::privacy::add_restriction_for_guild(&pool, TEST_GUILD_ID, ALICE_UID, "profile_data", None)
+        .await
+        .unwrap();
+    let paused = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/member/portal?guild_id={TEST_GUILD_ID}"))
+                .header(header::COOKIE, &alice_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused.status(), StatusCode::OK);
+    let paused = json_body(paused).await;
+    assert_eq!(paused["profile"]["paused"], true);
+    assert!(paused["profile"]["display_name"].is_null());
+    assert!(paused["profile"]["bio_preview"].is_null());
 }
 
 #[tokio::test]
@@ -677,7 +697,7 @@ async fn public_leaderboards_enforce_opt_in_zero_snowflakes_gdpr_and_cache_heade
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers().get(header::CACHE_CONTROL).unwrap(),
-            "public, max-age=30"
+            "private, no-store"
         );
         assert_eq!(
             resp.headers().get(header::VARY).unwrap(),
@@ -697,7 +717,8 @@ async fn public_leaderboards_enforce_opt_in_zero_snowflakes_gdpr_and_cache_heade
         );
         let entries = body["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0]["display_name"], "Alice Star");
+        assert_eq!(entries[0]["display_name"], "Community Member");
+        assert_eq!(entries[0]["total_xp"], 1000);
         assert_eq!(entries[0]["rank"], 1);
         assert_eq!(entries[0]["is_self"], false);
         assert_eq!(entries[1]["display_name"], "Community Member");
@@ -705,18 +726,19 @@ async fn public_leaderboards_enforce_opt_in_zero_snowflakes_gdpr_and_cache_heade
     }
 
     // 6. Anonymous Tomato leaderboard across ALL 11 categories: checks GDPR + opted_out exclusion & zero snowflakes
+    // A profile name is no longer an identity oracle. Check ranking by score.
     let all_categories = [
-        ("thrown", "Community Member"),
-        ("landed", "Alice Star"),
-        ("dodged", "Community Member"),
-        ("times_hit", "Community Member"),
-        ("coins", "Alice Star"),
-        ("perfect_catches", "Alice Star"),
-        ("best_hit_streak", "Alice Star"),
-        ("duels_won", "Community Member"),
-        ("fastest_reflex", "Community Member"), // BOB 120ms beats ALICE 180ms
-        ("basil_given", "Alice Star"),
-        ("caprese_plated", "Alice Star"),
+        ("thrown", 40),
+        ("landed", 20),
+        ("dodged", 18),
+        ("times_hit", 9),
+        ("coins", 400),
+        ("perfect_catches", 4),
+        ("best_hit_streak", 6),
+        ("duels_won", 5),
+        ("fastest_reflex", 120),
+        ("basil_given", 10),
+        ("caprese_plated", 4),
     ];
     for (category, expected_first) in all_categories {
         let resp = app
@@ -734,7 +756,7 @@ async fn public_leaderboards_enforce_opt_in_zero_snowflakes_gdpr_and_cache_heade
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers().get(header::CACHE_CONTROL).unwrap(),
-            "public, max-age=30"
+            "private, no-store"
         );
         let raw_text = body_text(resp).await;
         for uid in [ALICE_UID, BOB_UID, CHARLIE_UID, DAVE_UID] {
@@ -748,8 +770,10 @@ async fn public_leaderboards_enforce_opt_in_zero_snowflakes_gdpr_and_cache_heade
             body["total_ranked"], 2,
             "CHARLIE (GDPR) & DAVE (opted_out) must be excluded in category={category}"
         );
+        assert!(!raw_text.contains("Alice Star"));
+        assert_eq!(body["entries"][0]["display_name"], "Community Member");
         assert_eq!(
-            body["entries"][0]["display_name"], expected_first,
+            body["entries"][0]["metric_value"], expected_first,
             "unexpected #1 leader for category={category}"
         );
     }

@@ -9,11 +9,12 @@ import {
   HeartIcon,
   TrophyIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, apiUrl, withGuildQuery } from '../api';
+import { apiFetch, apiUrl, isPortalGuildId, portalGuildId, withGuildQuery } from '../api';
 import { usePreferences } from '../context/PreferencesContext';
 import { useToast } from '../context/ToastContext';
 import { useScrollSpy } from '../hooks/useScrollSpy';
 import MemberAtlasShell from '../components/MemberAtlasShell';
+import { checkMemberResponse, memberServerForRequest, validateMemberServer } from './memberPageScope';
 import MemberServerPicker from '../components/MemberServerPicker';
 import AnimatedNumber from '../components/AnimatedNumber';
 import ChapterSpine from '../components/synthesis/ChapterSpine';
@@ -133,7 +134,7 @@ export default function MemberPortal() {
   const { isCalmMotion } = usePreferences();
   const toast = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
-  const selectedGuildId = searchParams.get('guild_id') || null;
+  const selectedGuildId = portalGuildId(searchParams);
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -183,17 +184,17 @@ export default function MemberPortal() {
       }
       setError(null);
 
-      let meResolved = false;
       try {
+        validateMemberServer(targetGuildId);
         const me = await apiFetch('/api/member/me', {
+          guildId: targetGuildId,
           suppressUnauthorized: true,
           signal: controller.signal,
         });
         if (seq !== requestSeqRef.current) return;
-        meResolved = true;
+        const requestedServer = memberServerForRequest(targetGuildId, me);
         setMember(me);
-
-        if (!targetGuildId && me?.guild_id) {
+        if (targetGuildId === null) {
           inFlightGuildIdRef.current = me.guild_id;
           if (!activeGuildRef.current) {
             activeGuildRef.current = me.guild_id;
@@ -202,24 +203,18 @@ export default function MemberPortal() {
 
         const data = await apiFetch('/api/member/portal', {
           suppressUnauthorized: true,
-          guildId: targetGuildId,
+          guildId: requestedServer,
           signal: controller.signal,
         });
         if (seq !== requestSeqRef.current) return;
 
-        const resolvedGuildId = data?.guild_id || targetGuildId || me?.guild_id || null;
-        if (
-          activeGuildRef.current &&
-          resolvedGuildId &&
-          activeGuildRef.current !== resolvedGuildId
-        ) {
-          return;
+        checkMemberResponse(data, requestedServer, me);
+        if (!data.profile || !data.appeals || !data.supporter_privacy || !data.xp || !data.qa || !data.tomato) {
+          throw new Error('Some Member Hub details were missing. Try again to load your account.');
         }
-        loadedGuildIdRef.current = resolvedGuildId;
+        loadedGuildIdRef.current = requestedServer;
         inFlightGuildIdRef.current = null;
-        if (resolvedGuildId && !activeGuildRef.current) {
-          activeGuildRef.current = resolvedGuildId;
-        }
+        if (!activeGuildRef.current) activeGuildRef.current = requestedServer;
 
         setPortal(data);
         setError(null);
@@ -230,20 +225,16 @@ export default function MemberPortal() {
       } catch (err) {
         if (err?.name === 'AbortError' || seq !== requestSeqRef.current) return;
         inFlightGuildIdRef.current = null;
-        if (err.status === 401 || (!meResolved && err.status === 403)) {
+        if (err.status === 401) {
           loadedGuildIdRef.current = null;
           setMember(null);
           setPortal(null);
           setError(null);
         } else {
           const msg = err.message || 'Could not load your Member Hub right now.';
-          if (isRefresh) {
-            toast.error(msg);
-          } else {
-            loadedGuildIdRef.current = null;
-            setPortal(null);
-            setError(msg);
-          }
+          loadedGuildIdRef.current = null;
+          setPortal(null);
+          setError(msg);
         }
       } finally {
         if (seq === requestSeqRef.current) {
@@ -252,7 +243,7 @@ export default function MemberPortal() {
         }
       }
     },
-    [toast]
+    []
   );
 
   const handleSelectGuild = useCallback(
@@ -310,6 +301,11 @@ export default function MemberPortal() {
     try {
       setSigningOut(true);
       await apiFetch('/api/auth/logout', { method: 'POST', suppressUnauthorized: true });
+      requestSeqRef.current += 1;
+      abortRef.current?.abort();
+      setLoading(false);
+      setRefreshing(false);
+      setError(null);
       loadedGuildIdRef.current = null;
       inFlightGuildIdRef.current = null;
       setMember(null);
@@ -329,11 +325,11 @@ export default function MemberPortal() {
   );
 
   const portalMatchesGuild = Boolean(
-    portal && (!selectedGuildId || portal.guild_id === selectedGuildId)
+    portal && (selectedGuildId === null || portal.guild_id === selectedGuildId)
   );
   const isSwitchingGuild = Boolean(portal && !portalMatchesGuild);
   const effectiveGuildId =
-    selectedGuildId || (portalMatchesGuild ? portal?.guild_id : null) || member?.guild_id || null;
+    selectedGuildId ?? (portalMatchesGuild ? portal?.guild_id : null) ?? member?.guild_id ?? null;
   const xpPct =
     portal?.xp && portal.xp.xp_for_next_level > 0
       ? Math.min(100, Math.round((portal.xp.xp_into_level / portal.xp.xp_for_next_level) * 100))
@@ -423,7 +419,7 @@ export default function MemberPortal() {
       selectedGuildId={effectiveGuildId}
       contentClassName="max-w-none"
     >
-      {authErrorParam && (
+      {authErrorParam && !member && (
         <div
           role="alert"
           className="border border-ochre-border bg-ochre-bg px-4 py-3 text-sm text-ochre-ink rounded-2xl"
@@ -434,7 +430,7 @@ export default function MemberPortal() {
       )}
 
       <MemberServerPicker
-        enabled={Boolean(member)}
+        enabled={Boolean(member) && (selectedGuildId === null || isPortalGuildId(selectedGuildId))}
         selectedGuildId={selectedGuildId}
         onSelectGuild={handleSelectGuild}
         allowExternalSelection
@@ -460,7 +456,7 @@ export default function MemberPortal() {
             <div className="h-12 w-full rounded bg-band-sage-surface" />
           </div>
         </div>
-      ) : !member ? (
+      ) : !member && !error ? (
         /* Signed-out Member Hub Welcome Surface */
         <section className="border border-line rounded-2xl overflow-hidden divide-y divide-line">
           <div className="wlm-band-lagoon p-6 sm:p-9 space-y-5">
@@ -539,10 +535,14 @@ export default function MemberPortal() {
           </div>
           <button
             type="button"
-            onClick={() => loadPortal(false, selectedGuildId)}
+            onClick={() =>
+              selectedGuildId !== null && !isPortalGuildId(selectedGuildId)
+                ? handleSelectGuild(null, null, { replace: true })
+                : loadPortal(false, selectedGuildId)
+            }
             className="wlm-pressable rounded-xl bg-accent hover:bg-accent-hover text-on-accent text-xs font-semibold px-4 py-2"
           >
-            Try Again
+            {selectedGuildId !== null && !isPortalGuildId(selectedGuildId) ? 'Open My Hub' : 'Try Again'}
           </button>
         </div>
       ) : portalMatchesGuild && portal ? (
@@ -562,9 +562,14 @@ export default function MemberPortal() {
                 role="status"
                 className="bg-ochre-bg px-5 py-3.5 text-sm text-ochre-ink leading-relaxed"
               >
-                You are not currently a member of <strong>{portal.guild_name}</strong>. You can
-                still review your moderation history, submit or track appeals, and manage your
-                privacy and data requests below.
+                You are not currently a member of this server. You can still{' '}
+                <Link to={withGuildQuery('/appeals', effectiveGuildId)} className="font-semibold underline">
+                  review cases and appeal
+                </Link>{' '}
+                or{' '}
+                <Link to={withGuildQuery('/privacy', effectiveGuildId)} className="font-semibold underline">
+                  manage your data
+                </Link>. Only current members can create or edit profiles.
               </div>
             )}
 
@@ -597,9 +602,9 @@ export default function MemberPortal() {
                       )}
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-xs text-band-lagoon-muted">
-                      <span className="font-mono">@{portal.username}</span>
+                      <span className="font-mono [overflow-wrap:anywhere]">@{portal.username}</span>
                       <span aria-hidden="true">·</span>
-                      <span className="font-semibold text-band-lagoon-ink/90">
+                      <span className="font-semibold text-band-lagoon-ink/90 [overflow-wrap:anywhere]">
                         {portal.guild_name}
                       </span>
                       {portal.network_name && (
@@ -611,6 +616,18 @@ export default function MemberPortal() {
                           </span>
                         </>
                       )}
+                    </div>
+                    <div className="flex flex-wrap gap-x-4 text-sm font-semibold text-band-lagoon-accent">
+                      <Link to={withGuildQuery('/profile', effectiveGuildId)} className="py-2 hover:underline">
+                        {portal.profile.paused
+                          ? 'View paused profile'
+                          : !portal.is_guild_member
+                            ? 'View profile settings'
+                            : portal.profile.has_profile ? 'Edit your profile' : 'Create your profile'}
+                      </Link>
+                      <Link to={withGuildQuery('/privacy', effectiveGuildId)} className="py-2 hover:underline">
+                        Privacy settings
+                      </Link>
                     </div>
                   </div>
                 </div>
@@ -644,7 +661,7 @@ export default function MemberPortal() {
                   )}
                   <button
                     type="button"
-                    disabled={refreshing}
+                    disabled={refreshing || signingOut}
                     onClick={() => loadPortal(true, selectedGuildId)}
                     className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg border border-band-lagoon-line bg-band-lagoon-surface hover:opacity-95 text-band-lagoon-ink text-xs font-semibold px-3 py-1.5"
                   >
@@ -1253,8 +1270,8 @@ export default function MemberPortal() {
                     Privacy &amp; Account Controls
                   </h2>
                   <p className="text-xs text-ink-muted mt-0.5">
-                    Update your profile, appeal moderation actions, link donations, or export your
-                    data.
+                    Review your profile, appeal moderation actions, manage links to donations, or
+                    export your data.
                   </p>
                 </div>
                 <Link
@@ -1270,7 +1287,7 @@ export default function MemberPortal() {
                 {/* Profile */}
                 <Link
                   to={withGuildQuery('/profile', effectiveGuildId)}
-                  className="group p-5 sm:p-6 md:border-r md:border-b border-line hover:bg-hover/50 transition-colors flex flex-col justify-between gap-4"
+                  className="group p-5 sm:p-6 md:border-r md:border-b border-line hover:bg-hover/50 transition-colors flex flex-col justify-between gap-4 [overflow-wrap:anywhere]"
                 >
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
@@ -1282,7 +1299,11 @@ export default function MemberPortal() {
                         aria-hidden="true"
                       />
                     </div>
-                    {portal.profile.has_profile ? (
+                    {portal.profile.paused ? (
+                      <p className="text-xs text-ink-muted leading-relaxed">
+                        Your profile is paused. You can manage it without making it visible again.
+                      </p>
+                    ) : portal.profile.has_profile ? (
                       <div className="space-y-1 text-sm text-ink-secondary">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-semibold text-ink">
@@ -1307,7 +1328,9 @@ export default function MemberPortal() {
                       </div>
                     ) : (
                       <p className="text-xs text-ink-muted leading-relaxed">
-                        Add your pronouns, short bio, timezone, or optional birthday shout-out.
+                        {portal.is_guild_member
+                          ? 'Add your pronouns, short bio, timezone, or optional birthday shout-out.'
+                          : 'You have no saved profile for this server.'}
                       </p>
                     )}
                   </div>
@@ -1315,14 +1338,16 @@ export default function MemberPortal() {
                     <span>
                       Birthday:{' '}
                       <strong className="text-ink-secondary">
-                        {portal.profile.birthday_opted_out
+                        {portal.profile.paused || portal.profile.birthday_opted_out
                           ? 'Shout-outs paused'
                           : portal.profile.birthday_set
                             ? 'Set'
                             : 'Not set'}
                       </strong>
                     </span>
-                    <span className="font-semibold text-accent-ink">Edit Profile</span>
+                    <span className="font-semibold text-accent-ink">
+                      {portal.profile.paused || !portal.is_guild_member ? 'Manage Profile' : 'Edit Profile'}
+                    </span>
                   </div>
                 </Link>
 

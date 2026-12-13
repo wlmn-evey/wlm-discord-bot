@@ -82,6 +82,7 @@ pub async fn update_member_roles(
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
     let gid = staff.require_guild_id()?;
+    super::require_live_member_actions(&state, gid).await?;
     let gcfg = state.guild_config(gid).await;
 
     if payload.add_role_ids.len() + payload.remove_role_ids.len() > MAX_ROLE_OPS_PER_REQUEST {
@@ -486,6 +487,7 @@ pub async fn promote_member(
     let is_promote = direction == "promote";
 
     let gid = staff.require_guild_id()?;
+    super::require_live_member_actions(&state, gid).await?;
     let gcfg = state.guild_config(gid).await;
 
     const MAX_EXTRA_REMOVE_ROLES: usize = 10;

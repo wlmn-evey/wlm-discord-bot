@@ -253,38 +253,66 @@ async fn public_leaderboard_strips_snowflake_avatars_hides_disabled_meta_and_qa_
     .await
     .unwrap();
 
-    for uri in [
+    db::guilds::set_guild_network(&pool, GUILD_C, Some(net.id), false)
+        .await
+        .unwrap();
+    let urls = [
         format!("/api/public/leaderboard/xp?guild_id={GUILD_A}"),
         format!("/api/public/leaderboard/tomato?guild_id={GUILD_A}&category=thrown"),
-    ] {
+    ];
+    // Profile data is never a source of public names or avatars, even before
+    // a pause. Check both warmed pages and new pages after a peer opts out.
+    for pass in 0..3 {
+        if pass == 1 {
+            db::privacy::add_restriction_for_guild(&pool, GUILD_C, ALICE_UID, "profile_data", None)
+                .await
+                .unwrap();
+        }
+        for url in &urls {
+            let uri = if pass == 2 {
+                format!("{url}&limit=26")
+            } else {
+                url.clone()
+            };
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let raw = body_text(resp).await;
+            for id in [ALICE_UID, BOB_UID] {
+                assert!(
+                    !raw.contains(&id.to_string()),
+                    "raw snowflake leaked in {uri}"
+                );
+            }
+            assert!(!raw.contains("Alice Star") && !raw.contains("Bob Safe"));
+            let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let entries = json["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 2);
+            for entry in entries {
+                assert_eq!(entry["display_name"], "Community Member");
+                assert!(entry["avatar_url"].is_null());
+            }
+        }
+    }
+
+    // A shared tracking restriction must immediately suppress the ranked row.
+    for (uri, feature) in urls.iter().zip(["xp_tracking", "game_participation"]) {
+        db::privacy::add_restriction_for_guild(&pool, GUILD_C, ALICE_UID, feature, None)
+            .await
+            .unwrap();
         let resp = app
             .clone()
-            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let raw = body_text(resp).await;
-        assert!(
-            !raw.contains(&ALICE_UID.to_string()),
-            "raw snowflake leaked in {uri}: {raw}"
-        );
-        assert!(
-            !raw.contains(&BOB_UID.to_string()),
-            "raw snowflake leaked in {uri}: {raw}"
-        );
-        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let entries = json["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0]["display_name"], "Alice Star");
-        assert!(
-            entries[0]["avatar_url"].is_null(),
-            "snowflake-bearing avatar_url must be stripped to null"
-        );
-        assert_eq!(entries[1]["display_name"], "Bob Safe");
-        assert_eq!(
-            entries[1]["avatar_url"],
-            "https://cdn.discordapp.com/embed/avatars/2.png"
-        );
+        let page = body_json(resp).await;
+        assert_eq!(page["total_ranked"], 1);
+        assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(page["entries"][0]["rank"], 1);
     }
 }
 
@@ -858,6 +886,27 @@ async fn gdpr_erasure_supporter_expansion_staff_scrub_session_revocation_export_
     .unwrap();
 
     let app = api::build_router(state.clone());
+    let preview_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/member/privacy/delete")
+                .header(header::COOKIE, &member_cookie)
+                .header("x-requested-with", "fetch")
+                .header("X-WLM-Guild-Id", GUILD_B.to_string())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"confirm":false,"scope":"guild"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let preview: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(preview_resp.into_body(), 1_000_000)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     let del_resp = app
         .clone()
         .oneshot(
@@ -868,7 +917,7 @@ async fn gdpr_erasure_supporter_expansion_staff_scrub_session_revocation_export_
                 .header("x-requested-with", "fetch")
                 .header("X-WLM-Guild-Id", GUILD_B.to_string())
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"confirm":true,"scope":"guild"}"#))
+                .body(Body::from(serde_json::json!({"confirm":true,"scope":"guild","preview_token":preview["preview_token"]}).to_string()))
                 .unwrap(),
         )
         .await

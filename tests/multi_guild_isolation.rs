@@ -108,6 +108,24 @@ async fn cross_tenant_rbac_and_bot_owner_boundaries_are_enforced() {
         .unwrap();
     assert_eq!(get_a.status(), StatusCode::OK);
 
+    // Discord must be connected to authorize newly bound automatic role grants.
+    let unsafe_offline = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/guilds/{GUILD_A}/config"))
+                .header(header::COOKIE, &admin_a_cookie)
+                .header("X-Requested-With", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"approval_member_role_id":"500000000000003"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsafe_offline.status(), StatusCode::SERVICE_UNAVAILABLE);
     let put_a = router
         .clone()
         .oneshot(
@@ -121,11 +139,8 @@ async fn cross_tenant_rbac_and_bot_owner_boundaries_are_enforced() {
                     serde_json::json!({
                         "approval_enabled": true,
                         "approval_waiting_room_channel_id": "500000000000001",
-                        "approval_unapproved_role_id": "500000000000002",
-                        "approval_member_role_id": "500000000000003",
                         "welcome_wagon_enabled": true,
                         "welcome_wagon_role_id": "500000000000004",
-                        "welcome_new_in_town_role_id": "500000000000005",
                         "flag_moderator_role_ids": ["500000000000006"],
                         "welcome_graduation_threshold": 42,
                         "pronoun_regex": "\\([^()]+/[^()]+\\)",
@@ -901,4 +916,52 @@ async fn migration_0017_backfills_sentinel_rows_for_existing_primary_guild() {
     .await
     .unwrap();
     assert_eq!(defaults, (true, true, true));
+}
+
+#[tokio::test]
+async fn missing_guild_grant_store_returns_retryable_failure_without_revoking_session() {
+    let pool = test_pool().await;
+    seed_three_guilds(&pool).await;
+    let state = AppState::new(
+        pool.clone(),
+        build_multi_guild_config(None),
+        vec![],
+        CancellationToken::new(),
+    );
+    let cookie =
+        create_signed_session_cookie(&state, "grant-lookup", ADMIN_A_UID, true, true, true).await;
+    let session_id = db::sessions::hash_session_token("grant-lookup");
+    db::sessions::upsert_session_guild_access(
+        &pool,
+        &session_id,
+        GUILD_B,
+        false,
+        true,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let app = api::build_router(state);
+    sqlx::query("ALTER TABLE session_guild_access RENAME TO unavailable_grants")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let request = || {
+        Request::builder()
+            .uri(format!("/api/member/me?guild_id={GUILD_A}"))
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().get(header::SET_COOKIE).is_none());
+    sqlx::query("ALTER TABLE unavailable_grants RENAME TO session_guild_access")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = app.oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["is_guild_member"], false);
 }

@@ -218,7 +218,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
 
     // ── Claim / Take Over / Unclaim buttons ─────────────────────────────────
     enum ClaimIntent {
-        ClaimOrLegacyToggle,
+        Claim,
         TakeOver,
         Unclaim,
     }
@@ -228,7 +228,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         Some((ClaimIntent::Unclaim, raw_id))
     } else {
         cid.strip_prefix(THREAD_BTN_CLAIM_PREFIX)
-            .map(|raw_id| (ClaimIntent::ClaimOrLegacyToggle, raw_id))
+            .map(|raw_id| (ClaimIntent::Claim, raw_id))
     };
 
     if let Some((intent, raw_id)) = claim_op {
@@ -259,6 +259,10 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             return;
         };
 
+        let expected_owner = match intent {
+            ClaimIntent::Claim => None,
+            ClaimIntent::TakeOver | ClaimIntent::Unclaim => existing.claimed_by.map(|id| id as u64),
+        };
         let next_claim = match intent {
             ClaimIntent::TakeOver => {
                 if existing.claimed_by == Some(uid as i64) {
@@ -292,19 +296,14 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                 }
                 None
             }
-            ClaimIntent::ClaimOrLegacyToggle => {
-                if existing.claimed_by == Some(uid as i64) {
-                    None
-                } else {
-                    Some(uid)
-                }
-            }
+            ClaimIntent::Claim => Some(uid),
         };
 
         let was_claimed_by_other =
             existing.claimed_by.is_some() && existing.claimed_by != Some(uid as i64);
 
-        match ask_mod::claim_inquiry(&state.pool, gid, inquiry_id, next_claim).await {
+        match ask_mod::claim_inquiry(&state.pool, gid, inquiry_id, next_claim, expected_owner).await
+        {
             Ok(updated) => {
                 let mut audit = audit_entry_for_user(
                     &comp.user,

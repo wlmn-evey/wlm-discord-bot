@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, QueryBuilder};
+use sqlx::{Connection, PgConnection, PgPool, QueryBuilder};
 
 use crate::db::escape_like_pattern;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
@@ -16,6 +16,16 @@ pub const SHADOW_EVENT_MAX_PER_GUILD: i64 = 2_000;
 const MAX_PLANNED_ACTIONS_BYTES: usize = 8_192;
 
 pub const STAGED_PREFIX: &str = "staged:";
+
+/// Read the current persisted mode before a live member action or a worker role grant.
+pub async fn guild_is_rehearsing(pool: &PgPool, guild_id: u64) -> sqlx::Result<bool> {
+    let mode: Option<bool> =
+        sqlx::query_scalar("SELECT rehearsal_mode FROM guild_settings WHERE guild_id = $1")
+            .bind(guild_id as i64)
+            .fetch_optional(pool)
+            .await?;
+    Ok(mode.unwrap_or(false))
+}
 
 /// Strip an optional `"staged:"` prefix from a staged action ID.
 pub fn strip_staged_prefix(raw: &str) -> &str {
@@ -221,6 +231,35 @@ pub async fn create_staged_action(
     Ok(row)
 }
 
+/// Pin a transaction for the handoff, including when PostgreSQL is behind a transaction
+/// pooler. This separate connection leaves the app pool available for checkpoints.
+/// Closing the connection (also on cancellation or restart) ends the transaction and lock.
+pub async fn try_lock_plan(pool: &PgPool, guild_id: u64) -> sqlx::Result<Option<PgConnection>> {
+    let mut connection = PgConnection::connect_with(&pool.connect_options()).await?;
+    sqlx::query("BEGIN").execute(&mut connection).await?;
+    let acquired: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('wlm:go-live:' || $1::text, 0))",
+    )
+    .bind(guild_id.to_string())
+    .fetch_one(&mut connection)
+    .await?;
+    Ok(acquired.then_some(connection))
+}
+
+/// Commit the claim before the first Discord write. An interrupted attempt with an
+/// uncertain external outcome must be reconciled before it can be submitted again.
+pub async fn claim_staged_action(pool: &PgPool, guild_id: u64, id: &str) -> sqlx::Result<bool> {
+    let changed = sqlx::query(
+        "UPDATE rehearsal_staged_actions SET status = 'applying', error_message = NULL
+         WHERE guild_id = $1 AND id = $2 AND status IN ('staged', 'failed', 'binding')",
+    )
+    .bind(guild_id as i64)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(changed.rows_affected() == 1)
+}
+
 pub async fn list_staged_actions(
     pool: &PgPool,
     guild_id: u64,
@@ -235,7 +274,8 @@ pub async fn list_staged_actions(
                     payload_json, preview_summary, permission_summary_json,
                     status, created_by, created_at, applied_at, applied_resource_id, error_message
                 FROM rehearsal_staged_actions
-                WHERE guild_id = $1 AND status = $2
+                WHERE guild_id = $1 AND (status = $2 OR
+                    ($2 = 'pending' AND status IN ('staged', 'failed', 'applying', 'binding', 'needs_review')))
                 ORDER BY created_at ASC, id ASC
                 "#,
             )
@@ -263,9 +303,19 @@ pub async fn list_staged_actions(
     }
 }
 
+pub async fn has_unresolved_go_live(pool: &PgPool, guild_id: u64) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM rehearsal_staged_actions WHERE guild_id = $1
+        AND status IN ('applying', 'binding', 'needs_review', 'failed'))",
+    )
+    .bind(guild_id as i64)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn count_pending_staged_actions(pool: &PgPool, guild_id: u64) -> sqlx::Result<i64> {
     let (cnt,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM rehearsal_staged_actions WHERE guild_id = $1 AND status = 'staged'",
+        "SELECT COUNT(*) FROM rehearsal_staged_actions WHERE guild_id = $1 AND status IN ('staged', 'failed', 'binding', 'applying', 'needs_review')",
     )
     .bind(guild_id as i64)
     .fetch_one(pool)
@@ -297,17 +347,20 @@ pub async fn get_staged_action(
 
 pub async fn delete_staged_action(pool: &PgPool, guild_id: u64, id: &str) -> sqlx::Result<u64> {
     let clean_id = strip_staged_prefix(id);
-    let res = sqlx::query("DELETE FROM rehearsal_staged_actions WHERE guild_id = $1 AND id = $2")
-        .bind(guild_id as i64)
-        .bind(clean_id)
-        .execute(pool)
-        .await?;
+    let res = sqlx::query(
+        "DELETE FROM rehearsal_staged_actions WHERE guild_id = $1 AND id = $2
+         AND status IN ('staged', 'failed', 'binding', 'applying', 'needs_review')",
+    )
+    .bind(guild_id as i64)
+    .bind(clean_id)
+    .execute(pool)
+    .await?;
     Ok(res.rows_affected())
 }
 
 pub async fn clear_staged_actions(pool: &PgPool, guild_id: u64) -> sqlx::Result<u64> {
     let res = sqlx::query(
-        "DELETE FROM rehearsal_staged_actions WHERE guild_id = $1 AND status = 'staged'",
+        "DELETE FROM rehearsal_staged_actions WHERE guild_id = $1 AND status IN ('staged', 'failed', 'binding')",
     )
     .bind(guild_id as i64)
     .execute(pool)
@@ -321,6 +374,7 @@ pub async fn mark_staged_action_outcome(
     id: &str,
     status: &str,
     applied_resource_id: Option<&str>,
+    panel_message_id: Option<&str>,
     error_message: Option<&str>,
 ) -> sqlx::Result<()> {
     let clean_id = strip_staged_prefix(id);
@@ -329,14 +383,15 @@ pub async fn mark_staged_action_outcome(
         .filter(|s| !s.is_empty())
         .map(|s| truncate_chars(s, 300));
     let is_applied = matches!(status, "applied" | "reused_existing");
-    sqlx::query(
+    let result = sqlx::query(
         r#"
         UPDATE rehearsal_staged_actions
         SET status = $3,
             applied_at = CASE WHEN $4 THEN utc_now_iso() ELSE applied_at END,
             applied_resource_id = COALESCE($5, applied_resource_id),
-            error_message = $6
-        WHERE guild_id = $1 AND id = $2
+            error_message = $6,
+            panel_message_id = COALESCE($7, panel_message_id)
+        WHERE guild_id = $1 AND id = $2 AND status IN ('applying', 'binding')
         "#,
     )
     .bind(guild_id as i64)
@@ -345,8 +400,12 @@ pub async fn mark_staged_action_outcome(
     .bind(is_applied)
     .bind(applied_resource_id)
     .bind(&clean_err)
+    .bind(panel_message_id)
     .execute(pool)
     .await?;
+    if result.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
     Ok(())
 }
 
@@ -473,8 +532,7 @@ pub struct ShadowEventSummary {
     pub latest_event_at: Option<String>,
 }
 
-/// Record a Quiet Observation shadow event for a guild in Rehearsal Mode and enforce bounded
-/// retention (pruning events older than 14 days or exceeding 2,000 rows for the guild).
+/// Record a Quiet Observation shadow event. The scheduled retention sweep prunes idle guilds too.
 pub async fn record_shadow_event(pool: &PgPool, event: &NewShadowEvent<'_>) -> sqlx::Result<i64> {
     let event_type = truncate_chars(event.event_type.trim(), 64);
     let severity = normalize_shadow_severity(event.severity);
@@ -523,9 +581,6 @@ pub async fn record_shadow_event(pool: &PgPool, event: &NewShadowEvent<'_>) -> s
     .fetch_one(pool)
     .await?;
 
-    // Best-effort bounded retention enforcement so large servers never bloat Postgres.
-    let _ = prune_shadow_events_for_guild(pool, event.guild_id).await;
-
     Ok(id)
 }
 
@@ -548,11 +603,11 @@ pub async fn prune_shadow_events_for_guild(pool: &PgPool, guild_id: u64) -> sqlx
         r#"
         DELETE FROM rehearsal_shadow_events
         WHERE guild_id = $1
-          AND id NOT IN (
-              SELECT id FROM rehearsal_shadow_events
+          AND (created_at, id) <= (
+              SELECT created_at, id FROM rehearsal_shadow_events
               WHERE guild_id = $1
               ORDER BY created_at DESC, id DESC
-              LIMIT $2
+              OFFSET $2 LIMIT 1
           )
         "#,
     )

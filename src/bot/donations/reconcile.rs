@@ -141,10 +141,10 @@ async fn upsert_page_records(
                 match db::donations::upsert_donation_record(pool, input).await {
                     Ok(outcome) => {
                         stats.records_upserted += 1;
-                        if outcome.changed {
+                        if outcome.changed || outcome.requires_refund_review {
                             stats.drift_count += 1;
                         }
-                        if outcome.record.is_fully_refunded() {
+                        if !outcome.requires_refund_review && outcome.record.is_fully_refunded() {
                             if outcome.transitioned_to_refunded {
                                 stats.refunds_processed += 1;
                             }

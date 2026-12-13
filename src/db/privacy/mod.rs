@@ -76,6 +76,26 @@ pub fn enforced_restriction_for_consent(consent_type: &str) -> Option<&'static s
     }
 }
 
+#[derive(Clone, Copy)]
+enum MutationTarget<'a> {
+    Explicit(&'a str),
+    Guild(u64),
+}
+
+impl MutationTarget<'_> {
+    async fn lock_and_resolve(
+        self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        user_id: u64,
+    ) -> sqlx::Result<String> {
+        lock_member_privacy(tx, user_id).await?;
+        match self {
+            Self::Explicit(key) => Ok(key.to_owned()),
+            Self::Guild(gid) => crate::db::networks::resolve_privacy_scope_key_in_tx(tx, gid).await,
+        }
+    }
+}
+
 /// Clear saved `onboarding_census_responses` for `user_id` across the guild(s) represented by
 /// `scope_key` (`guild:<id>` or `net:<id>`) when `census_data` consent is revoked or restricted.
 pub(crate) async fn clear_census_responses_for_scope_in_tx(
@@ -84,35 +104,31 @@ pub(crate) async fn clear_census_responses_for_scope_in_tx(
     user_id: u64,
 ) -> PrivacyResult<i64> {
     let uid = user_id as i64;
-    if let Some(raw_gid) = scope_key.strip_prefix("guild:")
+    let guilds = if let Some(raw_gid) = scope_key.strip_prefix("guild:")
         && let Ok(gid) = raw_gid.parse::<i64>()
     {
-        let res = sqlx::query(
-            "DELETE FROM onboarding_census_responses WHERE guild_id = $1 AND user_id = $2",
-        )
-        .bind(gid)
-        .bind(uid)
-        .execute(&mut **tx)
-        .await?;
-        return Ok(res.rows_affected() as i64);
-    }
-    if let Some(raw_nid) = scope_key.strip_prefix("net:")
+        vec![gid]
+    } else if let Some(raw_nid) = scope_key.strip_prefix("net:")
         && let Ok(nid) = raw_nid.parse::<i64>()
     {
-        let res = sqlx::query(
-            r#"
-            DELETE FROM onboarding_census_responses
-            WHERE user_id = $1
-              AND guild_id IN (SELECT guild_id FROM guilds WHERE network_id = $2)
-            "#,
-        )
-        .bind(uid)
-        .bind(nid)
-        .execute(&mut **tx)
-        .await?;
-        return Ok(res.rows_affected() as i64);
-    }
-    Ok(0)
+        sqlx::query_scalar("SELECT guild_id FROM guilds WHERE network_id = $1")
+            .bind(nid)
+            .fetch_all(&mut **tx)
+            .await?
+    } else {
+        return Err(PrivacyError::Validation(
+            "Unknown privacy scope.".to_owned(),
+        ));
+    };
+    let deleted = sqlx::query(
+        "DELETE FROM onboarding_census_responses WHERE user_id = $1 AND guild_id = ANY($2)",
+    )
+    .bind(uid)
+    .bind(&guilds)
+    .execute(&mut **tx)
+    .await?;
+    crate::db::onboarding::census::grants::queue_unused_in_tx(tx, uid, Some(&guilds)).await?;
+    Ok(deleted.rows_affected() as i64)
 }
 
 pub const MIN_ARCHIVE_HASH_SECRET_LEN: usize = 32;
@@ -150,7 +166,15 @@ pub const DSR_TYPE_METADATA: &[(&str, &str, &str)] = &[
     ),
 ];
 
-pub const OPT_OUT_PERSISTENCE_NOTICE: &str = "Opting out stops us from collecting new data for this feature going forward, but it does not delete information already saved. To remove existing data, request deletion from Privacy Settings or the public data rights form.";
+pub const OPT_OUT_PERSISTENCE_NOTICE: &str = "Opting out stops future collection and usually does not delete saved data. The census is an exception. Pausing it permanently deletes answers across servers that share this preference. To remove other data, request deletion in Privacy Settings or through the public data rights form.";
+
+pub fn opt_out_persistence_notice(key: &str) -> &'static str {
+    if key.trim().eq_ignore_ascii_case("census_data") {
+        "Pausing the census permanently deletes saved answers across servers sharing this preference. New answers are blocked until you re-enable it. Removing bot-assigned Discord roles can take longer. If an older role remains visible, ask a moderator to review it."
+    } else {
+        OPT_OUT_PERSISTENCE_NOTICE
+    }
+}
 
 pub const NOTES_MAX_LEN: usize = 2_000;
 pub const USERNAME_MAX_LEN: usize = 100;
@@ -355,7 +379,10 @@ impl PrivacySettingsRow {
     }
 }
 
-pub use consents::{grant_consent, list_active_consents, revoke_consent};
+pub use consents::{
+    grant_consent, grant_consent_for_guild, list_active_consents, revoke_consent,
+    revoke_consent_for_guild,
+};
 pub use dsr::{
     PrivacySettingsUpdate, execute_dsr_erasure_with_audit, execute_dsr_erasure_with_audit_outcome,
     execute_dsr_erasure_with_audit_outcome_named, get_dsr, get_privacy_settings, list_dsr_archive,
@@ -368,15 +395,16 @@ pub use erasure::{
     PrivacyScope, execute_member_erasure, execute_member_erasure_returning_donor_guilds,
     execute_member_erasure_scoped, execute_member_erasure_scoped_with_options,
     execute_network_member_erasure, execute_network_member_erasure_outcome,
-    execute_network_member_erasure_outcome_named, preview_member_erasure,
+    execute_network_member_erasure_outcome_named, lock_member_privacy, preview_member_erasure,
     preview_member_erasure_scoped, preview_network_member_erasure,
 };
 pub use export::{
     MemberDataExport, export_member_data, export_member_data_scoped, render_member_export_csv,
 };
 pub use restrictions::{
-    add_restriction, is_restricted, is_restricted_fail_closed, is_restricted_for_guild_fail_closed,
-    lift_restriction, list_active_restrictions,
+    add_restriction, add_restriction_for_guild, is_restricted, is_restricted_fail_closed,
+    is_restricted_for_guild_fail_closed, lift_restriction, lift_restriction_for_guild,
+    list_active_restrictions,
 };
 pub use retention::{RetentionRunReport, prune_global_admin_audit_logs, run_retention_cleanup};
 

@@ -33,6 +33,7 @@ use common::{
 };
 
 const GUILD_A: u64 = 1_610_000_000_000_000_001;
+
 const GUILD_B: u64 = 1_610_000_000_000_000_002;
 const BOT_UID: u64 = 1_610_000_000_000_000_900;
 const OWNER_UID: u64 = 1_610_000_000_000_000_901;
@@ -243,6 +244,17 @@ async fn backdate_thread(pool: &sqlx::PgPool, inquiry_id: i64, minutes_ago: i64)
 }
 
 #[tokio::test]
+async fn private_thread_lookup_preserves_database_errors() {
+    let pool = sqlx::PgPool::connect_lazy("postgres://localhost/postgres").unwrap();
+    pool.close().await;
+    assert!(
+        ask_mod::is_inquiry_thread(&pool, GUILD_A, 42)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn db_overdue_detection_skips_claimed_closed_and_young_threads_and_reopen_resets_reminder() {
     let pool = test_pool().await;
 
@@ -305,6 +317,16 @@ async fn db_overdue_detection_skips_claimed_closed_and_young_threads_and_reopen_
     .await
     .unwrap();
     backdate_thread(&pool, overdue.id, 90).await;
+    assert!(
+        ask_mod::is_inquiry_thread(&pool, GUILD_A, overdue.thread_id as u64)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !ask_mod::is_inquiry_thread(&pool, GUILD_B, overdue.thread_id as u64)
+            .await
+            .unwrap()
+    );
 
     // 2. Young open unclaimed thread (15m old) -> NOT overdue.
     let young = ask_mod::create_inquiry(
@@ -343,7 +365,7 @@ async fn db_overdue_detection_skips_claimed_closed_and_young_threads_and_reopen_
     .await
     .unwrap();
     backdate_thread(&pool, claimed.id, 120).await;
-    ask_mod::claim_inquiry(&pool, GUILD_A, claimed.id, Some(MOD_UID))
+    ask_mod::claim_inquiry(&pool, GUILD_A, claimed.id, Some(MOD_UID), None)
         .await
         .unwrap();
 
@@ -411,7 +433,7 @@ async fn db_overdue_detection_skips_claimed_closed_and_young_threads_and_reopen_
         .count();
     assert_eq!(
         wins, 1,
-        "exactly one concurrent caller may claim sla_reminded_at"
+        "exactly one concurrent caller may reserve a delivery attempt"
     );
 
     // Claimed and closed threads cannot be claimed for SLA reminders either.
@@ -435,7 +457,24 @@ async fn db_overdue_detection_skips_claimed_closed_and_young_threads_and_reopen_
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(fetched.sla_reminded_at.as_deref(), Some(now_iso.as_str()));
+    assert_eq!(fetched.sla_delivery_status, "unconfirmed");
+    assert!(fetched.sla_reminded_at.is_none());
+    assert!(
+        !ask_mod::finish_sla_reminder(&pool, GUILD_A, overdue.id, "stale attempt", true)
+            .await
+            .unwrap()
+    );
+    assert!(
+        ask_mod::finish_sla_reminder(&pool, GUILD_A, overdue.id, &now_iso, true)
+            .await
+            .unwrap()
+    );
+    let delivered = ask_mod::get_inquiry(&pool, GUILD_A, overdue.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivered.sla_delivery_status, "sent");
+    assert!(delivered.sla_reminded_at.is_some());
 
     // Closing and reopening the thread resets `sla_reminded_at = NULL`.
     ask_mod::close_inquiry(
@@ -453,16 +492,41 @@ async fn db_overdue_detection_skips_claimed_closed_and_young_threads_and_reopen_
         .unwrap();
     assert_eq!(reopened.status, "open");
     assert_eq!(reopened.sla_reminded_at, None);
+    assert_eq!(reopened.sla_delivery_status, "pending");
 
     let after_reopen = ask_mod::list_sla_overdue_unclaimed_threads(&pool, GUILD_A, &cutoff_iso)
         .await
         .unwrap();
     assert_eq!(after_reopen.len(), 1);
     assert_eq!(after_reopen[0].id, overdue.id);
+
+    let (first, second) = tokio::join!(
+        ask_mod::claim_inquiry(&pool, GUILD_A, overdue.id, Some(MOD_UID), None),
+        ask_mod::claim_inquiry(&pool, GUILD_A, overdue.id, Some(AUTHOR_UID_2), None),
+    );
+    assert_ne!(
+        first.is_ok(),
+        second.is_ok(),
+        "only one initial claim may win"
+    );
+    let owner = first.or(second).unwrap().claimed_by.unwrap() as u64;
+    assert!(
+        ask_mod::claim_inquiry(&pool, GUILD_A, overdue.id, Some(owner), None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        ask_mod::get_inquiry(&pool, GUILD_A, overdue.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .claimed_by,
+        Some(owner as i64)
+    );
 }
 
 #[tokio::test]
-async fn sla_sweep_live_delivery_single_fire_allowed_mentions_fallback_and_transient_retry() {
+async fn sla_sweep_live_delivery_scopes_mentions_and_retries_only_confirmed_rejections() {
     let pool = test_pool().await;
     db::guilds::upsert_guild(&pool, GUILD_A, "Northwind Primary", None, true)
         .await
@@ -543,7 +607,8 @@ async fn sla_sweep_live_delivery_single_fire_allowed_mentions_fallback_and_trans
         "card must include non-color clock glyph"
     );
     assert!(body_str.contains("Unclaimed (Open)"));
-    assert!(body_str.contains("Can I post my community zine?"));
+    assert!(!body_str.contains("Can I post my community zine?"));
+    assert!(!body_str.contains("free zines"));
     assert!(
         body_str.contains(&format!("https://discord.com/channels/{GUILD_A}/9300001")),
         "card must link to the private Discord thread"
@@ -607,21 +672,29 @@ async fn sla_sweep_live_delivery_single_fire_allowed_mentions_fallback_and_trans
     .unwrap();
     backdate_thread(&pool, inq2.id, 45).await;
 
-    // 3a. Transient 503 failure releases `sla_reminded_at` so next sweep retries cleanly.
+    // 3a. Confirmed permission rejection is visible and retryable after the backoff.
     mock.add_failing_route(
         "POST",
         &format!("/channels/{CH_MOD_LOG}/messages"),
-        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::FORBIDDEN,
     );
     assert_eq!(run_ask_mod_sla_sweep_for_guild(&state, GUILD_A).await, 0);
-    let inq2_after_503 = ask_mod::get_inquiry(&pool, GUILD_A, inq2.id)
+    let failed = ask_mod::get_inquiry(&pool, GUILD_A, inq2.id)
         .await
         .unwrap()
         .unwrap();
     assert!(
-        inq2_after_503.sla_reminded_at.is_none(),
-        "explicit transient 503 rejection should release sla_reminded_at for retry"
+        failed.sla_reminded_at.is_none(),
+        "Rejected sends must never be marked delivered"
     );
+
+    assert_eq!(failed.sla_delivery_status, "failed");
+    assert_eq!(run_ask_mod_sla_sweep_for_guild(&state, GUILD_A).await, 0);
+    sqlx::query("UPDATE ask_mod_threads SET sla_retry_at = now() WHERE id = $1")
+        .bind(inq2.id)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     mock.clear_failing_routes();
     mock.clear_requests();
@@ -635,6 +708,30 @@ async fn sla_sweep_live_delivery_single_fire_allowed_mentions_fallback_and_trans
     let fallback_allowed = &fallback_reqs[0].body["allowed_mentions"];
     assert!(fallback_allowed.get("roles").is_none() || fallback_allowed["roles"] == json!([]));
     assert!(fallback_allowed.get("users").is_none() || fallback_allowed["users"] == json!([]));
+
+    // An ambiguous delivery must never be reported as sent or duplicated next sweep.
+    ask_mod::close_inquiry(&pool, GUILD_A, inq2.id, MOD_UID, true, None)
+        .await
+        .unwrap();
+    ask_mod::reopen_inquiry(&pool, GUILD_A, inq2.id)
+        .await
+        .unwrap();
+    mock.add_failing_route(
+        "POST",
+        &format!("/channels/{CH_MOD_LOG}/messages"),
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+    assert_eq!(run_ask_mod_sla_sweep_for_guild(&state, GUILD_A).await, 0);
+    let unknown = ask_mod::get_inquiry(&pool, GUILD_A, inq2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unknown.sla_delivery_status, "unconfirmed");
+    assert!(unknown.sla_reminded_at.is_none());
+    mock.clear_failing_routes();
+    mock.clear_requests();
+    assert_eq!(run_ask_mod_sla_sweep_for_guild(&state, GUILD_A).await, 0);
+    assert!(mock.recorded_requests().is_empty());
 
     // 4. Foreign-guild alert channel is rejected fail-closed with zero posts and zero DB mutation.
     ask_mod::update_sla_settings(
@@ -788,7 +885,7 @@ async fn sla_sweep_rehearsal_mode_performs_zero_discord_writes_and_logs_debounce
     assert_eq!(events[0].channel_id, Some(CH_SLA_ALERT as i64));
     assert!(events[0].summary.contains("#sla-alerts"));
     assert!(
-        events[0]
+        !events[0]
             .planned_actions_json
             .contains("Rehearsal mode SLA verification")
     );
@@ -1101,7 +1198,7 @@ async fn api_ask_mod_sla_settings_validation_audit_log_and_thread_sla_breached()
     .await
     .unwrap();
     backdate_thread(&pool, claimed.id, 120).await;
-    ask_mod::claim_inquiry(&pool, GUILD_A, claimed.id, Some(MOD_UID))
+    ask_mod::claim_inquiry(&pool, GUILD_A, claimed.id, Some(MOD_UID), None)
         .await
         .unwrap();
 
@@ -1112,6 +1209,18 @@ async fn api_ask_mod_sla_settings_validation_audit_log_and_thread_sla_breached()
             .await
             .unwrap()
     );
+
+    assert!(
+        ask_mod::finish_sla_reminder(&pool, GUILD_A, overdue.id, &reminded_ts, true)
+            .await
+            .unwrap()
+    );
+    let reminded_ts = ask_mod::get_inquiry(&pool, GUILD_A, overdue.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .sla_reminded_at
+        .unwrap();
 
     // Moderator inspects list & detail endpoints.
     let (st, list_res) = send_json(
@@ -1209,18 +1318,36 @@ fn sla_card_builder_and_allowed_mentions_enforce_non_color_glyph_and_role_scope(
         last_message_by: Some(AUTHOR_UID as i64),
         last_staff_reply_at: None,
         sla_reminded_at: None,
+        sla_delivery_status: "pending".into(),
         created_at: "2026-12-09T10:00:00Z".into(),
         updated_at: "2026-12-09T10:00:00Z".into(),
     };
 
     let role = serenity::model::id::RoleId::new(ROLE_SLA_PING);
-    let card = build_sla_reminder_card(&sample, GUILD_A, "Alex", 95, 60, Some(role));
+    let card = build_sla_reminder_card(&sample, GUILD_A, 95, 60, Some(role));
     let card_json = serde_json::to_value(&card).unwrap();
     let card_text = card_json.to_string();
     assert!(card_text.contains("⏰"));
     assert!(card_text.contains("Unclaimed (Open)"));
     assert!(card_text.contains("1h 35m"));
-    assert!(card_text.contains("Private safety question"));
+    let alert = wlm_discord_bot::bot::ask_mod::cards::build_staff_alert_card(
+        &sample,
+        "https://discord.com/channels/1/2",
+    );
+    let staff_text = serde_json::to_string(&alert).unwrap();
+    for channel_message in [&card_text, &staff_text] {
+        for private_field in [
+            &sample.subject,
+            &sample.initial_message,
+            &sample.topic,
+            &sample.author_id.to_string(),
+        ] {
+            assert!(
+                !channel_message.contains(private_field),
+                "private data in alert: {private_field}"
+            );
+        }
+    }
     assert!(card_text.contains(&format!("<@&{ROLE_SLA_PING}>")));
     assert!(!card_text.contains('—') && !card_text.contains('–'));
 

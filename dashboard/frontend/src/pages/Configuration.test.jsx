@@ -300,6 +300,65 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
     globalThis.fetch = originalFetch;
   });
 
+  it('keeps the active panel in focus between steps and confirms before resuming live actions', async () => {
+    const user = userEvent.setup();
+    globalThis.fetch.mockImplementation(async (url) => {
+      if (url.endsWith('/config')) return makeJsonResponse(BASE_CONFIG);
+      if (url.endsWith('/onboarding/discovery')) return makeJsonResponse(SAMPLE_DISCOVERY);
+      return makeJsonResponse({});
+    });
+    renderConfiguration({ metaOverrides: { rehearsalMode: true, stagedActionCount: 2 } });
+    const toggle = await screen.findByLabelText(/Start in Rehearsal Mode/i);
+    await user.click(toggle);
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveTextContent(/automated actions in Oakridge Makers/);
+    expect(dialog).toHaveTextContent(/2 staged items will stay pending/);
+    await user.click(within(dialog).getByRole('button', { name: 'Keep Rehearsing' }));
+    expect(toggle).toBeChecked();
+    expect(globalThis.fetch.mock.calls.some(([url]) => url.endsWith('/rehearsal/mode'))).toBe(false);
+
+    await user.click(screen.getByRole('button', { name: /Next: Welcome Team/i }));
+    await waitFor(() => expect(screen.getByRole('tabpanel')).toHaveFocus());
+    await user.click(screen.getByRole('button', { name: 'Back' }));
+    await waitFor(() => expect(screen.getByRole('tabpanel')).toHaveFocus());
+    expect(screen.getByRole('button', { name: /Next: Welcome Team/i })).toBeEnabled();
+  });
+
+  it('preserves edits made while a refresh or save is in flight and resets to the saved value', async () => {
+    const user = userEvent.setup();
+    let resolveRefresh;
+    let resolveSave;
+    let loaded = false;
+    globalThis.fetch.mockImplementation(async (url, init) => {
+      if (url.endsWith('/config')) {
+        if (init?.method === 'PUT') return new Promise((resolve) => { resolveSave = resolve; });
+        if (loaded) return new Promise((resolve) => { resolveRefresh = resolve; });
+        loaded = true;
+        return makeJsonResponse(BASE_CONFIG);
+      }
+      if (url.endsWith('/onboarding/discovery')) return makeJsonResponse(SAMPLE_DISCOVERY);
+      return makeJsonResponse({});
+    });
+
+    renderConfiguration();
+    const name = await screen.findByLabelText(/Community \/ Organization Display Name/i);
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    fireEvent.change(name, { target: { value: 'Oakridge Makers' } });
+    await act(async () => {
+      resolveRefresh(makeJsonResponse({ ...BASE_CONFIG, organization_name: 'Server copy' }));
+    });
+    expect(name).toHaveValue('Oakridge Makers');
+    await user.click(screen.getAllByRole('button', { name: 'Save Changes' })[0]);
+    fireEvent.change(name, { target: { value: 'Oakridge Makers Club' } });
+    await act(async () => {
+      resolveSave(makeJsonResponse({ ...BASE_CONFIG, organization_name: 'Oakridge Makers' }));
+    });
+    expect(name).toHaveValue('Oakridge Makers Club');
+    expect(screen.getAllByRole('button', { name: 'Save Changes' })[0]).toBeEnabled();
+    await user.click(screen.getAllByRole('button', { name: 'Reset' })[0]);
+    expect(name).toHaveValue('Oakridge Makers');
+  });
+
   it('defaults the live preview guide open on first run, renders preflight + hierarchy warnings, and applies suggested matches only to empty fields', async () => {
     const user = userEvent.setup();
     globalThis.fetch.mockImplementation(async (url) => {
@@ -329,6 +388,9 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
     await waitFor(() => {
       expect(guildMeta.refreshMetadata).toHaveBeenCalledWith({ fresh: true });
     });
+
+    expect(await screen.findByText(/The Discord check was incomplete/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Re-checked live Discord/i)).not.toBeInTheDocument();
 
     // Smart Auto-Discovery Bar applies only empty fields (keeps existing mod_log_channel_id = '102')
     const applyBtn = screen.getByRole('button', { name: /Apply 3 Suggested Matches/i });
@@ -837,7 +899,7 @@ describe('Configuration onboarding wizard (preflight, discovery, grandfathering,
     // Stage 0 Rehearsal active copy and Open Rehearsal Studio link are shown
     expect(
       await screen.findByText(
-        /All inline creations stage into your Rehearsal Plan and automated bot actions log silently without touching members/i
+        /New channels and roles go into your plan.*Manual staff actions can still reach Discord/i
       )
     ).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Open Rehearsal Studio/i })).toHaveAttribute(

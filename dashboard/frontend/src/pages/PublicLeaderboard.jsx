@@ -10,7 +10,7 @@ import {
   ServerStackIcon,
   TrophyIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, apiUrl, withGuildQuery } from '../api';
+import { apiFetch, apiUrl, isPortalGuildId, portalGuildId, withGuildQuery } from '../api';
 import { useScrollSpy } from '../hooks/useScrollSpy';
 import MemberAtlasShell from '../components/MemberAtlasShell';
 import AnimatedNumber from '../components/AnimatedNumber';
@@ -75,7 +75,8 @@ function AvatarBadge({ avatarUrl, displayName, size = 'md', onLagoon = false }) 
 
 export default function PublicLeaderboard() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const urlGuildId = searchParams.get('guild_id') || null;
+  const urlGuildId = portalGuildId(searchParams);
+  const invalidServer = urlGuildId !== null && !isPortalGuildId(urlGuildId);
   const urlTab = searchParams.get('tab') === 'tomato' ? 'tomato' : 'xp';
 
   const [guilds, setGuilds] = useState([]);
@@ -86,14 +87,15 @@ export default function PublicLeaderboard() {
   const [metaLoading, setMetaLoading] = useState(false);
   const [metaError, setMetaError] = useState(null);
 
-  const [activeTab, setActiveTab] = useState(urlTab);
+  const [metaRevision, setMetaRevision] = useState(0);
+  const [guildsRevision, setGuildsRevision] = useState(0);
+  const [defaultGuildId, setDefaultGuildId] = useState(null);
   const [xpWindow, setXpWindow] = useState('all_time');
   const [xpOffset, setXpOffset] = useState(0);
   const [tomatoCategory, setTomatoCategory] = useState('thrown');
   const [tomatoOffset, setTomatoOffset] = useState(0);
 
-  const [xpData, setXpData] = useState(null);
-  const [tomatoData, setTomatoData] = useState(null);
+  const [boardResult, setBoardResult] = useState(null);
   const [boardLoading, setBoardLoading] = useState(false);
   const [boardError, setBoardError] = useState(null);
 
@@ -108,45 +110,55 @@ export default function PublicLeaderboard() {
     document.title = 'Community Leaderboards · WLMN';
   }, []);
 
+  // A slow list response must not replace a server or tab chosen in the meantime.
   useEffect(() => {
-    setActiveTab(urlTab);
-  }, [urlTab]);
-
-  // 1. Load opted-in public leaderboard servers
-  const loadGuilds = useCallback(async () => {
-    try {
-      setGuildsError(null);
-      const res = await apiFetch('/api/public/leaderboard/guilds', {
-        suppressUnauthorized: true,
-      });
-      const list = res?.guilds || [];
-      setGuilds(list);
-      setGuildsLoaded(true);
-
-      if (!urlGuildId && list.length > 0) {
-        const primary = list.find((g) => g.guild_id === res?.primary_guild_id) || list[0];
-        if (primary) {
-          const next = new URLSearchParams(searchParams);
-          next.set('guild_id', primary.guild_id);
-          setSearchParams(next, { replace: true });
+    const controller = new AbortController();
+    setGuildsError(null);
+    setGuildsLoaded(false);
+    apiFetch('/api/public/leaderboard/guilds', {
+      suppressUnauthorized: true,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        if (!Array.isArray(res?.guilds) || res.guilds.some((g) => !isPortalGuildId(g?.guild_id))) {
+          throw new Error('Could not confirm the list of public leaderboard servers.');
         }
-      }
-    } catch (err) {
-      setGuildsError(err.message || 'Could not load public leaderboard servers.');
-      setGuildsLoaded(true);
-    }
-  }, [searchParams, setSearchParams, urlGuildId]);
+        const list = res.guilds;
+        const primary = list.find((g) => g.guild_id === res?.primary_guild_id) || list[0];
+        setGuilds(list);
+        setDefaultGuildId(primary?.guild_id ?? null);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setGuildsError(err.message || 'Could not load public leaderboard servers.');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setGuildsLoaded(true);
+      });
+    return () => controller.abort();
+  }, [guildsRevision]);
 
   useEffect(() => {
-    loadGuilds();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (urlGuildId !== null || !defaultGuildId) return;
+    const next = new URLSearchParams(searchParams);
+    next.set('guild_id', defaultGuildId);
+    setSearchParams(next, { replace: true });
+  }, [defaultGuildId, searchParams, setSearchParams, urlGuildId]);
 
-  const activeGuildId = urlGuildId || guilds[0]?.guild_id || null;
-  const meta = useMemo(
-    () => (metaState && metaState._guildId === activeGuildId ? metaState : null),
-    [metaState, activeGuildId]
-  );
+  const activeGuildId = invalidServer ? null : urlGuildId ?? defaultGuildId;
+  const unlistedServer = !guilds.some((g) => g.guild_id === activeGuildId);
+  const otherServer = guilds.find((g) => g.guild_id !== activeGuildId);
+  const meta = metaState?.guild_id === activeGuildId ? metaState : null;
+
+  const activeTab = meta?.show_tomato && !meta.show_xp
+    ? 'tomato'
+    : meta?.show_xp && !meta.show_tomato ? 'xp' : urlTab;
+  const activeOffset = activeTab === 'xp' ? xpOffset : tomatoOffset;
+  const activeFilter = activeTab === 'xp' ? xpWindow : tomatoCategory;
+  const boardKey = [activeGuildId, activeTab, activeFilter, activeOffset].join('/');
+  const activeBoard = boardResult?.key === boardKey ? boardResult.data : null;
 
   const handleSelectGuild = (gid) => {
     const next = new URLSearchParams(searchParams);
@@ -156,7 +168,6 @@ export default function PublicLeaderboard() {
   };
 
   const handleSelectTab = (tab) => {
-    setActiveTab(tab);
     const next = new URLSearchParams(searchParams);
     if (tab === 'tomato') next.set('tab', 'tomato');
     else next.delete('tab');
@@ -173,8 +184,7 @@ export default function PublicLeaderboard() {
 
     setMetaState(null);
     setMetaError(null);
-    setXpData(null);
-    setTomatoData(null);
+    setBoardResult(null);
     setXpOffset(0);
     setTomatoOffset(0);
     setBoardError(null);
@@ -196,14 +206,10 @@ export default function PublicLeaderboard() {
     })
       .then((res) => {
         if (cancelled || controller.signal.aborted) return;
-        setMetaState(res ? { ...res, _guildId: activeGuildId } : null);
-        if (res?.enabled) {
-          setActiveTab((prev) => {
-            if (prev === 'xp' && !res.show_xp && res.show_tomato) return 'tomato';
-            if (prev === 'tomato' && !res.show_tomato && res.show_xp) return 'xp';
-            return prev;
-          });
+        if (res?.guild_id !== activeGuildId) {
+          throw new Error('Could not confirm which server these standings belong to.');
         }
+        setMetaState(res);
       })
       .catch((err) => {
         if (cancelled || err?.name === 'AbortError') return;
@@ -218,7 +224,7 @@ export default function PublicLeaderboard() {
       cancelled = true;
       controller.abort();
     };
-  }, [activeGuildId]);
+  }, [activeGuildId, metaRevision]);
 
   // 3. Load active leaderboard rows (XP or Tomato)
   const loadBoard = useCallback(async () => {
@@ -236,40 +242,28 @@ export default function PublicLeaderboard() {
     setBoardLoading(true);
     setBoardError(null);
     try {
-      if (activeTab === 'xp') {
-        const params = new URLSearchParams({
-          window: xpWindow,
-          limit: String(PAGE_SIZE),
-          offset: String(xpOffset),
-        });
-        const res = await apiFetch(`/api/public/leaderboard/xp?${params.toString()}`, {
-          suppressUnauthorized: true,
-          guildId: activeGuildId,
-          signal: controller.signal,
-        });
-        if (seq !== boardSeqRef.current) return;
-        setXpData(res);
-      } else {
-        const params = new URLSearchParams({
-          category: tomatoCategory,
-          limit: String(PAGE_SIZE),
-          offset: String(tomatoOffset),
-        });
-        const res = await apiFetch(`/api/public/leaderboard/tomato?${params.toString()}`, {
-          suppressUnauthorized: true,
-          guildId: activeGuildId,
-          signal: controller.signal,
-        });
-        if (seq !== boardSeqRef.current) return;
-        setTomatoData(res);
+      const params = new URLSearchParams({
+        [activeTab === 'xp' ? 'window' : 'category']: activeFilter,
+        limit: String(PAGE_SIZE),
+        offset: String(activeOffset),
+      });
+      const res = await apiFetch('/api/public/leaderboard/' + activeTab + '?' + params, {
+        suppressUnauthorized: true,
+        guildId: activeGuildId,
+        signal: controller.signal,
+      });
+      if (seq !== boardSeqRef.current || controller.signal.aborted) return;
+      if (!Array.isArray(res?.entries) || res.guild_id !== activeGuildId) {
+        throw new Error('Could not confirm the standings for this server.');
       }
+      setBoardResult({ key: boardKey, data: res });
     } catch (err) {
       if (err?.name === 'AbortError' || seq !== boardSeqRef.current) return;
       setBoardError(err.message || 'Could not load leaderboard entries.');
     } finally {
       if (seq === boardSeqRef.current) setBoardLoading(false);
     }
-  }, [activeGuildId, meta, activeTab, xpWindow, xpOffset, tomatoCategory, tomatoOffset]);
+  }, [activeGuildId, meta, activeTab, activeFilter, activeOffset, boardKey]);
 
   useEffect(() => {
     loadBoard();
@@ -278,8 +272,6 @@ export default function PublicLeaderboard() {
     };
   }, [loadBoard]);
 
-  const activeBoard = activeTab === 'xp' ? xpData : tomatoData;
-  const activeOffset = activeTab === 'xp' ? xpOffset : tomatoOffset;
   const setActiveOffset = activeTab === 'xp' ? setXpOffset : setTomatoOffset;
   const activeCategoryMeta =
     TOMATO_CATEGORIES.find((c) => c.id === tomatoCategory) || TOMATO_CATEGORIES[0];
@@ -332,7 +324,7 @@ export default function PublicLeaderboard() {
         numeral: 'II',
         label: 'Full Standings',
         shortLabel: 'Standings',
-        meta: `${formatNumber(totalRanked)} ranked`,
+        meta: activeBoard ? `${formatNumber(totalRanked)} ranked` : '',
       },
       {
         id: 'lb-trust',
@@ -342,7 +334,7 @@ export default function PublicLeaderboard() {
         meta: 'Opt-in controls',
       },
     ],
-    [isTomato, activeCategoryMeta.label, xpWindow, totalRanked]
+    [isTomato, activeCategoryMeta.label, xpWindow, totalRanked, activeBoard]
   );
 
   return (
@@ -377,13 +369,18 @@ export default function PublicLeaderboard() {
               )}
             </div>
 
-            {guilds.length > 1 && (
+            {(guilds.length > 1 || unlistedServer) && (
               <select
                 aria-label="Select community server leaderboard"
                 value={activeGuildId || ''}
                 onChange={(e) => handleSelectGuild(e.target.value)}
-                className="rounded-lg bg-canvas border border-line px-3 py-1.5 text-xs font-medium text-ink focus:border-accent max-w-xs"
+                className="rounded-lg bg-canvas border border-line px-3 py-1.5 text-xs font-medium text-ink focus:border-accent w-full max-w-full sm:w-auto sm:max-w-xs"
               >
+                {unlistedServer && (
+                  <option value={activeGuildId || ''} disabled>
+                    {meta?.guild_name || 'Choose a server'}
+                  </option>
+                )}
                 {guilds.map((g) => (
                   <option key={g.guild_id} value={g.guild_id}>
                     {g.name}
@@ -404,7 +401,7 @@ export default function PublicLeaderboard() {
             <span>{guildsError}</span>
             <button
               type="button"
-              onClick={loadGuilds}
+              onClick={() => setGuildsRevision((v) => v + 1)}
               className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-card border border-line text-ink"
             >
               Try Again
@@ -413,7 +410,18 @@ export default function PublicLeaderboard() {
         )}
 
         {/* Empty state: no opted-in servers */}
-        {guildsLoaded && !guildsError && guilds.length === 0 && !urlGuildId ? (
+        {invalidServer ? (
+          <div role="alert" className="rounded-2xl border border-clay-border bg-clay-bg p-5 text-sm text-clay-ink flex flex-wrap gap-3 items-center justify-between">
+            This link does not identify a single Discord server.
+            <button
+              type="button"
+              onClick={() => handleSelectGuild(null)}
+              className="wlm-pressable rounded-lg bg-card border border-line px-3 py-2 font-semibold text-ink"
+            >
+              View available servers
+            </button>
+          </div>
+        ) : guildsLoaded && !guildsError && guilds.length === 0 && !urlGuildId ? (
           <section className="border border-line rounded-2xl overflow-hidden bg-card p-8 text-center space-y-4">
             <TrophyIcon className="h-7 w-7 text-accent-ink mx-auto" aria-hidden="true" />
             <div className="max-w-md mx-auto space-y-1.5">
@@ -441,7 +449,7 @@ export default function PublicLeaderboard() {
               </Link>
             </div>
           </section>
-        ) : (metaLoading || (Boolean(activeGuildId) && !meta && !metaError)) && !meta ? (
+        ) : (!guildsLoaded || metaLoading || activeGuildId) && !meta && !metaError ? (
           <div
             role="status"
             aria-label="Loading community leaderboard"
@@ -464,9 +472,16 @@ export default function PublicLeaderboard() {
         ) : metaError ? (
           <div
             role="alert"
-            className="rounded-2xl border border-clay-border bg-clay-bg p-5 text-sm text-clay-ink"
+            className="rounded-2xl border border-clay-border bg-clay-bg p-5 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3"
           >
-            {metaError}
+            <span>{metaError}</span>
+            <button
+              type="button"
+              onClick={() => setMetaRevision((v) => v + 1)}
+              className="wlm-pressable rounded-lg bg-card border border-line px-3 py-2 font-semibold text-ink"
+            >
+              Retry
+            </button>
           </div>
         ) : meta && !meta.enabled ? (
           <section className="border border-line rounded-2xl bg-card p-8 text-center space-y-4">
@@ -488,13 +503,13 @@ export default function PublicLeaderboard() {
                 <HomeIcon className="h-4 w-4" aria-hidden="true" />
                 Go to My Member Hub
               </Link>
-              {guilds.length > 0 && (
+              {otherServer && (
                 <button
                   type="button"
-                  onClick={() => handleSelectGuild(guilds[0].guild_id)}
+                  onClick={() => handleSelectGuild(otherServer.guild_id)}
                   className="wlm-pressable inline-flex items-center gap-1.5 rounded-xl border border-line bg-canvas hover:bg-hover text-ink text-xs font-semibold px-4 py-2.5"
                 >
-                  Browse {guilds[0].name}
+                  Browse {otherServer.name}
                 </button>
               )}
             </div>
@@ -544,7 +559,7 @@ export default function PublicLeaderboard() {
 
                   {visibleTabs.length > 0 && (
                     <div
-                      role="tablist"
+                      role="group"
                       aria-label="Leaderboard category"
                       className={`inline-flex items-center rounded-full border p-0.5 text-xs ${
                         isTomato
@@ -558,8 +573,7 @@ export default function PublicLeaderboard() {
                           <button
                             key={tab.id}
                             type="button"
-                            role="tab"
-                            aria-selected={active}
+                            aria-pressed={active}
                             onClick={() => handleSelectTab(tab.id)}
                             className={`px-3.5 py-1.5 rounded-full font-semibold transition-colors ${
                               active
@@ -702,14 +716,14 @@ export default function PublicLeaderboard() {
 
                 {activeTab === 'tomato' && meta.show_tomato && (
                   <div className="space-y-3">
-                    {(tomatoData?.tomato_scope_shared ||
+                    {(activeBoard?.tomato_scope_shared ||
                       meta.tomato_scope_shared ||
                       meta.share_tomato_economy) && (
                       <div className="flex flex-wrap items-center gap-2 text-xs text-band-apricot-accent font-semibold">
                         <GlobeAltIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
                         <span>
                           Shared across{' '}
-                          {tomatoData?.network_name || meta.network_name || 'Community Network'}
+                          {activeBoard?.network_name || meta.network_name || 'Community Network'}
                         </span>
                       </div>
                     )}
@@ -865,7 +879,7 @@ export default function PublicLeaderboard() {
                       ? `XP Standings · ${XP_WINDOWS.find((w) => w.id === xpWindow)?.label}`
                       : `Tomato Standings · ${activeCategoryMeta.label}`}
                   </span>
-                  {totalRanked > 0 && (
+                  {totalRanked > 0 && entries.length > 0 && (
                     <span className="font-mono text-ink-muted tabular-nums">
                       Showing {formatNumber(activeOffset + 1)} to{' '}
                       {formatNumber(Math.min(activeOffset + entries.length, totalRanked))} of{' '}
@@ -892,11 +906,22 @@ export default function PublicLeaderboard() {
                       Retry
                     </button>
                   </div>
-                ) : boardLoading && entries.length === 0 ? (
-                  <div className="p-6 space-y-3">
+                ) : !activeBoard ? (
+                  <div role="status" aria-label="Loading standings" className="p-6 space-y-3">
                     <div className="wlm-skeleton h-10 w-full" />
                     <div className="wlm-skeleton h-10 w-full" />
                     <div className="wlm-skeleton h-10 w-full" />
+                  </div>
+                ) : entries.length === 0 && activeOffset > 0 ? (
+                  <div className="p-8 text-center space-y-3">
+                    <p>This page no longer has any standings.</p>
+                    <button
+                      type="button"
+                      onClick={() => setActiveOffset(0)}
+                      className="wlm-pressable rounded-lg bg-card border border-line px-3 py-2 text-sm font-semibold text-ink"
+                    >
+                      Back to first page
+                    </button>
                   </div>
                 ) : entries.length === 0 ? (
                   <div className="p-10 text-center space-y-1.5">
@@ -1075,7 +1100,7 @@ export default function PublicLeaderboard() {
                     </div>
 
                     {totalRanked > PAGE_SIZE && (
-                      <div className="px-5 sm:px-7 py-3 border-t border-line bg-canvas/60 flex items-center justify-between text-xs">
+                      <div className="px-5 sm:px-7 py-3 border-t border-line bg-canvas/60 flex flex-wrap gap-3 items-center justify-between text-xs">
                         <button
                           type="button"
                           disabled={activeOffset === 0 || boardLoading}

@@ -12,7 +12,6 @@ import { clearRehearsalEvents, getRehearsalEvents, isAbortError } from '../../ap
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { useAbortableRequest } from '../../hooks/useAbortableRequest';
-import { simulateSandboxTrafficBurst } from '../../sandbox';
 import { formatNumber } from '../../utils/format';
 import ConfirmDialog from '../ConfirmDialog';
 import TimeDisplay from '../TimeDisplay';
@@ -110,6 +109,7 @@ export default function ShadowLogTab({
   }, [fetchEvents]);
 
   const handleSimulateTraffic = async () => {
+    const { simulateSandboxTrafficBurst } = await import('../../sandbox/sandboxEngine');
     const burst = simulateSandboxTrafficBurst();
     setOffset(0);
     await Promise.all([fetchEvents(), onRefreshStatus?.()]);

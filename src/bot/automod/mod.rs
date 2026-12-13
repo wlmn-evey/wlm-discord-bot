@@ -36,7 +36,7 @@ use crate::serde_snowflake::{
 };
 use crate::state::AppState;
 
-use engine::{MessageEvalContext, RuleMatch, evaluate_rules};
+use engine::{MessageEvalContext, RuleMatch};
 
 pub const JOB_RAID_MODE_EXPIRY: &str = "raid_mode_expiry";
 
@@ -62,9 +62,46 @@ struct RaidAlertBatch {
     expires_label: String,
 }
 
+struct RulesCacheSlot {
+    started_at: Instant,
+    snapshot: tokio::sync::OnceCell<Arc<CachedAutomodRules>>,
+}
+
 struct CachedAutomodRules {
-    fetched_at: Instant,
     rules: Arc<Vec<automod::AutomodRuleRow>>,
+    prepared: Vec<engine::PreparedRule>,
+}
+
+impl CachedAutomodRules {
+    fn applicable(
+        &self,
+        is_edit: bool,
+    ) -> impl Iterator<Item = (&automod::AutomodRuleRow, &engine::PreparedRule)> {
+        self.rules
+            .iter()
+            .zip(&self.prepared)
+            .filter(move |(row, _)| {
+                !is_edit
+                    || matches!(
+                        row.rule_type.as_str(),
+                        "keyword" | "regex" | "link_filter" | "mention_limit"
+                    )
+            })
+    }
+
+    fn matches(
+        &self,
+        is_edit: bool,
+        ctx: &MessageEvalContext<'_>,
+        norm: &engine::NormalizedMessage,
+        parts: &engine::MessageParts,
+    ) -> Vec<RuleMatch> {
+        self.applicable(is_edit)
+            .filter_map(|(row, prepared)| {
+                engine::evaluate_prepared_rule(row, prepared, ctx, norm, parts)
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -79,7 +116,7 @@ type ThreadParentCacheMap = DashMap<(u64, u64), (Option<u64>, Option<u64>, Insta
 
 static RAID_ALERT_TRACKER: OnceLock<DashMap<u64, RaidAlertBatch>> = OnceLock::new();
 static RAID_SLOWMODE_SNAPSHOTS: OnceLock<DashMap<u64, Vec<(ChannelId, u16)>>> = OnceLock::new();
-static AUTOMOD_RULES_CACHE: OnceLock<DashMap<u64, CachedAutomodRules>> = OnceLock::new();
+static AUTOMOD_RULES_CACHE: OnceLock<DashMap<u64, Arc<RulesCacheSlot>>> = OnceLock::new();
 static AUTOMOD_ENFORCE_LOCKS: OnceLock<UserEnforceLockMap> = OnceLock::new();
 static AUTOMOD_RECENT_ENFORCEMENTS: OnceLock<DashMap<(u64, u64), RecentAutomodEnforcement>> =
     OnceLock::new();
@@ -105,42 +142,61 @@ pub async fn get_cached_enabled_rules(
     state: &AppState,
     guild_id: u64,
 ) -> Result<Arc<Vec<automod::AutomodRuleRow>>, AutomodError> {
+    Ok(Arc::clone(
+        &cached_rule_snapshot(state, guild_id).await?.rules,
+    ))
+}
+
+async fn cached_rule_snapshot(
+    state: &AppState,
+    guild_id: u64,
+) -> Result<Arc<CachedAutomodRules>, AutomodError> {
     let cache = AUTOMOD_RULES_CACHE.get_or_init(DashMap::new);
     let now = Instant::now();
-    if let Some(entry) = cache.get(&guild_id) {
-        if now.saturating_duration_since(entry.fetched_at) < AUTOMOD_RULES_CACHE_TTL {
-            return Ok(Arc::clone(&entry.rules));
-        }
-        drop(entry);
-        cache.remove_if(&guild_id, |_, v| {
-            now.saturating_duration_since(v.fetched_at) >= AUTOMOD_RULES_CACHE_TTL
+    let fresh = cache.get(&guild_id).and_then(|slot| {
+        (now.saturating_duration_since(slot.started_at) < AUTOMOD_RULES_CACHE_TTL)
+            .then(|| Arc::clone(slot.value()))
+    });
+    let slot = fresh.unwrap_or_else(|| {
+        cache.remove_if(&guild_id, |_, slot| {
+            now.saturating_duration_since(slot.started_at) >= AUTOMOD_RULES_CACHE_TTL
         });
-    }
-
-    let rules = Arc::new(automod::list_enabled_rules(&state.pool, guild_id).await?);
-    let inserted_at = Instant::now();
-
-    if cache.len() >= MAX_AUTOMOD_RULES_CACHE_ENTRIES && !cache.contains_key(&guild_id) {
-        cache.retain(|_, v| {
-            inserted_at.saturating_duration_since(v.fetched_at) < AUTOMOD_RULES_CACHE_TTL
-        });
-        if cache.len() >= MAX_AUTOMOD_RULES_CACHE_ENTRIES
-            && let Some(oldest_gid) = cache
-                .iter()
-                .min_by_key(|e| e.value().fetched_at)
-                .map(|e| *e.key())
-        {
-            cache.remove(&oldest_gid);
+        if cache.len() >= MAX_AUTOMOD_RULES_CACHE_ENTRIES && !cache.contains_key(&guild_id) {
+            cache.retain(|_, slot| {
+                now.saturating_duration_since(slot.started_at) < AUTOMOD_RULES_CACHE_TTL
+            });
+            if cache.len() >= MAX_AUTOMOD_RULES_CACHE_ENTRIES
+                && let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|slot| slot.started_at)
+                    .map(|slot| *slot.key())
+            {
+                cache.remove(&oldest);
+            }
         }
-    }
-    cache.insert(
-        guild_id,
-        CachedAutomodRules {
-            fetched_at: inserted_at,
-            rules: Arc::clone(&rules),
-        },
-    );
-    Ok(rules)
+        Arc::clone(
+            cache
+                .entry(guild_id)
+                .or_insert_with(|| {
+                    Arc::new(RulesCacheSlot {
+                        started_at: now,
+                        snapshot: tokio::sync::OnceCell::new(),
+                    })
+                })
+                .value(),
+        )
+    });
+    // Invalidation detaches this slot even if a DB read is still running.
+    slot.snapshot
+        .get_or_try_init(|| async {
+            let rules = Arc::new(automod::list_enabled_rules(&state.pool, guild_id).await?);
+            Ok(Arc::new(CachedAutomodRules {
+                prepared: rules.iter().map(engine::PreparedRule::new).collect(),
+                rules,
+            }))
+        })
+        .await
+        .cloned()
 }
 
 /// Return the bounded per-`(guild_id, user_id)` async enforcement mutex serializing concurrent
@@ -912,34 +968,18 @@ pub async fn evaluate_and_enforce_message_with_handles(
         return false;
     }
 
-    let cached_rules = match get_cached_enabled_rules(state, gid).await {
-        Ok(r) if !r.is_empty() => r,
+    let rules = match cached_rule_snapshot(state, gid).await {
+        Ok(r) if r.applicable(is_edit).next().is_some() => r,
         _ => return false,
-    };
-    let filtered_edit_rules: Vec<automod::AutomodRuleRow>;
-    let rules: &[automod::AutomodRuleRow] = if is_edit {
-        // Message edits evaluate content rules only (never spam_rate).
-        filtered_edit_rules = cached_rules
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.rule_type.as_str(),
-                    "keyword" | "regex" | "link_filter" | "mention_limit"
-                )
-            })
-            .cloned()
-            .collect();
-        if filtered_edit_rules.is_empty() {
-            return false;
-        }
-        &filtered_edit_rules
-    } else {
-        &cached_rules
     };
 
     // Resolve uncached thread/channel parent and category via REST before evaluating exemptions
     // so exempt parent channels and categories cannot be bypassed on cold cache (`MOD-17`).
-    if !snap.channel_cached && rules.iter().any(|r| !r.parsed_exempt_channels().is_empty()) {
+    if !snap.channel_cached
+        && rules
+            .applicable(is_edit)
+            .any(|(_, p)| !p.exempt_channels.is_empty())
+    {
         let Some((resolved_parent, resolved_category)) =
             resolve_uncached_channel_parents(http.as_ref(), cache, guild_id, msg.channel_id).await
         else {
@@ -957,14 +997,16 @@ pub async fn evaluate_and_enforce_message_with_handles(
     let eval_now = Instant::now();
     let has_spam_rule = !has_recent_spam_trigger(gid, uid, eval_now)
         && !is_recently_removed_by_automod(gid, uid, eval_now)
-        && engine::should_record_spam_sample(
-            rules,
-            is_edit,
-            Some(msg.channel_id.get()),
-            snap.parent_channel_id,
-            snap.category_id,
-            &snap.role_ids,
-        );
+        && !is_edit
+        && rules.applicable(false).any(|(_, p)| {
+            p.spam_params().is_some()
+                && !p.exempt(
+                    Some(msg.channel_id.get()),
+                    snap.parent_channel_id,
+                    snap.category_id,
+                    &snap.role_ids,
+                )
+        });
     let spam_timestamps: Vec<Instant> = if has_spam_rule {
         let _ = state.record_automod_spam_sample(gid, uid, 300);
         state
@@ -990,6 +1032,8 @@ pub async fn evaluate_and_enforce_message_with_handles(
     let mention_count = (msg.mentions.len() as usize)
         + (msg.mention_roles.len() as usize)
         + usize::from(msg.mention_everyone());
+    let norm = engine::normalize_content(&inspection_content);
+    let parts = engine::MessageParts::default();
     let initial_hits = {
         let eval_ctx = MessageEvalContext {
             raw_content: &inspection_content,
@@ -1000,8 +1044,7 @@ pub async fn evaluate_and_enforce_message_with_handles(
             role_ids: &snap.role_ids,
             spam_window_counts: &spam_counter,
         };
-        let (_norm, hits) = evaluate_rules(rules, &eval_ctx);
-        hits
+        rules.matches(is_edit, &eval_ctx, &norm, &parts)
     };
     if initial_hits.is_empty() {
         return false;
@@ -1072,8 +1115,7 @@ pub async fn evaluate_and_enforce_message_with_handles(
                 role_ids: &snap.role_ids,
                 spam_window_counts: &spam_counter,
             };
-            let (_norm, reeval_hits) = evaluate_rules(rules, &eval_ctx);
-            reeval_hits
+            rules.matches(is_edit, &eval_ctx, &norm, &parts)
         }
     } else {
         initial_hits
@@ -1153,9 +1195,9 @@ pub async fn evaluate_and_enforce_message_with_handles(
 
     if hit.rule_type == "spam_rate" {
         let (max_messages, window_secs) = rules
-            .iter()
-            .find(|r| r.id == hit.rule_id)
-            .map(engine::spam_rate_rule_params)
+            .applicable(false)
+            .find(|(row, _)| row.id == hit.rule_id)
+            .and_then(|(_, p)| p.spam_params())
             .unwrap_or((5, 10));
         if !claim_spam_rate_trigger(state, gid, uid, max_messages, window_secs, enforce_now) {
             state.automod_spam_windows.remove(&(gid, uid));

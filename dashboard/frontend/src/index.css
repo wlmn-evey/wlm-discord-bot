@@ -508,6 +508,13 @@
   border-radius: 12px;
 }
 
+/* Keep content reachable when a wrapped toolbar would fill the viewport. */
+@media (max-height: 520px) {
+  [data-section-bar] {
+    position: static;
+  }
+}
+
 .wlm-popover {
   background-color: var(--surface-elevated);
   border: 1px solid var(--border-subtle);

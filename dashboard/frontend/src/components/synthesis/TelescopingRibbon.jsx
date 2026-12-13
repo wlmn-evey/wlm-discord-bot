@@ -87,6 +87,7 @@ export function TelescopingRibbon({
   return (
     <div
       ref={ribbonRef}
+      data-section-bar=""
       data-compact={compact ? 'true' : 'false'}
       className="sticky top-0 z-20 bg-card/96 backdrop-blur-xs border-b border-line"
     >
@@ -98,15 +99,7 @@ export function TelescopingRibbon({
           </span>
 
           {metrics.length > 0 && (
-            <div
-              className={`flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs tabular-nums ${
-                isCalmMotion
-                  ? compact
-                    ? 'opacity-100'
-                    : 'opacity-75'
-                  : 'transition-opacity duration-200 ' + (compact ? 'opacity-100' : 'opacity-65')
-              }`}
-            >
+            <div className="flex min-w-0 flex-wrap items-center gap-x-3.5 gap-y-1 text-xs tabular-nums">
               {metrics.map((m, idx) => (
                 <React.Fragment key={m.id || m.label}>
                   {idx > 0 && (
@@ -114,7 +107,7 @@ export function TelescopingRibbon({
                       |
                     </span>
                   )}
-                  <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                  <span className="inline-flex items-center gap-1.5 min-w-0 max-w-full [overflow-wrap:anywhere]">
                     {m.tone && (
                       <span
                         aria-hidden="true"
@@ -133,9 +126,9 @@ export function TelescopingRibbon({
         </div>
 
         {/* Right: Chapter Jumps + Inline Controls */}
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3 [&>div]:max-w-full [&>div]:flex-wrap">
           {chapters.length > 0 && (
-            <nav aria-label="Section quick jumps" className="flex items-center gap-1">
+            <nav aria-label="Section quick jumps" className="flex max-w-full flex-wrap items-center gap-1">
               {chapters.map((ch) => {
                 const active = activeChapterId === ch.id;
                 return (

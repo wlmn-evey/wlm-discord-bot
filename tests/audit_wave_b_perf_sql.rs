@@ -426,8 +426,10 @@ async fn comm_01_shared_tomato_leaderboard_redacts_peer_guild_gdpr_opt_outs() {
         assert_eq!(json["total_ranked"], 2, "BOB must be excluded in {cat}");
         let entries = json["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0]["display_name"], "Alice Shared");
-        assert_eq!(entries[1]["display_name"], "Charlie Shared");
+        assert_eq!(entries[0]["display_name"], "Community Member");
+        assert_eq!(entries[1]["display_name"], "Community Member");
+        assert_eq!(entries[0]["thrown"], 120, "Alice must rank first");
+        assert_eq!(entries[1]["thrown"], 60, "Charlie must rank second");
         assert_eq!(entries[0]["is_self"], false);
         assert_eq!(entries[1]["is_self"], false);
     }

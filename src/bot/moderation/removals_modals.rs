@@ -390,7 +390,7 @@ pub(super) async fn execute_ban(
     {
         return Err(msg.to_string());
     }
-    if softban && current_member.is_none() {
+    if (softban || duration_minutes.is_some()) && current_member.is_none() {
         match ctx.http().get_ban(guild_id, user.id).await {
             Ok(Some(_)) => {
                 return Err(
@@ -400,7 +400,7 @@ pub(super) async fn execute_ban(
             }
             Ok(None) => {}
             Err(err) => {
-                warn!(user_id = user.id.get(), error = %err, "Failed to verify existing ban before softban");
+                warn!(user_id = user.id.get(), error = %err, "Failed to verify existing ban before removal");
                 return Err(
                     "Couldn't check whether they're already banned right now. Try again in a moment."
                         .into(),
@@ -422,8 +422,35 @@ pub(super) async fn execute_ban(
     {
         return Err("Temporary ban duration must be between 1 minute and 365 days.".into());
     }
-    let temp_ban_until_unix = duration_minutes
-        .map(|mins| (chrono::Utc::now() + chrono::Duration::minutes(mins)).timestamp());
+    let purge_label = format_purge_window(delete_secs);
+    let audit_reason = match &purge_label {
+        Some(lbl) => format!("{safe_reason} (deleted {lbl} of messages)"),
+        None => safe_reason.clone(),
+    };
+    let prepared = if let Some(mins) = duration_minutes {
+        let pending = db::moderation_cases::prepare_temp_ban(
+            &ctx.data().pool,
+            guild_id.get(),
+            user.id.get(),
+            Some(ctx.channel_id().get()),
+            actor.user.id.get(),
+            &safe_reason,
+            &audit_reason,
+            mins,
+        )
+        .await
+        .map_err(|err| match err {
+            db::moderation_cases::ModCaseError::Conflict(msg) => msg,
+            _ => {
+                error!(user_id=user.id.get(), error=%err, "Could not prepare temporary ban");
+                "Could not save the case and expiry. No ban was sent.".to_owned()
+            }
+        })?;
+        Some(pending)
+    } else {
+        None
+    };
+    let temp_ban_until_unix = prepared.as_ref().map(|p| p.expires_at.timestamp());
     let dm_reason = match temp_ban_until_unix {
         Some(ts) => format!("{safe_reason}\n\n**Temporary Ban Expires:** <t:{ts}:F> (<t:{ts}:R>)"),
         None => safe_reason.clone(),
@@ -438,7 +465,10 @@ pub(super) async fn execute_ban(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
-    let reserved_case_id = db::moderation::reserve_case_id(&ctx.data().pool).await.ok();
+    let reserved_case_id = match &prepared {
+        Some(p) => Some(p.case_id),
+        None => db::moderation::reserve_case_id(&ctx.data().pool).await.ok(),
+    };
     let privacy_url = if should_dm && current_member.is_some() {
         resolve_dm_privacy_url(&ctx.data(), guild_id.get()).await
     } else {
@@ -480,25 +510,38 @@ pub(super) async fn execute_ban(
         "Couldn't DM (DMs off)"
     };
 
-    let discord_audit_reason =
-        truncate_discord_audit_reason(&safe_reason, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES);
-    mark_bot_ban_event(&ctx.data(), guild_id.get(), user.id.get(), true);
-    if let Err(err) = guild_id
-        .ban(
+    let temp_ban_warning = if let Some(pending) = &prepared {
+        super::ban_events::apply_temporary_ban(
+            &ctx.data(),
             ctx.http(),
+            guild_id,
             user.id,
             delete_secs,
-            Some(&discord_audit_reason),
+            pending,
         )
-        .await
-    {
-        clear_bot_ban_event(&ctx.data(), guild_id.get(), user.id.get(), true);
-        error!(user_id = user.id.get(), error = %err, "Failed to ban user");
-        return Err(
-            "Couldn't ban them. Make sure I have Ban Members permission and a higher role.".into(),
-        );
-    }
+        .await?
+    } else {
+        let discord_audit_reason = crate::bot::moderation::ban_audit_reason(&safe_reason, None);
+        mark_bot_ban_event(&ctx.data(), guild_id.get(), user.id.get(), true);
+        if let Err(err) = guild_id
+            .ban(
+                ctx.http(),
+                user.id,
+                delete_secs,
+                Some(&discord_audit_reason),
+            )
+            .await
+        {
+            clear_bot_ban_event(&ctx.data(), guild_id.get(), user.id.get(), true);
+            error!(user_id = user.id.get(), error = %err, "Failed to ban user");
+            return Err(
+                "Couldn't ban them. Make sure I have Ban Members permission and a higher role."
+                    .into(),
+            );
+        }
 
+        None
+    };
     let mut unban_failed = false;
     if softban {
         mark_bot_ban_event(&ctx.data(), guild_id.get(), user.id.get(), false);
@@ -534,11 +577,6 @@ pub(super) async fn execute_ban(
         );
     }
 
-    let purge_label = format_purge_window(delete_secs);
-    let audit_reason = match &purge_label {
-        Some(lbl) => format!("{safe_reason} (deleted {lbl} of messages)"),
-        None => safe_reason.clone(),
-    };
     let action_name = if softban && !unban_failed {
         "softban"
     } else if duration_minutes.is_some() {
@@ -548,6 +586,7 @@ pub(super) async fn execute_ban(
     };
 
     let case_id = match reserved_case_id {
+        Some(cid) if prepared.is_some() => Some(cid),
         Some(cid) => db::moderation::record_case_with_id(
             &ctx.data().pool,
             cid,
@@ -579,29 +618,8 @@ pub(super) async fn execute_ban(
         .ok(),
     };
 
-    let mut temp_ban_db_failed = false;
     let mut temp_ban_supersede_failed = false;
-    if let Some(mins) = duration_minutes {
-        if let Err(err) = db::moderation_cases::create_temp_ban(
-            &ctx.data().pool,
-            guild_id.get(),
-            user.id.get(),
-            case_id,
-            actor.user.id.get(),
-            &safe_reason,
-            mins,
-        )
-        .await
-        {
-            error!(
-                user_id = user.id.get(),
-                duration_minutes = mins,
-                error = %err,
-                "Discord temp ban succeeded but create_temp_ban failed"
-            );
-            temp_ban_db_failed = true;
-        }
-    } else if !softban || unban_failed {
+    if prepared.is_none() && (!softban || unban_failed) {
         // Supersede any stale active temp ban so auto-unban never lifts this permanent ban later (`HYG-08`).
         if let Err(first_err) = db::moderation_cases::mark_temp_ban_lifted(
             &ctx.data().pool,
@@ -659,11 +677,8 @@ pub(super) async fn execute_ban(
     )
     .await;
 
-    let (title, color) = if temp_ban_db_failed {
-        (
-            "⚠️ Temp Ban Executed — Auto-Unban Schedule FAILED",
-            Color::RED,
-        )
+    let (title, color) = if temp_ban_warning.is_some() {
+        ("⚠️ Temporary ban needs verification", Color::RED)
     } else if softban && !unban_failed {
         ("🧹 User Softbanned", Color::DARK_ORANGE)
     } else if duration_minutes.is_some() {
@@ -681,11 +696,8 @@ pub(super) async fn execute_ban(
     if let Some(ts) = temp_ban_until_unix {
         log_card = log_card.field("Expires", format!("<t:{ts}:F> (<t:{ts}:R>)"));
     }
-    if temp_ban_db_failed {
-        log_card = log_card.field(
-            "Auto-Unban Warning",
-            "Database write failed — user is banned in Discord without an automatic expiry job. Unban manually when due.",
-        );
+    if let Some(ref msg) = temp_ban_warning {
+        log_card = log_card.field("Temporary ban warning", msg);
     } else if temp_ban_supersede_failed {
         log_card = log_card.field(
             "Temp-Ban Warning",
@@ -701,11 +713,8 @@ pub(super) async fn execute_ban(
     let purge_note = purge_label
         .map(|lbl| format!(", deleted {lbl} of messages"))
         .unwrap_or_default();
-    if temp_ban_db_failed {
-        Ok(format!(
-            "⚠️ Banned **{display_name}** (`{}`){purge_note}, **but saving the automatic unban schedule failed!** Please note the expiry and unban manually or re-apply.",
-            user.id.get()
-        ))
+    if let Some(msg) = temp_ban_warning {
+        Ok(format!("⚠️ Temporary ban for **{display_name}**. {msg}"))
     } else if temp_ban_supersede_failed {
         Ok(format!(
             "⚠️ Permanently banned **{display_name}** (`{}`){purge_note} · {dm_status}, **but clearing an earlier temporary ban record failed!** Check the dashboard to confirm no stale temp-ban remains.",

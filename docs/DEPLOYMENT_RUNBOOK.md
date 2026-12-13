@@ -32,7 +32,7 @@ For security invariants and secret rotation procedures, see [`../SECURITY.md`](.
 
 ### Pre-Built GHCR Images on a Production VPS
 
-CI (`.github/workflows/ci.yml`) publishes signed container images (with SBOM/provenance attestations and Trivy scanning) to GitHub Container Registry (`ghcr.io/<owner>/<repo>:sha-<shortsha>` and `:latest`). To deploy pre-built images instead of building on the VPS, pair `docker-compose.yml` with a small `docker-compose.prod.yml` override on the server:
+CI (`.github/workflows/ci.yml`) publishes container images (with SBOM/provenance attestations and Trivy scanning) to GitHub Container Registry (`ghcr.io/<owner>/<repo>:sha-<shortsha>` and `:latest`). To deploy pre-built images instead of building on the VPS, pair `docker-compose.yml` with a small `docker-compose.prod.yml` override on the server:
 
 ```yaml
 # /opt/wlm-discord-bot/docker-compose.prod.yml (example — keep on VPS)
@@ -42,7 +42,7 @@ services:
     image: ${WLM_BOT_IMAGE:-ghcr.io/your-org/wlm-discord-bot:latest}
 ```
 
-Then deploy specific immutable tags using [`scripts/deploy.example.sh`](../scripts/deploy.example.sh) (see Section 4).
+Then deploy specific release tags using [`scripts/deploy.example.sh`](../scripts/deploy.example.sh) (see Section 4).
 
 ### Keeping VPS `docker-compose.yml` in Sync with This Repository
 
@@ -90,24 +90,45 @@ When maintaining a server-local `docker-compose.yml` on the VPS (instead of laye
 
 ---
 
-## 4. Automated Deploy & Rollback Script (`scripts/deploy.example.sh`)
+## 4. Deploying a release and recovering from failure
 
-A sanitized, executable reference deploy script is provided at [`scripts/deploy.example.sh`](../scripts/deploy.example.sh). Install and customize it on the VPS (outside the git working tree or with restricted permissions):
+CI publishes an image and invokes the VPS copy of the deployment script. **Update the installed script separately.** Images built with this Dockerfile include `/app/migrations.sha384`. A legacy image without the manifest cannot be selected as a new release or automatic rollback target.
 
 ```bash
 install -d -m 750 /opt/wlm-discord-bot
 install -m 700 scripts/deploy.example.sh /opt/wlm-discord-bot/deploy.sh
 ```
 
-Key behaviors of `scripts/deploy.example.sh`:
+Configure `APP_DIR` with the absolute directory containing both Compose files. Set `IMAGE_REPO` to your image repository. Put these settings in the host's restricted deployment wrapper or the local script defaults. This script expects Bash, Docker Compose, `flock`, `curl` and write access to the application directory.
 
-1. Validates the requested image tag against a strict allowlist (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`).
-2. Captures the currently running container image (`PREVIOUS_IMAGE`) before making changes.
-3. Pulls the new image tag and recreates `wlm-bot` with `--no-deps` (never restarting local `postgres`).
-4. Polls `/api/health` until **both** `"ok":true` (PostgreSQL connectivity) **and** `"bot_logged_in":true` (Discord gateway `Ready`) succeed (configurable via `REQUIRE_BOT_LOGGED_IN=true`).
-5. **Automatic rollback:** If the health check fails after all retries, the script prints the last 50 container log lines, restores `PREVIOUS_IMAGE`, re-checks health, and exits non-zero so CI marks the deployment failed.
+- **Bundled PostgreSQL** uses `docker compose exec -T postgres` and the database container's own credentials. Start the database before the first deployment.
+- **Managed PostgreSQL** requires host `psql` and `WLM_PGSERVICE` set to a libpq service profile with read access to `_sqlx_migrations`. Point that profile at the **same database and schema** used by the bot. Store credentials in a protected password file. The script does not read the bot's `.env` as shell code.
 
-Example manual invocation on the VPS:
+The script locks the deployment directory, checks the resolved Compose image, pulls the candidate and records its image ID. It compares the applied versions and checksums with the beginning of the image manifest. An unknown version, edited checksum, failed migration or unavailable ledger stops the release before replacement. An empty database with no previous service is eligible for an initial install.
+
+### Before an upgrade
+
+A code-only release can reuse the previous image when its verified manifest matches the candidate and live database. For schema changes, or if no compatible previous image can be verified, prepare a separate recovery image and a fresh backup. This includes the first upgrade from the older images that lack a manifest.
+
+1. Make a native backup or a managed recovery point using section 6. Restore it into an isolated staging database, restrict access to the clone and check the restored data. Never point staging at production Discord, mail or payment services.
+2. Test the exact candidate and a separate known-good recovery image against the clone. The recovery image must run on the upgraded schema and embed the exact same versions and checksums. An older binary that only knows migrations through `0033` will reject later applied versions even if the SQL changes were additive. Use a tested compatibility build or a forward repair.
+3. Rehearse a failed replacement, recovery, representative reads and writes, and HTTP and test gateway readiness. Record recovery time, any potential write loss and the backup identifier. Keep the recovery image available locally. If the candidate failed CI deployment because the receipt was missing, use the candidate already published to the registry.
+4. Only after those checks, write the receipt on the VPS. Set `CANDIDATE_TAG`, `RECOVERY_TAG`, `IMAGE_REPO`, `APP_DIR` and `BACKUP_ID` for the tested pair. The backup identifier must be a single nonsecret word. Confirm that the image IDs match the staging evidence.
+
+```bash
+set -eu
+umask 077
+docker pull "$IMAGE_REPO:$CANDIDATE_TAG"
+docker pull "$IMAGE_REPO:$RECOVERY_TAG"
+candidate_id=$(docker image inspect --format '{{.Id}}' "$IMAGE_REPO:$CANDIDATE_TAG")
+recovery_id=$(docker image inspect --format '{{.Id}}' "$IMAGE_REPO:$RECOVERY_TAG")
+printf '%s %s %s %s %s\n' "$candidate_id" "$RECOVERY_TAG" "$recovery_id" \
+  "$(date +%s)" "$BACKUP_ID" > "$APP_DIR/.verified-recovery"
+```
+
+This receipt is an operator attestation. It expires after 24 hours by default (`RECOVERY_MAX_AGE_SECS=86400`). The script verifies the timestamp, image IDs, manifest compatibility and presence of a backup reference. The operator verifies that the backup restores and that the recovery build works. Rehearse and issue a new receipt if either image changes.
+
+### Deployment and failure behavior
 
 ```bash
 IMAGE_REPO="ghcr.io/your-org/wlm-discord-bot" \
@@ -115,6 +136,18 @@ APP_DIR="/opt/wlm-discord-bot" \
 HEALTH_URL="http://127.0.0.1:8080/api/health" \
   /opt/wlm-discord-bot/deploy.sh sha-abc1234
 ```
+
+The script recreates only the bot with `--no-deps --no-build --pull never`. It verifies the running image ID, database and gateway health, and actual migration history before writing a good tag. The gateway check defaults to enabled.
+
+| Result | Script behavior |
+| ------ | --------------- |
+| Pull or preflight fails | Leave the service alone. Fix the reported prerequisite and retry. |
+| Replacement fails but the previous image and database are still healthy | Leave the existing service running. |
+| Replacement or readiness fails after the old service stops | Stop the candidate to prevent further migrations. Re-read the database. Start only an image matching the resulting schema and verify its identity and health. |
+| History is partial, unverifiable or has no matching image | Stop automatic recovery. Follow section 6 and preserve current data. |
+| Recovery image fails to start or pass checks | Report a critical failure for manual intervention. |
+
+The deployment exits nonzero on every failed candidate, including a successful automatic rollback. The script never restores a database or removes migration history.
 
 ---
 
@@ -150,70 +183,95 @@ curl -fsS --max-time 5 https://your-domain.example/api/health
 > **Important: `/api/admin/backup` and `/api/owner/backup` are NOT SQL restore dumps.**  
 > Those endpoints (`src/db/mod.rs`, `src/api/routes/admin.rs`) export a consistent, session-scrubbed **logical JSON snapshot** (`format: "wlm-discord-bot-postgres-backup-v1"`) inside a `REPEATABLE READ` read-only transaction, intentionally omitting ephemeral session/secret tables. There is **no built-in JSON-to-PostgreSQL restore CLI**. For disaster recovery and pre-upgrade safety, always take native PostgreSQL `pg_dump` backups (or managed DB PITR snapshots).
 
+When upgrading a Givebutter installation through migration 0036, run Givebutter reconciliation from the dashboard. For a partial refund interrupted on the old release, the provider's cumulative balance resolves whether that refund was already applied. Until reconciliation, the webhook returns a conflict for a replay of that ambiguous refund.
+
+### One-time Go Live check after migration 0034
+
+Earlier Go Live releases could reuse a same-name channel without checking who could view it. Run this read-only query in the bot database to list channel settings bound through that path before the upgrade.
+
+```sql
+SELECT guild_id, setting_key, applied_resource_id AS discord_channel_id,
+       display_name, permission_summary_json
+FROM rehearsal_staged_actions
+WHERE action_type = 'create_channel' AND status = 'reused_existing'
+  AND setting_key IS NOT NULL AND applied_resource_id IS NOT NULL
+  AND applied_at::timestamptz <= (
+      SELECT installed_on FROM _sqlx_migrations WHERE version = 34 AND success
+  )
+ORDER BY guild_id, setting_key, applied_at DESC;
+```
+
+For each row, compare the recorded channel ID with that setting's current selection in **Setup & Settings**. If it still matches, compare Discord's channel and category permissions with the intended audience shown in the row. For a staff-only channel, check **View Channel** for `@everyone`, other roles, and individual member overrides. If the audience is wrong, select a verified private channel in Setup & Settings and save the binding.
+
+**Rehearsal Studio → Staged Plan** flags pre-upgrade pending panels, channel plans with starter panels, explicit duplicate creations, and earlier Discord writes with uncertain outcomes. Check the target in Discord, remove each reviewed item individually, and stage only the work that is still missing. If a channel already exists, bind it in Setup & Settings and stage a missing panel on that channel by ID.
+
+### Before applying the privacy and delivery migrations
+
+Migration `0037` begins recording which census role grants the bot owns. Existing roles are ambiguous. Review sensitive historical mappings in each linked server and preserve roles earned independently.
+
+Migration `0038` permanently scrubs content and attachment references for previously deleted Ask a Mod messages and reapplies redaction to erased forum replies. Resolve any approved retention requirements before migrating. After restoring an older backup, replay the privacy changes made since that backup before enabling member access or Discord sync.
+
+Let active onboarding backfills finish before the upgrade. Migration `0039` marks old running jobs as failed because their target lists existed only in memory. Check Discord role grants against recorded approvals before retrying any interrupted job.
+
+### After upgrading refunds and temporary bans
+
+Migration `0040` tracks hashed refund identities separately from provider totals. Existing partial refunds have no historical per-event evidence. Run Givebutter reconciliation. If a local record shows a full refund while the provider reports a smaller refunded amount, review the transaction and refund history before changing the local balance. The bot deliberately avoids automatically lowering that amount. See [the reviewed correction procedure](../scripts/correct-reviewed-refund.sql) for confirmed historical overcounts.
+
+Older temporary ban timers can lack a case ID even when Discord's reason includes one. Review those timers against the Discord audit log. Confirm the live ban matches the expired action and that no later ban replaced it before lifting it. New temporary bans record the case and expiry together.
+
+### Discord cleanup and client changes
+
+Migration 0041 queues cleanup of known Discord copies of previously erased records. Before connecting the gateway, verify the bot can edit its own cards and manage the affected threads. Review the pending counts in each server’s Privacy dashboard after startup. A retry warning means staff should verify channel access and thread permissions. Original member-authored Discord messages remain under the member’s control. Successful jobs discard their delivery coordinates.
+
+Deploy the dashboard and API together. A member deletion requires an explicit scope and the same session’s five-minute preview token. Staff replies require a per-draft request ID. If Discord delivery is uncertain, check the private thread before posting again. Go Live needs the current review version and acknowledgement of applicable sweep warnings. Reload old dashboard tabs before confirming actions.
+
 ### Taking a Native `pg_dump` Backup
 
-**Bundled Docker PostgreSQL:**
+Choose a protected `BACKUP_DIR` outside the application directory. Use PostgreSQL client tools compatible with the server.
 
 ```bash
-set -a && source .env && set +a
-BACKUP_FILE="wlm-bot-$(date -u +%Y%m%dT%H%M%SZ).dump"
-docker compose exec -T postgres \
-  pg_dump -U "${POSTGRES_USER:-wlm}" -d "${POSTGRES_DB:-wlm_bot}" -Fc \
-  > "${BACKUP_FILE}"
-chmod 600 "${BACKUP_FILE}"
+set -eu
+umask 077
+BACKUP_FILE="$BACKUP_DIR/wlm-bot-$(date -u +%Y%m%dT%H%M%SZ).dump"
+
+# Bundled PostgreSQL
+docker compose exec -T postgres sh -ec '
+  export PGPASSWORD="$POSTGRES_PASSWORD"
+  exec pg_dump -w -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$BACKUP_FILE"
 ```
 
-**Managed Cloud PostgreSQL:**
+For a managed database, use the same backup path setup and replace the Docker command with `PGSERVICE="$BACKUP_SERVICE" pg_dump -w -Fc -f "$BACKUP_FILE"`. Use a protected libpq profile with access to all application data. Keep encrypted backups off-host with a retention limit. Verify by restoring to a separate empty database.
+
+### Restoring into an isolated database
+
+Prepare an empty database separate from production. For bundled PostgreSQL, set `RESTORE_DB` to that database name. For managed PostgreSQL configure `RESTORE_SERVICE` to point at the isolated destination. Run the matching command.
 
 ```bash
-set -a && source .env && set +a
-BACKUP_FILE="wlm-bot-$(date -u +%Y%m%dT%H%M%SZ).dump"
-pg_dump "${DATABASE_URL}" -Fc -f "${BACKUP_FILE}"
-chmod 600 "${BACKUP_FILE}"
+# Bundled PostgreSQL
+docker compose exec -T postgres sh -ec '
+  export PGPASSWORD="$POSTGRES_PASSWORD"
+  test -n "$1" && test "$1" != "$POSTGRES_DB" || exit 1
+  exec pg_restore -w -U "$POSTGRES_USER" -d "$1" --no-owner --single-transaction' \
+  -- "$RESTORE_DB" < "$BACKUP_FILE"
+
+# Managed PostgreSQL
+PGSERVICE="$RESTORE_SERVICE" pg_restore -w --no-owner --single-transaction \
+  -d "service=$RESTORE_SERVICE" "$BACKUP_FILE"
 ```
 
-Store encrypted backups off-host (e.g. object storage with retention lifecycle) and test restores periodically on a staging database.
+Verify the restored migration history and key application records. Keep access restricted and remove temporary copies when the exercise is complete.
 
-### Restoring from a `pg_dump` Backup
+### Rolling back a release
 
-1. **Stop the bot** so no background workers or HTTP handlers write during restore:
-   ```bash
-   docker compose stop wlm-bot
-   ```
-2. **Restore into PostgreSQL** (custom-format `-Fc` dump):
-   - *Bundled Docker PostgreSQL:*
-     ```bash
-     set -a && source .env && set +a
-     docker compose exec -T postgres \
-       pg_restore -U "${POSTGRES_USER:-wlm}" -d "${POSTGRES_DB:-wlm_bot}" \
-       --clean --if-exists --no-owner --single-transaction \
-       < "${BACKUP_FILE}"
-     ```
-   - *Managed Cloud PostgreSQL:*
-     ```bash
-     set -a && source .env && set +a
-     pg_restore -d "${DATABASE_URL}" \
-       --clean --if-exists --no-owner --single-transaction \
-       "${BACKUP_FILE}"
-     ```
-3. **Start the bot and verify health:**
-   ```bash
-   docker compose start wlm-bot
-   curl -fsS http://127.0.0.1:8080/api/health
-   ```
+For a code-only problem, use the previously verified compatible tag recorded on successful deployment. After a migration, this file names the rehearsed recovery image. A fresh installation has no such tag.
 
-### Rolling Back a Release
+```bash
+/opt/wlm-discord-bot/deploy.sh "$(cat /opt/wlm-discord-bot/.previous-good-tag)"
+```
 
-- **Code-only rollback (no new incompatible DB migration):**
-  Re-deploy the previous known-good image tag (recorded in `${APP_DIR}/.previous-good-tag` by `deploy.example.sh`):
-  ```bash
-  /opt/wlm-discord-bot/deploy.sh "$(cat /opt/wlm-discord-bot/.previous-good-tag)"
-  ```
-- **Release that ran a new `migrations/00XX_*.sql` file:**
-  `sqlx` migrations are forward-only and verified by checksum on startup. Before deploying any release that adds a migration, take a fresh `pg_dump`. If you must roll back past a breaking migration:
-  1. `docker compose stop wlm-bot`
-  2. Restore the pre-deploy `pg_dump` (procedure above)
-  3. Deploy the previous image tag and confirm `"ok":true` and `"bot_logged_in":true` on `/api/health`.
+If automatic recovery stopped, capture the exact applied versions and checksums and inspect the failed step. Preserve current data. Prefer repairing forward with a tested image compatible with the observed history. Never edit `_sqlx_migrations` or turn off SQLx validation to force an older binary to start.
+
+If the only viable route is an older backup, first freeze writes, take a safety snapshot of the current database and identify writes that would be lost. Restore the older point into a separate database and reconcile intervening writes, especially privacy requests and donor records. Get operational approval for the recovery point and any remaining loss. Switch the bot and deployment checks to the verified destination and deploy a matching image. Confirm both health fields before reopening access. Never restart a failed candidate against the restored database just to check health.
 
 ---
 

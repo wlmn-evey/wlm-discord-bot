@@ -812,7 +812,9 @@ async fn handle_event(
                 qa::spawn_qa_stale_escalation_task(state.clone());
                 qa::spawn_qa_counter_reconciliation_task(state.clone());
                 qa::spawn_qa_forum_reply_reconcile_task(state.clone());
-                privacy::spawn_privacy_retention_task(state.clone());
+                approval::census::spawn_census_role_worker(state.clone());
+                crate::api::routes::spawn_onboarding_backfill_worker(state.clone());
+                privacy::spawn_discord_cleanup_worker(state.clone());
                 moderation::spawn_temp_ban_expiry_task(state.clone());
                 flag_abuse::spawn_flag_restriction_expiry_task(state.clone());
                 moderation::spawn_appeal_timeout_task(state.clone());
@@ -1012,6 +1014,12 @@ async fn handle_event(
             let gid = guild_id.get();
             if state.is_guild_allowed(gid) {
                 let uid = user.id.get();
+                if let Err(err) =
+                    crate::db::onboarding::census::forget_removed_roles(&state.pool, gid, uid, None)
+                        .await
+                {
+                    warn!(guild_id = gid, error = %err, "Failed to clear departed member's census role ownership");
+                }
                 levels::clear_voice_session(state, gid, uid).await;
                 let gcfg = state.guild_config(gid).await;
                 if let Err(err) = crate::db::sessions::revoke_guild_user_sessions(
@@ -1181,6 +1189,25 @@ async fn handle_event(
                     .await;
                 }
             }
+            if let Some(before) = old_if_available.as_ref() {
+                let removed: Vec<i64> = before
+                    .roles
+                    .iter()
+                    .filter(|r| !after.roles.contains(r))
+                    .map(|r| r.get() as i64)
+                    .collect();
+                if !removed.is_empty()
+                    && let Err(err) = crate::db::onboarding::census::forget_removed_roles(
+                        &state.pool,
+                        gid,
+                        after.user.id.get(),
+                        Some(&removed),
+                    )
+                    .await
+                {
+                    warn!(guild_id = gid, error = %err, "Failed to release removed census role ownership");
+                }
+            }
             approval::on_member_update(ctx, old_if_available.as_ref(), after, state).await;
             if old_if_available.as_ref().is_some_and(|b| b.pending()) && !after.pending() {
                 donations::resync_supporter_role_on_join(ctx, after, state).await;
@@ -1248,7 +1275,7 @@ async fn handle_event(
             {
                 return Ok(());
             }
-            if is_ask_mod_private_thread(ctx, state, new_message, false).await {
+            if is_ask_mod_private_thread(ctx, state, new_message, false).await? {
                 ask_mod::on_thread_message(ctx, new_message, state).await;
                 return Ok(());
             }
@@ -1271,7 +1298,7 @@ async fn handle_event(
             {
                 return Ok(());
             }
-            if is_ask_mod_private_thread(ctx, state, &event.message, true).await {
+            if is_ask_mod_private_thread(ctx, state, &event.message, true).await? {
                 ask_mod::on_thread_message_update(ctx, &event.message, state).await;
                 return Ok(());
             }
@@ -1384,7 +1411,7 @@ async fn is_ask_mod_private_thread(
     state: &AppState,
     msg: &serenity::Message,
     is_edit: bool,
-) -> bool {
+) -> Result<bool, crate::db::ask_mod::AskModError> {
     let cached_thread_guild_id = if is_edit && msg.guild_id.is_none() {
         ctx.cache.guilds().into_iter().find_map(|gid| {
             let raw = gid.get();
@@ -1404,19 +1431,17 @@ async fn is_ask_mod_private_thread(
         cached_thread_guild_id,
         |raw| state.is_guild_allowed(raw),
     ) else {
-        return false;
+        return Ok(false);
     };
     if let Some(guild) = ctx.cache.guild(serenity::GuildId::new(gid))
         && guild
             .viewable_channels
             .contains_key(&serenity::ChannelId::new(msg.channel_id.get()))
     {
-        return false;
+        return Ok(false);
     }
-    matches!(
-        crate::db::ask_mod::get_inquiry_by_thread(&state.pool, gid, msg.channel_id.get()).await,
-        Ok(Some(_))
-    )
+    // An unknown thread audience must never enter ordinary moderation or activity handlers.
+    crate::db::ask_mod::is_inquiry_thread(&state.pool, gid, msg.channel_id.get()).await
 }
 
 #[cfg(test)]

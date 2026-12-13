@@ -50,6 +50,7 @@ pub async fn approve_member_api(
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
     let gid = staff.require_guild_id()?;
+    super::require_live_member_actions(&state, gid).await?;
     let gcfg = state.guild_config(gid).await;
     if !gcfg.approval_ready() {
         return Err(ApiError::new(

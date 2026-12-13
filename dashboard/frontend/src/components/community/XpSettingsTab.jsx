@@ -92,9 +92,9 @@ function serializeEditableXpState(settings, excludedRoleIds, excludedChannelIds,
 const INPUT_CLASS =
   'w-full rounded-lg bg-canvas border border-line px-2.5 py-1.5 text-sm font-mono tabular-nums text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent';
 
-export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
+export default function XpSettingsTab({ refreshKey, onGuildResetDone, onDirtyChange }) {
   const toast = useToast();
-  const { roles, botTopPosition } = useGuildMetadata();
+  const { guildId, roles, botTopPosition } = useGuildMetadata();
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -106,7 +106,6 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
   const [multipliers, setMultipliers] = useState([]);
 
   // Channel & category XP exclusions (backed by GET/PUT /api/config)
-  const [configSnapshot, setConfigSnapshot] = useState(null);
   const [xpExcludedChannels, setXpExcludedChannels] = useState([]);
   const [xpExcludedCategories, setXpExcludedCategories] = useState([]);
 
@@ -117,6 +116,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
 
   // Level Role Rewards state
   const [levelRewards, setLevelRewards] = useState([]);
+  const [rewardsUnavailable, setRewardsUnavailable] = useState(false);
   const [maxRewardLevel, setMaxRewardLevel] = useState(386);
   const [rewardLevel, setRewardLevel] = useState('5');
   const [rewardRoleId, setRewardRoleId] = useState('');
@@ -137,6 +137,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
   const savedExcludedChannelsRef = useRef([]);
   const savedExcludedCategoriesRef = useRef([]);
   const isDirtyRef = useRef(false);
+  const savingRef = useRef(false);
 
   const currentEditableJson = useMemo(
     () =>
@@ -151,10 +152,12 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
         currentEditableJson &&
         currentEditableJson !== savedBaselineRef.current
     );
-  }, [currentEditableJson]);
+    onDirtyChange?.(isDirtyRef.current);
+  }, [currentEditableJson, onDirtyChange]);
 
   const loadSettings = useCallback(
     async ({ forceHydrate = false } = {}) => {
+      if (savingRef.current) return;
       const { signal, isCurrent } = loadGuard.begin();
       const isInitial = !hasHydratedRef.current;
       if (isInitial || forceHydrate) {
@@ -168,20 +171,15 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
           getXpLevelRewards({ signal }).catch(() => null),
         ]);
         if (!isCurrent()) return;
+        if (!res?.settings || !cfg) throw new Error('XP settings were incomplete. Please retry.');
         setMultipliers(res.multipliers || []);
-        setConfigSnapshot(cfg);
-        if (rewardsRes) {
+        const rewards = Array.isArray(rewardsRes) ? rewardsRes : rewardsRes?.rewards ?? rewardsRes?.level_rewards;
+        setRewardsUnavailable(!Array.isArray(rewards));
+        if (Array.isArray(rewards)) {
           if (typeof rewardsRes.max_level === 'number' && rewardsRes.max_level >= 2) {
             setMaxRewardLevel(rewardsRes.max_level);
           }
-          const rows = Array.isArray(rewardsRes)
-            ? rewardsRes
-            : Array.isArray(rewardsRes.rewards)
-              ? rewardsRes.rewards
-              : Array.isArray(rewardsRes.level_rewards)
-                ? rewardsRes.level_rewards
-                : [];
-          setLevelRewards([...rows].sort((a, b) => Number(a.level) - Number(b.level)));
+          setLevelRewards([...rewards].sort((a, b) => Number(a.level) - Number(b.level)));
         }
 
         const preserveDirty = !forceHydrate && hasHydratedRef.current && isDirtyRef.current;
@@ -238,7 +236,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
 
   const handleSaveSettings = async (e) => {
     e.preventDefault();
-    if (!form) return;
+    if (!form || saving) return;
 
     const parsed = {};
     for (const field of XP_INTEGER_FIELDS) {
@@ -266,7 +264,10 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
       return;
     }
 
+    let engineSaved = false;
     try {
+      loadGuard.abort();
+      savingRef.current = true;
       setSaving(true);
       const payload = {
         message_xp_enabled: Boolean(form.message_xp_enabled),
@@ -288,41 +289,52 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
         admin_daily_award_cap: parsed.admin_daily_award_cap,
         excluded_role_ids: excludedRoles,
       };
-      const res = await apiFetch('/api/xp/settings', {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      });
-      const savedRoles = res.excluded_role_ids || [];
-      setForm(res.settings);
-      setExcludedRoles(savedRoles);
-      setMultipliers(res.multipliers || []);
-
-      const prevCh = savedExcludedChannelsRef.current || configSnapshot?.xp_excluded_channel_ids || [];
-      const prevCat = savedExcludedCategoriesRef.current || configSnapshot?.xp_excluded_category_ids || [];
-      const exclusionsChanged =
-        !arraysEqual(xpExcludedChannels, prevCh) ||
-        !arraysEqual(xpExcludedCategories, prevCat);
+      const channelsChanged = !arraysEqual(xpExcludedChannels, savedExcludedChannelsRef.current);
+      const categoriesChanged = !arraysEqual(xpExcludedCategories, savedExcludedCategoriesRef.current);
+      const engineChanged = serializeEditableXpState(
+        form, excludedRoles, savedExcludedChannelsRef.current, savedExcludedCategoriesRef.current
+      ) !== savedBaselineRef.current;
+      let savedSettings = form;
+      let savedRoles = excludedRoles;
+      if (engineChanged) {
+        const res = await apiFetch('/api/xp/settings', {
+          guildId,
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        if (!res?.settings || !Array.isArray(res.excluded_role_ids)) {
+          throw new Error('Could not confirm the saved XP settings. Refresh to check them.');
+        }
+        engineSaved = true;
+        savedSettings = res.settings;
+        savedRoles = res.excluded_role_ids;
+        setForm(savedSettings);
+        setExcludedRoles(savedRoles);
+        // Retrying a partial save must not resend the already saved settings.
+        savedBaselineRef.current = serializeEditableXpState(
+          savedSettings, savedRoles, savedExcludedChannelsRef.current, savedExcludedCategoriesRef.current
+        );
+      }
 
       let nextCh = xpExcludedChannels;
       let nextCat = xpExcludedCategories;
 
-      if (exclusionsChanged) {
-        // Fetch fresh guild config immediately before PUT /api/config so we never echo stale
-        // unrelated config fields (HYG-12 / COMM-21) while updating XP exclusion lists.
-        const freshCfg = await apiFetch('/api/config');
+      if (channelsChanged || categoriesChanged) {
+        // The config API patches only supplied fields. Leave unrelated settings and
+        // the other exclusion list alone if another admin changed them meanwhile.
         const updatedCfg = await apiFetch('/api/config', {
+          guildId,
           method: 'PUT',
           body: JSON.stringify({
-            welcome_graduation_threshold: Number(freshCfg.welcome_graduation_threshold ?? 50),
-            pronoun_regex: freshCfg.pronoun_regex ?? '',
-            level_up_announcements: Boolean(freshCfg.level_up_announcements),
-            xp_excluded_channel_ids: xpExcludedChannels,
-            xp_excluded_category_ids: xpExcludedCategories,
+            ...(channelsChanged && { xp_excluded_channel_ids: xpExcludedChannels }),
+            ...(categoriesChanged && { xp_excluded_category_ids: xpExcludedCategories }),
           }),
         });
-        setConfigSnapshot(updatedCfg);
-        nextCh = updatedCfg.xp_excluded_channel_ids || [];
-        nextCat = updatedCfg.xp_excluded_category_ids || [];
+        if (!Array.isArray(updatedCfg?.xp_excluded_channel_ids) || !Array.isArray(updatedCfg?.xp_excluded_category_ids)) {
+          throw new Error('The server returned incomplete XP exclusions.');
+        }
+        nextCh = updatedCfg.xp_excluded_channel_ids;
+        nextCat = updatedCfg.xp_excluded_category_ids;
         setXpExcludedChannels(nextCh);
         setXpExcludedCategories(nextCat);
       }
@@ -330,17 +342,21 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
       savedExcludedChannelsRef.current = nextCh;
       savedExcludedCategoriesRef.current = nextCat;
       savedBaselineRef.current = serializeEditableXpState(
-        res.settings,
+        savedSettings,
         savedRoles,
         nextCh,
         nextCat
       );
       isDirtyRef.current = false;
+      onDirtyChange?.(false);
 
       toast.success('XP engine settings saved.');
     } catch (err) {
-      toast.error(err.message);
+      toast.error(engineSaved
+        ? `XP settings saved, but channel and category exclusions could not be confirmed. ${err.message}`
+        : err.message);
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -516,7 +532,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
 
   return (
     <div className="space-y-6">
-      <form onSubmit={handleSaveSettings} className="space-y-6">
+      <form onSubmit={handleSaveSettings}>
+        <fieldset disabled={saving} className="min-w-0 space-y-6">
         {/* Passive XP Channels: Message / Voice / Reaction in a unified hairline grid */}
         <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
           <div className="grid grid-cols-1 lg:grid-cols-3 divide-y lg:divide-y-0 lg:divide-x divide-line bg-card">
@@ -862,6 +879,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
             </button>
           </div>
         </section>
+        </fieldset>
       </form>
 
       {/* Level Role & Coin Milestone Rewards */}
@@ -923,7 +941,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
             <div className="sm:col-span-2">
               <button
                 type="submit"
-                disabled={rewardBusy || !rewardRoleId}
+                disabled={rewardsUnavailable || rewardBusy || !rewardRoleId}
                 className="wlm-pressable w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
               >
                 <PlusIcon className="h-4 w-4" aria-hidden="true" />
@@ -934,7 +952,12 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
         </div>
 
         <div className="bg-card overflow-x-auto">
-          {levelRewards.length === 0 ? (
+          {rewardsUnavailable ? (
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-2 bg-clay-bg px-5 py-4 text-sm text-clay-ink">
+              <span>Couldn&apos;t check existing level rewards.</span>
+              <button type="button" className="wlm-pressable font-semibold underline" onClick={() => loadSettings()}>Retry rewards</button>
+            </div>
+          ) : levelRewards.length === 0 ? (
             <p className="px-5 py-6 text-xs text-ink-muted">
               No level milestone rewards configured yet. Add one above to award roles and optional
               bonus coins as members level up.

@@ -1203,10 +1203,9 @@ pub async fn handle_checkin_interaction(
             } else {
                 // Persist the GDPR `checkin_dms` opt-out restriction FIRST and surface any DB
                 // error honestly instead of confirming opt-out when the write failed (`HYG-08`).
-                let gcfg = state.guild_config(gid).await;
-                if let Err(err) = db::privacy::restrictions::add_restriction(
+                if let Err(err) = db::privacy::add_restriction_for_guild(
                     &state.pool,
-                    &gcfg.privacy_scope_key,
+                    gid,
                     uid,
                     "checkin_dms",
                     Some("Paused via check-in DM button"),

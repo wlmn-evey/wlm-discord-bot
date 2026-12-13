@@ -40,6 +40,7 @@ pub async fn create_warning(
     Json(payload): Json<CreateWarningRequest>,
 ) -> Result<Json<CreateWarningResponse>, ApiError> {
     let gid = staff.require_guild_id()?;
+    super::require_live_member_actions(&state, gid).await?;
     let uid_nz = parse_snowflake(&payload.user_id)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user_id: {msg}")))?;
     let flag_type = match payload.severity.trim().to_ascii_lowercase().as_str() {

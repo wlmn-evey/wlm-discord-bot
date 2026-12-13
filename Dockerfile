@@ -16,16 +16,22 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git pkg-config && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY migrations ./migrations
+COPY scripts/migration-manifest.sh ./scripts/
+RUN bash scripts/migration-manifest.sh > /app/migrations.sha384
 COPY src ./src
+# Rebuild our crate even when only the migration directory gained a file.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/app/target,sharing=locked \
-    cargo build --release --locked --no-default-features --bin wlm-discord-bot \
+    touch src/db/mod.rs \
+    && cargo build --release --locked --no-default-features --bin wlm-discord-bot \
     && cp /app/target/release/wlm-discord-bot /app/wlm-discord-bot
 
 # Stage 3: Minimal Hardened Runtime Image
 FROM debian:bookworm-slim AS runtime
 WORKDIR /app
+# Refresh Debian packages once per CI attempt. The scan and push share the same key.
+ARG RUNTIME_APT_REFRESH=local
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -35,6 +41,7 @@ RUN apt-get update \
     && chown wlm:wlm /app/data
 
 COPY --from=rust-builder --chown=root:root /app/wlm-discord-bot /app/wlm-discord-bot
+COPY --from=rust-builder --chown=root:root /app/migrations.sha384 /app/migrations.sha384
 COPY --from=frontend-builder --chown=root:root /app/dashboard/frontend/dist /app/dashboard/frontend/dist
 
 ENV API_BIND_ADDR=0.0.0.0:8080 \

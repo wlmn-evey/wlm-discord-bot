@@ -132,6 +132,16 @@ fn build_export_download(
 ) -> Result<Response, ApiError> {
     match canonical_format {
         "csv" => {
+            if !export.failed_sections.is_empty() {
+                return Err(ApiError::with_code(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "export_incomplete",
+                    format!(
+                        "CSV export incomplete. Failed sections include {}. Retry or download JSON for details.",
+                        export.failed_sections.join(", ")
+                    ),
+                ));
+            }
             let csv = privacy::render_member_export_csv(export);
             let mut resp = (StatusCode::OK, csv).into_response();
             resp.headers_mut().insert(
@@ -232,7 +242,7 @@ pub async fn get_public_privacy_policy(
         sections: vec![
             PublicPrivacyPolicySection {
                 heading: "What Data We Store",
-                body: "We store your Discord user ID alongside server participation records you create or trigger: (1) Onboarding and Welcome records (approval status, optional Onboarding Census responses, Welcome Wagon queue state, check-in DMs, and message counts); (2) Member Profiles and Birthdays (optional /profile details you enter, including display name, pronouns, bio, location, timezone, birthday month/day, avatar URL, and birthday announcement logs); (3) Levels and Games (XP totals, rolling XP ledger, level milestones, Tomato Game stats and bag inventory, and Goose Chaos tables covering arsenal, activity, rampages, and event actions); (4) Community Contributions (Community Q&A questions, answers, and votes; Suggestions and votes; and Ask a Mod private thread transcripts); (5) Givebutter Donations and Supporter Links (transaction amounts, currency, refund status, campaign code, recurring flag, one-way HMAC-SHA256 donor email hashes, masked email previews such as a***e@e***.com, donor-to-Discord links, short-lived claim challenges with hashed codes and source hashes, and claim audit events; plaintext donor emails are never stored in our database); (6) Safety and Moderation Records (warnings, moderation logs, temporary bans, appeals, channel safety flags, and safety flag abuse controls including restrictions and rate-limit telemetry); and (7) Unified Admin Audit Logs and Dashboard OAuth2 Sessions (staff configuration/moderation accountability logs retained at least 365 days, plus active web sessions storing Discord username, display name, avatar URL, browser user-agent, and manageable guild metadata).".to_string(),
+                body: "We store your Discord user ID alongside server participation records you create or trigger: (1) Onboarding and Welcome records (approval status, optional Onboarding Census responses, Welcome Wagon queue state, check-in DMs, and message counts); (2) Member Profiles and Birthdays (optional /profile details you enter, including display name, pronouns, bio, location, timezone, birthday month/day, avatar URL, and birthday announcement logs); (3) Levels and Games (XP totals, rolling XP ledger, level milestones, Tomato Game stats and bag inventory, and Goose Chaos tables covering arsenal, activity, rampages, and event actions); (4) Community Contributions (Community Q&A questions, answers, and votes; Suggestions and votes; and Ask a Mod private thread transcripts (deleting a message in Discord removes its stored text and attachment links once the deletion is received)); (5) Givebutter Donations and Supporter Links (transaction amounts, currency, refund status, campaign code, recurring flag, one-way HMAC-SHA256 donor email hashes, masked email previews such as a***e@e***.com, donor-to-Discord links, short-lived claim challenges with hashed codes and source hashes, and claim audit events; plaintext donor emails are never stored in our database); (6) Safety and Moderation Records (warnings, moderation logs, temporary bans, appeals, channel safety flags, and safety flag abuse controls including restrictions and rate-limit telemetry); and (7) Unified Admin Audit Logs and Dashboard OAuth2 Sessions (staff configuration/moderation accountability logs retained at least 365 days, plus active web sessions storing Discord username, display name, avatar URL, browser user-agent, and manageable guild metadata).".to_string(),
             },
             PublicPrivacyPolicySection {
                 heading: "Lawful Bases for Processing",
@@ -256,7 +266,7 @@ pub async fn get_public_privacy_policy(
             },
             PublicPrivacyPolicySection {
                 heading: "How Deletion Works",
-                body: "When you request deletion, we hard-delete your personal progression, member profile, census answers, game state, votes, preferences, donor links, and active sessions (preserving your current portal session only for single-server erasure so you can view your confirmation), close and lock open Ask a Mod threads, withdraw pending appeals, and redact and anonymize text in Community Q&A, Suggestions, Ask a Mod threads, and non-exempt admin audit logs. Safety warnings, moderation records, and Givebutter financial transaction records (donation_records) are retained as exempt where necessary for community safety, accounting, and legal accountability, and post-erasure self-erasure compliance entries are pseudonymized.".to_string(),
+                body: "When you request deletion, we hard-delete your personal progression, member profile, census answers, game state, votes, preferences, donor links, and active sessions (preserving your current portal session only for single-server erasure so you can view your confirmation), close open Ask a Mod inquiries, queue Discord thread locking and bot message cleanup, withdraw pending appeals, and redact and anonymize text in Community Q&A, Suggestions, Ask a Mod threads, and non-exempt admin audit logs. Safety warnings, moderation records, and Givebutter financial transaction records (donation_records) are retained as exempt where necessary for community safety, accounting, and legal accountability, and self-erasure compliance entries are pseudonymized. Discord cleanup can take longer when the bot is offline or lacks permissions. Original Discord messages written by members are controlled separately in Discord.".to_string(),
             },
             PublicPrivacyPolicySection {
                 heading: "Retention Windows & Response Times",
@@ -282,6 +292,8 @@ pub struct PublicDsrTypeOptionDto {
 
 #[derive(Debug, Serialize)]
 pub struct PublicDsrSchemaResponse {
+    pub guild_id: Option<String>,
+    pub guild_name: Option<String>,
     pub title: &'static str,
     pub intro: &'static str,
     pub response_window_days: u32,
@@ -290,7 +302,8 @@ pub struct PublicDsrSchemaResponse {
 }
 
 pub async fn get_public_dsr_schema(
-    _guild: ResolvedGuild,
+    ResolvedGuild(guild_id): ResolvedGuild,
+    State(state): State<AppState>,
 ) -> Result<Json<PublicDsrSchemaResponse>, ApiError> {
     let request_types = DSR_TYPE_METADATA
         .iter()
@@ -300,7 +313,19 @@ pub async fn get_public_dsr_schema(
             description,
         })
         .collect();
+    // Use the same public label as the privacy policy, never internal network metadata.
+    let guild_name = match guild_id {
+        Some(gid) => Some(
+            state
+                .guild_config(gid)
+                .await
+                .effective_organization_name(&state.config),
+        ),
+        None => None,
+    };
     Ok(Json(PublicDsrSchemaResponse {
+        guild_id: guild_id.map(|g| g.to_string()),
+        guild_name,
         title: "Submit a Data Rights Request",
         intro: "Use this form to ask for a copy of your data, request deletion, correct something we have wrong, or pause how we use your data — no login required.",
         response_window_days: 30,
@@ -394,6 +419,8 @@ pub struct MemberPrivacyStateResponse {
     pub user_id: String,
     pub guild_id: String,
     pub privacy_scope_shared: bool,
+    pub privacy_scope_guild_count: usize,
+    pub census_role_cleanup_pending: bool,
     pub network_name: Option<String>,
     pub restrictions: Vec<ProcessingRestrictionRow>,
     pub restriction_options: Vec<PrivacyOptionDto>,
@@ -419,7 +446,18 @@ pub async fn get_member_privacy_state(
     State(state): State<AppState>,
 ) -> Result<Json<MemberPrivacyStateResponse>, ApiError> {
     let gid = member.require_guild_id()?;
-    let gcfg = state.guild_config(gid).await;
+    let gcfg = db::guilds::load_resolved_guild_config(&state.pool, &state.config, gid)
+        .await
+        .map_err(|e| super::internal_db_error("privacy scope", e))?;
+    let privacy_scope_guild_count = match gcfg.network_id.filter(|_| gcfg.share_privacy_preferences)
+    {
+        Some(nid) => db::networks::list_network_guild_ids(&state.pool, nid)
+            .await
+            .map_err(|e| super::internal_db_error("shared privacy scope", e))?
+            .len()
+            .max(1),
+        None => 1,
+    };
     let uid = require_real_member_id(&member.user_id)?;
     let restrictions = privacy::list_active_restrictions(&state.pool, &gcfg.privacy_scope_key, uid)
         .await
@@ -436,7 +474,7 @@ pub async fn get_member_privacy_state(
         } else {
             privacy::is_restricted(&state.pool, &gcfg.privacy_scope_key, uid, key)
                 .await
-                .unwrap_or(false)
+                .map_err(map_privacy_error)?
         };
         restriction_options.push(PrivacyOptionDto {
             key,
@@ -450,7 +488,7 @@ pub async fn get_member_privacy_state(
         let active = consents.iter().any(|c| c.consent_type == key);
         let paused = privacy::is_restricted(&state.pool, &gcfg.privacy_scope_key, uid, key)
             .await
-            .unwrap_or(false);
+            .map_err(map_privacy_error)?;
         consent_options.push(PrivacyOptionDto {
             key,
             label,
@@ -462,6 +500,15 @@ pub async fn get_member_privacy_state(
     Ok(Json(MemberPrivacyStateResponse {
         user_id: member.user_id,
         guild_id: gid.to_string(),
+        privacy_scope_guild_count,
+        census_role_cleanup_pending: db::onboarding::census::pending_role_cleanup_count(
+            &state.pool,
+            gid,
+            uid,
+        )
+        .await
+        .map_err(|e| super::internal_db_error("census role cleanup", e))?
+            > 0,
         privacy_scope_shared: member.is_guild_member && gcfg.share_privacy_preferences,
         network_name: (member.is_guild_member && gcfg.share_privacy_preferences)
             .then_some(gcfg.network_name.clone())
@@ -507,19 +554,43 @@ pub async fn export_my_data(
     build_export_download(&export, fmt, "wlm-my-data")
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct MemberSelfDeleteRequest {
     #[serde(default)]
     pub confirm: bool,
-    #[serde(default)]
     pub scope: Option<String>,
+    pub preview_token: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct MemberSelfDeleteResponse {
     pub deleted: bool,
     pub session_cleared: bool,
     pub summary: ErasureSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_token: Option<String>,
+    pub discord_cleanup_pending: bool,
+}
+
+fn invalid_preview() -> ApiError {
+    ApiError::with_code(
+        StatusCode::CONFLICT,
+        "preview_required",
+        "Open a new deletion preview for this server and scope before confirming.",
+    )
+}
+
+// Use an independent, one-time challenge per session. A new preview invalidates
+// the previous choice, including when the linked-server configuration changes.
+fn preview_digest(
+    token: &str,
+    user: u64,
+    selected_server: Option<u64>,
+    scope: &PrivacyScope,
+) -> Result<String, ApiError> {
+    let data = serde_json::to_string(&(token, user, selected_server, scope))
+        .map_err(|e| super::internal_db_error("prepare_erasure_preview", e))?;
+    Ok(db::step_up::hash_step_up_token(&data))
 }
 
 pub async fn delete_my_data(
@@ -529,48 +600,117 @@ pub async fn delete_my_data(
     Json(payload): Json<MemberSelfDeleteRequest>,
 ) -> Result<(CookieJar, Json<MemberSelfDeleteResponse>), ApiError> {
     let uid = require_real_member_id(&member.user_id)?;
-    let guild_only = payload
-        .scope
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("guild"));
-    let target_scope = if guild_only {
-        let gid = member.require_guild_id()?;
-        PrivacyScope::for_guild(&state.pool, gid)
-            .await
-            .map_err(map_privacy_error)?
-    } else {
-        PrivacyScope::PlatformAll
+    let guild_only = match payload.scope.as_deref() {
+        Some("guild") => true,
+        Some("all") => false,
+        _ => {
+            return Err(ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "invalid_scope",
+                "Select this server or all servers explicitly.",
+            ));
+        }
     };
-
+    let sid = member.session_id.as_deref().ok_or_else(invalid_preview)?;
+    if guild_only {
+        member.require_guild_id()?;
+    }
     if !payload.confirm {
-        let preview = privacy::preview_member_erasure_scoped(&state.pool, uid, &target_scope)
+        let scope = if guild_only {
+            PrivacyScope::for_guild(&state.pool, member.require_guild_id()?)
+                .await
+                .map_err(map_privacy_error)?
+        } else {
+            PrivacyScope::PlatformAll
+        };
+        let preview = privacy::preview_member_erasure_scoped(&state.pool, uid, &scope)
             .await
             .map_err(map_privacy_error)?;
+        let token = db::step_up::generate_step_up_token();
+        let digest = preview_digest(&token, uid, member.guild_id_u64, &scope)?;
+        let saved = sqlx::query(
+            "UPDATE sessions SET erasure_preview_hash = $1,
+                    erasure_preview_expires_at = NOW() + INTERVAL '5 minutes'
+             WHERE id = $2 AND user_id = $3 AND revoked_at IS NULL AND expires_at > utc_now_iso()",
+        )
+        .bind(digest)
+        .bind(sid)
+        .bind(uid as i64)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| super::internal_db_error("issue_erasure_preview", e))?;
+        if saved.rows_affected() != 1 {
+            return Err(invalid_preview());
+        }
         return Ok((
             plain_jar,
             Json(MemberSelfDeleteResponse {
                 deleted: false,
                 session_cleared: false,
                 summary: preview,
+                preview_token: Some(token),
+                discord_cleanup_pending: false,
             }),
         ));
     }
-
-    let options = privacy::ErasureExecutionOptions {
-        preserve_session_id: guild_only.then_some(member.session_id.as_deref()).flatten(),
+    let token = payload
+        .preview_token
+        .as_deref()
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(invalid_preview)?;
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|e| super::internal_db_error("begin_self_erasure", e))?;
+    privacy::erasure::lock_member_privacy(&mut tx, uid)
+        .await
+        .map_err(|e| super::internal_db_error("lock_self_erasure", e))?;
+    let target_scope = if guild_only {
+        let gid = member.require_guild_id()?;
+        db::networks::resolve_privacy_scope_key_in_tx(&mut tx, gid)
+            .await
+            .map_err(|e| super::internal_db_error("resolve_erasure_scope", e))?;
+        PrivacyScope::for_guild_in_tx(&mut tx, gid)
+            .await
+            .map_err(map_privacy_error)?
+    } else {
+        PrivacyScope::PlatformAll
     };
-    let outcome = privacy::execute_member_erasure_scoped_with_options(
-        &state.pool,
+    let digest = preview_digest(token, uid, member.guild_id_u64, &target_scope)?;
+    let consumed = sqlx::query(
+        "UPDATE sessions SET erasure_preview_hash = NULL, erasure_preview_expires_at = NULL
+         WHERE id = $1 AND user_id = $2 AND erasure_preview_hash = $3
+           AND erasure_preview_expires_at > clock_timestamp()
+           AND revoked_at IS NULL AND expires_at > utc_now_iso()",
+    )
+    .bind(sid)
+    .bind(uid as i64)
+    .bind(digest)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| super::internal_db_error("confirm_erasure_preview", e))?;
+    if consumed.rows_affected() != 1 {
+        return Err(invalid_preview());
+    }
+    let options = privacy::ErasureExecutionOptions {
+        preserve_session_id: guild_only.then_some(sid),
+    };
+    let outcome = privacy::erasure::execute_member_erasure_in_tx_with_options(
+        &mut tx,
         uid,
         &target_scope,
         options,
     )
     .await
     .map_err(map_privacy_error)?;
+    tx.commit()
+        .await
+        .map_err(|e| super::internal_db_error("commit_self_erasure", e))?;
+    let discord_cleanup_pending = outcome.discord_cleanup_pending;
     let summary = outcome.summary;
     let verified_donor_guilds = outcome.verified_donor_guilds;
     let splatted_guilds = outcome.splatted_guilds;
-    let closed_ask_mod_threads = outcome.closed_ask_mod_threads;
     let session_cleared = outcome.session_cleared;
 
     // Evict in-memory active voice XP sessions AND pending departed voice settlements under
@@ -592,10 +732,6 @@ pub async fn delete_my_data(
             }
         }
     }
-
-    // Best-effort lock & archive open Ask-a-Mod Discord threads closed during erasure (`CHAOS-06`).
-    crate::bot::privacy::lock_and_archive_erased_ask_mod_threads(&state, &closed_ask_mod_threads)
-        .await;
 
     // Best-effort remove active Discord `🍅 Splatted` roles without recreating DB state (`CHAOS-05`).
     crate::bot::tomato_game::clear_splatted_for_erased_guilds(&state, &splatted_guilds, uid).await;
@@ -646,6 +782,8 @@ pub async fn delete_my_data(
             plain_jar,
             Json(MemberSelfDeleteResponse {
                 deleted: true,
+                preview_token: None,
+                discord_cleanup_pending,
                 session_cleared: false,
                 summary,
             }),
@@ -668,6 +806,8 @@ pub async fn delete_my_data(
         plain_jar.add(removal),
         Json(MemberSelfDeleteResponse {
             deleted: true,
+            preview_token: None,
+            discord_cleanup_pending,
             session_cleared: true,
             summary,
         }),
@@ -694,11 +834,10 @@ pub async fn add_my_restriction(
     Json(payload): Json<MemberRestrictionRequest>,
 ) -> Result<(StatusCode, Json<MemberRestrictionMutationResponse>), ApiError> {
     let gid = member.require_guild_id()?;
-    let privacy_scope = state.privacy_scope_key(gid).await;
     let uid = require_real_member_id(&member.user_id)?;
-    let (row, created) = privacy::add_restriction(
+    let (row, created) = privacy::add_restriction_for_guild(
         &state.pool,
-        &privacy_scope,
+        gid,
         uid,
         &payload.restriction_type,
         payload.reason.as_deref(),
@@ -718,7 +857,7 @@ pub async fn add_my_restriction(
             restriction: row,
             label,
             created,
-            persistence_notice: OPT_OUT_PERSISTENCE_NOTICE,
+            persistence_notice: privacy::opt_out_persistence_notice(&payload.restriction_type),
         }),
     ))
 }
@@ -729,12 +868,10 @@ pub async fn lift_my_restriction(
     Path(restriction_type): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let gid = member.require_guild_id()?;
-    let privacy_scope = state.privacy_scope_key(gid).await;
     let uid = require_real_member_id(&member.user_id)?;
-    let lifted =
-        privacy::lift_restriction(&state.pool, &privacy_scope, uid, &restriction_type, uid)
-            .await
-            .map_err(map_privacy_error)?;
+    let lifted = privacy::lift_restriction_for_guild(&state.pool, gid, uid, &restriction_type, uid)
+        .await
+        .map_err(map_privacy_error)?;
     Ok(Json(serde_json::json!({
         "lifted": lifted,
         "restriction_type": restriction_type,
@@ -753,11 +890,10 @@ pub async fn grant_my_consent(
     Json(payload): Json<MemberConsentRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let gid = member.require_guild_id()?;
-    let privacy_scope = state.privacy_scope_key(gid).await;
     let uid = require_real_member_id(&member.user_id)?;
-    let (row, created) = privacy::grant_consent(
+    let (row, created) = privacy::grant_consent_for_guild(
         &state.pool,
-        &privacy_scope,
+        gid,
         uid,
         &payload.consent_type,
         "web_dashboard",
@@ -785,13 +921,13 @@ pub async fn revoke_my_consent(
     Path(consent_type): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let gid = member.require_guild_id()?;
-    let privacy_scope = state.privacy_scope_key(gid).await;
     let uid = require_real_member_id(&member.user_id)?;
-    let revoked = privacy::revoke_consent(&state.pool, &privacy_scope, uid, &consent_type)
+    let revoked = privacy::revoke_consent_for_guild(&state.pool, gid, uid, &consent_type)
         .await
         .map_err(map_privacy_error)?;
     Ok(Json(serde_json::json!({
         "revoked": revoked,
+        "persistence_notice": privacy::opt_out_persistence_notice(&consent_type),
         "consent_type": consent_type,
         "label": consent_label(&consent_type).unwrap_or("Consent")
     })))
@@ -962,50 +1098,6 @@ pub async fn export_admin_dsr_data(
     // never leave misleading `privacy_dsr_export` entries or unvalidated format strings.
     let fmt = canonicalize_export_format(query.format.as_deref())?;
 
-    // Fail-closed audit write BEFORE flushing personal data to client
-    db::moderation::record_action(
-        &state.pool,
-        guild_id,
-        "privacy_dsr_export",
-        Some(uid),
-        None,
-        admin_id,
-        &format!("Exported data for verified DSR #{dsr_id} (format={fmt})"),
-    )
-    .await
-    .map_err(|err| {
-        error!(error = %err, dsr_id, "Fail-closed: failed to write DSR export audit log");
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Audit log write failed; export aborted.",
-        )
-    })?;
-    db::admin_audit::record_strict(
-        &state.pool,
-        super::audit_log::staff_audit_entry(
-            &admin,
-            guild_id,
-            db::admin_audit::AuditCategory::Privacy,
-            "privacy.dsr_data_exported",
-            format!("Exported personal data for verified DSR #{dsr_id} ({fmt})"),
-        )
-        .target(
-            db::admin_audit::AuditTargetType::Dsr,
-            dsr_id,
-            format!("DSR #{dsr_id}"),
-        )
-        .target_user_ref(uid)
-        .details(serde_json::json!({ "dsr_id": dsr_id, "format": fmt })),
-    )
-    .await
-    .map_err(|err| {
-        error!(error = %err, dsr_id, "Fail-closed: failed to write unified admin audit log for DSR export");
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Audit log write failed; export aborted.",
-        )
-    })?;
-
     let gcfg = state.guild_config(guild_id).await;
     let is_primary_or_owner = gcfg.is_primary || admin.is_bot_owner;
     let subject_is_live_guild_member = if is_primary_or_owner {
@@ -1041,7 +1133,53 @@ pub async fn export_admin_dsr_data(
     )
     .await
     .map_err(map_privacy_error)?;
-    build_export_download(&export, fmt, &format!("wlm-dsr-{dsr_id}-export"))
+    let response = build_export_download(&export, fmt, &format!("wlm-dsr-{dsr_id}-export"))?;
+
+    // Fail-closed audit write BEFORE flushing personal data to client
+    db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        "privacy_dsr_export",
+        Some(uid),
+        None,
+        admin_id,
+        &format!("Prepared data for verified DSR #{dsr_id} (format={fmt})"),
+    )
+    .await
+    .map_err(|err| {
+        error!(error = %err, dsr_id, "Fail-closed: failed to write DSR export audit log");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Audit log write failed; export aborted.",
+        )
+    })?;
+    db::admin_audit::record_strict(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &admin,
+            guild_id,
+            db::admin_audit::AuditCategory::Privacy,
+            "privacy.dsr_data_exported",
+            format!("Prepared personal data for verified DSR #{dsr_id} ({fmt})"),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Dsr,
+            dsr_id,
+            format!("DSR #{dsr_id}"),
+        )
+        .target_user_ref(uid)
+        .details(serde_json::json!({ "dsr_id": dsr_id, "format": fmt, "failed_sections": export.failed_sections })),
+    )
+    .await
+    .map_err(|err| {
+        error!(error = %err, dsr_id, "Fail-closed: failed to write unified admin audit log for DSR export");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Audit log write failed; export aborted.",
+        )
+    })?;
+
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1051,6 +1189,7 @@ pub struct ExecuteErasureQuery {
 
 #[derive(Debug, Serialize)]
 pub struct ExecuteDsrErasureResponse {
+    pub discord_cleanup_pending: bool,
     pub executed: bool,
     pub dsr_id: i64,
     pub summary: ErasureSummary,
@@ -1111,6 +1250,7 @@ pub async fn execute_admin_dsr_erasure(
             .await
             .map_err(map_privacy_error)?;
         return Ok(Json(ExecuteDsrErasureResponse {
+            discord_cleanup_pending: false,
             executed: false,
             dsr_id,
             summary: preview,
@@ -1141,16 +1281,11 @@ pub async fn execute_admin_dsr_erasure(
     let summary = outcome.summary;
     let verified_donor_guilds = outcome.verified_donor_guilds;
     let splatted_guilds = outcome.splatted_guilds;
-    let closed_ask_mod_threads = outcome.closed_ask_mod_threads;
 
     // Evict active voice XP sessions AND pending departed voice settlements under
     // `voice_xp_lock_for` (`CHAOS-11`), plus cached guild settings for the erased member.
     crate::bot::levels::voice::evict_user_voice_state(&state, Some(guild_id), uid).await;
     state.invalidate_guild_config(guild_id);
-
-    // Best-effort lock & archive open Ask-a-Mod Discord threads closed during erasure (`CHAOS-06`).
-    crate::bot::privacy::lock_and_archive_erased_ask_mod_threads(&state, &closed_ask_mod_threads)
-        .await;
 
     // Best-effort remove active Discord `🍅 Splatted` roles without recreating DB state (`CHAOS-05`).
     crate::bot::tomato_game::clear_splatted_for_erased_guilds(&state, &splatted_guilds, uid).await;
@@ -1166,6 +1301,7 @@ pub async fn execute_admin_dsr_erasure(
     .await;
 
     Ok(Json(ExecuteDsrErasureResponse {
+        discord_cleanup_pending: outcome.discord_cleanup_pending,
         executed: true,
         dsr_id,
         summary,
@@ -1238,6 +1374,20 @@ pub struct AdminPrivacySettingsResponse {
     #[serde(flatten)]
     pub settings: PrivacySettingsRow,
     pub archive_hash_secret_configured: bool,
+    pub discord_cleanup_pending: i64,
+    pub discord_cleanup_retrying: i64,
+}
+
+async fn discord_cleanup_counts(state: &AppState, guild_id: u64) -> Result<(i64, i64), ApiError> {
+    sqlx::query_as(
+        "SELECT COUNT(*) + (SELECT COUNT(*) FROM onboarding_census_role_grants
+           WHERE guild_id = $1 AND state = 'remove'),
+         COUNT(*) FILTER (WHERE attempts > 0) FROM privacy_discord_cleanup WHERE guild_id = $1",
+    )
+    .bind(guild_id as i64)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|e| super::internal_db_error("discord_cleanup_counts", e))
 }
 
 pub async fn get_admin_privacy_settings(
@@ -1251,7 +1401,11 @@ pub async fn get_admin_privacy_settings(
     if row.public_dsr_url.is_none() {
         row.public_dsr_url = state.config.public_dsr_form_url.clone();
     }
+    let (discord_cleanup_pending, discord_cleanup_retrying) =
+        discord_cleanup_counts(&state, guild_id).await?;
     Ok(Json(AdminPrivacySettingsResponse {
+        discord_cleanup_pending,
+        discord_cleanup_retrying,
         settings: row,
         archive_hash_secret_configured: state.config.valid_privacy_archive_hash_secret().is_some(),
     }))
@@ -1321,7 +1475,11 @@ pub async fn update_admin_privacy_settings(
     )
     .await;
 
+    let (discord_cleanup_pending, discord_cleanup_retrying) =
+        discord_cleanup_counts(&state, guild_id).await?;
     Ok(Json(AdminPrivacySettingsResponse {
+        discord_cleanup_pending,
+        discord_cleanup_retrying,
         settings: updated,
         archive_hash_secret_configured: state.config.valid_privacy_archive_hash_secret().is_some(),
     }))
@@ -1398,4 +1556,63 @@ pub async fn run_admin_privacy_retention(
     .await;
 
     Ok(Json(report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn erasure_preview_is_bound_to_actor_server_and_resolved_scope() {
+        let token = db::step_up::generate_step_up_token();
+        let scope = PrivacyScope::PlatformAll;
+        let digest = preview_digest(&token, 42, Some(1), &scope).unwrap();
+        assert_ne!(digest, preview_digest(&token, 43, Some(1), &scope).unwrap());
+        assert_ne!(digest, preview_digest(&token, 42, Some(2), &scope).unwrap());
+        assert_ne!(
+            digest,
+            preview_digest("another", 42, Some(1), &scope).unwrap()
+        );
+        let mut guild = PrivacyScope::Guild {
+            guild_id: 1,
+            is_primary_guild: true,
+            tomato_scope_key: "guild:1".into(),
+            privacy_scope_key: "net:5".into(),
+            erase_tomato_scope: true,
+            erase_privacy_scope: false,
+            donation_ledger_guild_id: None,
+            has_shared_givebutter_peers: false,
+        };
+        let local = preview_digest(&token, 42, Some(1), &guild).unwrap();
+        assert_ne!(digest, local);
+        if let PrivacyScope::Guild {
+            erase_privacy_scope,
+            ..
+        } = &mut guild
+        {
+            *erase_privacy_scope = true;
+        }
+        assert_ne!(local, preview_digest(&token, 42, Some(1), &guild).unwrap());
+    }
+
+    #[test]
+    fn incomplete_csv_is_an_error_but_intentional_scope_notices_are_exported() {
+        let mut export = privacy::MemberDataExport {
+            exported_at: String::new(),
+            discord_user_id: "42".into(),
+            scope: "guild".into(),
+            sections: Default::default(),
+            warnings: vec!["A shared category was excluded".into()],
+            failed_sections: Vec::new(),
+        };
+        assert!(
+            privacy::render_member_export_csv(&export).contains("A shared category was excluded")
+        );
+        assert!(build_export_download(&export, "csv", "sample").is_ok());
+        export.failed_sections.push("member_profiles".into());
+        let err = build_export_download(&export, "csv", "sample").unwrap_err();
+        assert_eq!(err.code, Some("export_incomplete"));
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(build_export_download(&export, "json", "sample").is_ok());
+    }
 }

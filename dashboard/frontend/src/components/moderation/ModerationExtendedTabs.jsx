@@ -24,6 +24,7 @@ const APPEAL_BADGES = {
 };
 
 export function AppealsQueueTab({
+  queueState,
   appealsData,
   statusFilter,
   onStatusFilterChange,
@@ -110,7 +111,7 @@ export function AppealsQueueTab({
 
       <div className="overflow-x-auto bg-card">
         {!appealsData ? (
-          <p className="p-6 text-sm text-ink-muted">Loading appeals...</p>
+          queueState || <p className="p-6 text-sm text-ink-muted">Loading appeals...</p>
         ) : appealsData.appeals.length === 0 ? (
           <p className="p-8 text-center text-sm text-ink-muted">
             No moderation appeals match this filter.
@@ -437,7 +438,14 @@ export function TempBansTab({ tempBans, onOpenDossier, onInspectCase, onLifted }
                       </button>
                     )}
                   </td>
-                  <td className="py-3 px-4 text-xs text-ink-secondary max-w-md">{tb.reason}</td>
+                  <td className="py-3 px-4 text-xs text-ink-secondary max-w-md">
+                    {tb.confirmation_pending && (
+                      <p className="mb-1 font-semibold text-ochre-ink">
+                        Awaiting verification. Check the current ban in Discord before taking action.
+                      </p>
+                    )}
+                    {tb.reason}
+                  </td>
                   <td className="py-3 px-4 text-xs text-ink-muted whitespace-nowrap">
                     {tb.moderator_name}
                   </td>
@@ -450,7 +458,7 @@ export function TempBansTab({ tempBans, onOpenDossier, onInspectCase, onLifted }
                   <td className="py-3 px-4 text-right whitespace-nowrap">
                     <button
                       type="button"
-                      disabled={Boolean(busyId)}
+                      disabled={Boolean(busyId) || tb.confirmation_pending}
                       onClick={() => setLiftTarget(tb)}
                       className="wlm-pressable rounded-lg bg-sage-fill disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-on-accent"
                     >
@@ -487,7 +495,7 @@ const EMPTY_TEMPLATE = {
   default_duration_minutes: '',
 };
 
-export function TemplatesTab({ templates, onChanged }) {
+export function TemplatesTab({ templates, onChanged, queueState }) {
   const toast = useToast();
   const [form, setForm] = useState(EMPTY_TEMPLATE);
   const [busy, setBusy] = useState(false);
@@ -662,7 +670,7 @@ export function TemplatesTab({ templates, onChanged }) {
         </form>
 
         <div className="lg:col-span-3 divide-y divide-line bg-card">
-          {(templates || []).length === 0 ? (
+          {queueState ? queueState : (templates || []).length === 0 ? (
             <p className="p-8 text-center text-sm text-ink-muted">
               No reason templates saved yet. Create reusable templates to keep warnings, timeouts, and bans consistent across staff.
             </p>

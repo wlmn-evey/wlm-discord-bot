@@ -654,3 +654,91 @@ async fn hardening_coi_self_void_non_disciplinary_and_temp_ban_retry_backoff() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn pending_temp_ban_preserves_its_marker_and_expiry_until_confirmed_or_rejected() {
+    use db::moderation_cases::*;
+    let pool = test_pool().await;
+    for (uid, channel, confirmed) in [(MEMBER_A, None, true), (MEMBER_B, Some(1234), false)] {
+        let staged = prepare_temp_ban(
+            &pool,
+            GUILD_ID,
+            uid,
+            channel,
+            MOD_ONE,
+            "Test\u{200b} reason",
+            "Audit reason",
+            120,
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged.reason, "Test reason");
+        assert!(matches!(
+            prepare_temp_ban(
+                &pool,
+                GUILD_ID,
+                uid,
+                channel,
+                MOD_ONE,
+                "Duplicate",
+                "Duplicate",
+                120
+            )
+            .await,
+            Err(ModCaseError::Conflict(_))
+        ));
+        let timer = get_active_temp_ban(&pool, GUILD_ID, uid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(timer.case_id, Some(staged.case_id));
+        assert_eq!(timer.id, staged.timer_id);
+        let initial: (String, i64) =
+            sqlx::query_as("SELECT action,severity_weight FROM moderation_logs WHERE id=$1")
+                .bind(staged.case_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(initial, ("tempban_pending".to_owned(), 0));
+        // Simulate a lost acknowledgement and worker restart.
+        sqlx::query("UPDATE temp_bans SET created_at='2020-01-01T00:00:00Z', expires_at='2020-01-01T00:05:00Z' WHERE id=$1")
+            .bind(timer.id).execute(&pool).await.unwrap();
+        let retry = list_pending_temp_bans(&pool, GUILD_ID).await.unwrap();
+        assert!(retry.iter().any(|row| row.case_id == Some(staged.case_id)));
+        assert!(
+            !finish_pending_temp_ban(&pool, GUILD_ID, timer.id, staged.case_id + 1, confirmed)
+                .await
+                .unwrap()
+        );
+        assert!(
+            finish_pending_temp_ban(&pool, GUILD_ID, timer.id, staged.case_id, confirmed)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !finish_pending_temp_ban(&pool, GUILD_ID, timer.id, staged.case_id, !confirmed)
+                .await
+                .unwrap()
+        );
+        let due = list_due_temp_bans(&pool, GUILD_ID).await.unwrap();
+        assert_eq!(
+            due.iter()
+                .any(|d| d.id == staged.timer_id && d.case_id == Some(staged.case_id)),
+            confirmed
+        );
+        let final_case: (String, i64) =
+            sqlx::query_as("SELECT action,severity_weight FROM moderation_logs WHERE id=$1")
+                .bind(staged.case_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            final_case,
+            if confirmed {
+                ("tempban".into(), 5)
+            } else {
+                ("tempban_unconfirmed".into(), 0)
+            }
+        );
+    }
+}

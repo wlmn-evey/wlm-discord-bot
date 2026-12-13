@@ -616,6 +616,17 @@ async fn process_graduation_queue_once(
             continue;
         };
 
+        // A queued run may outlive the configuration snapshot that started it.
+        // Leave the queue intact so graduation can resume after rehearsal ends.
+        match db::rehearsal::guild_is_rehearsing(&state.pool, guild_id_raw).await {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(err) => {
+                warn!(guild_id = guild_id_raw, error = %err, "Cannot verify rehearsal mode for queued graduation");
+                return;
+            }
+        }
+
         match http
             .remove_member_role(
                 guild_id,

@@ -115,10 +115,25 @@ describe('apiFetch guild scoping, AbortSignal, and ApiError parsing', () => {
       resolvedPath: '/api/member/portal?tab=xp&guild_id=222222222222222222',
       headerGuildId: '222222222222222222',
     });
-    expect(resolveApiPath('/api/member/portal', { guildId: 'bad-id' })).toEqual({
-      resolvedPath: '/api/member/portal',
-      headerGuildId: null,
-    });
+    expect(() => resolveApiPath('/api/member/portal', { guildId: 'bad-id' })).toThrow(ApiError);
+  });
+
+  it('never falls back to the primary server for malformed or conflicting portal selectors', async () => {
+    setActiveGuildId('111111111111111111');
+    for (const path of ['/api/member/privacy/delete', '/api/public/privacy/request']) {
+      for (const id of ['', 'bad-id', '000000000000000000', '9223372036854775808', Number.MAX_SAFE_INTEGER + 1]) {
+        await expect(apiFetch(path, { method: 'POST', guildId: id }))
+          .rejects.toMatchObject({ code: 'invalid_guild_scope' });
+      }
+      for (const query of ['guild_id=', 'guild_id=bad', 'guild_id=111111111111111111&guild_id=222222222222222222']) {
+        await expect(apiFetch(`${path}?${query}`, { method: 'POST' }))
+          .rejects.toMatchObject({ code: 'invalid_guild_scope' });
+      }
+      await expect(apiFetch(`${path}?guild_id=111111111111111111`, { guildId: '222222222222222222' }))
+        .rejects.toMatchObject({ code: 'invalid_guild_scope' });
+      expect(resolveApiPath(path)).toEqual({ resolvedPath: path, headerGuildId: null });
+    }
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
   it('builds guild-scoped routes and query strings via guildPath and withGuildQuery', () => {
@@ -396,7 +411,7 @@ describe('apiFetch guild scoping, AbortSignal, and ApiError parsing', () => {
       const membersFilename = await apiDownload('/api/members/directory.csv?limit=50', {
         filenameFallback: 'members.csv',
       });
-      expect(membersFilename).toBe('northwind-makers-members-sandbox.csv');
+      expect(membersFilename).toBe('northwind-makers-members-sandbox-partial.csv');
 
       const auditMeta = await apiDownload('/api/audit-log/export.csv', {
         filenameFallback: 'audit.csv',

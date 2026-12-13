@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import ConfirmDialog from '../ConfirmDialog';
 
-function BulkRoleModal({ open, selectedCount, roles, busy, onConfirm, onCancel }) {
+function BulkRoleModal({ open, selectedCount, roles, failures = [], busy, onConfirm, onCancel }) {
   const [mode, setMode] = useState('add');
   const [roleId, setRoleId] = useState('');
   const [reason, setReason] = useState('');
@@ -40,6 +40,16 @@ function BulkRoleModal({ open, selectedCount, roles, busy, onConfirm, onCancel }
       onCancel={onCancel}
     >
       <div className="space-y-3">
+        {failures.length > 0 && (
+          <div role="alert" className="wlm-inset p-3 text-sm">
+            <p>These members remain selected for retry.</p>
+            <ul className="list-disc pl-5">
+              {failures.map(({ user_id, name, error }) => (
+                <li key={user_id}>{name ? `${name} (${user_id})` : user_id} — {error}</li>
+              ))}
+            </ul>
+          </div>
+        )}
         {tooMany && (
           <div className="rounded-xl bg-clay-bg border border-clay-border p-3 text-xs text-clay-ink">
             Bulk role updates support up to 25 members at a time. Please unselect a few members

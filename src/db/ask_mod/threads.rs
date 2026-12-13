@@ -18,7 +18,7 @@ macro_rules! inquiry_select_sql {
             "staff_alert_channel_id, staff_alert_message_id, ",
             "claimed_by, claimed_at, closed_by, closed_at, close_summary, internal_note, ",
             "message_count, last_message_at, last_message_by, last_staff_reply_at, ",
-            "sla_reminded_at, created_at, updated_at ",
+            "sla_delivery_status, sla_reminded_at, created_at, updated_at ",
             "FROM ask_mod_threads ",
             $suffix
         )
@@ -164,6 +164,16 @@ pub async fn get_inquiry_by_thread(
     Ok(row)
 }
 
+pub async fn is_inquiry_thread(pool: &PgPool, guild_id: u64, thread_id: u64) -> AskModResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM ask_mod_threads WHERE guild_id = $1 AND thread_id = $2)",
+    )
+    .bind(guild_id as i64)
+    .bind(thread_id as i64)
+    .fetch_one(pool)
+    .await?)
+}
+
 macro_rules! awaiting_staff_sql {
     () => {
         "(last_staff_reply_at IS NULL \
@@ -225,6 +235,8 @@ pub async fn create_inquiry(
     }
 
     let mut tx = pool.begin().await?;
+
+    crate::db::privacy::erasure::lock_member_privacy(&mut tx, new.author_id).await?;
 
     // Serialize inquiry creation per (guild, author) so concurrent requests cannot bypass limits.
     sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
@@ -467,6 +479,7 @@ pub async fn claim_inquiry(
     guild_id: u64,
     inquiry_id: i64,
     staff_id: Option<u64>,
+    expected_owner: Option<u64>,
 ) -> AskModResult<AskModThreadRow> {
     let mut tx = pool.begin().await?;
     let existing: AskModThreadRow = sqlx::query_as(inquiry_select_sql!(
@@ -484,6 +497,12 @@ pub async fn claim_inquiry(
         ));
     }
 
+    if existing.claimed_by != expected_owner.map(|id| id as i64) {
+        return Err(AskModError::Conflict(
+            "The assignment changed. Refresh this inquiry before changing its owner.".to_string(),
+        ));
+    }
+
     let updated: Option<AskModThreadRow> = match staff_id {
         Some(uid) => {
             sqlx::query_as(concat!(
@@ -498,7 +517,7 @@ pub async fn claim_inquiry(
                 "staff_alert_channel_id, staff_alert_message_id, ",
                 "claimed_by, claimed_at, closed_by, closed_at, close_summary, internal_note, ",
                 "message_count, last_message_at, last_message_by, last_staff_reply_at, ",
-                "sla_reminded_at, created_at, updated_at"
+                "sla_delivery_status, sla_reminded_at, created_at, updated_at"
             ))
             .bind(uid as i64)
             .bind(guild_id as i64)
@@ -519,7 +538,7 @@ pub async fn claim_inquiry(
                 "staff_alert_channel_id, staff_alert_message_id, ",
                 "claimed_by, claimed_at, closed_by, closed_at, close_summary, internal_note, ",
                 "message_count, last_message_at, last_message_by, last_staff_reply_at, ",
-                "sla_reminded_at, created_at, updated_at"
+                "sla_delivery_status, sla_reminded_at, created_at, updated_at"
             ))
             .bind(guild_id as i64)
             .bind(inquiry_id)
@@ -579,7 +598,7 @@ pub async fn close_inquiry(
         "staff_alert_channel_id, staff_alert_message_id, ",
         "claimed_by, claimed_at, closed_by, closed_at, close_summary, internal_note, ",
         "message_count, last_message_at, last_message_by, last_staff_reply_at, ",
-        "sla_reminded_at, created_at, updated_at"
+        "sla_delivery_status, sla_reminded_at, created_at, updated_at"
     ))
     .bind(next_status)
     .bind(actor_id as i64)
@@ -636,7 +655,7 @@ pub async fn reopen_inquiry(
         "    closed_by = NULL, ",
         "    closed_at = NULL, ",
         "    close_summary = NULL, ",
-        "    sla_reminded_at = NULL, ",
+        "    sla_reminded_at = NULL, sla_attempted_at = NULL, sla_retry_at = NULL, sla_delivery_status = 'pending', ",
         "    updated_at = utc_now_iso() ",
         "WHERE guild_id = $2 AND id = $3 AND status IN ('resolved', 'closed') ",
         "RETURNING id, guild_id, author_id, topic, subject, initial_message, status, ",
@@ -644,7 +663,7 @@ pub async fn reopen_inquiry(
         "staff_alert_channel_id, staff_alert_message_id, ",
         "claimed_by, claimed_at, closed_by, closed_at, close_summary, internal_note, ",
         "message_count, last_message_at, last_message_by, last_staff_reply_at, ",
-        "sla_reminded_at, created_at, updated_at"
+        "sla_delivery_status, sla_reminded_at, created_at, updated_at"
     ))
     .bind(next_status)
     .bind(guild_id as i64)
@@ -681,7 +700,7 @@ pub async fn update_internal_note(
         "staff_alert_channel_id, staff_alert_message_id, ",
         "claimed_by, claimed_at, closed_by, closed_at, close_summary, internal_note, ",
         "message_count, last_message_at, last_message_by, last_staff_reply_at, ",
-        "sla_reminded_at, created_at, updated_at"
+        "sla_delivery_status, sla_reminded_at, created_at, updated_at"
     ))
     .bind(clean_note.as_deref())
     .bind(guild_id as i64)
@@ -743,6 +762,26 @@ pub async fn record_message(
     pool: &PgPool,
     msg: &NewAskModMessage<'_>,
 ) -> AskModResult<Option<AskModMessageRow>> {
+    // Only retry the idempotent DB leg of an already delivered Discord message.
+    // The unique Discord ID prevents duplicate transcript rows and count bumps
+    // even if a COMMIT acknowledgement was lost.
+    if msg.discord_message_id.is_some() {
+        for delay_ms in [50, 200] {
+            match record_message_once(pool, msg).await {
+                Err(AskModError::Database(_)) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+    record_message_once(pool, msg).await
+}
+
+async fn record_message_once(
+    pool: &PgPool,
+    msg: &NewAskModMessage<'_>,
+) -> AskModResult<Option<AskModMessageRow>> {
     let clean_content = truncate_chars(msg.content.trim(), REPLY_MAX_LEN.max(MESSAGE_MAX_LEN));
     if clean_content.is_empty() && msg.attachments.is_empty() {
         return Ok(None);
@@ -758,9 +797,14 @@ pub async fn record_message(
 
     let mut tx = pool.begin().await?;
 
-    // Guard against post-erasure PII re-ingestion on closed or GDPR-erased (`author_id == 0`) threads (`CHAOS-06`).
+    // Erasing a contributor in another member's thread must also observe the
+    // contributor's in-flight transcript writes.
+    crate::db::privacy::erasure::lock_member_privacy(&mut tx, msg.author_id).await?;
+
+    // Serialize concurrent writers up front. Two FOR SHARE readers upgrading
+    // to a parent UPDATE after inserting different messages could deadlock.
     let parent: Option<(i64, String)> = sqlx::query_as(
-        "SELECT author_id, status FROM ask_mod_threads WHERE guild_id = $1 AND id = $2 FOR SHARE",
+        "SELECT author_id, status FROM ask_mod_threads WHERE guild_id = $1 AND id = $2 FOR NO KEY UPDATE",
     )
     .bind(msg.guild_id as i64)
     .bind(msg.inquiry_id)
@@ -841,6 +885,7 @@ pub async fn update_recorded_message(
             edited_at = utc_now_iso()
         WHERE guild_id = $2
           AND discord_message_id = $3
+          AND author_id > 0
           AND deleted_at IS NULL
           AND EXISTS (
               SELECT 1 FROM ask_mod_threads t
@@ -871,7 +916,9 @@ pub async fn mark_recorded_messages_deleted(
     let res = sqlx::query(
         r#"
         UPDATE ask_mod_messages
-        SET deleted_at = utc_now_iso()
+        SET deleted_at = utc_now_iso(),
+            content = '[redacted]', attachments_json = '[]',
+            author_id = 0, author_name = '[deleted]'
         WHERE guild_id = $1
           AND discord_message_id = ANY($2)
           AND deleted_at IS NULL
@@ -955,7 +1002,7 @@ pub async fn list_sla_overdue_unclaimed_threads(
         "WHERE guild_id = $1 \
            AND status = 'open' \
            AND claimed_by IS NULL \
-           AND sla_reminded_at IS NULL \
+           AND sla_delivery_status IN ('pending','failed') AND (sla_retry_at IS NULL OR sla_retry_at <= now()) \
            AND author_id > 0 \
            AND created_at <= $2 \
          ORDER BY created_at ASC, id ASC \
@@ -970,7 +1017,7 @@ pub async fn list_sla_overdue_unclaimed_threads(
 
 /// Atomically claim the single-fire SLA reminder slot for an open, unclaimed, unreminded
 /// Ask a Mod thread row (`ask_mod_threads.id`). Returns `true` only when this call won
-/// the atomic transition from `sla_reminded_at IS NULL` to `now_iso`.
+/// exclusive right to attempt delivery. A crash leaves its delivery unconfirmed.
 pub async fn claim_sla_reminder(
     pool: &PgPool,
     guild_id: u64,
@@ -980,13 +1027,14 @@ pub async fn claim_sla_reminder(
     let res = sqlx::query(
         r#"
         UPDATE ask_mod_threads
-        SET sla_reminded_at = $1,
+        SET sla_attempted_at = $1, sla_delivery_status = 'unconfirmed', sla_retry_at = NULL,
             updated_at = utc_now_iso()
         WHERE guild_id = $2
           AND id = $3
           AND status = 'open'
           AND claimed_by IS NULL
-          AND sla_reminded_at IS NULL
+          AND sla_delivery_status IN ('pending', 'failed')
+          AND (sla_retry_at IS NULL OR sla_retry_at <= now())
           AND author_id > 0
         "#,
     )
@@ -998,30 +1046,30 @@ pub async fn claim_sla_reminder(
     Ok(res.rows_affected() == 1)
 }
 
-/// Release a previously claimed SLA reminder slot ONLY if `sla_reminded_at` still equals
-/// `claimed_at_iso`. Intended exclusively for explicit transient pre-delivery Discord HTTP
-/// rejections (such as HTTP 429 or 5xx) so the next sweep retries without losing the alert.
-pub async fn release_sla_reminder(
+/// Finish only this delivery attempt. Confirmed rejections are retried after a short
+/// backoff. Ambiguous transport failures retain the unconfirmed reservation.
+pub async fn finish_sla_reminder(
     pool: &PgPool,
     guild_id: u64,
     thread_id: i64,
     claimed_at_iso: &str,
+    delivered: bool,
 ) -> AskModResult<bool> {
     let res = sqlx::query(
         r#"
         UPDATE ask_mod_threads
-        SET sla_reminded_at = NULL,
+        SET sla_delivery_status = CASE WHEN $4 THEN 'sent' ELSE 'failed' END,
+            sla_reminded_at = CASE WHEN $4 THEN utc_now_iso() ELSE NULL END,
+            sla_retry_at = CASE WHEN $4 THEN NULL ELSE now() + interval '5 minutes' END,
             updated_at = utc_now_iso()
-        WHERE guild_id = $1
-          AND id = $2
-          AND status = 'open'
-          AND claimed_by IS NULL
-          AND sla_reminded_at = $3
+        WHERE guild_id = $1 AND id = $2
+          AND sla_attempted_at = $3 AND sla_delivery_status = 'unconfirmed'
         "#,
     )
     .bind(guild_id as i64)
     .bind(thread_id)
     .bind(claimed_at_iso)
+    .bind(delivered)
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)

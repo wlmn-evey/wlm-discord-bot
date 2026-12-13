@@ -343,7 +343,10 @@ pub async fn guild_exists(pool: &PgPool, guild_id: u64) -> sqlx::Result<bool> {
     Ok(found.is_some())
 }
 
-pub async fn mark_setup_completed(pool: &PgPool, guild_id: u64) -> sqlx::Result<()> {
+pub async fn mark_setup_completed(
+    executor: impl sqlx::PgExecutor<'_>,
+    guild_id: u64,
+) -> sqlx::Result<()> {
     sqlx::query(
         r#"
         INSERT INTO guilds (guild_id, is_active, setup_completed_at, updated_at)
@@ -354,7 +357,7 @@ pub async fn mark_setup_completed(pool: &PgPool, guild_id: u64) -> sqlx::Result<
         "#,
     )
     .bind(guild_id as i64)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -515,6 +518,8 @@ pub async fn set_primary_guild(pool: &PgPool, guild_id: u64) -> sqlx::Result<()>
                 masked_email = COALESCE(src.masked_email, dst.masked_email),
                 amount_cents = GREATEST(dst.amount_cents, src.amount_cents),
                 refunded_cents = GREATEST(dst.refunded_cents, src.refunded_cents),
+                refund_delta_evidence = dst.refund_delta_evidence || src.refund_delta_evidence,
+                legacy_refund_review_cents = NULL,
                 status = CASE WHEN src.updated_at > dst.updated_at THEN src.status ELSE dst.status END,
                 refunded_at = COALESCE(dst.refunded_at, src.refunded_at),
                 updated_at = GREATEST(dst.updated_at, src.updated_at)
@@ -548,7 +553,7 @@ pub async fn set_primary_guild(pool: &PgPool, guild_id: u64) -> sqlx::Result<()>
         .await?;
 
         sqlx::query(
-            "UPDATE donation_records SET guild_id = $2, updated_at = utc_now_iso() WHERE guild_id = $1",
+            "UPDATE donation_records SET guild_id = $2, legacy_refund_review_cents = NULL, updated_at = utc_now_iso() WHERE guild_id = $1",
         )
         .bind(src_gid)
         .bind(target_gid)

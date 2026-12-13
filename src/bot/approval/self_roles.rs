@@ -388,14 +388,14 @@ pub async fn post_roles_panel(
     guild_name: &str,
     title: Option<&str>,
     description: Option<&str>,
-) -> Result<(), BotError> {
+) -> Result<serenity::model::channel::Message, BotError> {
     let groups = self_roles::list_groups_with_options(pool, guild_id, true).await?;
     let card = build_roles_panel_v2(guild_id, guild_name, title, description, &groups);
-    channel_id
+    let message = channel_id
         .widen()
         .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
         .await?;
-    Ok(())
+    Ok(message)
 }
 
 /// Parse a stored emoji string into a valid Discord `ReactionType`, supporting both standard
@@ -686,7 +686,7 @@ pub async fn setup_roles_panel(
     )
     .await
     {
-        Ok(()) => {
+        Ok(_) => {
             let _ = db::admin_audit::record(
                 &state.pool,
                 audit_entry(

@@ -36,6 +36,21 @@ const ADMIN_UID: u64 = 1_510_000_000_000_000_901;
 const MOD_UID: u64 = 1_510_000_000_000_000_902;
 const MEMBER_UID: u64 = 1_510_000_000_000_000_903;
 
+#[tokio::test]
+async fn failed_guild_config_read_keeps_live_actions_paused() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/rehearsal_test")
+        .unwrap();
+    pool.close().await;
+    let state = AppState::new(
+        pool,
+        AppConfig::from_map(&HashMap::new()),
+        vec![],
+        CancellationToken::new(),
+    );
+    assert!(state.guild_config(GUILD_A).await.rehearsal_mode);
+}
+
 async fn create_admin_cookie(
     state: &AppState,
     session_id: &str,
@@ -111,6 +126,46 @@ async fn send_json(
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let json: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
     (status, json)
+}
+
+async fn reviewed_payload(
+    router: &axum::Router,
+    cookie: &str,
+    gid: u64,
+    mut payload: Value,
+) -> Value {
+    let (status, plan) = send_json(
+        router,
+        Method::GET,
+        "/api/rehearsal/status",
+        Some(cookie),
+        Some(gid),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert!(plan["review_version"].is_string());
+    payload["review_version"] = plan["review_version"].clone();
+    payload["acknowledge_sweep_warnings"] = json!(true);
+    payload
+}
+
+async fn review_and_apply(
+    router: &axum::Router,
+    cookie: &str,
+    gid: u64,
+    payload: Value,
+) -> (StatusCode, Value) {
+    let reviewed = reviewed_payload(router, cookie, gid, payload).await;
+    send_json(
+        router,
+        Method::POST,
+        "/api/rehearsal/go-live",
+        Some(cookie),
+        Some(gid),
+        Some(reviewed),
+    )
+    .await
 }
 
 fn mock_member_with_joined(
@@ -231,10 +286,13 @@ async fn backup_tables_retention_and_gdpr_erasure_export_cover_rehearsal_tables(
     .await
     .unwrap();
 
-    let pruned = db::rehearsal::prune_shadow_events_for_guild(&pool, GUILD_A)
+    let cleanup = db::privacy::run_retention_cleanup(&pool, GUILD_A, None)
         .await
         .unwrap();
-    assert_eq!(pruned, 1, "events older than 14 days must be pruned");
+    assert_eq!(
+        cleanup.rehearsal_events_pruned, 1,
+        "the daily sweep must trim an idle guild"
+    );
 
     // GDPR Export (scoped to Guild A) includes Guild A's shadow event & staged action and excludes Guild B's.
     let scope_a = PrivacyScope::for_guild(&pool, GUILD_A).await.unwrap();
@@ -391,6 +449,8 @@ async fn rehearsal_mode_rbac_toggle_propagation_config_staged_placeholders_and_s
     }
 
     // 2. Enable Rehearsal Mode via guild-scoped route `/api/guilds/{guild_id}/rehearsal/mode`.
+    let previous_config = state.guild_config(GUILD_A).await;
+    assert!(!previous_config.rehearsal_mode);
     let (st_on, on_body) = send_json(
         &router,
         Method::PUT,
@@ -405,6 +465,56 @@ async fn rehearsal_mode_rbac_toggle_propagation_config_staged_placeholders_and_s
     assert_eq!(on_body["rehearsal_mode"], true);
     assert!(on_body["rehearsal_started_at"].as_str().is_some());
     assert!(on_body["warning"].is_null());
+
+    // Another instance may still have the old value cached after rehearsal starts.
+    state
+        .guild_config_cache
+        .insert(GUILD_A, (std::time::Instant::now(), previous_config));
+    for action in ["kick", "ban"] {
+        let (status, body) = send_json(
+            &router,
+            Method::POST,
+            &format!("/api/members/{MEMBER_UID}/{action}"),
+            Some(&admin_cookie),
+            Some(GUILD_A),
+            Some(json!({"reason":"test", "dm_user":true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{action}: {body}");
+        assert_eq!(body["code"], "live_member_actions_paused");
+    }
+    for (path, payload) in [
+        (format!("/api/members/{MEMBER_UID}/approve"), json!({})),
+        (
+            format!("/api/welcome-wagon/graduate/{MEMBER_UID}"),
+            json!({}),
+        ),
+        (
+            format!("/api/welcome-wagon/ungraduate/{MEMBER_UID}"),
+            json!({}),
+        ),
+        (
+            "/api/welcome-wagon/graduate/batch".into(),
+            json!({"user_ids":[MEMBER_UID.to_string()]}),
+        ),
+        (
+            "/api/onboarding/grandfather".into(),
+            json!({"mode":"grant_member_role"}),
+        ),
+    ] {
+        let (status, body) = send_json(
+            &router,
+            Method::POST,
+            &path,
+            Some(&admin_cookie),
+            Some(GUILD_A),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}: {body}");
+        assert_eq!(body["code"], "live_member_actions_paused");
+    }
+    state.invalidate_guild_config(GUILD_A);
 
     // 3. Verify propagation on GET /api/auth/guilds, GET /api/guild/metadata, GET /api/config, and GET /api/onboarding/discovery.
     let (st_guilds, guilds_body) = send_json(
@@ -992,6 +1102,18 @@ async fn live_mock_rehearsal_staging_simulators_zero_writes_and_dependency_order
         "expected staged role label in permission summary: {perm_bullets:?}"
     );
 
+    let (missing, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/rehearsal/staged",
+        Some(&admin_cookie),
+        Some(gid),
+        Some(json!({"action_type":"post_panel","purpose":"waiting_room",
+            "payload":{"channel_id":"123456789012345678"}})),
+    )
+    .await;
+    assert_eq!(missing, StatusCode::BAD_REQUEST);
+
     let (st_panel, panel_body) = send_json(
         &router,
         Method::POST,
@@ -1233,22 +1355,134 @@ async fn live_mock_rehearsal_staging_simulators_zero_writes_and_dependency_order
         "Rehearsal staging & simulation MUST perform zero Discord writes, got: {pre_golive_mutations:?}"
     );
 
-    // ── D. Dependency-Ordered Go-Live Execution ───────────────────────────────
+    // Two dashboard requests cannot dispatch the same set of Discord actions.
+    let lock = db::rehearsal::try_lock_plan(&pool, gid)
+        .await
+        .unwrap()
+        .unwrap();
+    let (busy, _) =
+        review_and_apply(&router, &admin_cookie, gid, json!({"apply_staged":true})).await;
+    assert_eq!(busy, StatusCode::CONFLICT);
+    drop(lock);
 
-    let (st_gl, gl_body) = send_json(
+    // A public channel appeared under the staged name after preview. No settings or
+    // Discord messages may target it. A failed step stays visible and blocks cutover.
+    let stale_plan =
+        reviewed_payload(&router, &admin_cookie, gid, json!({"apply_staged":true})).await;
+    let collision = "stg_private_collision";
+    db::rehearsal::create_staged_action(
+        &pool,
+        &db::rehearsal::NewStagedAction {
+            id: collision,
+            guild_id: gid,
+            action_type: "create_channel",
+            purpose: "mod_log",
+            setting_key: Some("mod_log_channel_id"),
+            display_name: "general",
+            payload: &json!({"name":"general", "kind":"text","privacy_preset":"staff_only"}),
+            preview_summary: "Staff log",
+            permission_summary: &[],
+            created_by: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    // No step may run under a stale review, including an implicit apply-all.
+    for payload in [stale_plan, json!({})] {
+        let (status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/rehearsal/go-live",
+            Some(&admin_cookie),
+            Some(gid),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    assert!(
+        !mock
+            .recorded_requests()
+            .iter()
+            .any(|r| matches!(r.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE"))
+    );
+    let single_step = json!({"apply_staged":true, "staged_ids":[collision],
+        "disable_rehearsal_mode":false,"complete_setup":false,"run_instant_cutoff":false});
+    let (status, result) = review_and_apply(&router, &admin_cookie, gid, single_step.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["failed_count"], 1);
+    assert!(
+        result["steps"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("privacy")
+    );
+    let (status, plan) = send_json(
         &router,
-        Method::POST,
-        "/api/rehearsal/go-live",
+        Method::GET,
+        "/api/rehearsal/status",
         Some(&admin_cookie),
         Some(gid),
-        Some(json!({
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        plan["staged_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == collision && row["status"] == "failed")
+    );
+    let (status, _) = review_and_apply(
+        &router,
+        &admin_cookie,
+        gid,
+        json!({"apply_staged":false,"disable_rehearsal_mode":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // A crash after the durable claim leaves uncertain Discord delivery. Even with a
+    // released plan lock, the next run must not dispatch the action a second time.
+    assert!(
+        db::rehearsal::claim_staged_action(&pool, gid, collision)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::rehearsal::claim_staged_action(&pool, gid, collision)
+            .await
+            .unwrap()
+    );
+    let (status, _) = review_and_apply(&router, &admin_cookie, gid, single_step).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (removed, _) = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/rehearsal/staged/{collision}"),
+        Some(&admin_cookie),
+        Some(gid),
+        None,
+    )
+    .await;
+    assert_eq!(removed, StatusCode::OK);
+
+    // ── D. Dependency-Ordered Go-Live Execution ───────────────────────────────
+
+    let (st_gl, gl_body) = review_and_apply(
+        &router,
+        &admin_cookie,
+        gid,
+        json!({
             "apply_staged": true,
             "run_instant_cutoff": true,
             "member_role_id": role_member.to_string(),
             "unapproved_role_id": role_syn,
             "disable_rehearsal_mode": true,
             "complete_setup": true
-        })),
+        }),
     )
     .await;
     assert_eq!(st_gl, StatusCode::OK, "body={gl_body}");
@@ -1286,6 +1520,16 @@ async fn live_mock_rehearsal_staging_simulators_zero_writes_and_dependency_order
     assert_eq!(steps[4]["action_type"], "post_panel");
     assert_eq!(steps[4]["status"], "applied");
     assert_eq!(steps[4]["resource_id"], created_wr_ch_id);
+    let recorded_message: String = sqlx::query_scalar(
+        "SELECT panel_message_id FROM rehearsal_staged_actions WHERE guild_id=$1 AND id=$2",
+    )
+    .bind(gid as i64)
+    .bind(steps[4]["id"].as_str().unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(steps[4]["panel_message_id"], recorded_message);
+    assert_ne!(recorded_message, created_wr_ch_id);
 
     // Inspect the actual Discord POST /channels payload for `#waiting-room` to prove
     // `staged:<cat>` and `staged:<role>` were rewritten to their newly created real snowflakes!
@@ -1337,6 +1581,97 @@ async fn live_mock_rehearsal_staging_simulators_zero_writes_and_dependency_order
         Some(created_waiting_role_id)
     );
     assert_eq!(final_cfg.approval_member_role_id, Some(role_member));
+    // Persist the Discord role before binding its setting. A failed database write
+    // may be retried even when the plan explicitly allows duplicate role names.
+    let retry_id = "stg_binding_retry";
+    db::rehearsal::create_staged_action(
+        &pool,
+        &db::rehearsal::NewStagedAction {
+            id: retry_id,
+            guild_id: gid,
+            action_type: "create_role",
+            purpose: "welcome_new_in_town",
+            setting_key: Some("welcome_new_in_town_role_id"),
+            display_name: "Retry role",
+            payload: &json!({"name":"Retry role", "allow_duplicate":true}),
+            preview_summary: "Bind newcomer role",
+            permission_summary: &[],
+            created_by: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "ALTER TABLE guild_settings ADD CONSTRAINT test_reject_binding
+        CHECK (welcome_new_in_town_role_id IS NULL) NOT VALID",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let request = json!({"apply_staged":true, "staged_ids":[retry_id],
+        "disable_rehearsal_mode":false,"complete_setup":false,"run_instant_cutoff":false});
+    let (status, first) = review_and_apply(&router, &admin_cookie, gid, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["steps"][0]["status"], "failed", "{first}");
+    let created = first["steps"][0]["resource_id"].as_str().unwrap();
+    sqlx::query("ALTER TABLE guild_settings DROP CONSTRAINT test_reject_binding")
+        .execute(&pool)
+        .await
+        .unwrap();
+    mock.clear_requests();
+    let (status, second) = review_and_apply(&router, &admin_cookie, gid, request).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["ok"], true, "{second}");
+    assert_eq!(second["steps"][0]["resource_id"], created);
+    assert!(
+        !mock
+            .recorded_requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.path.ends_with("/roles"))
+    );
+
+    // A successful panel delivery with an unavailable final checkpoint must never replay.
+    let panel_id = "stg_panel_checkpoint";
+    db::rehearsal::create_staged_action(
+        &pool,
+        &db::rehearsal::NewStagedAction {
+            id: panel_id,
+            guild_id: gid,
+            action_type: "post_panel",
+            purpose: "waiting_room",
+            setting_key: None,
+            display_name: "Waiting room message",
+            payload: &json!({"channel_id":wr_syn}),
+            preview_summary: "Post waiting room panel",
+            permission_summary: &[],
+            created_by: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "ALTER TABLE rehearsal_staged_actions ADD CONSTRAINT test_incomplete_panel
+        CHECK (id <> 'stg_panel_checkpoint' OR status <> 'applied')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let request = json!({"apply_staged":true, "staged_ids":[panel_id],
+        "disable_rehearsal_mode":false,"complete_setup":false,"run_instant_cutoff":false});
+    mock.clear_requests();
+    let (status, body) = review_and_apply(&router, &admin_cookie, gid, request.clone()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let (status, body) = review_and_apply(&router, &admin_cookie, gid, request).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        mock.recorded_requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path.ends_with("/messages"))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1845,19 +2180,17 @@ async fn rehearsal_private_category_staging_cutoff_clearing_welcome_days_and_sta
 
     // ── #6 (BE) Go Live: private staff_only category preserves private overwrites in Discord POST ──
     mock.clear_requests();
-    let (st_gl, gl_body) = send_json(
+    let (st_gl, gl_body) = review_and_apply(
         &router,
-        Method::POST,
-        "/api/rehearsal/go-live",
-        Some(&admin_cookie),
-        Some(gid),
-        Some(json!({
+        &admin_cookie,
+        gid,
+        json!({
             "apply_staged": true,
             "staged_ids": [private_cat_id],
             "run_instant_cutoff": false,
             "disable_rehearsal_mode": false,
             "complete_setup": false
-        })),
+        }),
     )
     .await;
     assert_eq!(st_gl, StatusCode::OK, "body={gl_body}");

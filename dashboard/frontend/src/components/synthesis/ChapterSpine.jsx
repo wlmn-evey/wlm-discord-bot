@@ -31,6 +31,7 @@ export function ChapterSpine({
       {/* Mobile & Tablet Sticky Horizontal Section Bar */}
       <nav
         aria-label="Page sections"
+        data-section-bar=""
         className={`lg:hidden sticky top-0 z-20 bg-rail/95 backdrop-blur-xs border-b border-line px-3 py-2.5 ${className}`}
       >
         <div className="flex items-center gap-1.5 overflow-x-auto wlm-no-scrollbar">

@@ -758,6 +758,16 @@ pub async fn run_pronoun_enforcement_once(
         let already_had_unapproved = live_member.roles.contains(&unapproved_role);
 
         if !already_had_unapproved
+            && let Err(reason) =
+                super::check_onboarding_grant(cache, guild_id, unapproved_role, gcfg)
+        {
+            warn!(
+                guild_id = gid,
+                reason, "Skipping unsafe onboarding role in pronoun enforcement"
+            );
+            continue;
+        }
+        if !already_had_unapproved
             && let Err(err) = http
                 .add_member_role(
                     guild_id,

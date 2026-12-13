@@ -62,6 +62,12 @@ describe('ModalPortal & overlay layering (DESIGN-01 / FE-01 & DESIGN-08)', () =>
     expect(document.body.contains(dialog)).toBe(true);
     expect(dialog.className).toContain('fixed inset-0');
     expect(dialog.className).toContain('z-[60]');
+    expect(dialog).toHaveAccessibleDescription('This removes the rule permanently.');
+    const panel = dialog.querySelector('.wlm-popover');
+    expect(panel.classList.contains('max-h-[calc(100dvh-2rem)]')).toBe(true);
+    expect(panel).toHaveClass('overflow-y-auto');
+    expect(screen.getByRole('button', { name: 'Delete Rule' }).parentElement)
+      .toHaveClass('flex-wrap');
 
     await user.click(screen.getByRole('button', { name: 'Delete Rule' }));
     expect(onConfirm).toHaveBeenCalledTimes(1);

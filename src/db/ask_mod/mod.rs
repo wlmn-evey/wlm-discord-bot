@@ -1,3 +1,4 @@
+mod replies;
 pub mod settings;
 pub mod threads;
 
@@ -205,6 +206,7 @@ pub struct AskModThreadRow {
     pub last_message_by: Option<i64>,
     pub last_staff_reply_at: Option<String>,
     pub sla_reminded_at: Option<String>,
+    pub sla_delivery_status: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -306,15 +308,17 @@ pub struct NewAskModMessage<'a> {
     pub attachments: Vec<AskModAttachment>,
 }
 
+pub(crate) use replies::ReplyRequest;
+pub use replies::prune_reply_requests;
 pub use settings::{
     AskModSettingsUpdate, AskModSlaSettingsUpdate, get_settings, update_sla_settings,
     upsert_settings, upsert_settings_with_sla,
 };
 pub use threads::{
     check_can_open_inquiry, claim_inquiry, claim_sla_reminder, close_inquiry, count_inquiries,
-    create_inquiry, get_inquiry, get_inquiry_by_thread, is_latest_message_non_staff,
-    list_inquiries, list_messages, list_messages_paged, list_sla_overdue_unclaimed_threads,
-    mark_recorded_messages_deleted, record_message, release_sla_reminder, reopen_inquiry,
-    set_staff_alert_message, set_starter_message, update_internal_note, update_recorded_message,
-    validate_inquiry_fields,
+    create_inquiry, finish_sla_reminder, get_inquiry, get_inquiry_by_thread, is_inquiry_thread,
+    is_latest_message_non_staff, list_inquiries, list_messages, list_messages_paged,
+    list_sla_overdue_unclaimed_threads, mark_recorded_messages_deleted, record_message,
+    reopen_inquiry, set_staff_alert_message, set_starter_message, update_internal_note,
+    update_recorded_message, validate_inquiry_fields,
 };

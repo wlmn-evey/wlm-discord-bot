@@ -25,7 +25,7 @@ use crate::db::moderation_cases::{
 use crate::serde_snowflake::{from_db_id, parse_snowflake};
 use crate::state::AppState;
 
-fn map_case_error(err: ModCaseError) -> ApiError {
+pub(super) fn map_case_error(err: ModCaseError) -> ApiError {
     match err {
         ModCaseError::Validation(msg) => {
             ApiError::with_code(StatusCode::BAD_REQUEST, "validation", msg)
@@ -344,6 +344,7 @@ pub struct MemberAppealDto {
 
 #[derive(Debug, Serialize)]
 pub struct MemberAppealsOverviewResponse {
+    pub guild_id: String,
     pub user_id: String,
     pub cases: Vec<MemberAppealCaseDto>,
     pub appeals: Vec<MemberAppealDto>,
@@ -413,6 +414,7 @@ pub async fn list_my_appeals(
         .collect();
 
     Ok(Json(MemberAppealsOverviewResponse {
+        guild_id: gid.to_string(),
         user_id: member.user_id,
         cases,
         appeals,
@@ -1146,6 +1148,7 @@ pub async fn resolve_staff_appeal(
 
 #[derive(Debug, Serialize)]
 pub struct TempBanDto {
+    pub confirmation_pending: bool,
     pub id: i64,
     pub user_id: String,
     pub user_name: String,
@@ -1179,6 +1182,7 @@ async fn enrich_temp_bans(
     let entities = resolve_guild_entities(state, guild_id, &uids, &HashSet::new()).await;
     rows.into_iter()
         .map(|r| TempBanDto {
+            confirmation_pending: r.confirmation_pending,
             id: r.id,
             user_name: entities.user_name(r.user_id),
             user_id: r.user_id.to_string(),
@@ -1247,29 +1251,41 @@ pub async fn lift_temp_ban_early(
     // Fail-closed live Discord BAN_MEMBERS / Administrator / Owner verification.
     verify_actor_ban_permission(&handle, &state, guild_id, &staff, staff_uid)?;
 
-    mark_bot_ban_event(&state, gid, uid, false);
-    let discord_status = match handle
-        .http
-        .remove_ban(
-            guild_id,
-            UserId::new(uid),
-            Some("Temporary ban lifted early via dashboard"),
-        )
-        .await
-    {
-        Ok(()) => "Unbanned in Discord".to_string(),
-        Err(serenity::Error::Http(ref e))
-            if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+    let should_remove = crate::bot::moderation::verify_temp_ban_lift(
+        &state,
+        guild_id,
+        UserId::new(uid),
+        active_tb.id,
+    )
+    .await
+    .map_err(|msg| ApiError::with_code(StatusCode::CONFLICT, "ban_changed", msg))?;
+    let discord_status = if !should_remove {
+        "Already unbanned in Discord".to_owned()
+    } else {
+        mark_bot_ban_event(&state, gid, uid, false);
+        match handle
+            .http
+            .remove_ban(
+                guild_id,
+                UserId::new(uid),
+                Some("Temporary ban lifted early via dashboard"),
+            )
+            .await
         {
-            clear_bot_ban_event(&state, gid, uid, false);
-            "Already unbanned in Discord".to_string()
-        }
-        Err(_) => {
-            clear_bot_ban_event(&state, gid, uid, false);
-            return Err(ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "Discord rejected unbanning that user. Verify Ban Members permission.",
-            ));
+            Ok(()) => "Unbanned in Discord".to_string(),
+            Err(serenity::Error::Http(ref e))
+                if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+            {
+                clear_bot_ban_event(&state, gid, uid, false);
+                "Already unbanned in Discord".to_string()
+            }
+            Err(_) => {
+                clear_bot_ban_event(&state, gid, uid, false);
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "Discord rejected unbanning that user. Verify Ban Members permission.",
+                ));
+            }
         }
     };
 

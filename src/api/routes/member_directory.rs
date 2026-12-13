@@ -139,7 +139,7 @@ pub struct MemberDirectoryQuery {
     pub role_id: Option<String>,
     /// Smart status filter (`all`, `online`, `staff`, `waiting_room`, `new_in_town`,
     /// `ready_to_graduate`, `approved`, `boosters`, `timed_out`, `warned`, `noted`,
-    /// `pronoun_missing`, `inactive_30d`, `silent`, `new_joins_7d`, `new_accounts_14d`,
+    /// `pronoun_missing`, `inactive_30d`, `activity_unknown`, `silent`, `new_joins_7d`, `new_accounts_14d`,
     /// `splatted`, `bots`).
     pub status: Option<String>,
     /// Live presence filter (`all`, `online`, `idle`, `dnd`, `offline`).
@@ -202,6 +202,7 @@ pub struct MemberDirectoryResponse {
     pub total_guild_members: u64,
     pub cached_members: usize,
     pub filtered_count: usize,
+    pub csv_row_limit: usize,
     pub limit: usize,
     pub offset: usize,
     pub graduation_threshold: i64,
@@ -243,6 +244,7 @@ pub struct EngagementBreakdownDto {
     pub active_7d: usize,
     pub active_30d: usize,
     pub inactive_30d: usize,
+    pub activity_unknown: usize,
     pub silent_members: usize,
     pub joined_7d: usize,
     pub joined_30d: usize,
@@ -738,6 +740,27 @@ async fn load_guild_snapshot(
         .filter_map(|r| Some((from_db_id(r.user_id)?.get(), r)))
         .collect();
 
+    // Missing XP observations are not evidence of inactivity. Do not disclose why
+    // the timestamp is unavailable, including when a pause was lifted recently.
+    let privacy_scope = db::networks::resolve_privacy_scope_key(&state.pool, gid)
+        .await
+        .map_err(|err| internal_db_error("directory_privacy_scope", err))?;
+    let gaps: HashSet<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM processing_restrictions
+         WHERE scope_key = $1 AND restriction_type = 'xp_tracking'
+           AND (lifted_at IS NULL OR lifted_at >= $2)",
+    )
+    .bind(privacy_scope)
+    .bind(
+        (now - Duration::days(30))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string(),
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|err| internal_db_error("directory_activity_coverage", err))?
+    .into_iter()
+    .collect();
     let activity = db::activity::get_all_activity_snapshots(&state.pool, gid)
         .await
         .map_err(|err| internal_db_error("get_all_activity_snapshots", err))?;
@@ -830,7 +853,12 @@ async fn load_guild_snapshot(
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
-        };
+        }
+        .filter(|ts| {
+            !gaps.contains(&(uid as i64))
+                && m.joined_at_unix
+                    .is_none_or(|joined| ts.timestamp() >= joined)
+        });
 
         let is_waiting_room = !is_bot && unapproved_role.is_some_and(|ur| m.role_ids.contains(&ur));
         let is_new_in_town = !is_bot && new_in_town_role.is_some_and(|nr| m.role_ids.contains(&nr));
@@ -989,6 +1017,7 @@ fn validate_directory_query(
         "noted",
         "pronoun_missing",
         "inactive_30d",
+        "activity_unknown",
         "silent",
         "new_joins_7d",
         "new_accounts_14d",
@@ -1092,6 +1121,22 @@ fn validate_directory_query(
     Ok((role_filter, status, presence, sort, desc))
 }
 
+// Shared by the directory, its CSV export, and the engagement counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivityWindow {
+    Active,
+    Inactive,
+    Unknown,
+}
+
+fn activity_window(m: &MemberSnapshot, cutoff: DateTime<Utc>) -> ActivityWindow {
+    match m.last_active_at {
+        Some(last) if last >= cutoff => ActivityWindow::Active,
+        Some(last) if m.joined_at.is_some_and(|joined| joined <= last) => ActivityWindow::Inactive,
+        _ => ActivityWindow::Unknown,
+    }
+}
+
 pub(crate) fn filter_and_sort_members<'a>(
     members: &'a [MemberSnapshot],
     roles: &HashMap<u64, RoleSnapshot>,
@@ -1166,7 +1211,12 @@ pub(crate) fn filter_and_sort_members<'a>(
                 "warned" => m.active_warnings > 0,
                 "noted" => m.note_count > 0,
                 "pronoun_missing" => !m.is_bot && m.pronoun_compliant == Some(false),
-                "inactive_30d" => !m.is_bot && m.last_active_at.is_none_or(|ts| ts < cutoff_30d),
+                "inactive_30d" => {
+                    !m.is_bot && activity_window(m, cutoff_30d) == ActivityWindow::Inactive
+                }
+                "activity_unknown" => {
+                    !m.is_bot && activity_window(m, cutoff_30d) == ActivityWindow::Unknown
+                }
                 "silent" => !m.is_bot && m.message_count == 0 && m.xp == 0,
                 "new_joins_7d" => !m.is_bot && m.joined_at.is_some_and(|j| j >= cutoff_7d),
                 "new_accounts_14d" => !m.is_bot && m.account_created_at >= cutoff_14d,
@@ -1338,6 +1388,7 @@ fn compute_member_stats_with_members(
     let mut active_7d = 0usize;
     let mut active_30d = 0usize;
     let mut inactive_30d = 0usize;
+    let mut activity_unknown = 0usize;
     let mut silent_members = 0usize;
     let mut joined_7d = 0usize;
     let mut joined_30d = 0usize;
@@ -1422,17 +1473,13 @@ fn compute_member_stats_with_members(
             None => {}
         }
 
-        if let Some(last) = m.last_active_at {
-            if last >= cutoff_7d {
-                active_7d += 1;
-            }
-            if last >= cutoff_30d {
-                active_30d += 1;
-            } else {
-                inactive_30d += 1;
-            }
-        } else {
-            inactive_30d += 1;
+        if m.last_active_at.is_some_and(|last| last >= cutoff_7d) {
+            active_7d += 1;
+        }
+        match activity_window(m, cutoff_30d) {
+            ActivityWindow::Active => active_30d += 1,
+            ActivityWindow::Inactive => inactive_30d += 1,
+            ActivityWindow::Unknown => activity_unknown += 1,
         }
         if m.message_count == 0 && m.xp == 0 {
             silent_members += 1;
@@ -1637,6 +1684,7 @@ fn compute_member_stats_with_members(
             active_7d,
             active_30d,
             inactive_30d,
+            activity_unknown,
             silent_members,
             joined_7d,
             joined_30d,
@@ -1796,6 +1844,7 @@ pub async fn get_member_directory(
         total_guild_members: bundle.total_guild_members,
         cached_members: bundle.cached_members,
         filtered_count,
+        csv_row_limit: MAX_CSV_EXPORT_ROWS,
         limit,
         offset,
         graduation_threshold: bundle.graduation_threshold,
@@ -1850,15 +1899,26 @@ pub async fn export_member_directory_csv(
     );
     let filtered = filter_and_sort_members(&members, &bundle.roles, &query, can_moderate, now)?;
 
+    let partial = !bundle.bot_connected
+        || (bundle.cached_members as u64) < bundle.total_guild_members
+        || filtered.len() > MAX_CSV_EXPORT_ROWS;
     let csv = render_directory_csv(&filtered, &bundle.roles, can_moderate);
     let mut resp = (StatusCode::OK, csv).into_response();
+    if partial {
+        resp.headers_mut()
+            .insert("x-wlm-truncated", HeaderValue::from_static("true"));
+    }
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/csv; charset=utf-8"),
     );
     resp.headers_mut().insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"wlm-members-directory.csv\""),
+        HeaderValue::from_static(if partial {
+            "attachment; filename=\"wlm-members-directory-partial.csv\""
+        } else {
+            "attachment; filename=\"wlm-members-directory.csv\""
+        }),
     );
     Ok(resp)
 }
@@ -2153,6 +2213,42 @@ mod tests {
         ] {
             let res = filter_and_sort_members(&members, &roles, &bad_q, false, now);
             assert!(res.is_err(), "expected non-mod query to be forbidden");
+        }
+    }
+
+    #[test]
+    fn directory_activity_requires_an_observed_window() {
+        let now = Utc::now();
+        let mut members = sample_members(now);
+        members[0].last_active_at = Some(now - Duration::days(30) - Duration::seconds(1));
+        members[1].last_active_at = None;
+        members[2].last_active_at = Some(now - Duration::days(30));
+        let bundle = GuildSnapshotBundle {
+            bot_connected: true,
+            guild_name: None,
+            owner_id: None,
+            total_guild_members: 4,
+            cached_members: 4,
+            graduation_threshold: 50,
+            roles: sample_roles(),
+            members,
+        };
+        let stats = compute_member_stats(&bundle, true, now).engagement;
+        assert_eq!(
+            (stats.inactive_30d, stats.activity_unknown, stats.active_30d),
+            (1, 1, 1)
+        );
+        for (status, index) in [("inactive_30d", 0), ("activity_unknown", 1)] {
+            let q = MemberDirectoryQuery {
+                status: Some(status.into()),
+                ..Default::default()
+            };
+            let hits =
+                filter_and_sort_members(&bundle.members, &bundle.roles, &q, true, now).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].user_id, bundle.members[index].user_id);
+            let csv = render_directory_csv(&hits, &bundle.roles, true);
+            assert_eq!(csv.lines().count(), 2);
         }
     }
 

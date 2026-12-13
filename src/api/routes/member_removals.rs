@@ -191,6 +191,7 @@ pub async fn kick_member(
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
     let gid = staff.require_guild_id()?;
+    super::require_live_member_actions(&state, gid).await?;
     let cleaned_reason = strip_nul_bytes(&payload.reason);
     let trimmed = cleaned_reason.trim();
     if trimmed.is_empty() {
@@ -371,6 +372,7 @@ pub async fn ban_member(
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
     let gid = staff.require_guild_id()?;
+    super::require_live_member_actions(&state, gid).await?;
     let cleaned_reason = strip_nul_bytes(&payload.reason);
     let trimmed = cleaned_reason.trim();
     if trimmed.is_empty() {
@@ -453,13 +455,13 @@ pub async fn ban_member(
         )?;
     } else {
         verify_actor_ban_permission(&handle, &state, guild_id, &staff, staff_uid)?;
-        if payload.softban {
+        if payload.softban || payload.duration_minutes.is_some() {
             match handle.http.get_ban(guild_id, target_id).await {
                 Ok(Some(_)) => {
                     return Err(ApiError::with_code(
                         StatusCode::CONFLICT,
                         "already_banned",
-                        "This user is already banned. Use Unban instead of Softban.",
+                        "This user is already banned. Check the existing ban before taking further action.",
                     ));
                 }
                 Ok(None) => {}
@@ -483,15 +485,39 @@ pub async fn ban_member(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
-    let temp_ban_until_unix = payload
-        .duration_minutes
-        .map(|mins| (chrono::Utc::now() + chrono::Duration::minutes(mins)).timestamp());
+    let purge_label = format_purge_window(payload.delete_message_seconds);
+    let audit_reason = match &purge_label {
+        Some(lbl) => format!("{safe_reason} (deleted {lbl} of messages, Dashboard)"),
+        None => format!("{safe_reason} (Dashboard)"),
+    };
+    let prepared = if let Some(mins) = payload.duration_minutes {
+        Some(
+            db::moderation_cases::prepare_temp_ban(
+                &state.pool,
+                gid,
+                target_id.get(),
+                None,
+                staff_uid,
+                &safe_reason,
+                &audit_reason,
+                mins,
+            )
+            .await
+            .map_err(super::moderation_extended::map_case_error)?,
+        )
+    } else {
+        None
+    };
+    let temp_ban_until_unix = prepared.as_ref().map(|p| p.expires_at.timestamp());
     let dm_reason = match temp_ban_until_unix {
         Some(ts) => format!("{safe_reason}\n\n**Temporary Ban Expires:** <t:{ts}:F> (<t:{ts}:R>)"),
         None => safe_reason.clone(),
     };
 
-    let reserved_case_id = db::moderation::reserve_case_id(&state.pool).await.ok();
+    let reserved_case_id = match &prepared {
+        Some(p) => Some(p.case_id),
+        None => db::moderation::reserve_case_id(&state.pool).await.ok(),
+    };
 
     let dm_sent = if payload.dm_user && current_member.is_some() {
         let privacy_url = resolve_dm_privacy_url(&state, gid).await;
@@ -529,26 +555,39 @@ pub async fn ban_member(
         "Couldn't DM (DMs off)"
     };
 
-    let discord_audit_reason =
-        truncate_discord_audit_reason(&safe_reason, DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES);
-    mark_bot_ban_event(&state, gid, target_id.get(), true);
-    if let Err(err) = guild_id
-        .ban(
+    let mut temp_ban_warning = if let Some(pending) = &prepared {
+        crate::bot::moderation::apply_temporary_ban(
+            &state,
             &handle.http,
+            guild_id,
             target_id,
             payload.delete_message_seconds,
-            Some(&discord_audit_reason),
+            pending,
         )
         .await
-    {
-        clear_bot_ban_event(&state, gid, target_id.get(), true);
-        error!(user_id = target_id.get(), error = %err, "Failed to ban user via dashboard");
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "Discord rejected the ban. Verify the bot has Ban Members permission and sits above this user's roles.",
-        ));
-    }
+        .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?
+    } else {
+        let discord_audit_reason = crate::bot::moderation::ban_audit_reason(&safe_reason, None);
+        mark_bot_ban_event(&state, gid, target_id.get(), true);
+        if let Err(err) = guild_id
+            .ban(
+                &handle.http,
+                target_id,
+                payload.delete_message_seconds,
+                Some(&discord_audit_reason),
+            )
+            .await
+        {
+            clear_bot_ban_event(&state, gid, target_id.get(), true);
+            error!(user_id = target_id.get(), error = %err, "Failed to ban user via dashboard");
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "Discord rejected the ban. Verify the bot has Ban Members permission and sits above this user's roles.",
+            ));
+        }
 
+        None
+    };
     let mut unban_failed = false;
     if payload.softban {
         mark_bot_ban_event(&state, gid, target_id.get(), false);
@@ -580,11 +619,6 @@ pub async fn ban_member(
         );
     }
 
-    let purge_label = format_purge_window(payload.delete_message_seconds);
-    let audit_reason = match &purge_label {
-        Some(lbl) => format!("{safe_reason} (deleted {lbl} of messages, Dashboard)"),
-        None => format!("{safe_reason} (Dashboard)"),
-    };
     let action_name = if payload.softban && !unban_failed {
         "softban"
     } else if payload.duration_minutes.is_some() {
@@ -594,6 +628,7 @@ pub async fn ban_member(
     };
 
     let case_res = match reserved_case_id {
+        Some(cid) if prepared.is_some() => Ok(cid),
         Some(cid) => {
             db::moderation::record_case_with_id(
                 &state.pool,
@@ -639,34 +674,8 @@ pub async fn ban_member(
         }
     };
 
-    let mut temp_ban_warning: Option<String> = None;
-    let temp_ban_expires_at = if let Some(mins) = payload.duration_minutes {
-        match db::moderation_cases::create_temp_ban(
-            &state.pool,
-            gid,
-            target_id.get(),
-            case_id,
-            staff_uid,
-            &safe_reason,
-            mins,
-        )
-        .await
-        {
-            Ok(tb) => Some(tb.expires_at),
-            Err(err) => {
-                error!(
-                    user_id = target_id.get(),
-                    duration_minutes = mins,
-                    error = %err,
-                    "Discord ban succeeded but failed to persist temp_bans auto-unban schedule"
-                );
-                temp_ban_warning = Some(
-                    "User was banned in Discord, but scheduling the automatic unban failed in the database. Please track and unban manually or retry."
-                        .to_string(),
-                );
-                None
-            }
-        }
+    let temp_ban_expires_at = if let Some(p) = prepared {
+        Some(p.expires_at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
     } else {
         if !payload.softban || unban_failed {
             // Supersede any stale active temp ban so auto-unban never lifts this permanent ban later (`HYG-08`).
@@ -731,7 +740,7 @@ pub async fn ban_member(
 
     let (title, color) = if temp_ban_warning.is_some() && payload.duration_minutes.is_some() {
         (
-            "⚠️ Temp Ban Executed — Auto-Unban Schedule FAILED (Dashboard)",
+            "⚠️ Temporary ban needs verification (Dashboard)",
             Color::RED,
         )
     } else if temp_ban_warning.is_some() {
@@ -804,6 +813,7 @@ pub async fn unban_member(
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
     let gid = staff.require_guild_id()?;
+    super::require_live_member_actions(&state, gid).await?;
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,

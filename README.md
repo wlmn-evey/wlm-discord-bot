@@ -10,7 +10,7 @@
 
 A single-binary Rust Discord bot and web **Staff Console** / **Member Hub** for the **Wanna Learn More Network (WLMN)**, powered by `poise` / `serenity`, `axum`, `sqlx` (async PostgreSQL with Rustls TLS), and a React 19 + Vite 6 + Tailwind CSS v4 frontend (**WLMN Synthesis** design system).
 
-Ships **84 slash commands**, **6 Discord context menus**, **25 background workers**, a multi-server **Staff Console** (with **Rehearsal Mode** & a 2,500-member **Interactive Sandbox**), and **6 unified Member Hub portals** (plus 2 public privacy pages).
+Ships **84 slash commands**, **6 Discord context menus**, background workers, a multi-server **Staff Console** (with **Rehearsal Mode** & a 2,500-member **Interactive Sandbox**), and **6 unified Member Hub portals** (plus 2 public privacy pages).
 
 ---
 
@@ -19,7 +19,7 @@ Ships **84 slash commands**, **6 Discord context menus**, **25 background worker
 - **Core, Help & Operations**: `/help` (permission-aware categorized command browser + autocomplete), `/ping`, `/about`, `/serverinfo`, `/setup` (interactive existing-server quick-setup wizard), staff `/status` (live bot health, permissions, channels, and queues), and Bot Owner `/sync [dry_run:true]` (with zero-write **Slash Command Diff Preview** in Discord and `/owner/networks`) & graceful `/shutdown` (with confirmation card)
 - **Existing-Server Onboarding, Rehearsal Mode & Interactive Sandbox**:
   - Adopt the bot into established servers without disrupting existing members (`existing_server` mode with member grandfathering cutoffs, unified searchable channel/role pickers, and structured setup step explainers)
-  - **Rehearsal Mode & Quiet Observation** (`/rehearsal`): trial bot policies safely with zero live Discord side effects, a searchable Shadow Log of what would have fired, staged channel/role previews, and a client-side **2,500-Member Interactive Sandbox** for hands-on staff demos and training
+  - **Rehearsal Mode & Quiet Observation** (`/rehearsal`) simulates automatic onboarding checks and AutoMod policies, logs what would have fired, and previews staged channels and roles. Dashboard member removals, timeouts, warnings and direct role edits are paused. Slash commands and other staff tools can still act on Discord. Staff can also practice in a simulated 2,500-member server with 20 browsable sample members.
 - **Onboarding, Approval, Pronouns & Self-Roles**:
   - Pronoun policy & waiting room: assigns the unapproved role on join, greets newcomers with persistent pronoun buttons (`she/her`, `he/him`, `they/them`, `she/they`, and `✨ Choose / Custom` modal), `/pronouns`, permanent `/setup-waiting-room` panel, `/waitingroom`, `/approve`, automatic approval on nickname update, and an hourly compliance sweep (skipping bots, server owner, and higher roles)
   - Self-assignable roles & Onboarding Census: `/roles` & `/setup-roles-panel` (guild-configurable single/multi-select role dropdown groups), `/census` & `/setup-census-panel` (post-approval dropdown categories mapping choices to Discord roles)
@@ -61,7 +61,7 @@ Ships **84 slash commands**, **6 Discord context menus**, **25 background worker
 
 ## Documentation
 
-- [Architecture Guide](docs/ARCHITECTURE.md) — single-binary layout, multi-guild scoping & Community Networks, RBAC tiers, migrations (`0001..0033`), 25 background workers, and caches
+- [Architecture Guide](docs/ARCHITECTURE.md) — single-binary layout, multi-guild scoping & Community Networks, RBAC tiers, database migrations, background workers, and caches
 - [Deployment Runbook](docs/DEPLOYMENT_RUNBOOK.md) — VPS & managed PostgreSQL deployment, log rotation, `pg_dump`/restore, `/api/health` checks, and rollback with [`scripts/deploy.example.sh`](scripts/deploy.example.sh)
 - [Security Policy](SECURITY.md) — vulnerability disclosure, secret rotation checklist, HTTPS/Givebutter requirements, fail-closed allowlist, proxy CIDRs, and GDPR guarantees
 - [Contributing Guide](CONTRIBUTING.md) — local setup, verification checklist, migration conventions, and PR workflow
@@ -119,7 +119,7 @@ Ships **84 slash commands**, **6 Discord context menus**, **25 background worker
 
 ## Docker Deployment
 
-See [docs/DEPLOYMENT_RUNBOOK.md](docs/DEPLOYMENT_RUNBOOK.md) for production VPS hardening, reverse-proxy TLS, `pg_dump`/restore procedures, and automated image rollback.
+See [docs/DEPLOYMENT_RUNBOOK.md](docs/DEPLOYMENT_RUNBOOK.md) for production VPS hardening, reverse-proxy TLS, `pg_dump`/restore procedures, and migration-aware recovery. Update the installed VPS script and complete the recovery preflight in section 4 before deploying migrations.
 
 ### Self-Hosted PostgreSQL 17 (Default Compose Stack)
 

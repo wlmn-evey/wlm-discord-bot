@@ -9,6 +9,7 @@ import { ToastProvider } from '../context/ToastProvider';
 import { DossierContext } from '../context/DossierContext';
 import { GuildMetadataContext } from '../context/GuildMetadataContext';
 import Moderation from './Moderation';
+import { handleSupportingSandboxRoute } from '../sandbox/sandboxSupportingRoutes';
 import CaseDetailModal from '../components/moderation/CaseDetailModal';
 import { AppealsQueueTab } from '../components/moderation/ModerationExtendedTabs';
 
@@ -175,6 +176,88 @@ describe('Moderation page, CaseDetailModal, and AppealsQueueTab', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('recovers an incomplete policy and saves the full practice policy across tab changes', async () => {
+    const user = userEvent.setup();
+    const state = { modules: {} };
+    let partial = true;
+    fetchSpy.mockImplementation(async (url, options = {}) => {
+      const { pathname, searchParams } = new URL(url, 'https://test.invalid');
+      if (pathname === '/api/flags/abuse/settings' && partial) return { enabled: true };
+      const result = handleSupportingSandboxRoute(state, {
+        pathname, searchParams,
+        method: options.method || 'GET',
+        body: options.body ? JSON.parse(options.body) : null,
+      });
+      if (!result.handled) throw new Error('Unexpected practice route');
+      return result.data;
+    });
+
+    renderModeration({ initialEntry: '/g/100/moderation?tab=flag_controls' });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Some flag policy settings are missing/);
+    expect(screen.queryByRole('button', { name: 'Save Policy' })).toBeNull();
+    partial = false;
+    await user.click(screen.getByRole('button', { name: 'Reload policy' }));
+    const cap = await screen.findByLabelText(/Daily Member Flag Cap/);
+    expect(cap).toHaveValue(5);
+    await user.clear(cap);
+    await user.type(cap, '9');
+    await user.click(screen.getByRole('button', { name: 'Save Policy' }));
+    expect(state.modules.flagPolicy).toMatchObject({ daily_flag_cap: 9, velocity_window_minutes: 10 });
+    await user.click(screen.getByRole('tab', { name: /Queue & Warnings/ }));
+    await user.click(screen.getByRole('tab', { name: /Flag Controls/ }));
+    expect(await screen.findByLabelText(/Daily Member Flag Cap/)).toHaveValue(9);
+    expect(screen.getByText('Queue clear')).toBeInTheDocument();
+  });
+
+  it('keeps deep-linked channel locks unavailable until a successful retry', async () => {
+    const user = userEvent.setup();
+    const backend = fetchSpy.getMockImplementation();
+    let fail = true;
+    fetchSpy.mockImplementation(async (url, options) => {
+      if (url === '/api/moderation/locks' && fail) throw new Error('Discord unavailable');
+      return backend(url, options);
+    });
+
+    renderModeration({ initialEntry: '/g/100/moderation?tab=locks' });
+    const summary = within(screen.getByLabelText('Moderation queue summary'));
+    const locks = summary.getByRole('button', { name: /Locked Channels/ });
+    expect(locks).toHaveAttribute('aria-pressed', 'true');
+    expect(locks).not.toHaveTextContent(/All open/);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Could not load channel locks/);
+    expect(locks).toHaveTextContent(/Unavailable/);
+    expect(screen.queryByText(/No channels are locked/)).toBeNull();
+    fail = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText(/No channels are locked/)).toBeInTheDocument();
+    expect(locks).toHaveTextContent(/All open/);
+  });
+
+  it('discards stale flag results while filtering and retries the same search on failure', async () => {
+    const user = userEvent.setup();
+    const backend = fetchSpy.getMockImplementation();
+    let fail = true;
+    fetchSpy.mockImplementation(async (url, options) => {
+      if (url.startsWith('/api/flags?') && url.includes('q=other')) {
+        if (fail) throw new Error('Search unavailable');
+        return { warnings: [], active_count: 2, total_count: 0 };
+      }
+      return backend(url, options);
+    });
+
+    renderModeration();
+    const reason = SAMPLE_FLAGS[1].reason;
+    expect(await screen.findByText(reason)).toBeInTheDocument();
+    await user.type(screen.getByLabelText(/Search flag reasons/), 'other');
+    expect(screen.queryByText(reason)).toBeNull();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Search unavailable/);
+    expect(screen.queryByText(/Queue clear/)).toBeNull();
+    fail = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText(/No flags or warnings match/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Search flag reasons/)).toHaveValue('other');
+    expect(screen.getByText(/Needs review/)).toBeInTheDocument();
   });
 
   it('renders eyebrow-free header, 5 grouped tabs with roving Arrow/Home/End keyboard navigation, Flag Restrictions KPI, and FlagAbuseTab', async () => {

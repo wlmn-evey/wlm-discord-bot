@@ -180,6 +180,8 @@ pub async fn list_xp_candidates(
 
     // Deduplicate accepted-answer XP strictly per `(guild_id, question_id)` (`target_id = q.id`)
     // and exclude self-accepted answers (`a.author_id <> q.author_id`) (`QA-02`).
+    let privacy_scope = crate::db::networks::resolve_privacy_scope_key(pool, guild_id).await?;
+
     let accepted: Vec<(i64, i64)> = sqlx::query_as(
         r#"
         SELECT q.id, a.author_id
@@ -199,10 +201,17 @@ pub async fn list_xp_candidates(
                 AND x.award_kind = 'accepted_answer'
                 AND x.target_id = q.id
           )
+          AND NOT EXISTS (
+              SELECT 1 FROM processing_restrictions r
+              WHERE r.user_id = a.author_id AND r.scope_key = $2
+                AND r.restriction_type = 'xp_tracking' AND r.lifted_at IS NULL
+          )
+        ORDER BY a.id
         LIMIT 100
         "#,
     )
     .bind(guild_id as i64)
+    .bind(&privacy_scope)
     .fetch_all(pool)
     .await?;
 
@@ -231,11 +240,18 @@ pub async fn list_xp_candidates(
                 AND x.award_kind = 'highly_voted_question'
                 AND x.target_id = q.id
           )
+          AND NOT EXISTS (
+              SELECT 1 FROM processing_restrictions r
+              WHERE r.user_id = q.author_id AND r.scope_key = $3
+                AND r.restriction_type = 'xp_tracking' AND r.lifted_at IS NULL
+          )
+        ORDER BY q.id
         LIMIT 100
         "#,
     )
     .bind(guild_id as i64)
     .bind(cfg.highly_voted_question_threshold.max(1))
+    .bind(&privacy_scope)
     .fetch_all(pool)
     .await?;
 
@@ -268,11 +284,18 @@ pub async fn list_xp_candidates(
                 AND x.award_kind = 'highly_voted_answer'
                 AND x.target_id = a.id
           )
+          AND NOT EXISTS (
+              SELECT 1 FROM processing_restrictions r
+              WHERE r.user_id = a.author_id AND r.scope_key = $3
+                AND r.restriction_type = 'xp_tracking' AND r.lifted_at IS NULL
+          )
+        ORDER BY a.id
         LIMIT 100
         "#,
     )
     .bind(guild_id as i64)
     .bind(cfg.highly_voted_answer_threshold.max(1))
+    .bind(&privacy_scope)
     .fetch_all(pool)
     .await?;
 
@@ -298,36 +321,65 @@ pub async fn record_xp_award_and_grant(
 ) -> QaResult<Option<XpAdjustment>> {
     let mut tx = pool.begin().await?;
 
-    // Defense-in-depth (`QA-02`): re-verify non-self accepted-answer eligibility inside the award
-    // transaction so direct callers cannot grant accepted-answer XP for self-accepted replies or
-    // non-public questions.
-    if candidate.kind == XpAwardKind::AcceptedAnswer {
-        let eligible: Option<(i64,)> = sqlx::query_as(
+    if !super::write_allowed(&mut tx, guild_id, candidate.user_id, "xp_tracking").await? {
+        return Ok(None);
+    }
+
+    // The candidate was discovered before the award transaction. Check the live
+    // author, publication, score and reward settings before recreating any user
+    // or XP rows. A changed amount can be picked up by the next sweep.
+    let eligibility_sql = match candidate.kind {
+        XpAwardKind::HighlyVotedQuestion => {
             r#"
             SELECT q.id
             FROM qa_questions q
-            INNER JOIN qa_answers a
-                    ON a.question_id = q.id
-                   AND a.guild_id = q.guild_id
-            WHERE q.guild_id = $1
-              AND q.id = $2
+            JOIN qa_settings s ON s.guild_id = q.guild_id
+            WHERE q.guild_id = $1 AND q.id = $2
+              AND q.author_id = $3 AND q.author_id > 0
               AND q.status IN ('approved', 'closed')
-              AND a.status = 'approved'
-              AND a.is_accepted = TRUE
-              AND a.author_id = $3
-              AND a.author_id <> q.author_id
-            LIMIT 1
-            "#,
-        )
+              AND s.enabled AND s.xp_awards_enabled AND s.xp_highly_voted_question = $4
+              AND q.vote_score >= GREATEST(s.highly_voted_question_threshold, 1)
+            FOR SHARE OF q, s
+        "#
+        }
+        XpAwardKind::HighlyVotedAnswer => {
+            r#"
+            SELECT q.id
+            FROM qa_questions q
+            JOIN qa_answers a ON a.question_id = q.id AND a.guild_id = q.guild_id
+            JOIN qa_settings s ON s.guild_id = q.guild_id
+            WHERE q.guild_id = $1 AND a.id = $2
+              AND a.author_id = $3 AND a.author_id > 0
+              AND a.status = 'approved' AND q.status IN ('approved', 'closed')
+              AND s.enabled AND s.xp_awards_enabled AND s.xp_highly_voted_answer = $4
+              AND a.vote_score >= GREATEST(s.highly_voted_answer_threshold, 1)
+            FOR SHARE OF q, a, s
+        "#
+        }
+        XpAwardKind::AcceptedAnswer => {
+            r#"
+            SELECT q.id
+            FROM qa_questions q
+            JOIN qa_answers a ON a.question_id = q.id AND a.guild_id = q.guild_id
+            JOIN qa_settings s ON s.guild_id = q.guild_id
+            WHERE q.guild_id = $1 AND q.id = $2
+              AND a.author_id = $3 AND a.author_id > 0
+              AND a.status = 'approved' AND q.status IN ('approved', 'closed')
+              AND s.enabled AND s.xp_awards_enabled AND s.xp_accepted_answer = $4
+              AND a.is_accepted AND a.author_id <> q.author_id
+            FOR SHARE OF q, a, s
+        "#
+        }
+    };
+    let eligible: Option<i64> = sqlx::query_scalar(eligibility_sql)
         .bind(guild_id as i64)
         .bind(candidate.target_id)
         .bind(candidate.user_id as i64)
+        .bind(candidate.xp_amount)
         .fetch_optional(&mut *tx)
         .await?;
-        if eligible.is_none() {
-            tx.commit().await?;
-            return Ok(None);
-        }
+    if eligible.is_none() {
+        return Ok(None);
     }
 
     let inserted = sqlx::query(

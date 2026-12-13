@@ -11,6 +11,7 @@ import {
   TrophyIcon,
 } from '@heroicons/react/24/outline';
 import { apiDownload, apiFetch, isAbortError, withGuildQuery } from '../api';
+import { isSandboxGuildId } from '../sandbox/constants';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useDossier } from '../context/DossierContext';
 import { useGuilds } from '../context/GuildContext';
@@ -49,10 +50,33 @@ const TOMATO_CATEGORIES = [
   { id: 'times_hit', label: 'Most Splat Hits', metric: (r) => `${formatNumber(r.times_hit)} hits` },
 ];
 
-function Community({ user }) {
+function validateXpChange(action, amount) {
+  if (action === 'reset') return '';
+  const value = Number(amount);
+  if (amount === '' || !Number.isInteger(value)) return 'Enter a whole number.';
+  if (action === 'add' && (!value || Math.abs(value) > 1_000_000)) {
+    return 'Add or remove between 1 and 1,000,000 XP.';
+  }
+  if (action === 'set' && (value < 0 || value > 100_000_000)) {
+    return 'Enter a total between 0 and 100,000,000 XP.';
+  }
+  return '';
+}
+
+function verifySharingSettings(settings, guildId) {
+  if (settings?.guild_id !== guildId
+    || ['enabled', 'show_xp', 'show_tomato'].some((key) => typeof settings?.[key] !== 'boolean')) {
+    throw new Error('Could not verify the sharing settings for this server.');
+  }
+  return settings;
+}
+
+function Community({ user, onDirtyChange }) {
   const toast = useToast();
   const { openDossier, refreshTick } = useDossier();
   const { selectedGuildId } = useGuilds();
+  const guildId = user?.guild_id || selectedGuildId;
+  const isSandbox = isSandboxGuildId(guildId);
   const canModerate = Boolean(
     user?.capabilities && (user.capabilities.is_admin || user.capabilities.is_moderator)
   );
@@ -60,10 +84,25 @@ function Community({ user }) {
 
   const [activeTab, setActiveTab] = useState('leaderboards');
   const [subTabRefreshKey, setSubTabRefreshKey] = useState(0);
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const [pendingTab, setPendingTab] = useState(null);
+  useEffect(() => {
+    onDirtyChange?.(settingsDirty);
+  }, [onDirtyChange, settingsDirty]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
+
+  const selectTab = (id) => {
+    if (activeTab === id) return;
+    if (settingsDirty) setPendingTab(id);
+    else setActiveTab(id);
+  };
 
   // Admin Public Web Leaderboard opt-in settings
   const [publicLbSettings, setPublicLbSettings] = useState(null);
   const [publicLbSaving, setPublicLbSaving] = useState(false);
+  const [publicLbError, setPublicLbError] = useState(null);
+  const [confirmPublish, setConfirmPublish] = useState(false);
+  const publishingRef = useRef(false);
 
   const [data, setData] = useState(null);
   const dataRef = useRef(null);
@@ -81,6 +120,7 @@ function Community({ user }) {
   const [xpAmount, setXpAmount] = useState('100');
   const [xpReason, setXpReason] = useState('');
   const [xpBusy, setXpBusy] = useState(false);
+  const xpValidation = validateXpChange(xpAction, xpAmount);
   const statsGuard = useAbortableRequest();
   const publicLbGuard = useAbortableRequest();
   const tabPrefix = useId();
@@ -91,11 +131,9 @@ function Community({ user }) {
       const { signal, isCurrent } = statsGuard.begin();
       const hasData = Boolean(dataRef.current);
       try {
+        setError(null);
         if (isRefresh && hasData) setRefreshing(true);
-        else {
-          setLoading(true);
-          setError(null);
-        }
+        else setLoading(true);
         const params = new URLSearchParams({
           xp_limit: String(XP_PAGE_SIZE),
           xp_offset: String(xpOffset),
@@ -105,20 +143,26 @@ function Community({ user }) {
         });
         const res = await apiFetch(`/api/community/stats?${params.toString()}`, { signal });
         if (!isCurrent()) return;
-        const totalRanked = res.total_ranked_users || 0;
+        if (!Array.isArray(res?.xp_leaderboard) || !Number.isInteger(res.total_ranked_users)
+          || !res.tomato_economy || !Array.isArray(res.selected_tomato_board)
+          || res.xp_leaderboard.some((row) => !row?.user_id)
+          || res.selected_tomato_board.some((row) => !row?.user_id)
+          || res.selected_xp_window !== xpWindow || res.selected_tomato_category !== tomatoCategory) {
+          throw new Error('The server returned incomplete rankings. Please retry.');
+        }
+        const totalRanked = res.total_ranked_users;
         if (xpOffset > 0 && (totalRanked === 0 || xpOffset >= totalRanked)) {
           const clampedOffset =
             totalRanked === 0 ? 0 : Math.floor((totalRanked - 1) / XP_PAGE_SIZE) * XP_PAGE_SIZE;
           setXpOffset(clampedOffset);
           return;
         }
-        dataRef.current = res;
-        setData(res);
+        dataRef.current = { ...res, xpOffset };
+        setData(dataRef.current);
         setError(null);
       } catch (err) {
         if (isAbortError(err) || !isCurrent()) return;
-        if (isRefresh && hasData) toast.error(err.message);
-        else setError(err.message);
+        setError(err.message || 'The rankings could not be loaded.');
       } finally {
         if (isCurrent()) {
           setLoading(false);
@@ -126,29 +170,31 @@ function Community({ user }) {
         }
       }
     },
-    [xpOffset, xpWindow, tomatoCategory, toast, statsGuard]
+    [xpOffset, xpWindow, tomatoCategory, statsGuard]
   );
 
   useEffect(() => {
     loadStats(Boolean(dataRef.current));
-  }, [xpOffset, xpWindow, tomatoCategory, refreshTick, loadStats]);
+  }, [refreshTick, loadStats]);
 
   const loadPublicLbSettings = useCallback(async () => {
-    if (!isAdmin) return;
+    if (!isAdmin || publishingRef.current) return;
     const { signal, isCurrent } = publicLbGuard.begin();
     try {
-      const res = await apiFetch('/api/community/public-leaderboard/settings', { signal });
+      const res = await apiFetch('/api/community/public-leaderboard/settings', { signal, guildId });
       if (!isCurrent()) return;
-      setPublicLbSettings(res);
+      setPublicLbSettings(verifySharingSettings(res, guildId));
+      setPublicLbError(null);
     } catch (err) {
       if (isAbortError(err) || !isCurrent()) return;
-      // Non-fatal: keep card hidden if unavailable
+      setPublicLbError(err.message || 'Try again.');
+      setPublicLbSettings(null);
     }
-  }, [isAdmin, publicLbGuard]);
+  }, [isAdmin, publicLbGuard, guildId]);
 
   useEffect(() => {
     loadPublicLbSettings();
-  }, [loadPublicLbSettings, selectedGuildId, refreshTick]);
+  }, [loadPublicLbSettings, refreshTick]);
 
   const handleUpdatePublicLb = async (patch) => {
     if (!publicLbSettings || publicLbSaving) return;
@@ -157,21 +203,32 @@ function Community({ user }) {
       show_xp: Boolean(patch.show_xp ?? publicLbSettings.show_xp),
       show_tomato: Boolean(patch.show_tomato ?? publicLbSettings.show_tomato),
     };
+    if (next.enabled && !next.show_xp && !next.show_tomato) {
+      toast.error('Choose a leaderboard to show or turn off public leaderboards.');
+      return;
+    }
+    publicLbGuard.abort();
+    publishingRef.current = true;
     try {
       setPublicLbSaving(true);
       const saved = await apiFetch('/api/community/public-leaderboard/settings', {
+        guildId,
         method: 'PUT',
         body: JSON.stringify(next),
       });
-      setPublicLbSettings(saved);
+      setPublicLbSettings(verifySharingSettings(saved, guildId));
+      setConfirmPublish(false);
       toast.success(
-        saved.enabled
-          ? 'Public web leaderboards updated and live.'
-          : 'Public web leaderboards disabled for this server.'
+        isSandbox ? 'Practice settings saved. Nothing was published.'
+          : saved.enabled ? 'Public leaderboards updated.'
+          : 'Leaderboard settings saved. Rankings are private.'
       );
     } catch (err) {
-      toast.error(err.message || 'Could not update public leaderboard settings.');
+      setConfirmPublish(false);
+      setPublicLbSettings(null);
+      setPublicLbError(err.message || 'Could not confirm public leaderboard settings.');
     } finally {
+      publishingRef.current = false;
       setPublicLbSaving(false);
     }
   };
@@ -188,10 +245,12 @@ function Community({ user }) {
   const handleExportCsv = async () => {
     try {
       setExportingCsv(true);
-      const filename = await apiDownload(`/api/xp/export.csv?window=${encodeURIComponent(xpWindow)}`, {
+      const { filename, truncated } = await apiDownload(`/api/xp/export.csv?window=${encodeURIComponent(xpWindow)}`, {
         filenameFallback: `wlm-xp-leaderboard-${xpWindow}.csv`,
+        returnMeta: true,
       });
-      toast.success(`Downloaded ${filename}.`);
+      if (truncated) toast.warning(`Downloaded ${filename}. Only the first 500 ranked members are included.`);
+      else toast.success(`Downloaded ${filename}.`);
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -200,19 +259,7 @@ function Community({ user }) {
   };
 
   const handleSaveXp = async () => {
-    if (!xpTarget) return;
-    if (xpAction !== 'reset') {
-      const parsedXp = Number(xpAmount);
-      if (
-        xpAmount === '' ||
-        !Number.isInteger(parsedXp) ||
-        (xpAction === 'add' && parsedXp === 0) ||
-        (xpAction === 'set' && parsedXp < 0)
-      ) {
-        toast.error('Please enter a valid whole number XP amount.');
-        return;
-      }
-    }
+    if (!xpTarget || xpBusy || xpValidation) return;
     try {
       setXpBusy(true);
       const body = {
@@ -243,7 +290,9 @@ function Community({ user }) {
   const activeCategoryMeta =
     TOMATO_CATEGORIES.find((c) => c.id === tomatoCategory) || TOMATO_CATEGORIES[0];
   const economy = data?.tomato_economy;
-  const tomatoBoard = data?.selected_tomato_board || data?.top_throwers || [];
+  const tomatoBoard = data?.selected_tomato_board || [];
+  const xpReady = data?.selected_xp_window === xpWindow && data?.xpOffset === xpOffset;
+  const tomatoReady = data?.selected_tomato_category === tomatoCategory;
   const isPeriodWindow = xpWindow !== 'all_time';
 
   const tabs = [
@@ -257,29 +306,29 @@ function Community({ user }) {
       {
         id: 'ranked',
         label: 'Ranked XP',
-        value: formatNumber(data?.total_ranked_users || 0),
+        value: xpReady ? formatNumber(data.total_ranked_users) : '--',
         tone: 'accent',
       },
       {
         id: 'players',
         label: 'Tomato Players',
-        value: formatNumber(economy?.total_players || 0),
+        value: economy ? formatNumber(economy.total_players) : '--',
         tone: 'neutral',
       },
       {
         id: 'thrown',
         label: 'Thrown',
-        value: formatNumber(economy?.total_thrown || 0),
+        value: economy ? formatNumber(economy.total_thrown) : '--',
         tone: 'warning',
       },
       {
         id: 'duels',
         label: 'Duels',
-        value: formatNumber(economy?.total_duels || 0),
+        value: economy ? formatNumber(economy.total_duels) : '--',
         tone: 'success',
       },
     ],
-    [data?.total_ranked_users, economy?.total_players, economy?.total_thrown, economy?.total_duels]
+    [data, economy, xpReady]
   );
 
   return (
@@ -345,7 +394,7 @@ function Community({ user }) {
               </div>
             ) : (
               <div className="xl:col-span-7 px-5 py-6 flex items-center text-xs text-ink-muted bg-inset/20">
-                Loading Tomato Game stats...
+                {error ? 'Tomato Game stats unavailable.' : 'Loading Tomato Game stats...'}
               </div>
             )}
           </section>
@@ -388,11 +437,11 @@ function Community({ user }) {
                       e,
                       tabs,
                       idx,
-                      (next) => setActiveTab(next.id),
+                      (next) => selectTab(next.id),
                       tabRefs
                     )
                   }
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => selectTab(tab.id)}
                   className={`inline-flex items-center gap-1.5 px-3.5 py-3 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
                     active
                       ? 'border-accent text-accent-ink'
@@ -410,109 +459,119 @@ function Community({ user }) {
         <div
           id={`${tabPrefix}-panel-${activeTab}`}
           role="tabpanel"
+          className="space-y-6"
           aria-labelledby={`${tabPrefix}-tab-${activeTab}`}
         >
+          {activeTab === 'leaderboards' && (
+            <>
+              {/* Admin Public Web Leaderboards Opt-In Control */}
+              {isAdmin && publicLbError && (
+                <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-clay-border bg-clay-bg p-4 text-sm text-clay-ink">
+                  <span>Couldn&apos;t check whether leaderboards are public. {publicLbError}</span>
+                  <button type="button" className="wlm-pressable font-semibold underline" onClick={loadPublicLbSettings}>Retry sharing settings</button>
+                </div>
+              )}
+              {isAdmin && publicLbSettings && (
+                <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+                  <div className="bg-card p-5 flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <GlobeAltIcon className="h-5 w-5 text-accent-ink shrink-0" aria-hidden="true" />
+                        <h2 className="font-display text-sm font-bold text-ink">
+                          Public Web Leaderboards
+                        </h2>
+                        <span
+                          className={`px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold border ${
+                            publicLbSettings.enabled
+                              ? 'bg-sage-bg border-sage-border text-sage-ink'
+                              : 'bg-inset border-line text-ink-muted'
+                          }`}
+                        >
+                          {isSandbox ? 'PRACTICE' : publicLbSettings.enabled ? 'PUBLIC' : 'PRIVATE'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-ink-muted max-w-2xl">
+                        {isSandbox
+                          ? 'Nothing is published in practice. Configuration exports include these choices.'
+                          : 'Anyone can see member names and scores on public boards. Members who opt out are excluded from the corresponding board.'}
+                        {' '}Choose which boards to show before enabling public access.
+                      </p>
+                    </div>
+                    {!isSandbox && publicLbSettings.enabled && <Link
+                      to={withGuildQuery('/leaderboard', guildId)}
+                      className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-accent-ink border border-line shrink-0"
+                    >
+                      Open Public Leaderboard
+                      <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                    </Link>}
+                  </div>
+
+                  <div className="bg-inset/35 px-5 py-2 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
+                    <label className="inline-flex min-h-11 items-center gap-2 text-ink cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        disabled={publicLbSaving || (!publicLbSettings.enabled && !publicLbSettings.show_xp && !publicLbSettings.show_tomato)}
+                        checked={Boolean(publicLbSettings.enabled)}
+                        onChange={(e) => e.target.checked ? setConfirmPublish(true) : handleUpdatePublicLb({ enabled: false })}
+                        className="h-4 w-4 rounded border-line bg-card accent-accent"
+                      />
+                      <span className="font-semibold">Enable Public Leaderboard</span>
+                    </label>
+
+                    <label className="inline-flex min-h-11 items-center gap-2 text-ink-secondary cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        disabled={publicLbSaving}
+                        checked={Boolean(publicLbSettings.show_xp)}
+                        onChange={(e) => handleUpdatePublicLb({ show_xp: e.target.checked })}
+                        className="h-4 w-4 rounded border-line bg-card accent-accent disabled:opacity-40"
+                      />
+                      <span>Show Server XP &amp; Levels</span>
+                    </label>
+
+                    <label className="inline-flex min-h-11 items-center gap-2 text-ink-secondary cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        disabled={publicLbSaving}
+                        checked={Boolean(publicLbSettings.show_tomato)}
+                        onChange={(e) => handleUpdatePublicLb({ show_tomato: e.target.checked })}
+                        className="h-4 w-4 rounded border-line bg-card accent-accent disabled:opacity-40"
+                      />
+                      <span>Show Tomato Game 2.0</span>
+                    </label>
+                    {!publicLbSettings.show_xp && !publicLbSettings.show_tomato && (
+                      <span role="status" className="text-ink-secondary">Select at least one board to enable public access.</span>
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {loading && !data && (
+                <div role="status" className="text-sm text-ink-muted py-8">Loading community leaderboards...</div>
+              )}
+              {error && (
+                <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-clay-border bg-clay-bg p-4 text-sm text-clay-ink">
+                  <span>{data ? 'Couldn’t refresh the rankings.' : 'Couldn’t load community stats.'} {error}</span>
+                  <button type="button" className="wlm-pressable min-h-11 font-semibold underline" onClick={() => loadStats(Boolean(data))}>
+                    {data ? 'Retry rankings' : 'Try Again'}
+                  </button>
+                </div>
+              )}
+            </>
+          )}
         {activeTab === 'ledger' ? (
           <XpLedgerTab canModerate={canModerate} refreshKey={subTabRefreshKey + refreshTick} />
         ) : activeTab === 'settings' && isAdmin ? (
           <XpSettingsTab
             refreshKey={subTabRefreshKey + refreshTick}
+            onDirtyChange={setSettingsDirty}
             onGuildResetDone={() => {
               loadStats(true);
               setSubTabRefreshKey((k) => k + 1);
             }}
           />
-        ) : loading && !data ? (
-          <div className="text-sm text-ink-muted py-8">Loading community leaderboards...</div>
-        ) : error && !data ? (
-          <div
-            role="alert"
-            className="rounded-xl bg-clay-bg border border-clay-border p-5 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3"
-          >
-            <span>Couldn&apos;t load community stats: {error}</span>
-            <button
-              type="button"
-              onClick={() => loadStats(false)}
-              className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
-            >
-              Try Again
-            </button>
-          </div>
-        ) : data ? (
+        ) : data && (
           <div className="space-y-6">
-            {/* Admin Public Web Leaderboards Opt-In Control */}
-            {isAdmin && publicLbSettings && (
-              <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
-                <div className="bg-card p-5 flex flex-wrap items-start justify-between gap-3">
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <GlobeAltIcon className="h-5 w-5 text-accent-ink shrink-0" aria-hidden="true" />
-                      <h2 className="font-display text-sm font-bold text-ink">
-                        Public Web Leaderboards
-                      </h2>
-                      <span
-                        className={`px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold border ${
-                          publicLbSettings.enabled
-                            ? 'bg-sage-bg border-sage-border text-sage-ink'
-                            : 'bg-inset border-line text-ink-muted'
-                        }`}
-                      >
-                        {publicLbSettings.enabled ? 'PUBLIC' : 'PRIVATE'}
-                      </span>
-                    </div>
-                    <p className="text-xs text-ink-muted max-w-2xl">
-                      Opt in to publish a privacy-safe web leaderboard at{' '}
-                      <code className="font-mono text-accent-ink">/leaderboard</code>. Members with active XP
-                      or Tomato opt-outs are excluded automatically, and raw Discord user IDs are
-                      never exposed.
-                    </p>
-                  </div>
-                  <Link
-                    to={withGuildQuery('/leaderboard', selectedGuildId)}
-                    className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-accent-ink border border-line shrink-0"
-                  >
-                    Open Public Leaderboard
-                    <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                  </Link>
-                </div>
-
-                <div className="bg-inset/35 px-5 py-3 flex flex-wrap items-center gap-5 text-xs">
-                  <label className="inline-flex items-center gap-2 text-ink cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      disabled={publicLbSaving}
-                      checked={Boolean(publicLbSettings.enabled)}
-                      onChange={(e) => handleUpdatePublicLb({ enabled: e.target.checked })}
-                      className="h-4 w-4 rounded border-line bg-card accent-accent"
-                    />
-                    <span className="font-semibold">Enable Public Leaderboard</span>
-                  </label>
-
-                  <label className="inline-flex items-center gap-2 text-ink-secondary cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      disabled={publicLbSaving || !publicLbSettings.enabled}
-                      checked={Boolean(publicLbSettings.show_xp)}
-                      onChange={(e) => handleUpdatePublicLb({ show_xp: e.target.checked })}
-                      className="h-4 w-4 rounded border-line bg-card accent-accent disabled:opacity-40"
-                    />
-                    <span>Show Server XP &amp; Levels</span>
-                  </label>
-
-                  <label className="inline-flex items-center gap-2 text-ink-secondary cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      disabled={publicLbSaving || !publicLbSettings.enabled}
-                      checked={Boolean(publicLbSettings.show_tomato)}
-                      onChange={(e) => handleUpdatePublicLb({ show_tomato: e.target.checked })}
-                      className="h-4 w-4 rounded border-line bg-card accent-accent disabled:opacity-40"
-                    />
-                    <span>Show Tomato Game 2.0</span>
-                  </label>
-                </div>
-              </section>
-            )}
-
             {/* Server XP Leaderboard */}
             <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
               <div className="bg-card px-5 py-4 space-y-3">
@@ -524,7 +583,7 @@ function Community({ user }) {
                         Server XP Leaderboard
                       </h2>
                       <p className="text-xs text-ink-muted">
-                        {formatNumber(data.total_ranked_users)} ranked community members (
+                        {xpReady ? formatNumber(data.total_ranked_users) : '--'} ranked community members (
                         {XP_WINDOWS.find((w) => w.id === xpWindow)?.label || 'All Time'})
                       </p>
                     </div>
@@ -532,7 +591,7 @@ function Community({ user }) {
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      disabled={exportingCsv}
+                      disabled={exportingCsv || !xpReady}
                       onClick={handleExportCsv}
                       className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line disabled:opacity-50"
                     >
@@ -543,14 +602,14 @@ function Community({ user }) {
                       <div className="flex items-center gap-2 text-xs">
                         <button
                           type="button"
-                          disabled={xpOffset === 0}
+                          disabled={!xpReady || xpOffset === 0}
                           onClick={() => setXpOffset((o) => Math.max(0, o - XP_PAGE_SIZE))}
                           className="wlm-pressable px-2.5 py-1.5 rounded-lg bg-canvas hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
                         >
                           Previous
                         </button>
                         <span className="font-mono text-ink-muted tabular-nums">
-                          {data.total_ranked_users === 0
+                          {!xpReady ? '--' : data.total_ranked_users === 0
                             ? '0 ranked'
                             : `${Math.min(xpOffset + 1, data.total_ranked_users)}-${Math.min(
                                 xpOffset + XP_PAGE_SIZE,
@@ -559,7 +618,7 @@ function Community({ user }) {
                         </span>
                         <button
                           type="button"
-                          disabled={xpOffset + XP_PAGE_SIZE >= data.total_ranked_users}
+                          disabled={!xpReady || xpOffset + XP_PAGE_SIZE >= data.total_ranked_users}
                           onClick={() => setXpOffset((o) => o + XP_PAGE_SIZE)}
                           className="wlm-pressable px-2.5 py-1.5 rounded-lg bg-canvas hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
                         >
@@ -594,7 +653,11 @@ function Community({ user }) {
               </div>
 
               <div className="bg-card overflow-x-auto">
-                {data.xp_leaderboard.length === 0 ? (
+                {!xpReady ? (
+                  <p className="p-8 text-center text-sm text-ink-muted" role="status">
+                    {error ? 'Rankings unavailable for this time window.' : 'Loading XP rankings...'}
+                  </p>
+                ) : data.xp_leaderboard.length === 0 ? (
                   <p className="p-8 text-center text-sm text-ink-muted">
                     {isPeriodWindow
                       ? 'No members have earned XP in this time window yet.'
@@ -628,7 +691,7 @@ function Community({ user }) {
                                 {row.avatar_url && (
                                   <img
                                     src={row.avatar_url}
-                                    alt={row.display_name}
+                                    alt=""
                                     className="h-8 w-8 rounded-full border border-line shrink-0"
                                   />
                                 )}
@@ -735,7 +798,11 @@ function Community({ user }) {
               </div>
 
               <div className="bg-card overflow-x-auto">
-                {tomatoBoard.length === 0 ? (
+                {!tomatoReady ? (
+                  <p className="p-8 text-center text-sm text-ink-muted" role="status">
+                    {error ? 'Rankings unavailable for this category.' : 'Loading Tomato rankings...'}
+                  </p>
+                ) : tomatoBoard.length === 0 ? (
                   <p className="p-8 text-center text-sm text-ink-muted">
                     No players on the {activeCategoryMeta.label} board yet!
                   </p>
@@ -761,7 +828,7 @@ function Community({ user }) {
                               {row.avatar_url && (
                                 <img
                                   src={row.avatar_url}
-                                  alt={row.display_name}
+                                  alt=""
                                   className="h-7 w-7 rounded-full border border-line shrink-0"
                                 />
                               )}
@@ -797,28 +864,53 @@ function Community({ user }) {
               </div>
             </section>
           </div>
-        ) : null}
+        )}
         </div>
       </div>
 
       <ConfirmDialog
+        open={Boolean(pendingTab)}
+        title="Discard XP settings changes?"
+        description="Your changes to how members earn XP haven’t been saved."
+        variant="warning"
+        confirmLabel="Discard Changes"
+        cancelLabel="Keep Editing"
+        onCancel={() => setPendingTab(null)}
+        onConfirm={() => {
+          setSettingsDirty(false);
+          setActiveTab(pendingTab);
+          setPendingTab(null);
+        }}
+      />
+      <ConfirmDialog
+        open={confirmPublish && Boolean(publicLbSettings)}
+        title={isSandbox ? 'Practice enabling public leaderboards?' : 'Publish leaderboards?'}
+        description={isSandbox
+          ? 'This rehearsal only changes the practice server. Nothing will be published.'
+          : 'Anyone with the link can see member names and scores on the selected boards. Members can opt out.'}
+        variant="warning"
+        busy={publicLbSaving}
+        confirmLabel={isSandbox ? 'Enable in Practice' : 'Publish'}
+        onCancel={() => setConfirmPublish(false)}
+        onConfirm={() => handleUpdatePublicLb({ enabled: true })}
+      >
+        <ul className="list-disc pl-5 text-sm text-ink">
+          {publicLbSettings?.show_xp && <li>Server XP and levels</li>}
+          {publicLbSettings?.show_tomato && <li>Tomato Game {data?.tomato_scope_shared && '(shared across linked servers)'}</li>}
+        </ul>
+      </ConfirmDialog>
+      <ConfirmDialog
         open={Boolean(xpTarget)}
-        variant="primary"
+        variant={xpAction === 'reset' ? 'danger' : 'primary'}
         title={`Adjust XP for ${xpTarget?.display_name}`}
-        description={`Current total: ${formatNumber(xpTarget?.xp || 0)} XP (Level ${xpTarget?.level || 1}). All XP changes are recorded in your XP history and moderation log.`}
-        confirmLabel="Save XP Change"
+        description={`This member has ${formatNumber(xpTarget?.xp || 0)} XP (Level ${xpTarget?.level || 1}). ${isSandbox ? 'Changes only affect practice rankings.' : 'Changes appear in the XP audit ledger and moderation log.'}`}
+        confirmLabel={xpAction === 'reset' ? 'Reset Member XP' : 'Save XP Change'}
         busy={xpBusy}
-        confirmDisabled={
-          xpAction !== 'reset' &&
-          (xpAmount === '' ||
-            !Number.isInteger(Number(xpAmount)) ||
-            (xpAction === 'add' && Number(xpAmount) === 0) ||
-            (xpAction === 'set' && Number(xpAmount) < 0))
-        }
+        confirmDisabled={Boolean(xpValidation)}
         onConfirm={handleSaveXp}
         onCancel={() => setXpTarget(null)}
       >
-        <div className="space-y-3">
+        <fieldset className="space-y-3" disabled={xpBusy}>
           <div className="flex gap-2">
             {[
               { id: 'add', label: 'Add / Remove' },
@@ -840,17 +932,28 @@ function Community({ user }) {
               </button>
             ))}
           </div>
-          {xpAction !== 'reset' && (
-            <input
-              type="number"
-              step="1"
-              min={xpAction === 'set' ? 0 : undefined}
-              aria-label="XP amount"
-              value={xpAmount}
-              onChange={(e) => setXpAmount(e.target.value)}
-              placeholder={xpAction === 'add' ? 'Amount (e.g. 250 or -100)' : 'Exact total XP'}
-              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
-            />
+          {xpAction === 'reset' ? (
+            <p className="text-sm text-clay-ink">This resets the member to Level 1 with 0 XP. Earlier earnings no longer count toward recent rankings.</p>
+          ) : (
+            <label className="block space-y-1 text-xs text-ink-secondary">
+              <span>{xpAction === 'add' ? 'XP to add or remove' : 'New XP total'}</span>
+              <input
+                type="number"
+                step="1"
+                min={xpAction === 'set' ? 0 : -1_000_000}
+                max={xpAction === 'set' ? 100_000_000 : 1_000_000}
+                aria-invalid={Boolean(xpValidation)}
+                aria-describedby={`${tabPrefix}-xp-help`}
+                aria-label="XP amount"
+                value={xpAmount}
+                onChange={(e) => setXpAmount(e.target.value)}
+                placeholder={xpAction === 'add' ? 'Amount (e.g. 250 or -100)' : 'Exact total XP'}
+                className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
+              />
+              <span id={`${tabPrefix}-xp-help`} className={xpValidation ? 'text-clay-ink' : ''}>
+                {xpValidation || (xpAction === 'add' ? 'Use a negative number to remove XP.' : 'This replaces the current total.')}
+              </span>
+            </label>
           )}
           <input
             type="text"
@@ -861,7 +964,7 @@ function Community({ user }) {
             placeholder="Reason for the audit log (optional)"
             className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
           />
-        </div>
+        </fieldset>
       </ConfirmDialog>
     </PageGuideLayout>
   );

@@ -178,16 +178,16 @@ export function buildAutoFillPatch(form, discovery, guildMeta = null) {
       continue;
     }
 
-    // Track whether a bot-managed role sits above the bot ceiling
+    // Respect a negative manageability check from either source.
     if (meta.kind === 'role' && meta.mustBeManageable) {
       const liveRole = guildMeta?.getRole?.(sug.id);
-      const manageable = liveRole
-        ? isRoleManageableByBot(liveRole, guildMeta?.botTopPosition)
-        : sug.manageable;
+      const manageable = sug.manageable &&
+        (!liveRole || isRoleManageableByBot(liveRole, guildMeta?.botTopPosition));
       if (!manageable) {
         skippedWarnings.push(
-          `Matched @${sug.name || sug.id} for ${meta.label}, but it currently sits above the bot role in Discord.`
+          `Matched @${sug.name || sug.id} for ${meta.label}, but it currently cannot be assigned by the bot. Check Discord role order and permissions.`
         );
+        continue;
       }
     }
 

@@ -253,6 +253,7 @@ pub use onboarding_setup::{
     compute_missing_recommended_permissions, execute_onboarding_grandfather_api,
     get_onboarding_discovery, get_onboarding_grandfather_job_api, normalize_entity_slug,
     preview_onboarding_grandfather_api, provision_channel_api, provision_role_api,
+    spawn_onboarding_backfill_worker,
 };
 pub use overview::{
     BotPermissionsMeta, GuildChannelMeta, GuildMetadataQuery, GuildMetadataResponse, GuildRoleMeta,
@@ -722,4 +723,31 @@ pub(super) async fn validate_guild_channel_strict(
     }
 
     Ok(Some((guild_name, format!("#{ch_name}"))))
+}
+
+/// Check before issuing member mutations or any associated Discord notification.
+async fn require_live_member_actions(
+    state: &crate::state::AppState,
+    gid: u64,
+) -> Result<(), ApiError> {
+    // A dashboard mutation must see a mode change made by any instance,
+    // including while this instance still has a cached live configuration.
+    let rehearsing = crate::db::rehearsal::guild_is_rehearsing(&state.pool, gid)
+        .await
+        .map_err(|err| {
+                tracing::warn!(guild_id = gid, error = %err, "Could not verify rehearsal mode before a member action");
+                ApiError::with_code(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "live_member_actions_paused",
+                    "Live member actions are paused until this server's rehearsal mode can be verified.",
+                )
+            })?;
+    if rehearsing {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "live_member_actions_paused",
+            "Live member actions are paused. Verify the server is out of rehearsal before trying again.",
+        ));
+    }
+    Ok(())
 }

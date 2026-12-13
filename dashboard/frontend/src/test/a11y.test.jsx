@@ -288,6 +288,8 @@ const SAMPLE_POLICY = {
 };
 
 const SAMPLE_REQUEST_SCHEMA = {
+  guild_id: PUBLIC_GUILD_ID,
+  guild_name: 'WLMN Primary',
   title: 'Submit a Data Rights Request',
   intro: 'Ask for a copy of your data, request deletion, or update processing preferences.',
   request_types: [
@@ -491,13 +493,13 @@ describe('WCAG 2.1 AA axe-core audits: Public & Member Hub pages', () => {
 
   it('MemberPortal has zero WCAG 2.1 AA violations', async () => {
     vi.spyOn(api, 'apiFetch').mockImplementation(async (reqPath) => {
-      if (reqPath.startsWith('/api/public/guilds')) {
+      if (reqPath.startsWith('/api/member/guilds')) {
         return {
           primary_guild_id: PUBLIC_GUILD_ID,
           guilds: [{ guild_id: PUBLIC_GUILD_ID, name: 'WLMN Primary', is_primary: true, network_name: 'WLM Network' }],
         };
       }
-      if (reqPath.startsWith('/api/member/auth/me')) {
+      if (reqPath.startsWith('/api/member/me')) {
         return {
           user_id: '999999999999999999',
           username: 'alex_wlm',

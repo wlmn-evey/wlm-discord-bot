@@ -1,0 +1,23 @@
+// Mirrors SafetyFlagSettings::defaults_for_guild for the dashboard and practice server.
+export const DEFAULT_FLAG_POLICY = {
+  daily_flag_cap: 5,
+  velocity_escalation_enabled: true,
+  velocity_window_minutes: 10,
+  velocity_threshold: 3,
+  velocity_distinct_reporters_min: 2,
+  velocity_cooldown_minutes: 15,
+  repeat_pattern_enabled: true,
+  burst_window_minutes: 30,
+  burst_threshold: 3,
+  cross_channel_window_minutes: 60,
+  cross_channel_threshold: 3,
+  false_alarm_window_days: 14,
+  false_alarm_threshold: 3,
+  pattern_alert_cooldown_minutes: 60,
+  auto_restrict_enabled: true,
+  auto_restrict_false_alarm_threshold: 5,
+  auto_restrict_burst_threshold: 5,
+  auto_restrict_duration_hours: 24,
+  default_manual_restriction_hours: 24,
+  dm_on_restriction_change: true,
+};

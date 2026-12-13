@@ -117,6 +117,7 @@ pub struct PortalQaSummaryDto {
 
 #[derive(Debug, Serialize)]
 pub struct PortalProfileSummaryDto {
+    pub paused: bool,
     pub has_profile: bool,
     pub display_name: Option<String>,
     pub pronouns: Option<String>,
@@ -187,7 +188,9 @@ pub async fn get_member_portal(
         ));
     }
 
-    let gcfg = state.guild_config(gid).await;
+    let gcfg = db::guilds::load_resolved_guild_config(&state.pool, &state.config, gid)
+        .await
+        .map_err(|err| internal_db_error("portal_guild_config", err))?;
     let now = Utc::now();
     let is_member = member.is_guild_member;
     let handle = state.discord_handle().await;
@@ -256,7 +259,6 @@ pub async fn get_member_portal(
     let xp_opted_out = has_restriction("xp_tracking");
     let game_opted_out = has_restriction("game_participation");
     let qa_opted_out = has_restriction("qa_participation");
-    let birthday_opted_out = has_restriction("birthday_announcements");
 
     let active_restriction_labels: Vec<String> = restrictions
         .iter()
@@ -423,9 +425,9 @@ pub async fn get_member_portal(
     )?;
 
     // Stage 5 (<= 4 queries): Community profile, moderation appeals & supporter links.
-    let (profile_opt, cases_rows, appeal_rows, supporter_links) = tokio::try_join!(
+    let (owner_profile, cases_rows, appeal_rows, supporter_links) = tokio::try_join!(
         async {
-            db::profiles::get_profile(&state.pool, gid, uid)
+            db::profiles::get_owner_profile(&state.pool, gid, uid)
                 .await
                 .map_err(|err| internal_db_error("get_profile", err))
         },
@@ -571,8 +573,10 @@ pub async fn get_member_portal(
         .collect();
 
     // 5. Community Profile & Birthday summary
-    let profile = match profile_opt {
+    let birthday_opted_out = owner_profile.birthday_opted_out;
+    let profile = match owner_profile.profile {
         Some(p) => PortalProfileSummaryDto {
+            paused: false,
             has_profile: true,
             display_name: Some(p.display_name),
             pronouns: p.pronouns,
@@ -584,6 +588,7 @@ pub async fn get_member_portal(
                 .map(|b| crate::serde_snowflake::truncate_chars(&b, 160)),
         },
         None => PortalProfileSummaryDto {
+            paused: owner_profile.paused,
             has_profile: false,
             display_name: None,
             pronouns: None,

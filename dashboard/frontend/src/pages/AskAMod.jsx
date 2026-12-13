@@ -27,10 +27,10 @@ import AskModSettingsTab from '../components/askmod/AskModSettingsTab';
 
 const PAGE_SIZE = 25;
 
-export default function AskAMod({ user }) {
+export default function AskAMod({ user, onDirtyChange }) {
   const toast = useToast();
   const { openDossier } = useDossier();
-  const { textChannels, roles } = useGuildMetadata();
+  const { rehearsalMode, isSandbox } = useGuildMetadata();
 
   const caps = user?.capabilities;
   const isAdmin = Boolean(caps && caps.is_admin);
@@ -38,13 +38,25 @@ export default function AskAMod({ user }) {
 
   const [tab, setTab] = useState('active');
   const [settings, setSettings] = useState(null);
+  const [settingsError, setSettingsError] = useState(null);
+  const [settingEdits, setSettingEdits] = useState({});
+  const hasSettingEdits = Object.keys(settingEdits).length > 0;
+  useEffect(() => {
+    onDirtyChange?.(hasSettingEdits);
+    return () => onDirtyChange?.(false);
+  }, [hasSettingEdits, onDirtyChange]);
   const [counts, setCounts] = useState(null);
-  const [listData, setListData] = useState(null);
+  const [listResult, setListResult] = useState(null);
 
   const [activeSubfilter, setActiveSubfilter] = useState('active'); // active | awaiting_staff | open | claimed | mine
   const [topicFilter, setTopicFilter] = useState('');
   const [searchText, setSearchText] = useState('');
   const [offset, setOffset] = useState(0);
+  // Never show a previous thread list under a different filter during the search delay.
+  const viewKey = JSON.stringify([tab, activeSubfilter, currentUserId, topicFilter, searchText.trim(), offset]);
+  const listData = listResult?.key === viewKey ? listResult.data : null;
+  const listError = listResult?.key === viewKey ? listResult.error : null;
+  const hasFilters = Boolean(searchText.trim() || topicFilter || (tab === 'active' && activeSubfilter !== 'active'));
 
   const [detailData, setDetailData] = useState(null);
   const [closeTarget, setCloseTarget] = useState(null);
@@ -66,19 +78,21 @@ export default function AskAMod({ user }) {
 
   const loadSettings = useCallback(async () => {
     const { signal, isCurrent } = settingsGuard.begin();
+    setSettingsError(null);
     try {
       const cfg = await apiFetch('/api/ask-mod/settings', { signal });
       if (!isCurrent()) return;
       setSettings(cfg);
     } catch (err) {
       if (isAbortError(err) || !isCurrent()) return;
-      throw err;
+      setSettingsError(err.message || 'Please try again.');
     }
   }, [settingsGuard]);
 
   const loadInquiries = useCallback(async () => {
     if (tab === 'settings') return;
     const { signal, isCurrent } = inquiriesGuard.begin();
+    setListResult((previous) => previous?.error ? null : previous);
     const params = new URLSearchParams({
       limit: String(PAGE_SIZE),
       offset: String(offset),
@@ -104,44 +118,36 @@ export default function AskAMod({ user }) {
         setOffset(total === 0 ? 0 : Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE);
         return;
       }
-      setListData(res);
-      if (res.counts) setCounts(res.counts);
+      setListResult({ key: viewKey, data: res });
+      setCounts(res.counts ?? null);
     } catch (err) {
       if (isAbortError(err) || !isCurrent()) return;
-      throw err;
+      setListResult({ key: viewKey, error: err.message || 'Please try again.' });
+      setCounts(null);
     }
-  }, [tab, activeSubfilter, topicFilter, searchText, offset, currentUserId, inquiriesGuard]);
+  }, [tab, activeSubfilter, topicFilter, searchText, offset, currentUserId, inquiriesGuard, viewKey]);
 
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
     try {
       await Promise.all([loadSettings(), loadInquiries()]);
-    } catch (err) {
-      if (!isAbortError(err)) {
-        toast.error(err.message || 'Failed to load Ask a Mod inquiries.');
-      }
     } finally {
       setRefreshing(false);
     }
-  }, [loadSettings, loadInquiries, toast]);
+  }, [loadSettings, loadInquiries]);
 
   useEffect(() => {
-    loadSettings().catch((err) => {
-      if (!isAbortError(err)) toast.error(err.message || 'Failed to load Ask a Mod settings.');
-    });
-  }, [loadSettings, toast]);
+    loadSettings();
+  }, [loadSettings]);
 
   useEffect(() => {
-    const t = setTimeout(() => {
-      loadInquiries().catch((err) => {
-        if (!isAbortError(err)) toast.error(err.message || 'Failed to load Ask a Mod threads.');
-      });
-    }, 180);
+    const timer = setTimeout(loadInquiries, 180);
     return () => {
-      clearTimeout(t);
+      clearTimeout(timer);
       inquiriesGuard.abort();
+      detailGuard.abort();
     };
-  }, [loadInquiries, toast, inquiriesGuard]);
+  }, [loadInquiries, inquiriesGuard, detailGuard]);
 
   const openDetail = async (id) => {
     const { signal, isCurrent } = detailGuard.begin();
@@ -155,37 +161,53 @@ export default function AskAMod({ user }) {
     }
   };
 
-  const handleClaimToggle = async (id, claim) => {
+  const handleClaimToggle = async (id, claim, expectedOwner) => {
     setBusy(true);
     try {
       await apiFetch(`/api/ask-mod/inquiries/${id}/claim`, {
         method: 'POST',
-        body: JSON.stringify({ claim }),
+        body: JSON.stringify({ claim, expected_owner: expectedOwner ?? null }),
       });
       toast.success(claim ? `Claimed Ask a Mod #${id}.` : `Unclaimed Ask a Mod #${id}.`);
-      await loadInquiries();
-      if (detailData?.inquiry?.id === id) {
-        await openDetail(id);
-      }
     } catch (err) {
       toast.error(err.message || 'Failed to update claim.');
+      if (err.status !== 409) {
+        setBusy(false);
+        return;
+      }
+    }
+    try {
+      await Promise.all([
+        loadInquiries(),
+        detailData?.inquiry?.id === id ? openDetail(id) : undefined,
+      ]);
+    } catch (err) {
+      if (!isAbortError(err)) toast.error(err.message || 'Failed to refresh inquiries.');
     } finally {
       setBusy(false);
     }
   };
 
-  const handleReply = async (id, content) => {
+  const handleReply = async (id, content, requestId) => {
     setBusy(true);
     try {
-      await apiFetch(`/api/ask-mod/inquiries/${id}/reply`, {
+      const result = await apiFetch(`/api/ask-mod/inquiries/${id}/reply`, {
         method: 'POST',
-        body: JSON.stringify({ content }),
+        body: JSON.stringify({ content, request_id: requestId }),
       });
-      toast.success('Reply posted into the private Discord thread.');
-      await Promise.all([loadInquiries(), openDetail(id)]);
+      if (result?.transcript_pending) {
+        toast.warning('Posted to Discord. The transcript could not be confirmed. Do not resend.');
+      } else {
+        toast.success('Reply posted into the private Discord thread.');
+      }
+      try {
+        await Promise.all([loadInquiries(), openDetail(id)]);
+      } catch (err) {
+        if (!isAbortError(err)) toast.warning('Reply sent. Refresh to see the latest thread list.');
+      }
       return true;
     } catch (err) {
-      toast.error(err.message || 'Failed to post reply.');
+      toast.error(err.status ? err.message : 'Delivery is unconfirmed. Check the Discord thread before trying again.');
       return false;
     } finally {
       setBusy(false);
@@ -249,6 +271,7 @@ export default function AskAMod({ user }) {
   };
 
   const handleSaveSettings = async (payload) => {
+    settingsGuard.abort();
     setBusy(true);
     try {
       const saved = await apiFetch('/api/ask-mod/settings', {
@@ -256,6 +279,8 @@ export default function AskAMod({ user }) {
         body: JSON.stringify(payload),
       });
       setSettings(saved);
+      setSettingsError(null);
+      setSettingEdits({});
       toast.success('Ask a Mod settings saved.');
     } catch (err) {
       toast.error(err.message || 'Failed to save Ask a Mod settings.');
@@ -289,29 +314,29 @@ export default function AskAMod({ user }) {
       {
         id: 'active',
         label: 'Active',
-        value: formatNumber(counts?.active ?? 0),
+        value: counts ? formatNumber(counts.active ?? 0) : '…',
         tone: (counts?.active ?? 0) > 0 ? 'accent' : 'neutral',
       },
       {
         id: 'awaiting',
         label: 'Awaiting Staff',
-        value: formatNumber(counts?.awaiting_staff ?? 0),
+        value: counts ? formatNumber(counts.awaiting_staff ?? 0) : '…',
         tone: (counts?.awaiting_staff ?? 0) > 0 ? 'warning' : 'success',
       },
       {
         id: 'open',
         label: 'Unclaimed',
-        value: formatNumber(counts?.open ?? 0),
+        value: counts ? formatNumber(counts.open ?? 0) : '…',
         tone: (counts?.open ?? 0) > 0 ? 'warning' : 'neutral',
       },
       {
         id: 'archived',
-        label: 'Resolved',
-        value: formatNumber(archivedCount),
+        label: 'Archived',
+        value: counts ? formatNumber(archivedCount) : '…',
         tone: 'success',
       },
     ],
-    [counts?.active, counts?.awaiting_staff, counts?.open, archivedCount]
+    [counts, archivedCount]
   );
 
   return (
@@ -326,7 +351,7 @@ export default function AskAMod({ user }) {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={refreshing}
+                disabled={refreshing || busy}
                 onClick={refreshAll}
                 className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
               >
@@ -360,7 +385,7 @@ export default function AskAMod({ user }) {
                 {
                   key: 'active',
                   label: 'Active Threads',
-                  value: formatNumber(counts?.active ?? 0),
+                  value: counts ? formatNumber(counts.active ?? 0) : '…',
                   cls: 'text-sky-ink',
                   active: tab === 'active' && activeSubfilter === 'active',
                   onClick: () => {
@@ -372,7 +397,7 @@ export default function AskAMod({ user }) {
                 {
                   key: 'awaiting',
                   label: 'Awaiting Staff',
-                  value: formatNumber(counts?.awaiting_staff ?? 0),
+                  value: counts ? formatNumber(counts.awaiting_staff ?? 0) : '…',
                   cls: (counts?.awaiting_staff ?? 0) > 0 ? 'text-ochre-ink' : 'text-sage-ink',
                   active: tab === 'active' && activeSubfilter === 'awaiting_staff',
                   onClick: () => {
@@ -384,7 +409,7 @@ export default function AskAMod({ user }) {
                 {
                   key: 'open',
                   label: 'Unclaimed',
-                  value: formatNumber(counts?.open ?? 0),
+                  value: counts ? formatNumber(counts.open ?? 0) : '…',
                   cls: 'text-accent-ink',
                   active: tab === 'active' && activeSubfilter === 'open',
                   onClick: () => {
@@ -396,7 +421,7 @@ export default function AskAMod({ user }) {
                 {
                   key: 'archive',
                   label: 'Resolved & Closed',
-                  value: formatNumber(archivedCount),
+                  value: counts ? formatNumber(archivedCount) : '…',
                   cls: 'text-sage-ink',
                   active: tab === 'archive',
                   onClick: () => {
@@ -408,6 +433,7 @@ export default function AskAMod({ user }) {
                 <button
                   key={cell.key}
                   type="button"
+                  aria-pressed={cell.active}
                   onClick={cell.onClick}
                   className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
                     cell.active ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
@@ -424,11 +450,25 @@ export default function AskAMod({ user }) {
             </div>
           </section>
 
+          {rehearsalMode && !isSandbox && (
+            <p className="bg-ochre-bg px-5 py-3.5 text-sm text-ochre-ink">
+              Rehearsal Mode is on. Staff replies, thread changes and panel posts still reach Discord.
+            </p>
+          )}
+          {settingsError && (
+            <div role="alert" className="flex flex-wrap gap-3 items-center bg-clay-bg px-5 py-3.5 text-sm text-clay-ink">
+              <p>Could not load Ask a Mod settings. {settingsError}</p>
+              <button type="button" disabled={busy} className="font-semibold underline" onClick={loadSettings}>
+                Retry settings
+              </button>
+            </div>
+          )}
           {settings && !settings.parent_channel_id && (
             <div className="bg-ochre-bg px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-ochre-ink">
               <p>
-                <strong>Setup needed:</strong> Choose a <strong>Private Thread Host Channel</strong> in{' '}
-                <em>Settings &amp; Panel</em> before members can open Ask a Mod threads.
+                {isAdmin ? 'Choose a' : 'Ask a server admin to choose a'}{' '}
+                <strong>Private Thread Host Channel</strong> in <em>Settings &amp; Panel</em> before
+                members can open Ask a Mod threads.
               </p>
               {isAdmin && (
                 <button
@@ -498,12 +538,14 @@ export default function AskAMod({ user }) {
                 {t.id === 'archive' && (
                   <>
                     <span>Archive</span>
-                    <span className="font-mono px-1.5 py-0.5 text-[11px] rounded bg-inset text-ink-muted tabular-nums">
-                      {formatNumber(archivedCount)}
-                    </span>
+                    {counts && (
+                      <span className="font-mono px-1.5 py-0.5 text-[11px] rounded bg-inset text-ink-muted tabular-nums">
+                        {formatNumber(archivedCount)}
+                      </span>
+                    )}
                   </>
                 )}
-                {t.id === 'settings' && 'Settings & Panel'}
+                {t.id === 'settings' && (hasSettingEdits ? 'Settings & Panel (unsaved)' : 'Settings & Panel')}
               </button>
             );
           })}
@@ -531,6 +573,7 @@ export default function AskAMod({ user }) {
                   ].map((chip) => (
                     <button
                       key={chip.key}
+                      aria-pressed={activeSubfilter === chip.key}
                       type="button"
                       onClick={() => {
                         setActiveSubfilter(chip.key);
@@ -584,20 +627,44 @@ export default function AskAMod({ user }) {
               </select>
             </div>
 
-            {!listData ? (
-              <p className="bg-card text-sm text-ink-muted p-6">Loading Ask a Mod threads...</p>
+            {listError ? (
+              <div role="alert" className="bg-card p-6 space-y-3 text-sm">
+                <p className="text-clay-ink">Could not load Ask a Mod threads. {listError}</p>
+                <button type="button" onClick={loadInquiries} className="font-semibold text-accent-ink underline">
+                  Try again
+                </button>
+              </div>
+            ) : !listData ? (
+              <p role="status" className="bg-card text-sm text-ink-muted p-6">Loading Ask a Mod threads...</p>
             ) : (listData.inquiries || []).length === 0 ? (
-              <div className="bg-card p-8 text-center">
-                <p className="text-sm text-ink-muted font-medium">
-                  {tab === 'active'
-                    ? 'All caught up. No active Ask a Mod threads match this view.'
-                    : 'No archived Ask a Mod threads match your filters.'}
+              <div className="bg-card p-8 text-center space-y-3">
+                <p role="status" className="text-sm text-ink-muted font-medium">
+                  {hasFilters
+                    ? 'No threads match these filters.'
+                    : tab === 'active'
+                      ? 'All caught up. No active Ask a Mod threads.'
+                      : 'No archived Ask a Mod threads yet.'}
                 </p>
+                {hasFilters && (
+                  <button
+                    type="button"
+                    className="text-sm font-semibold text-accent-ink underline"
+                    onClick={() => {
+                      setSearchText('');
+                      setTopicFilter('');
+                      setActiveSubfilter('active');
+                      setOffset(0);
+                    }}
+                  >
+                    Clear filters
+                  </button>
+                )}
               </div>
             ) : (
               <div className="divide-y divide-line bg-card">
                 {listData.inquiries.map((item) => {
-                  const isActive = item.status === 'open' || item.status === 'claimed';
+                  const erased = String(item.author_id) === '0';
+                  const isActive = !erased && (item.status === 'open' || item.status === 'claimed');
                   const claimedByMe =
                     currentUserId &&
                     item.claimed_by &&
@@ -635,21 +702,24 @@ export default function AskAMod({ user }) {
                           onClick={() => openDetail(item.id)}
                           className="text-left text-base font-semibold text-ink hover:text-accent-ink transition-colors block truncate max-w-full"
                         >
-                          {item.subject}
+                          {erased ? 'Erased thread' : item.subject}
                         </button>
-                        <p className="text-xs text-ink-secondary line-clamp-2">
-                          {item.initial_message}
-                        </p>
+                        {!erased && (
+                          <p className="text-xs text-ink-secondary line-clamp-2 [overflow-wrap:anywhere]">
+                            {item.initial_message}
+                          </p>
+                        )}
 
                         <div className="flex flex-wrap items-center gap-3 text-xs text-ink-muted pt-1">
                           <span>
                             From{' '}
                             <button
                               type="button"
+                              disabled={erased}
                               onClick={() => openDossier(item.author_id)}
-                              className="text-accent-ink hover:underline font-semibold"
+                              className="text-accent-ink enabled:hover:underline disabled:text-ink-muted font-semibold"
                             >
-                              {item.author_name}
+                              {erased ? 'Deleted member' : item.author_name}
                             </button>
                           </span>
                           {item.claimed_by_name && (
@@ -673,7 +743,7 @@ export default function AskAMod({ user }) {
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {safeHttpsUrl(item.thread_url) && (
+                        {!erased && safeHttpsUrl(item.thread_url) && (
                           <a
                             href={safeHttpsUrl(item.thread_url)}
                             target="_blank"
@@ -688,11 +758,11 @@ export default function AskAMod({ user }) {
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => handleClaimToggle(item.id, !claimedByMe)}
+                            onClick={() => handleClaimToggle(item.id, !claimedByMe, item.claimed_by)}
                             className="wlm-pressable inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line disabled:opacity-50"
                           >
                             <HandRaisedIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                            {claimedByMe ? 'Unclaim' : 'Claim'}
+                            {claimedByMe ? 'Unclaim' : item.claimed_by ? 'Take Over' : 'Claim'}
                           </button>
                         )}
                         <button
@@ -738,7 +808,7 @@ export default function AskAMod({ user }) {
         )}
 
         {/* Settings Tab */}
-        {tab === 'settings' && isAdmin && (
+        {tab === 'settings' && isAdmin && (settings || !settingsError) && (
           <div
             id={`${tabPrefix}-panel-settings`}
             role="tabpanel"
@@ -746,8 +816,8 @@ export default function AskAMod({ user }) {
           >
             <AskModSettingsTab
               settings={settings}
-              textChannels={textChannels}
-              roles={roles}
+              edits={settingEdits}
+              onEdit={setSettingEdits}
               busy={busy}
               onSaveSettings={handleSaveSettings}
               onPostHubPanel={handlePostHubPanel}

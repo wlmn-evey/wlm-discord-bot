@@ -71,6 +71,7 @@ export function OnboardingStepPanel({
 
   const waitingChannelId = form.approval_waiting_room_channel_id ?? '';
   const waitingChannel = guildMeta.getChannel(waitingChannelId);
+  const stagePanel = guildMeta.rehearsalMode || isStagedSyntheticId(waitingChannelId);
   const roleCollision = Boolean(
     form.approval_unapproved_role_id &&
       form.approval_member_role_id &&
@@ -231,7 +232,9 @@ export function OnboardingStepPanel({
           </p>
           {isDirty && waitingChannelId && (
             <p className="text-[11px] font-medium text-ochre-ink mt-1">
-              Clicking the button will save your current draft settings first, then post the panel.
+              {stagePanel
+                ? 'This saves your settings and adds the panel to the plan. Nothing is posted to Discord yet.'
+                : 'This saves your settings and immediately posts the panel in Discord.'}
             </p>
           )}
         </div>
@@ -243,10 +246,10 @@ export function OnboardingStepPanel({
         >
           <PaperAirplaneIcon className="h-4 w-4" aria-hidden="true" />
           {postingPanel
-            ? 'Posting Panel...'
-            : isDirty
-              ? 'Save & Post Pronoun Panel'
-              : 'Post Pronoun Panel Now'}
+            ? stagePanel ? 'Staging Panel...' : 'Posting Panel...'
+            : stagePanel
+              ? isDirty ? 'Save & Stage Pronoun Panel' : 'Stage Pronoun Panel'
+              : isDirty ? 'Save & Post Pronoun Panel' : 'Post Pronoun Panel Now'}
         </button>
       </div>
 

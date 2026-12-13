@@ -71,6 +71,26 @@ impl From<sqlx::Error> for QaError {
 
 pub type QaResult<T> = Result<T, QaError>;
 
+/// Serialize delayed writes with erasure and consent changes before locking Q&A rows.
+/// The originating event or worker snapshot can predate a privacy change.
+async fn write_allowed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    guild_id: u64,
+    user_id: u64,
+    feature: &str,
+) -> QaResult<bool> {
+    if user_id == 0 {
+        return Ok(false);
+    }
+    crate::db::privacy::erasure::lock_member_privacy(tx, user_id).await?;
+    let scope = crate::db::networks::resolve_privacy_scope_key_in_tx(tx, guild_id).await?;
+    let paused =
+        crate::db::privacy::restrictions::is_restricted_in_tx(tx, &scope, user_id, feature)
+            .await
+            .map_err(|err| QaError::Database(err.to_string()))?;
+    Ok(!paused)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct QaSettingsRow {
     #[serde(serialize_with = "serde_snowflake::serialize_i64")]

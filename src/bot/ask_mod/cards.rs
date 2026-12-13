@@ -13,7 +13,7 @@ pub const LIST_PAGE_SIZE: i64 = 5;
 pub const HUB_BTN_OPEN: &str = "modq:hub:open";
 pub const HUB_BTN_MINE: &str = "modq:hub:mine";
 
-pub const THREAD_BTN_CLAIM_PREFIX: &str = "modq:claim:"; // modq:claim:<id> (claim or legacy toggle)
+pub const THREAD_BTN_CLAIM_PREFIX: &str = "modq:claim:"; // modq:claim:<id> (claim only)
 pub const THREAD_BTN_TAKEOVER_PREFIX: &str = "modq:takeover:"; // modq:takeover:<id>
 pub const THREAD_BTN_UNCLAIM_PREFIX: &str = "modq:unclaim:"; // modq:unclaim:<id>
 pub const THREAD_BTN_CLOSE_PREFIX: &str = "modq:close:"; // modq:close:<id>
@@ -204,52 +204,19 @@ pub fn build_thread_starter_components<'a>(
 /// Persistent staff-channel alert card pointing moderators straight to the new private thread.
 pub fn build_staff_alert_card<'a>(
     inquiry: &AskModThreadRow,
-    staff_author_label: &str,
-    claimed_label: Option<&str>,
     thread_url: &str,
 ) -> Vec<CreateComponent<'a>> {
+    // A guild alert channel can have a wider audience than the private inquiry.
     let active = is_active_status(&inquiry.status);
-    let emoji = status_emoji(&inquiry.status);
-    let st_label = status_label(&inquiry.status);
-    let top_label = topic_label(&inquiry.topic);
-    let created_rel = format_discord_timestamp(&inquiry.created_at);
-
-    let claimed_line = match claimed_label {
-        Some(name) => format!("\n**Claimed by:** {name}"),
-        None => String::new(),
-    };
-
     let mut children = vec![
         text(format!(
-            "### {emoji} Ask a Mod #{} — {}",
-            inquiry.id,
-            truncate_chars(&inquiry.subject, 100)
+            "### {} Ask a Mod #{}",
+            status_emoji(&inquiry.status),
+            inquiry.id
         )),
-        text(format!(
-            "**Member:** {staff_author_label}\n\
-             **Topic:** {top_label}  •  **Status:** {st_label}  •  {created_rel}{claimed_line}"
-        )),
+        text(format!("Status: {}", status_label(&inquiry.status))),
         divider(),
-        text(safe_v2_text(
-            &truncate_chars(&inquiry.initial_message, 800),
-            900,
-        )),
     ];
-
-    if !active
-        && let Some(summary) = inquiry
-            .close_summary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        children.push(text(safe_v2_text(
-            &format!("**Closing summary:** {}", truncate_chars(summary, 350)),
-            450,
-        )));
-    }
-
-    children.push(divider());
     let mut buttons =
         vec![CreateButton::new_link(thread_url.to_string()).label("Open Private Thread")];
     if active {

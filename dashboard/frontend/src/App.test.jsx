@@ -597,7 +597,7 @@ describe('App shell: auth, 401 re-auth overlay, guild access gating, and dirty n
     );
 
     expect(
-      await screen.findByText(/zero Discord changes, role edits, or DMs are sent/i)
+      await screen.findByText(/other staff tools can still act on Discord/i)
     ).toBeInTheDocument();
     expect(await screen.findByText(/1 staged · 9 shadow events/i)).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Review & Go Live/i })).toHaveAttribute(

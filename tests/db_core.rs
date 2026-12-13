@@ -12,6 +12,64 @@ use wlm_discord_bot::db::tomato::{
 use common::test_pool;
 
 #[tokio::test]
+async fn backup_cleanup_removes_only_old_snapshot_files() {
+    let dir = common::TempPathGuard(
+        std::env::temp_dir().join(format!("wlm-prune-backup-{}", rand::random::<u64>())),
+    );
+    let staging = dir.path().join(".wlm-backups-tmp");
+    std::fs::create_dir_all(&staging).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(172_800);
+    for name in [
+        "wlm-backup-old.json",
+        ".wlm-backup-old.json.tmp.3.abc",
+        "keep.txt",
+    ] {
+        std::fs::File::create(staging.join(name))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    std::fs::File::create(staging.join("wlm-backup-new.json")).unwrap();
+    db::prune_abandoned_backups(dir.path().to_str().unwrap())
+        .await
+        .unwrap();
+    assert!(!staging.join("wlm-backup-old.json").exists());
+    assert!(!staging.join(".wlm-backup-old.json.tmp.3.abc").exists());
+    assert!(staging.join("wlm-backup-new.json").exists());
+    assert!(staging.join("keep.txt").exists());
+}
+
+#[tokio::test]
+async fn cancelling_a_backup_removes_the_partial_snapshot() {
+    let pool = test_pool().await;
+    let dir = common::TempPathGuard(
+        std::env::temp_dir().join(format!("wlm-cancel-backup-{}", rand::random::<u64>())),
+    );
+    std::fs::create_dir(dir.path()).unwrap();
+    let dest = dir.path().join("backup.json");
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE guilds IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let task = tokio::spawn({
+        let pool = pool.clone();
+        async move { db::create_online_backup(&pool, &dest).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while std::fs::read_dir(dir.path()).unwrap().next().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    blocker.rollback().await.unwrap();
+}
+
+#[tokio::test]
 async fn activity_counter_persists_increments() {
     let pool = test_pool().await;
     let guild_id = 100u64;

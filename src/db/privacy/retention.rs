@@ -14,6 +14,7 @@ pub struct RetentionRunReport {
     pub lifted_restrictions_anonymized: i64,
     pub revoked_consents_scrubbed: i64,
     pub stale_sessions_pruned: i64,
+    pub rehearsal_events_pruned: i64,
     pub sam_history_pruned: i64,
     pub goose_arsenal_pruned: i64,
     pub goose_activity_pruned: i64,
@@ -50,6 +51,7 @@ pub async fn run_retention_cleanup<'a>(
 ) -> PrivacyResult<RetentionRunReport> {
     let settings = dsr::get_privacy_settings(pool, guild_id).await?;
     let mut report = RetentionRunReport::default();
+    crate::db::ask_mod::prune_reply_requests(pool, guild_id).await?;
 
     // 1a. Scrub and close abandoned unclosed DSRs (>90 days without activity) so plaintext
     //     requester PII (`discord_username`, `requester_notes`) cannot linger indefinitely.
@@ -259,6 +261,10 @@ pub async fn run_retention_cleanup<'a>(
             0
         }
     };
+
+    // Rehearsal can end before the next event. Always prune this guild on the daily sweep.
+    report.rehearsal_events_pruned =
+        crate::db::rehearsal::prune_shadow_events_for_guild(pool, guild_id).await? as i64;
 
     // 5. Prune guild-scoped SAM appraisal runs older than max(180, retention_days)
     //    (cascades cleanly to sam_report_history without affecting other guilds or leaving orphan headers)
@@ -645,4 +651,52 @@ pub async fn prune_global_admin_audit_logs(pool: &PgPool) -> PrivacyResult<i64> 
     .rows_affected() as i64;
     tx.commit().await?;
     Ok(pruned)
+}
+
+/// Sweep historical records regardless of current network membership. This runs
+/// globally, never from the guild-scoped manual retention endpoint. Bounded
+/// updates leave active grants alone and avoid long locks on topology changes.
+pub async fn scrub_historical_preferences(pool: &PgPool) -> sqlx::Result<u64> {
+    let actor_cutoff = (Utc::now() - Duration::days(365))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let subject_cutoff = (Utc::now() - Duration::days(730))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let mut total = 0;
+    loop {
+        let restrictions = sqlx::query(
+            "UPDATE processing_restrictions
+                SET lifted_by = NULL,
+                    user_id = CASE WHEN lifted_at < $2 THEN 0 ELSE user_id END,
+                    reason = CASE WHEN lifted_at < $2 THEN NULL ELSE reason END
+              WHERE id IN (
+                SELECT id FROM processing_restrictions WHERE lifted_at IS NOT NULL
+                  AND ((lifted_at < $1 AND lifted_by IS NOT NULL) OR
+                       (lifted_at < $2 AND (user_id <> 0 OR reason IS NOT NULL)))
+                ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED
+              )",
+        )
+        .bind(&actor_cutoff)
+        .bind(&subject_cutoff)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        let consents = sqlx::query(
+            "UPDATE privacy_consents SET user_id = 0
+             WHERE id IN (
+                SELECT id FROM privacy_consents WHERE revoked_at IS NOT NULL
+                  AND revoked_at < $1 AND user_id <> 0
+                ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED
+             )",
+        )
+        .bind(&subject_cutoff)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        total += restrictions + consents;
+        if restrictions < 500 && consents < 500 {
+            return Ok(total);
+        }
+    }
 }

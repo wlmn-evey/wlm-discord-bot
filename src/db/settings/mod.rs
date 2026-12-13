@@ -13,6 +13,7 @@ pub use mutations::{
     set_bot_nickname, set_onboarding_mode, set_rehearsal_mode, set_tomato_splatted_role_id,
     update_level_up_settings, update_sam_digest_settings,
 };
+pub(crate) use mutations::{set_approval_grandfather_cutoff_in_tx, set_rehearsal_mode_in_tx};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, sqlx::FromRow)]
 pub struct GuildSettingsRow {

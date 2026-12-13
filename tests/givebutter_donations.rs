@@ -1021,6 +1021,87 @@ async fn givebutter_failed_webhook_retry_partial_refund_unknown_status_snowflake
         .unwrap();
     assert_eq!(link_still_verified.status, "verified");
 
+    // Simulate loss of the final acknowledgement after the ledger committed the $10 refund.
+    sqlx::query("UPDATE donation_webhook_events SET status='processing', processed_at=NULL,
+                 received_at='2000-01-01T00:00:00Z' WHERE idempotency_key='givebutter:evt_part_ref_1'")
+        .execute(&state.pool).await.unwrap();
+    let (status, body) = send_webhook(&app, &partial_ref_body, Some(WEBHOOK_SECRET)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let refunded: i64 = sqlx::query_scalar(
+        "SELECT refunded_cents FROM donation_records WHERE guild_id=$1 AND external_transaction_id='tx_retry_1'",
+    ).bind(GUILD_ID as i64).fetch_one(&state.pool).await.unwrap();
+    assert_eq!(
+        refunded, 1000,
+        "a retried delta must not change the balance"
+    );
+
+    // A refund interrupted before the migration has no per-event commit marker.
+    let event_id: i64 = sqlx::query_scalar(
+        "UPDATE donation_webhook_events SET ledger_applied=NULL, status='failed'
+         WHERE idempotency_key='givebutter:evt_part_ref_1' RETURNING id",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    let (status, _) = send_webhook(&app, &partial_ref_body, Some(WEBHOOK_SECRET)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let snapshot = UpsertDonationRecordInput {
+        guild_id: GUILD_ID,
+        provider: "givebutter".into(),
+        external_transaction_id: "tx_retry_1".into(),
+        donor_email_hash: Some(hash_donor_email("retry.donor@example.com", HASH_SECRET).unwrap()),
+        masked_email: None,
+        amount_cents: 5000,
+        refunded_cents: 1000,
+        currency: "USD".into(),
+        status: "partially_refunded".into(),
+        is_recurring: false,
+        campaign_code: None,
+        donated_at: "2026-12-01T00:00:00Z".into(),
+        refunded_at: None,
+        source: "reconciliation".into(),
+    };
+    let incomplete_snapshot = UpsertDonationRecordInput {
+        refunded_cents: 0,
+        status: "pending".into(),
+        ..snapshot.clone()
+    };
+    db::donations::records::upsert_donation_records_batch(&state.pool, &[incomplete_snapshot])
+        .await
+        .unwrap();
+    let uncertain: Option<bool> =
+        sqlx::query_scalar("SELECT ledger_applied FROM donation_webhook_events WHERE id=$1")
+            .bind(event_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        uncertain, None,
+        "an absent refund total cannot settle a historical delta"
+    );
+    db::donations::records::upsert_donation_records_batch(&state.pool, &[snapshot])
+        .await
+        .unwrap();
+    db::donations::update_webhook_event_status(&state.pool, event_id, "failed", "{}")
+        .await
+        .unwrap();
+    let (status, body) = send_webhook(&app, &partial_ref_body, Some(WEBHOOK_SECRET)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["status"],
+        "duplicate"
+    );
+    let (marker, refunded): (bool, i64) = sqlx::query_as(
+        "SELECT e.ledger_applied, d.refunded_cents FROM donation_webhook_events e
+         JOIN donation_records d USING (guild_id, provider, external_transaction_id) WHERE e.id=$1",
+    )
+    .bind(event_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert!(marker);
+    assert_eq!(refunded, 1000);
+
     // 3. Unknown transaction status fails closed to 'pending' (non-qualifying).
     let unknown_body = json!({
         "id": "evt_unknown_status_1",
@@ -1601,5 +1682,146 @@ async fn givebutter_reconciliation_recovers_from_429_and_marks_mid_pagination_fa
             .as_deref()
             .unwrap_or("")
             .contains("Failed to parse Givebutter API response JSON")
+    );
+}
+
+#[tokio::test]
+async fn late_refund_webhook_does_not_duplicate_a_provider_snapshot_or_revoke_the_link() {
+    let state = test_state_with_overrides(HashMap::new()).await;
+    let app = build_router(state.clone());
+    for (tag, before) in [("snapshot-first", true), ("event-first", false)] {
+        let mail = format!("{tag}@example.com");
+        let tx = UpsertDonationRecordInput {
+            guild_id: GUILD_ID,
+            provider: "givebutter".into(),
+            external_transaction_id: tag.into(),
+            donor_email_hash: Some(hash_donor_email(&mail, HASH_SECRET).unwrap()),
+            masked_email: Some(mask_email(&mail)),
+            amount_cents: 5000,
+            refunded_cents: 2500,
+            currency: "USD".into(),
+            status: "partially_refunded".into(),
+            is_recurring: false,
+            campaign_code: None,
+            donated_at: "2026-12-01T00:00:00Z".into(),
+            refunded_at: Some("2026-12-02T00:00:00Z".into()),
+            source: "reconciliation".into(),
+        };
+        let original = UpsertDonationRecordInput {
+            refunded_cents: 0,
+            status: "succeeded".into(),
+            refunded_at: None,
+            ..tx.clone()
+        };
+        upsert_donation_record(&state.pool, if before { &tx } else { &original })
+            .await
+            .unwrap();
+        let link = db::donations::create_or_reactivate_admin_link(
+            &state.pool,
+            GUILD_ID,
+            MEMBER_A,
+            &mail,
+            ADMIN_ID,
+            true,
+            HASH_SECRET,
+        )
+        .await
+        .unwrap()
+        .link;
+        for (delivery, refund, total) in [(1, 1, 2500), (1, 1, 2500), (2, 1, 2500), (3, 2, 5000)] {
+            let payload = json!({
+                "id": format!("event-{tag}-{delivery}"),"event":"refund.created",
+                "data":{"id":format!("refund-{tag}-{refund}"),"transaction_id":tag,"amount":25.0}
+            })
+            .to_string();
+            let (status, body) = send_webhook(&app, &payload, Some(WEBHOOK_SECRET)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            if !before && delivery == 1 {
+                db::donations::records::upsert_donation_records_batch(
+                    &state.pool,
+                    std::slice::from_ref(&tx),
+                )
+                .await
+                .unwrap();
+            }
+            let balance:i64=sqlx::query_scalar("SELECT refunded_cents FROM donation_records WHERE guild_id=$1 AND external_transaction_id=$2")
+                .bind(GUILD_ID as i64).bind(tag).fetch_one(&state.pool).await.unwrap();
+            assert_eq!(balance, total);
+            let current = db::donations::get_link_by_id(&state.pool, GUILD_ID, link.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                current.status,
+                if total == 5000 { "revoked" } else { "verified" }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_a_fresh_partial_snapshot_can_flag_a_legacy_refund_for_review() {
+    let pool = test_pool().await;
+    let full = UpsertDonationRecordInput {
+        guild_id: GUILD_ID,
+        provider: "givebutter".into(),
+        external_transaction_id: "historical-refund".into(),
+        donor_email_hash: Some(hash_donor_email("historical@example.com", HASH_SECRET).unwrap()),
+        masked_email: Some(mask_email("historical@example.com")),
+        amount_cents: 5000,
+        refunded_cents: 5000,
+        currency: "USD".into(),
+        status: "refunded".into(),
+        is_recurring: false,
+        campaign_code: None,
+        donated_at: "2026-12-01T00:00:00Z".into(),
+        refunded_at: Some("2026-12-02T00:00:00Z".into()),
+        source: "reconciliation".into(),
+    };
+    let initial = upsert_donation_record(&pool, &full).await.unwrap();
+    let partial = UpsertDonationRecordInput {
+        refunded_cents: 2500,
+        status: "partially_refunded".into(),
+        ..full.clone()
+    };
+    assert!(
+        !upsert_donation_record(&pool, &partial)
+            .await
+            .unwrap()
+            .requires_refund_review
+    );
+    // Simulate a pre-upgrade candidate. This should never change a balance automatically.
+    sqlx::query("UPDATE donation_records SET legacy_refund_review_cents=0 WHERE id=$1")
+        .bind(initial.record.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let batch = db::donations::records::upsert_donation_records_batch(
+        &pool,
+        std::slice::from_ref(&partial),
+    )
+    .await
+    .unwrap();
+    assert!(batch.records[0].requires_refund_review);
+    assert_eq!(batch.records[0].record.refunded_cents, 5000);
+    assert_eq!(batch.drift_count, 1);
+    assert!(batch.refunded_email_hashes.is_empty());
+    assert!(
+        upsert_donation_record(&pool, &partial)
+            .await
+            .unwrap()
+            .requires_refund_review
+    );
+    assert!(
+        !upsert_donation_record(&pool, &full)
+            .await
+            .unwrap()
+            .requires_refund_review
+    );
+    assert!(
+        !upsert_donation_record(&pool, &partial)
+            .await
+            .unwrap()
+            .requires_refund_review
     );
 }

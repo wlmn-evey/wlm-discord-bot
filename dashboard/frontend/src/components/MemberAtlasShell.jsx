@@ -13,10 +13,16 @@ export default function MemberAtlasShell({
   children,
 }) {
   return (
-    <div className="min-h-screen bg-canvas text-ink py-6 sm:py-8 px-4 sm:px-6">
+    <div className="min-h-screen bg-canvas text-ink py-3 sm:py-8 px-3 sm:px-6">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[80] focus:px-4 focus:py-3 focus:rounded-xl focus:bg-accent focus:text-on-accent"
+      >
+        Skip to main content
+      </a>
       <div className="max-w-[1320px] mx-auto space-y-5">
         <MemberPortalHeader activePortal={activePortal} selectedGuildId={selectedGuildId} />
-        <main id="main-content" className={`space-y-5 ${contentClassName}`.trim()}>
+        <main id="main-content" tabIndex={-1} className={`space-y-5 ${contentClassName}`.trim()}>
           {children}
         </main>
       </div>

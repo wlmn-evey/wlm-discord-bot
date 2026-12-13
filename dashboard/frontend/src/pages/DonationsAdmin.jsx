@@ -18,6 +18,7 @@ import {
 import { apiFetch, isAbortError, withGuildQuery } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import { isSandboxGuildId } from '../sandbox/constants';
 import { useGuilds } from '../context/GuildContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useDossier } from '../context/DossierContext';
@@ -642,15 +643,19 @@ export default function DonationsAdmin() {
           scrollContainerId="main-content"
           actions={
             <div className="flex flex-wrap items-center gap-2">
-              <Link
-                to={withGuildQuery('/donate', guildId)}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg bg-canvas hover:bg-hover border border-line px-3 py-1.5 text-xs font-semibold text-ink-secondary hover:text-ink"
-              >
-                Member Claim Page
-                <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" aria-hidden="true" />
-              </Link>
+              {isSandboxGuildId(guildId || activeGuildId) ? (
+                <span className="text-xs text-ink-muted">Member claims are unavailable in practice.</span>
+              ) : (
+                <Link
+                  to={withGuildQuery('/donate', guildId)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg bg-canvas hover:bg-hover border border-line px-3 py-1.5 text-xs font-semibold text-ink-secondary hover:text-ink"
+                >
+                  Member Claim Page
+                  <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                </Link>
+              )}
               {!ledgerRestricted && (
                 <>
                   <button

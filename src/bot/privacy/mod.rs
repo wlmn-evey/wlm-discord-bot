@@ -11,7 +11,7 @@ use crate::bot::ui::{button_row, container, divider, safe_v2_text, send_v2_defer
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::guilds::ResolvedGuildConfig;
-use crate::db::privacy::{self, OPT_OUT_PERSISTENCE_NOTICE, consent_label, restriction_label};
+use crate::db::privacy::{self, consent_label, restriction_label};
 use crate::state::AppState;
 
 pub const JOB_PRIVACY_RETENTION: &str = "privacy_retention_cleanup";
@@ -442,16 +442,16 @@ pub async fn opt_out(
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
     let uid = ctx.author().id.get();
-    let Some((_, gcfg)) = resolve_privacy_context(ctx).await else {
+    let Some((gid, gcfg)) = resolve_privacy_context(ctx).await else {
         return send_privacy_guild_required(ctx).await;
     };
-    let scope_key = gcfg.privacy_scope_key.as_str();
     let key = category.as_key();
     let label = humanize_restriction_type(key);
 
     let (_, created) =
-        privacy::add_restriction(&state.pool, scope_key, uid, key, reason.as_deref()).await?;
+        privacy::add_restriction_for_guild(&state.pool, gid, uid, key, reason.as_deref()).await?;
 
+    let notice = privacy::opt_out_persistence_notice(key);
     let headline = if created {
         format!("### ✅ Opted Out of {label}")
     } else {
@@ -463,7 +463,7 @@ pub async fn opt_out(
         divider(),
         text(format!(
             "We will not collect or process new **{label}** data for your account while this opt-out is active.\n\n\
-             {OPT_OUT_PERSISTENCE_NOTICE}\n\n\
+             {notice}\n\n\
              -# Run `/privacy opt-in` anytime if you change your mind."
         )),
     ];
@@ -486,14 +486,13 @@ pub async fn opt_in(
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
     let uid = ctx.author().id.get();
-    let Some((_, gcfg)) = resolve_privacy_context(ctx).await else {
+    let Some((gid, gcfg)) = resolve_privacy_context(ctx).await else {
         return send_privacy_guild_required(ctx).await;
     };
-    let scope_key = gcfg.privacy_scope_key.as_str();
     let key = category.as_key();
     let label = humanize_restriction_type(key);
 
-    let lifted = privacy::lift_restriction(&state.pool, scope_key, uid, key, uid).await?;
+    let lifted = privacy::lift_restriction_for_guild(&state.pool, gid, uid, key, uid).await?;
 
     let (color, title, body) = if lifted {
         (
@@ -529,15 +528,14 @@ pub async fn consent(
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
     let uid = ctx.author().id.get();
-    let Some((_, gcfg)) = resolve_privacy_context(ctx).await else {
+    let Some((gid, gcfg)) = resolve_privacy_context(ctx).await else {
         return send_privacy_guild_required(ctx).await;
     };
-    let scope_key = gcfg.privacy_scope_key.as_str();
     let key = category.as_key();
     let label = consent_label(key).unwrap_or(key);
 
     let (row, created) =
-        privacy::grant_consent(&state.pool, scope_key, uid, key, "bot_command").await?;
+        privacy::grant_consent_for_guild(&state.pool, gid, uid, key, "bot_command").await?;
 
     let title = if created {
         format!("### ✅ Consent Recorded: {label}")
@@ -570,20 +568,17 @@ pub async fn revoke_consent(
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
     let uid = ctx.author().id.get();
-    let Some((_, gcfg)) = resolve_privacy_context(ctx).await else {
+    let Some((gid, gcfg)) = resolve_privacy_context(ctx).await else {
         return send_privacy_guild_required(ctx).await;
     };
-    let scope_key = gcfg.privacy_scope_key.as_str();
     let key = category.as_key();
     let label = consent_label(key).unwrap_or(key);
 
-    let revoked = privacy::revoke_consent(&state.pool, scope_key, uid, key).await?;
+    let revoked = privacy::revoke_consent_for_guild(&state.pool, gid, uid, key).await?;
 
     let (color, title, body) = if revoked {
         let effect = match key {
-            "census_data" => {
-                "Your saved Onboarding Census responses have been cleared and new `/census` submissions are blocked until you grant consent again."
-            }
+            "census_data" => privacy::opt_out_persistence_notice(key),
             "profile_data" => {
                 "Your community profile is now hidden, `/profile` editing is paused, and birthday announcements are skipped until you grant consent again."
             }
@@ -687,32 +682,8 @@ pub async fn retention_target_guild_ids(state: &AppState) -> Vec<u64> {
     out
 }
 
-/// Best-effort lock and archive Discord Ask-a-Mod private threads closed during GDPR erasure
-/// so pre-erasure Discord history cannot continue accepting replies or re-ingesting PII.
-pub async fn lock_and_archive_erased_ask_mod_threads(state: &AppState, threads: &[(u64, u64)]) {
-    if threads.is_empty() {
-        return;
-    }
-    let Some(handle) = state.discord_handle().await else {
-        return;
-    };
-    for &(guild_id, thread_id) in threads {
-        let tid = serenity::ThreadId::new(thread_id);
-        if let Err(err) = serenity::EditThread::new()
-            .locked(true)
-            .archived(true)
-            .execute(&handle.http, tid)
-            .await
-        {
-            warn!(
-                guild_id,
-                thread_id,
-                error = %err,
-                "Best-effort lock/archive of erased Ask a Mod thread failed"
-            );
-        }
-    }
-}
+mod cleanup;
+pub use cleanup::spawn_discord_cleanup_worker;
 
 /// Daily background worker that archives expired DSRs (with integrity verification),
 /// anonymizes aged privacy metadata, and prunes stale sessions across all registered guilds
@@ -829,6 +800,27 @@ pub fn spawn_privacy_retention_task(state: AppState) {
                             chrono::Duration::hours(24),
                         )
                         .await;
+                    }
+                }
+            }
+
+            // No active guild may still point to the old network key.
+            if !state.shutdown.is_cancelled()
+                && db::jobs::try_claim_due_job(
+                    &state.pool, db::jobs::GLOBAL_JOB_GUILD_ID, "privacy_preference_history",
+                    chrono::Duration::hours(24),
+                ).await.unwrap_or(false)
+            {
+                match privacy::retention::scrub_historical_preferences(&state.pool).await {
+                    Ok(rows) => {
+                        info!(rows, "Completed global privacy preference retention");
+                        let _ = db::jobs::record_run(&state.pool, db::jobs::GLOBAL_JOB_GUILD_ID, "privacy_preference_history").await;
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Global privacy preference retention failed");
+                        let _ = db::jobs::release_claim_for_retry(
+                            &state.pool, db::jobs::GLOBAL_JOB_GUILD_ID, "privacy_preference_history", chrono::Duration::hours(24)
+                        ).await;
                     }
                 }
             }
