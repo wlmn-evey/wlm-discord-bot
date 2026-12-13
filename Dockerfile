@@ -30,6 +30,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # Stage 3: Minimal Hardened Runtime Image
 FROM debian:bookworm-slim AS runtime
 WORKDIR /app
+# Refresh Debian packages once per CI attempt. The scan and push share the same key.
+ARG RUNTIME_APT_REFRESH=local
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates curl \

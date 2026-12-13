@@ -96,6 +96,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
+          build-args: RUNTIME_APT_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
           load: true
           push: false
           provenance: false
@@ -158,6 +159,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
+          build-args: RUNTIME_APT_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
           load: true
           push: false
           provenance: false
@@ -185,6 +187,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
+          build-args: RUNTIME_APT_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
           push: true
           provenance: true
           sbom: true
