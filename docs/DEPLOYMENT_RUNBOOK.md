@@ -10,12 +10,15 @@ For security invariants and secret rotation procedures, see [`../SECURITY.md`](.
 
 [`docker-compose.yml`](../docker-compose.yml) supports both self-hosted and managed PostgreSQL deployments without modifying the file:
 
+For an existing production host, start with [the release procedure](#4-deploying-a-release-and-recovering-from-failure). This section covers initial provisioning.
+
+Confirm the Infisical project, environment and folder for the host before starting services. Use [`.env.example`](../.env.example) as a list of names. The base Compose file reads `.env` for `wlm-bot`. Keep that file free of secrets and use a managed runtime integration or Compose override to pass the required settings to the container. Compose interpolation alone only supplies variables referenced in the Compose file.
+
 ### Option A: Self-Hosted PostgreSQL 17 on VPS (Bundled)
 
-1. Copy [`.env.example`](../.env.example) to `.env` (`chmod 600 .env`).
-2. Generate a strong **hex/alphanumeric-only** `POSTGRES_PASSWORD` (e.g. `openssl rand -hex 32`) — avoid URL-reserved characters (`@`, `/`, `?`, `#`, `:`, `%`) because `docker-compose.yml` interpolates `POSTGRES_PASSWORD` directly into `DATABASE_URL`.
-3. Leave `DATABASE_URL` commented/unset in `.env` so `wlm-bot` connects automatically to the internal `postgres:17-alpine` container over the air-gapped `db-internal` network (port `5432` is never exposed to the host or internet).
-4. Start both services:
+1. Supply a strong hex or alphanumeric `POSTGRES_PASSWORD` through Infisical. Compose interpolates it directly into the connection URL.
+2. Leave `DATABASE_URL` unset so the bot connects to the bundled PostgreSQL service on the internal network.
+3. Start both services from the configured environment.
    ```bash
    docker compose up -d --build
    ```
@@ -23,9 +26,9 @@ For security invariants and secret rotation procedures, see [`../SECURITY.md`](.
 
 ### Option B: Managed Cloud PostgreSQL (Neon / Supabase / RDS)
 
-1. Set `DATABASE_URL=postgres://user:pass@host:5432/wlm_bot?sslmode=require` in `.env` (Rustls handles TLS natively; use `sslmode=verify-full` if your provider supplies a CA bundle).
-2. Leave `POSTGRES_PASSWORD` unset/empty — Compose does not fail interpolation when skipping the `postgres` service.
-3. Start only `wlm-bot`:
+1. Supply `DATABASE_URL` through Infisical. Use `sslmode=verify-full` when the provider supplies a CA bundle.
+2. Leave `POSTGRES_PASSWORD` unset.
+3. Start only the bot from the configured environment.
    ```bash
    docker compose up -d --no-deps --build wlm-bot
    ```
@@ -42,13 +45,13 @@ services:
     image: ${WLM_BOT_IMAGE:-ghcr.io/your-org/wlm-discord-bot:latest}
 ```
 
-Then deploy specific release tags using [`scripts/deploy.example.sh`](../scripts/deploy.example.sh) (see Section 4).
+Then deploy specific release tags using [`scripts/deploy.example.sh`](../scripts/deploy.example.sh) as described in [section 4](#4-deploying-a-release-and-recovering-from-failure).
 
 ### Keeping VPS `docker-compose.yml` in Sync with This Repository
 
 When maintaining a server-local `docker-compose.yml` on the VPS (instead of layering a minimal `docker-compose.prod.yml` override on top of the tracked [`docker-compose.yml`](../docker-compose.yml)), review diffs against the repository copy after infrastructure updates so security and reliability hardening does not drift:
 
-- **Never add `env_file: .env` to the PostgreSQL service:** The database container only needs `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD` passed via its `environment:` block (Docker Compose interpolates those from `.env` automatically). Attaching `env_file: .env` to `postgres` loads `DISCORD_BOT_TOKEN`, `SESSION_SECRET`, Givebutter/Resend keys, and HMAC secrets into the database container's environment.
+- **Limit the database container to its own settings.** Pass only `POSTGRES_DB`, `POSTGRES_USER` and `POSTGRES_PASSWORD`. Do not attach the bot’s environment to PostgreSQL.
 - **Keep log rotation and shutdown grace periods aligned:** Ensure both services retain the bounded `json-file` `logging:` block (`max-size: "20m"`, `max-file: "5"`) and `wlm-bot` retains `stop_grace_period: 30s` for clean Discord shard disconnects and voice XP flushing.
 - **Audit database container env keys after any Compose change** (prints key names only, never values):
   ```bash
@@ -92,7 +95,38 @@ When maintaining a server-local `docker-compose.yml` on the VPS (instead of laye
 
 ## 4. Deploying a release and recovering from failure
 
-CI publishes an image and invokes the VPS copy of the deployment script. **Update the installed script separately.** Images built with this Dockerfile include `/app/migrations.sha384`. A legacy image without the manifest cannot be selected as a new release or automatic rollback target.
+### Routine release through GitHub Actions
+
+1. Review the changes against the deployed commit. For database changes or a missing compatible rollback image, complete [the recovery preflight](#before-an-upgrade) before releasing.
+2. Push or merge the reviewed commit to `main`. To redeploy the current head, run **CI & Deploy** manually with `main` selected. The [workflow](../.github/workflows/ci.yml) only deploys on these two events. Pull requests run checks without changing production.
+3. Open the run for the intended commit. After the Rust and dashboard jobs pass, **Build & Deploy to Production** uses the `production` environment. It scans the Linux image, checks migrations against an isolated PostgreSQL instance and publishes to GHCR. The VPS receives the tag `sha-<first seven commit characters>`.
+4. Check both **Deploy on VPS via restricted SSH gate** and **Verify live HTTPS health & Discord gateway readiness**. The public check requires `ok` and `bot_logged_in` to be true. A published image alone does not establish what is running. For recovery, compare the intended tag with the host’s last good tag and follow [the failure procedure](#deployment-and-failure-behavior).
+
+### Deployment inputs
+
+The SSH step reads four GitHub Actions repository secrets. These belong to the deployment job. Keep them out of the bot and database environments.
+
+| Actions secret | Purpose |
+| --- | --- |
+| `VPS_HOST` | Destination of the release |
+| `VPS_USER` | Account that invokes the restricted deployment script |
+| `VPS_SSH_KEY` | Private key used by the CI runner to authenticate |
+| `VPS_SSH_KNOWN_HOSTS` | Trusted server host key entry for the destination |
+
+The runner enforces strict host key checking. The CI key fingerprint identifies the client key and cannot replace the server’s `known_hosts` entry. If the host check fails, confirm the server identity through a trusted operator channel before updating the managed entry.
+
+Check names and timestamps in **Settings → Secrets and variables → Actions**. [GitHub’s metadata API](https://docs.github.com/en/rest/actions/secrets#list-repository-secrets) does not return the saved values. Confirm the Infisical project, environment, folder and sync before changing deployment inputs. The workflow reads the GitHub secrets directly and does not establish their upstream mapping. Never infer production credentials from a similarly named test server.
+
+Two optional Actions variables override the workflow defaults.
+
+| Variable | Default |
+| --- | --- |
+| `VPS_DEPLOY_SCRIPT` | `/home/wlmn/wlm-rust-bot/deploy.sh` |
+| `HEALTHCHECK_URL` | `https://bot.wlmn.org/api/health` |
+
+### Installing or updating the VPS script
+
+CI invokes the installed script and passes the image tag. **It does not install script changes.** The example below uses `/opt/wlm-discord-bot`. If you use this layout, set `VPS_DEPLOY_SCRIPT` to the installed path and align the restricted SSH command with it. Images built with this Dockerfile include `/app/migrations.sha384`. A legacy image without the manifest cannot be selected as a new release or automatic rollback target.
 
 ```bash
 install -d -m 750 /opt/wlm-discord-bot
@@ -102,7 +136,7 @@ install -m 700 scripts/deploy.example.sh /opt/wlm-discord-bot/deploy.sh
 Configure `APP_DIR` with the absolute directory containing both Compose files. Set `IMAGE_REPO` to your image repository. Put these settings in the host's restricted deployment wrapper or the local script defaults. This script expects Bash, Docker Compose, `flock`, `curl` and write access to the application directory.
 
 - **Bundled PostgreSQL** uses `docker compose exec -T postgres` and the database container's own credentials. Start the database before the first deployment.
-- **Managed PostgreSQL** requires host `psql` and `WLM_PGSERVICE` set to a libpq service profile with read access to `_sqlx_migrations`. Point that profile at the **same database and schema** used by the bot. Store credentials in a protected password file. The script does not read the bot's `.env` as shell code.
+- **Managed PostgreSQL** requires host `psql` and `WLM_PGSERVICE` set to a libpq service profile with read access to `_sqlx_migrations`. Point that profile at the **same database and schema** used by the bot. Supply database credentials through the host’s Infisical integration. The script does not read the bot's `.env` as shell code.
 
 The script locks the deployment directory, checks the resolved Compose image, pulls the candidate and records its image ID. It compares the applied versions and checksums with the beginning of the image manifest. An unknown version, edited checksum, failed migration or unavailable ledger stops the release before replacement. An empty database with no previous service is eligible for an initial install.
 
@@ -184,6 +218,12 @@ curl -fsS --max-time 5 https://your-domain.example/api/health
 > Those endpoints (`src/db/mod.rs`, `src/api/routes/admin.rs`) export a consistent, session-scrubbed **logical JSON snapshot** (`format: "wlm-discord-bot-postgres-backup-v1"`) inside a `REPEATABLE READ` read-only transaction, intentionally omitting ephemeral session/secret tables. There is **no built-in JSON-to-PostgreSQL restore CLI**. For disaster recovery and pre-upgrade safety, always take native PostgreSQL `pg_dump` backups (or managed DB PITR snapshots).
 
 When upgrading a Givebutter installation through migration 0036, run Givebutter reconciliation from the dashboard. For a partial refund interrupted on the old release, the provider's cumulative balance resolves whether that refund was already applied. Until reconciliation, the webhook returns a conflict for a replay of that ambiguous refund.
+
+### If Go Live stops at a channel reuse step
+
+Go Live compares the planned type, parent and permissions with the guild listing. Immediately before reusing a channel or category, it fetches that Discord resource again by ID. If the fetch fails or the identity, normalized name, type, parent or permission overwrites changed, the step fails before it can bind a setting or post a starter panel.
+
+Check the channel and category in Discord. Confirm who can view the channel, then refresh **Rehearsal Studio → Staged Plan** and retry or stage a different name. The check also runs on retries that already have a channel ID. It does not repair earlier bindings or monitor permission changes after reuse.
 
 ### One-time Go Live check after migration 0034
 

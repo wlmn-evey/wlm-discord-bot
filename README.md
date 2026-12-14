@@ -119,14 +119,14 @@ Ships **84 slash commands**, **6 Discord context menus**, background workers, a 
 
 ## Docker Deployment
 
-See [docs/DEPLOYMENT_RUNBOOK.md](docs/DEPLOYMENT_RUNBOOK.md) for production VPS hardening, reverse-proxy TLS, `pg_dump`/restore procedures, and migration-aware recovery. Update the installed VPS script and complete the recovery preflight in section 4 before deploying migrations.
+A push to `main` or a manual **CI & Deploy** run on `main` starts the production release after the Rust and dashboard checks pass. Pull requests run checks only. See the [production release procedure](docs/DEPLOYMENT_RUNBOOK.md#4-deploying-a-release-and-recovering-from-failure) for the GitHub Actions inputs, VPS script, recovery preflight and live health checks.
+
+The commands below are for setting up a Compose host. First configure [runtime settings and database access](docs/DEPLOYMENT_RUNBOOK.md#1-deployment-topologies-docker-composeyml) through the host’s Infisical integration.
 
 ### Self-Hosted PostgreSQL 17 (Default Compose Stack)
 
 ```bash
-cp .env.example .env
-# Set a strong hex-only POSTGRES_PASSWORD (e.g. `openssl rand -hex 32`) plus Discord & OAuth2 credentials
-# Leave DATABASE_URL unset to connect automatically to the internal `postgres` service
+# Supply POSTGRES_PASSWORD through the managed runtime. Leave DATABASE_URL unset.
 docker compose up -d --build
 ```
 
@@ -134,7 +134,7 @@ docker compose up -d --build
 
 ### Managed Cloud PostgreSQL (Neon / Supabase / RDS)
 
-Set `DATABASE_URL=postgres://user:pass@host:5432/wlm_bot?sslmode=require` in `.env` (TLS is handled natively via Rustls; `POSTGRES_PASSWORD` can be left unset/empty because `docker-compose.yml` validates it inside the `postgres` container entrypoint rather than at Compose parse time) and start only the bot container:
+Supply `DATABASE_URL` through the managed runtime. Use TLS and leave `POSTGRES_PASSWORD` unset when starting only the bot.
 
 ```bash
 docker compose up -d --no-deps --build wlm-bot
