@@ -660,6 +660,7 @@ struct MockGuildData {
     roles: Vec<serenity::model::guild::Role>,
     members: std::collections::HashMap<u64, serenity::model::guild::Member>,
     channels: Vec<serenity::model::channel::GuildChannel>,
+    next_channel_list: Option<Vec<serenity::model::channel::GuildChannel>>,
 }
 
 #[allow(dead_code)]
@@ -855,6 +856,7 @@ impl MockDiscordServer {
                     roles: spec.roles,
                     members: members_by_id,
                     channels: spec.channels,
+                    next_channel_list: None,
                 },
             );
         }
@@ -1132,9 +1134,12 @@ impl MockDiscordServer {
                             return (st, Json(json!({"message": "injected error"})))
                                 .into_response();
                         }
-                        let guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        match guard.guilds.get(&gid) {
-                            Some(g) => (StatusCode::OK, Json(json!(g.channels))).into_response(),
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.guilds.get_mut(&gid) {
+                            Some(g) => {
+                                let snapshot = g.next_channel_list.take();
+                                Json(snapshot.as_ref().unwrap_or(&g.channels)).into_response()
+                            }
                             None => (
                                 StatusCode::NOT_FOUND,
                                 Json(json!({"code": 10004, "message": "Unknown Guild"})),
@@ -1476,6 +1481,17 @@ impl MockDiscordServer {
             .unwrap_or_else(|e| e.into_inner())
             .requests
             .clone()
+    }
+
+    /// Simulate a guild listing that predates the current per-channel response.
+    #[allow(dead_code)]
+    pub fn set_next_channel_list(
+        &self,
+        guild_id: u64,
+        channels: Vec<serenity::model::channel::GuildChannel>,
+    ) {
+        let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.guilds.get_mut(&guild_id).unwrap().next_channel_list = Some(channels);
     }
 
     #[allow(dead_code)]

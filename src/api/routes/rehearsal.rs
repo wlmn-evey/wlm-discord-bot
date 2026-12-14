@@ -17,7 +17,9 @@ use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serenity::builder::{CreateChannel, CreateForumTag, EditRole};
 use serenity::model::Colour;
-use serenity::model::channel::{ChannelType, GuildChannel, PermissionOverwrite, ReactionType};
+use serenity::model::channel::{
+    Channel, ChannelType, GuildChannel, PermissionOverwrite, ReactionType,
+};
 use serenity::model::guild::{GuildMemberFlags, Role};
 use serenity::model::id::{ChannelId, EmojiId, GuildId, RoleId, UserId};
 use serenity::model::permissions::Permissions;
@@ -4147,6 +4149,33 @@ fn same_overwrites(actual: &[PermissionOverwrite], expected: &[PermissionOverwri
     actual.len() == expected.len() && expected.iter().all(|overwrite| actual.contains(overwrite))
 }
 
+// Go Live loads the guild once, before any staged steps run. Confirm the channel
+// that passed the plan checks is still the same before publishing its ID.
+async fn confirm_channel_reuse(
+    ctx: &LiveOnboardingGuildContext,
+    candidate: &GuildChannel,
+) -> Result<(), &'static str> {
+    let Ok(Channel::GuildViewable(live)) = ctx.handle.http.get_channel(candidate.id.widen()).await
+    else {
+        return Err("Could not confirm channel privacy with Discord. Check the channel and retry.");
+    };
+    if live.id != candidate.id
+        || live.base.guild_id != ctx.guild_id
+        || live.base.kind != candidate.base.kind
+        || live.parent_id != candidate.parent_id
+        || normalize_entity_slug(&live.base.name) != normalize_entity_slug(&candidate.base.name)
+        || !same_overwrites(
+            &live.permission_overwrites,
+            &candidate.permission_overwrites,
+        )
+    {
+        return Err(
+            "The channel or its privacy settings changed during Go Live. Review it in Discord and retry.",
+        );
+    }
+    Ok(())
+}
+
 fn panel_failure(mut step: GoLiveStepResultDto, error: &anyhow::Error) -> GoLiveStepResultDto {
     // These helpers load panel data first, then return the Discord message directly.
     // Database preparation failures and definite client rejections can be retried safely.
@@ -4389,6 +4418,9 @@ async fn execute_single_staged_action(
                     || !same_overwrites(&existing.permission_overwrites, &ows)
                 {
                     return fail("A same-name category has different privacy settings. Review it in Discord or stage a different name.".into());
+                }
+                if let Err(msg) = confirm_channel_reuse(ctx, existing).await {
+                    return fail(msg.into());
                 }
                 let res_id = existing.id.get();
                 let res_str = res_id.to_string();
@@ -4770,6 +4802,9 @@ async fn execute_single_staged_action(
                     || !same_overwrites(&channel.permission_overwrites, &ows)
                 {
                     return fail("The existing channel has a different type, parent or privacy settings. Review it in Discord or stage a different name.".into());
+                }
+                if let Err(msg) = confirm_channel_reuse(ctx, channel).await {
+                    return fail(msg.into());
                 }
                 return finish_staged_resource(
                     state,

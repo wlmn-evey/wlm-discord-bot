@@ -1444,6 +1444,41 @@ async fn live_mock_rehearsal_staging_simulators_zero_writes_and_dependency_order
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
+    // The guild listing still matches the plan, but #general has since become public.
+    mock.clear_requests();
+    let private = api::routes::build_channel_provision_overwrites(
+        gid,
+        bot_uid,
+        "mod_log",
+        ChannelType::Text,
+        "staff_only",
+        &[],
+        None,
+        None,
+        None,
+        RECOMMENDED_BOT_PERMISSIONS_FLAGS,
+    )
+    .unwrap();
+    let snapshot = mock_discord_channel(
+        gid,
+        ch_general,
+        ChannelType::Text,
+        "general",
+        None,
+        1,
+        private,
+    );
+    mock.set_next_channel_list(gid, vec![snapshot]);
+    let (status, result) = review_and_apply(&router, &admin_cookie, gid, single_step.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["steps"][0]["status"], "failed");
+    assert!(result["steps"][0]["resource_id"].is_null());
+    assert_eq!(state.guild_config(gid).await.mod_log_channel_id, None);
+    let requests = mock.recorded_requests();
+    let channel_path = format!("/api/v10/channels/{ch_general}");
+    assert!(requests.iter().any(|r| r.path == channel_path));
+    assert!(requests.iter().all(|r| r.method == "GET"));
+
     // A crash after the durable claim leaves uncertain Discord delivery. Even with a
     // released plan lock, the next run must not dispatch the action a second time.
     assert!(
