@@ -3,6 +3,7 @@ use poise::serenity_prelude as serenity;
 use serenity::{Color, EditMember, Member, Timestamp};
 use tracing::{error, info};
 
+use crate::bot::action::ActionCtx;
 use crate::bot::ui::{defer_modal_ephemeral, open_command_modal, reply_modal_ephemeral};
 use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
@@ -272,8 +273,16 @@ pub async fn timeout(
         .await;
         return Ok(());
     };
-    let _ =
-        process_dossier_timeout_modal(ctx, guild_id, &member.user, &actor, &modal_sub, false).await;
+    let state = ctx.data();
+    let _ = process_dossier_timeout_modal(
+        ActionCtx::from_command(ctx, &state),
+        guild_id,
+        &member.user,
+        &actor,
+        &modal_sub,
+        false,
+    )
+    .await;
     Ok(())
 }
 

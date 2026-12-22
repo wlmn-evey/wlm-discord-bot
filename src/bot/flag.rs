@@ -12,9 +12,9 @@ use serenity::{
 };
 use tracing::{error, warn};
 
+use crate::bot::action::ActionCtx;
 use crate::bot::moderation::{
-    ModLogCard, invoker_display_name, member_is_staff_moderator, resolve_item_button,
-    resolve_live_member,
+    ModLogCard, member_is_staff_moderator, resolve_item_button, resolve_live_member,
 };
 use crate::bot::ui::{
     ModalValues, button_row, container, defer_modal_ephemeral, divider, modal_checkbox, modal_note,
@@ -661,7 +661,7 @@ pub async fn acquire_member_flag_submission(
 }
 
 async fn check_member_can_flag_channel(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
     member: &Member,
     target: GenericChannelId,
@@ -851,8 +851,15 @@ async fn prompt_flag_modal(
     };
 
     let is_staff = member_is_staff_moderator(ctx.cache(), guild_id, &member, &state, &gcfg);
-    if let Err(msg) =
-        check_member_can_flag_channel(ctx, guild_id, &member, target_channel, is_staff, &gcfg).await
+    if let Err(msg) = check_member_can_flag_channel(
+        ActionCtx::from_command(ctx, &state),
+        guild_id,
+        &member,
+        target_channel,
+        is_staff,
+        &gcfg,
+    )
+    .await
     {
         reply_modal_ephemeral(ctx.http(), &modal_sub, msg).await;
         return Ok(None);
@@ -875,7 +882,7 @@ async fn prompt_flag_modal(
 }
 
 async fn resolve_verified_guild_channel(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
     configured_id: Option<u64>,
     label: &str,
@@ -1078,12 +1085,13 @@ enum FlagExecution {
 }
 
 async fn execute_yellow_flag(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
+    actor: &Member,
     target_channel: GenericChannelId,
     reason: &str,
     is_staff: bool,
-) -> Result<FlagExecution, BotError> {
+) -> FlagExecution {
     let public_card = vec![container(
         Color::from_rgb(250, 204, 21),
         vec![text(PUBLIC_YELLOW_NOTIFIED)],
@@ -1099,9 +1107,9 @@ async fn execute_yellow_flag(
         Ok(m) => m,
         Err(err) => {
             error!(channel_id = target_channel.get(), error = %err, "Failed to post yellow flag card");
-            return Ok(FlagExecution::SendFailed(
+            return FlagExecution::SendFailed(
                 "I couldn't post the reminder there. Make sure I have permission to send messages in that channel.".into(),
-            ));
+            );
         }
     };
 
@@ -1112,7 +1120,7 @@ async fn execute_yellow_flag(
         &ctx.data().pool,
         guild_id.get(),
         target_channel.get(),
-        ctx.author().id.get(),
+        actor.user.id.get(),
         &safe_reason,
         FlagType::Yellow,
     )
@@ -1136,7 +1144,7 @@ async fn execute_yellow_flag(
         "flag_yellow",
         None,
         Some(target_channel.get()),
-        ctx.author().id.get(),
+        actor.user.id.get(),
         &safe_reason,
     )
     .await
@@ -1157,9 +1165,9 @@ async fn execute_yellow_flag(
         resolve_verified_guild_channel(ctx, guild_id, gcfg.mod_log_channel_id, "mod_log").await;
 
     let raised_by = if is_staff {
-        format!("<@{}> (Staff)", ctx.author().id.get())
+        format!("<@{}> (Staff)", actor.user.id.get())
     } else {
-        format!("<@{}>", ctx.author().id.get())
+        format!("<@{}>", actor.user.id.get())
     };
     let jump_url = sent_msg.id.link(target_channel, Some(guild_id)).to_string();
 
@@ -1263,7 +1271,7 @@ async fn execute_yellow_flag(
     }
 
     let ask_mod_ready = crate::bot::is_ask_mod_ready(&ctx.data().pool, guild_id.get()).await;
-    Ok(FlagExecution::Posted {
+    FlagExecution::Posted {
         reply: format_yellow_reply_with_ask_mod(
             flag_id,
             target_channel.get(),
@@ -1272,17 +1280,18 @@ async fn execute_yellow_flag(
             ask_mod_ready,
         ),
         flag_id,
-    })
+    }
 }
 
 async fn execute_red_flag(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
+    actor: &Member,
     target_channel: GenericChannelId,
     reason: &str,
     allow_role_ping: bool,
     is_staff: bool,
-) -> Result<FlagExecution, BotError> {
+) -> FlagExecution {
     let public_card = vec![container(Color::RED, vec![text(PUBLIC_RED_NOTIFIED)])];
 
     let mut sent_msg = match target_channel
@@ -1295,9 +1304,9 @@ async fn execute_red_flag(
         Ok(m) => m,
         Err(err) => {
             error!(channel_id = target_channel.get(), error = %err, "Failed to post red flag card");
-            return Ok(FlagExecution::SendFailed(
+            return FlagExecution::SendFailed(
                 "I couldn't post the notice there. Make sure I have permission to send messages in that channel.".into(),
-            ));
+            );
         }
     };
 
@@ -1307,7 +1316,7 @@ async fn execute_red_flag(
         &ctx.data().pool,
         guild_id.get(),
         target_channel.get(),
-        ctx.author().id.get(),
+        actor.user.id.get(),
         &safe_reason,
         FlagType::Red,
     )
@@ -1331,7 +1340,7 @@ async fn execute_red_flag(
         "flag_red",
         None,
         Some(target_channel.get()),
-        ctx.author().id.get(),
+        actor.user.id.get(),
         &safe_reason,
     )
     .await
@@ -1360,8 +1369,8 @@ async fn execute_red_flag(
                 })
         })
         .unwrap_or_else(|| target_channel.get().to_string());
-    let invoker_name = invoker_display_name(ctx).await;
-    let invoker_id = ctx.author().id.get();
+    let invoker_name = actor.display_name();
+    let invoker_id = actor.user.id.get();
     let invoker_label = if is_staff {
         format!("**{invoker_name}** (<@{invoker_id}>, Staff)")
     } else {
@@ -1574,7 +1583,7 @@ async fn execute_red_flag(
             .await;
     }
 
-    Ok(FlagExecution::Posted {
+    FlagExecution::Posted {
         reply: format_red_reply_with_ask_mod(
             flag_id,
             target_channel.get(),
@@ -1586,24 +1595,29 @@ async fn execute_red_flag(
             ask_mod_ready,
         ),
         flag_id,
-    })
+    }
 }
 
+/// Raise a flag, rechecking the member's restriction, daily cap and cooldown first.
+///
+/// `Ok` means the notice is up in the channel. `Err` says why nothing was posted.
+#[allow(clippy::too_many_arguments)]
 async fn execute_flag_with_safeguards(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
+    actor: &Member,
     target_channel: GenericChannelId,
     flag_type: FlagType,
     reason: &str,
     allow_role_ping: bool,
     is_staff: bool,
-) -> Result<String, BotError> {
+) -> Result<String, String> {
     let state = ctx.data();
-    let user_id = ctx.author().id.get();
+    let user_id = actor.user.id.get();
 
     let (claim, submission_guard) = if !is_staff {
         match acquire_member_flag_submission(
-            &state,
+            state,
             guild_id.get(),
             user_id,
             target_channel.get(),
@@ -1632,13 +1646,12 @@ async fn execute_flag_with_safeguards(
                         .await;
                     });
                 }
-                return Ok(msg);
+                return Err(msg);
             }
-            MemberFlagPrecheck::Blocked(msg) => return Ok(msg),
+            MemberFlagPrecheck::Blocked(msg) => return Err(msg),
             MemberFlagPrecheck::ChannelDedup { message, prev_type } => {
                 if flag_type == FlagType::Yellow && prev_type == FlagType::Yellow {
-                    let http = ctx.serenity_context().http.clone();
-                    let cache = ctx.serenity_context().cache.clone();
+                    let (http, cache) = ctx.handles();
                     let state_bg = state.clone();
                     state.spawn_tracked(async move {
                         crate::bot::flag_abuse::on_dedup_blocked_yellow_attempt(
@@ -1652,7 +1665,7 @@ async fn execute_flag_with_safeguards(
                         .await;
                     });
                 }
-                return Ok(message);
+                return Err(message);
             }
         }
     } else {
@@ -1664,6 +1677,7 @@ async fn execute_flag_with_safeguards(
             execute_red_flag(
                 ctx,
                 guild_id,
+                actor,
                 target_channel,
                 reason,
                 allow_role_ping,
@@ -1672,7 +1686,7 @@ async fn execute_flag_with_safeguards(
             .await
         }
         FlagType::Yellow => {
-            execute_yellow_flag(ctx, guild_id, target_channel, reason, is_staff).await
+            execute_yellow_flag(ctx, guild_id, actor, target_channel, reason, is_staff).await
         }
     };
 
@@ -1681,10 +1695,10 @@ async fn execute_flag_with_safeguards(
     drop(submission_guard);
 
     match outcome {
-        Ok(FlagExecution::Posted { reply, flag_id }) => {
+        FlagExecution::Posted { reply, flag_id } => {
             if is_staff {
                 record_staff_channel_flag(
-                    &state,
+                    state,
                     guild_id.get(),
                     target_channel.get(),
                     flag_type,
@@ -1694,7 +1708,7 @@ async fn execute_flag_with_safeguards(
             crate::bot::flag_abuse::on_channel_flag_persisted(
                 ctx.http(),
                 ctx.cache(),
-                &state,
+                state,
                 guild_id,
                 target_channel,
                 user_id,
@@ -1705,17 +1719,11 @@ async fn execute_flag_with_safeguards(
             .await;
             Ok(reply)
         }
-        Ok(FlagExecution::SendFailed(reply)) => {
+        FlagExecution::SendFailed(reply) => {
             if let Some(c) = claim {
-                c.rollback(&state);
+                c.rollback(state);
             }
-            Ok(reply)
-        }
-        Err(err) => {
-            if let Some(c) = claim {
-                c.rollback(&state);
-            }
-            Err(err)
+            Err(reply)
         }
     }
 }
@@ -1749,8 +1757,15 @@ async fn run_flag_command(
         FlagType::Yellow
     };
 
-    if let Err(msg) =
-        check_member_can_flag_channel(ctx, guild_id, &member, target_channel, is_staff, &gcfg).await
+    if let Err(msg) = check_member_can_flag_channel(
+        ActionCtx::from_command(ctx, &state),
+        guild_id,
+        &member,
+        target_channel,
+        is_staff,
+        &gcfg,
+    )
+    .await
     {
         ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
             .await?;
@@ -1853,24 +1868,26 @@ async fn run_flag_command(
 
     if let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         ctx.defer_ephemeral().await?;
-        let reply = execute_flag_with_safeguards(
-            ctx,
+        let (Ok(reply) | Err(reply)) = execute_flag_with_safeguards(
+            ActionCtx::from_command(ctx, &state),
             guild_id,
+            &member,
             target_channel,
             flag_type,
             r,
             true,
             is_staff,
         )
-        .await?;
+        .await;
         ctx.say(reply).await?;
         return Ok(());
     }
 
     if let Some(sub) = prompt_flag_modal(ctx, guild_id, target_channel, is_red, is_staff).await? {
-        let res = execute_flag_with_safeguards(
-            ctx,
+        let (Ok(reply) | Err(reply)) = execute_flag_with_safeguards(
+            ActionCtx::from_command(ctx, &state),
             guild_id,
+            &member,
             target_channel,
             flag_type,
             &sub.reason,
@@ -1878,10 +1895,6 @@ async fn run_flag_command(
             sub.is_staff,
         )
         .await;
-        let reply = res.unwrap_or_else(|err| {
-            error!(error = %err, is_red, "Failed to post flag from modal");
-            "Couldn't post the flag right now. Please try again in a moment.".into()
-        });
         reply_modal_ephemeral(ctx.http(), &sub.modal_sub, reply).await;
     }
     Ok(())

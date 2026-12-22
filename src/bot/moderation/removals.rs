@@ -2,6 +2,7 @@ use poise::serenity_prelude as serenity;
 use serenity::{Color, Member, Permissions, User, UserId};
 use tracing::error;
 
+use crate::bot::action::ActionCtx;
 use crate::bot::ui::{defer_modal_ephemeral, open_command_modal, reply_modal_ephemeral};
 use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
@@ -104,8 +105,9 @@ pub async fn kick(
                 .await?;
             return Ok(());
         };
+        let state = ctx.data();
         let reply = match execute_kick(
-            ctx,
+            ActionCtx::from_command(ctx, &state),
             guild_id,
             &actor,
             &member,
@@ -143,7 +145,15 @@ pub async fn kick(
         .await;
         return Ok(());
     };
-    let reply = process_kick_modal(ctx, guild_id, &actor, &member, &modal_sub).await;
+    let state = ctx.data();
+    let reply = process_kick_modal(
+        ActionCtx::from_command(ctx, &state),
+        guild_id,
+        &actor,
+        &member,
+        &modal_sub,
+    )
+    .await;
     reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
     Ok(())
 }
@@ -240,8 +250,9 @@ pub async fn ban(
                 .await?;
             return Ok(());
         };
+        let state = ctx.data();
         let reply = match execute_ban(
-            ctx,
+            ActionCtx::from_command(ctx, &state),
             guild_id,
             &actor,
             &user,
@@ -289,7 +300,16 @@ pub async fn ban(
         .await;
         return Ok(());
     };
-    let reply = process_ban_modal(ctx, guild_id, &actor, &user, &modal_sub, duration_minutes).await;
+    let state = ctx.data();
+    let reply = process_ban_modal(
+        ActionCtx::from_command(ctx, &state),
+        guild_id,
+        &actor,
+        &user,
+        &modal_sub,
+        duration_minutes,
+    )
+    .await;
     reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
     Ok(())
 }

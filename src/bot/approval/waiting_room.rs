@@ -9,6 +9,7 @@ use serenity::{
 };
 use tracing::warn;
 
+use crate::bot::action::ActionCtx;
 use crate::bot::moderation::{
     cached_user_is_staff_moderator, check_hierarchy_for_actor, is_staff_moderator,
     member_is_staff_moderator, resolve_live_member,
@@ -25,7 +26,7 @@ use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::truncate_chars;
 
 use super::pronouns::{build_pronoun_nickname, matches_pronoun_policy, resolve_pronoun_config};
-use super::{ApprovalInFlightGuard, ApprovalOutcome, approve_member_locked};
+use super::{ApprovalInFlightGuard, ApprovalOutcome, approve_member_locked_handle};
 
 const PER_PAGE: usize = 10;
 const IDLE_SECS: u64 = 120;
@@ -476,9 +477,14 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
                     break;
                 };
                 idle_deadline = tokio::time::Instant::now() + Duration::from_secs(IDLE_SECS);
-                let reply =
-                    process_waiting_room_approve(ctx, guild_id, target_uid, &actor, &modal_sub)
-                        .await;
+                let reply = process_waiting_room_approve(
+                    ActionCtx::from_command(ctx, &state),
+                    guild_id,
+                    target_uid,
+                    &actor,
+                    &modal_sub,
+                )
+                .await;
                 reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
 
                 entries = collect_waiting_members(ctx, guild_id).await;
@@ -508,7 +514,7 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
 }
 
 async fn process_waiting_room_approve(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
     target_uid: UserId,
     actor: &serenity::Member,
@@ -538,13 +544,8 @@ async fn process_waiting_room_approve(
     let raw_pref = vals.text(FIELD_WR_PREF_NAME);
 
     if raw_pronouns.is_some()
-        && let Err(msg) = check_hierarchy_for_actor(
-            ctx.cache(),
-            ctx.framework().bot_id(),
-            guild_id,
-            actor,
-            &member,
-        )
+        && let Err(msg) =
+            check_hierarchy_for_actor(ctx.cache(), ctx.bot_id(), guild_id, actor, &member)
     {
         return msg.to_string();
     }
@@ -557,7 +558,7 @@ async fn process_waiting_room_approve(
         return "⏳ I'm already approving that member. Give it a second!".into();
     };
 
-    let (re, hint) = resolve_pronoun_config(&ctx.data(), guild_id).await;
+    let (re, hint) = resolve_pronoun_config(ctx.data(), guild_id).await;
     let mut nick_note = String::new();
     let mut nick_warning = String::new();
     let mut updated_nick: Option<String> = None;
@@ -599,13 +600,15 @@ async fn process_waiting_room_approve(
         .or(member.user.global_name.as_deref());
     let missing_pronouns_after = !effective_after.is_some_and(|n| matches_pronoun_policy(n, &re));
 
-    match approve_member_locked(
-        ctx.serenity_context(),
+    match approve_member_locked_handle(
+        ctx.http(),
+        ctx.cache(),
         guild_id,
         target_uid,
         &member.roles,
         Some(actor.user.id.get()),
-        &ctx.data(),
+        None,
+        ctx.data(),
     )
     .await
     {

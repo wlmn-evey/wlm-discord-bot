@@ -1,3 +1,4 @@
+pub mod action;
 pub mod announcements;
 pub mod approval;
 pub mod ask_mod;

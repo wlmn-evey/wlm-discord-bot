@@ -5,8 +5,9 @@ use serenity::{
 };
 use tracing::error;
 
+use crate::bot::action::ActionCtx;
+use crate::bot::audit_entry_for_user;
 use crate::bot::ui::{ModalValues, modal_checkbox, modal_note, modal_radio, modal_text_input};
-use crate::bot::{BotContext, audit_entry_for_user};
 use crate::db;
 use crate::db::admin_audit::AuditCategory;
 use crate::db::warnings::FlagType;
@@ -76,7 +77,7 @@ pub(super) fn build_warn_modal_with_defaults<'a>(
 
 /// Validate and execute a submitted Modals V2 member warning (shared by `/dossier`, `/warn`, `/warnings`, and Context Menu).
 pub(crate) async fn execute_warn_modal(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
     user: &User,
     live_actor: &Member,
@@ -88,13 +89,9 @@ pub(crate) async fn execute_warn_modal(
     if member.user.bot() {
         return Err("You can't warn a bot.".into());
     }
-    if let Err(msg) = check_hierarchy_for_actor(
-        ctx.cache(),
-        ctx.framework().bot_id(),
-        guild_id,
-        live_actor,
-        &member,
-    ) {
+    if let Err(msg) =
+        check_hierarchy_for_actor(ctx.cache(), ctx.bot_id(), guild_id, live_actor, &member)
+    {
         return Err(msg.to_string());
     }
 
@@ -204,8 +201,7 @@ pub(crate) async fn execute_warn_modal(
         .field("DM Notice", dm_status)
         .block("Reason", &safe_reason)
         .button(resolve_item_button(warn_id, true));
-    if let Some((ch_id, msg_id)) =
-        send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await
+    if let Some((ch_id, msg_id)) = send_mod_log_v2(ctx.http(), ctx.data(), guild_id, log_card).await
     {
         let _ = db::warnings::set_warning_log_message(
             &ctx.data().pool,
@@ -234,7 +230,7 @@ pub(crate) async fn execute_warn_modal(
 }
 
 pub(super) async fn process_warn_modal(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
     user: &User,
     live_actor: &Member,

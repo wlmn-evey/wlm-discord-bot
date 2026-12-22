@@ -8,6 +8,7 @@ use serenity::{
 };
 use tracing::warn;
 
+use crate::bot::action::ActionCtx;
 use crate::bot::ui::{
     PendingModal, V2_COLLECTOR_MAX_SECS, defer_modal_ephemeral, edit_v2_deferred,
     reply_modal_ephemeral, revoked_access_card, send_v2_deferred, spawn_ephemeral_click_notice,
@@ -422,32 +423,36 @@ pub async fn warnings(
 
                 let (reply, should_refresh) = match kind {
                     PendingWarningsModalKind::Warn => {
-                        match execute_warn_modal(ctx, guild_id, &target_user, &actor, &modal_sub)
-                            .await
+                        match execute_warn_modal(
+                            ActionCtx::from_command(ctx, &state),
+                            guild_id,
+                            &target_user,
+                            &actor,
+                            &modal_sub,
+                        )
+                        .await
                         {
                             Ok(msg) => (format!("{msg} Warnings refreshed."), true),
                             Err(msg) => (msg, false),
                         }
                     }
-                    PendingWarningsModalKind::Resolve(wid) => {
-                        match execute_resolve_flag_modal(
-                            ctx.serenity_context(),
-                            &state,
-                            guild_id,
-                            wid,
-                            &actor,
-                            &modal_sub,
-                            false,
-                        )
-                        .await
-                        {
-                            ResolveSubmitOutcome::Resolved { message } => {
-                                (format!("{message} Warnings refreshed."), true)
-                            }
-                            ResolveSubmitOutcome::AlreadyResolved { message } => (message, true),
-                            ResolveSubmitOutcome::Failed { message } => (message, false),
+                    PendingWarningsModalKind::Resolve(wid) => match execute_resolve_flag_modal(
+                        ctx.serenity_context(),
+                        &state,
+                        guild_id,
+                        wid,
+                        &actor,
+                        &modal_sub,
+                        false,
+                    )
+                    .await
+                    {
+                        ResolveSubmitOutcome::Resolved { message } => {
+                            (format!("{message} Warnings refreshed."), true)
                         }
-                    }
+                        ResolveSubmitOutcome::AlreadyResolved { message } => (message, true),
+                        ResolveSubmitOutcome::Failed { message } => (message, false),
+                    },
                 };
                 reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
                 if should_refresh

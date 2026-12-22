@@ -10,6 +10,7 @@ use serenity::{
 use tracing::warn;
 
 use crate::bot::BotContext;
+use crate::bot::action::ActionCtx;
 use crate::bot::ui::{
     PendingModal, V2_COLLECTOR_MAX_SECS, defer_modal_ephemeral, edit_v2_deferred,
     reply_modal_ephemeral, revoked_access_card, spawn_ephemeral_click_notice,
@@ -517,15 +518,35 @@ pub(super) async fn run_dossier_action_loop(
                         process_note_modal(ctx, guild_id, user, &actor, &modal_sub).await
                     }
                     PendingModalKind::Warn => {
-                        process_warn_modal(ctx, guild_id, user, &actor, &modal_sub).await
+                        process_warn_modal(
+                            ActionCtx::from_command(ctx, &state),
+                            guild_id,
+                            user,
+                            &actor,
+                            &modal_sub,
+                        )
+                        .await
                     }
                     PendingModalKind::Timeout => {
-                        process_dossier_timeout_modal(ctx, guild_id, user, &actor, &modal_sub, true)
-                            .await
+                        process_dossier_timeout_modal(
+                            ActionCtx::from_command(ctx, &state),
+                            guild_id,
+                            user,
+                            &actor,
+                            &modal_sub,
+                            true,
+                        )
+                        .await
                     }
                     PendingModalKind::Untimeout => {
-                        process_dossier_untimeout_modal(ctx, guild_id, user, &actor, &modal_sub)
-                            .await
+                        process_dossier_untimeout_modal(
+                            ActionCtx::from_command(ctx, &state),
+                            guild_id,
+                            user,
+                            &actor,
+                            &modal_sub,
+                        )
+                        .await
                     }
                     PendingModalKind::ResolveWarn(wid) => {
                         match execute_resolve_flag_modal(
@@ -615,7 +636,16 @@ async fn process_note_modal(
     live_actor: &Member,
     modal_sub: &ModalInteraction,
 ) -> ModalActionOutcome {
-    match save_note_from_modal(ctx, guild_id, user, live_actor, modal_sub).await {
+    let state = ctx.data();
+    match save_note_from_modal(
+        ActionCtx::from_command(ctx, &state),
+        guild_id,
+        user,
+        live_actor,
+        modal_sub,
+    )
+    .await
+    {
         Ok(note_id) => {
             reply_modal(
                 ctx.http(),

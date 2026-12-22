@@ -3,6 +3,7 @@ use poise::serenity_prelude as serenity;
 use serenity::{Color, CreateAllowedMentions, CreateModal, Role, User};
 use tracing::warn;
 
+use crate::bot::action::ActionCtx;
 use crate::bot::moderation::{
     ModLogCard, invoker_display_name, resolve_live_member, send_mod_log_v2,
 };
@@ -10,7 +11,7 @@ use crate::bot::ui::{
     ModalValues, container, defer_modal_ephemeral, divider, modal_checkbox, modal_note,
     open_command_modal, reply_modal_ephemeral, safe_v2_text, send_v2_deferred, text,
 };
-use crate::bot::{BotContext, BotError, audit_entry};
+use crate::bot::{BotContext, BotError, audit_entry, audit_entry_for_user};
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::levels::{MAX_USER_XP, XpAdjustment};
@@ -19,7 +20,8 @@ use crate::serde_snowflake::normalize_reason;
 
 use super::exclusions::{xp_exclude, xp_settings};
 use super::rewards::{
-    format_with_commas, grant_level_rewards, xp_reward_add, xp_reward_remove, xp_rewards,
+    format_with_commas, grant_level_rewards_with_handles, xp_reward_add, xp_reward_remove,
+    xp_rewards,
 };
 
 const FIELD_RESET_CONFIRM: &str = "xp_reset_confirm";
@@ -43,12 +45,12 @@ pub(super) async fn is_admin_or_owner(ctx: BotContext<'_>) -> bool {
             .unwrap_or(false)
 }
 
-async fn resolve_target_name(
-    ctx: BotContext<'_>,
+fn resolve_target_name(
+    cache: &serenity::Cache,
     guild_id: serenity::GuildId,
     user: &User,
 ) -> String {
-    ctx.cache()
+    cache
         .guild(guild_id)
         .and_then(|g| {
             g.members
@@ -59,19 +61,20 @@ async fn resolve_target_name(
 }
 
 async fn sync_milestone_rewards_after_admin_change(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: serenity::GuildId,
     user: &User,
     adj: &XpAdjustment,
 ) -> String {
     if adj.new_level > adj.old_level {
-        let unlocked = grant_level_rewards(
-            ctx.serenity_context(),
+        let unlocked = grant_level_rewards_with_handles(
+            ctx.http(),
+            ctx.cache(),
             guild_id,
             user.id,
             adj.old_level,
             adj.new_level,
-            &ctx.data(),
+            ctx.data(),
         )
         .await;
         if unlocked.is_empty() {
@@ -100,9 +103,13 @@ async fn sync_milestone_rewards_after_admin_change(
     }
 }
 
+/// Record an XP change in the server's history and post it to `#mod-log`.
+#[allow(clippy::too_many_arguments)]
 async fn audit_xp_change(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: serenity::GuildId,
+    actor: &User,
+    actor_name: &str,
     user: &User,
     action_label: &str,
     adj: &XpAdjustment,
@@ -118,17 +125,16 @@ async fn audit_xp_change(
         "xp_adjust",
         Some(user.id.get()),
         None,
-        ctx.author().id.get(),
+        actor.id.get(),
         &detail,
     )
     .await;
 
-    let actor = invoker_display_name(ctx).await;
-    let target_name = resolve_target_name(ctx, guild_id, user).await;
+    let target_name = resolve_target_name(ctx.cache(), guild_id, user);
     let _ = db::admin_audit::record(
         &ctx.data().pool,
-        audit_entry(
-            ctx,
+        audit_entry_for_user(
+            actor,
             guild_id.get(),
             AuditCategory::Xp,
             "xp.member_adjusted",
@@ -150,7 +156,7 @@ async fn audit_xp_change(
     .await;
     let card = ModLogCard::new("✨ XP Adjusted", Color::from_rgb(99, 102, 241))
         .field("Member", format!("{target_name} (<@{}>)", user.id.get()))
-        .field("Admin", format!("{actor} (<@{}>)", ctx.author().id.get()))
+        .field("Admin", format!("{actor_name} (<@{}>)", actor.id.get()))
         .field("Action", action_label)
         .field(
             "XP / Level",
@@ -160,7 +166,7 @@ async fn audit_xp_change(
             ),
         )
         .block("Reason", reason);
-    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, card).await;
+    send_mod_log_v2(ctx.http(), ctx.data(), guild_id, card).await;
 }
 
 /// Manage server XP, role multipliers, immutable ledger, level rewards, and settings (Admin)
@@ -279,15 +285,28 @@ pub async fn xp_add(
         }
         Err(err) => return Err(err.into()),
     };
-    let reward_note = sync_milestone_rewards_after_admin_change(ctx, guild_id, &user, &adj).await;
+    let state = ctx.data();
+    let action = ActionCtx::from_command(ctx, &state);
+    let reward_note =
+        sync_milestone_rewards_after_admin_change(action, guild_id, &user, &adj).await;
     let label = if amount > 0 {
         format!("add +{amount}")
     } else {
         format!("remove {}", amount.abs())
     };
-    audit_xp_change(ctx, guild_id, &user, &label, &adj, &safe_reason).await;
+    audit_xp_change(
+        action,
+        guild_id,
+        ctx.author(),
+        &invoker_display_name(ctx).await,
+        &user,
+        &label,
+        &adj,
+        &safe_reason,
+    )
+    .await;
 
-    let target_name = resolve_target_name(ctx, guild_id, &user).await;
+    let target_name = resolve_target_name(ctx.cache(), guild_id, &user);
     ctx.send(
         poise::CreateReply::default()
             .content(format!(
@@ -392,10 +411,15 @@ pub async fn xp_set(
         }
         Err(err) => return Err(err.into()),
     };
-    let reward_note = sync_milestone_rewards_after_admin_change(ctx, guild_id, &user, &adj).await;
+    let state = ctx.data();
+    let action = ActionCtx::from_command(ctx, &state);
+    let reward_note =
+        sync_milestone_rewards_after_admin_change(action, guild_id, &user, &adj).await;
     audit_xp_change(
-        ctx,
+        action,
         guild_id,
+        ctx.author(),
+        &invoker_display_name(ctx).await,
         &user,
         &format!("set {clamped}"),
         &adj,
@@ -403,7 +427,7 @@ pub async fn xp_set(
     )
     .await;
 
-    let target_name = resolve_target_name(ctx, guild_id, &user).await;
+    let target_name = resolve_target_name(ctx.cache(), guild_id, &user);
     ctx.send(
         poise::CreateReply::default()
             .content(format!(
@@ -509,10 +533,15 @@ pub async fn xp_set_level(
         }
         Err(err) => return Err(err.into()),
     };
-    let reward_note = sync_milestone_rewards_after_admin_change(ctx, guild_id, &user, &adj).await;
+    let state = ctx.data();
+    let action = ActionCtx::from_command(ctx, &state);
+    let reward_note =
+        sync_milestone_rewards_after_admin_change(action, guild_id, &user, &adj).await;
     audit_xp_change(
-        ctx,
+        action,
         guild_id,
+        ctx.author(),
+        &invoker_display_name(ctx).await,
         &user,
         &format!("set-level {}", adj.new_level),
         &adj,
@@ -520,7 +549,7 @@ pub async fn xp_set_level(
     )
     .await;
 
-    let target_name = resolve_target_name(ctx, guild_id, &user).await;
+    let target_name = resolve_target_name(ctx.cache(), guild_id, &user);
     ctx.send(
         poise::CreateReply::default()
             .content(format!(
@@ -572,7 +601,7 @@ pub async fn xp_reset(
     }
 
     let safe_reason = normalize_reason(reason.as_deref().unwrap_or(""), 200);
-    let target_name = resolve_target_name(ctx, guild_id, &user).await;
+    let target_name = resolve_target_name(ctx.cache(), guild_id, &user);
 
     if !confirm.unwrap_or(false) {
         let current = db::levels::get_user(&ctx.data().pool, user.id.get(), guild_id.get())
@@ -657,9 +686,24 @@ pub async fn xp_reset(
                 return Ok(());
             }
         };
-        let reward_note =
-            sync_milestone_rewards_after_admin_change(ctx, guild_id, &user, &adj).await;
-        audit_xp_change(ctx, guild_id, &user, "reset", &adj, &safe_reason).await;
+        let reward_note = sync_milestone_rewards_after_admin_change(
+            ActionCtx::from_command(ctx, &state),
+            guild_id,
+            &user,
+            &adj,
+        )
+        .await;
+        audit_xp_change(
+            ActionCtx::from_command(ctx, &state),
+            guild_id,
+            ctx.author(),
+            &invoker_display_name(ctx).await,
+            &user,
+            "reset",
+            &adj,
+            &safe_reason,
+        )
+        .await;
         reply_modal_ephemeral(
             ctx.http(),
             &modal_sub,
@@ -683,8 +727,21 @@ pub async fn xp_reset(
         Utc::now(),
     )
     .await?;
-    let reward_note = sync_milestone_rewards_after_admin_change(ctx, guild_id, &user, &adj).await;
-    audit_xp_change(ctx, guild_id, &user, "reset", &adj, &safe_reason).await;
+    let state = ctx.data();
+    let action = ActionCtx::from_command(ctx, &state);
+    let reward_note =
+        sync_milestone_rewards_after_admin_change(action, guild_id, &user, &adj).await;
+    audit_xp_change(
+        action,
+        guild_id,
+        ctx.author(),
+        &invoker_display_name(ctx).await,
+        &user,
+        "reset",
+        &adj,
+        &safe_reason,
+    )
+    .await;
 
     ctx.send(
         poise::CreateReply::default()
@@ -1003,7 +1060,7 @@ pub async fn xp_ledger(
     )
     .await?;
     let profile = db::levels::get_user(&ctx.data().pool, user.id.get(), guild_id.get()).await?;
-    let target_name = resolve_target_name(ctx, guild_id, &user).await;
+    let target_name = resolve_target_name(ctx.cache(), guild_id, &user);
 
     let cap_fmt = |used: i64, cap: i64| -> String {
         if cap <= 0 {

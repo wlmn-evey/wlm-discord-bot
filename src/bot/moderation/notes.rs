@@ -10,6 +10,7 @@ use serenity::{
 };
 use tracing::warn;
 
+use crate::bot::action::ActionCtx;
 use crate::bot::ui::{
     PendingModal, V2_COLLECTOR_MAX_SECS, button_row, container, defer_modal_ephemeral, divider,
     edit_v2_deferred, open_command_modal, pagination_row, reply_modal_ephemeral,
@@ -34,11 +35,11 @@ const NOTES_IDLE_SECS: u64 = 120;
 const NOTES_MODAL_WAIT_SECS: u64 = 120;
 
 fn resolve_target_identity(
-    ctx: BotContext<'_>,
+    cache: &serenity::Cache,
     guild_id: GuildId,
     user: &User,
 ) -> (String, String) {
-    ctx.cache()
+    cache
         .guild(guild_id)
         .and_then(|g| {
             g.members
@@ -90,7 +91,7 @@ pub async fn note(
         ctx.defer_ephemeral().await?;
         let safe_text = truncate_chars(raw, 450);
         let author_name = invoker_display_name(ctx).await;
-        let (target_name, _) = resolve_target_identity(ctx, guild_id, &user);
+        let (target_name, _) = resolve_target_identity(ctx.cache(), guild_id, &user);
 
         let inserted = db::notes::add_note(
             &ctx.data().pool,
@@ -163,8 +164,16 @@ pub async fn note(
         return Ok(());
     };
 
-    let (target_name, _) = resolve_target_identity(ctx, guild_id, &user);
-    let reply = match save_note_from_modal(ctx, guild_id, &user, &actor, &modal_sub).await {
+    let (target_name, _) = resolve_target_identity(ctx.cache(), guild_id, &user);
+    let reply = match save_note_from_modal(
+        ActionCtx::from_command(ctx, &state),
+        guild_id,
+        &user,
+        &actor,
+        &modal_sub,
+    )
+    .await
+    {
         Ok(note_id) => format!("📝 Added staff note **#{note_id}** to **{target_name}**."),
         Err(msg) => msg,
     };
@@ -415,7 +424,7 @@ pub async fn notes(
 
     ctx.defer_ephemeral().await?;
 
-    let (target_name, avatar_url) = resolve_target_identity(ctx, guild_id, &user);
+    let (target_name, avatar_url) = resolve_target_identity(ctx.cache(), guild_id, &user);
     let inv_id = ctx.id();
     let add_id = format!("notes_add_{inv_id}");
     let del_id = format!("notes_del_{inv_id}");
@@ -719,7 +728,15 @@ pub async fn notes(
                     break;
                 };
                 idle_deadline = tokio::time::Instant::now() + Duration::from_secs(NOTES_IDLE_SECS);
-                match save_note_from_modal(ctx, guild_id, &user, &actor, &modal_sub).await {
+                match save_note_from_modal(
+                    ActionCtx::from_command(ctx, &state),
+                    guild_id,
+                    &user,
+                    &actor,
+                    &modal_sub,
+                )
+                .await
+                {
                     Ok(note_id) => {
                         reply_modal_ephemeral(
                             ctx.http(),

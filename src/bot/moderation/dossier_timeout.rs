@@ -6,8 +6,9 @@ use serenity::{
 };
 use tracing::error;
 
+use crate::bot::action::ActionCtx;
+use crate::bot::audit_entry_for_user;
 use crate::bot::ui::{ModalValues, modal_checkbox, modal_note, modal_radio, modal_text_input};
-use crate::bot::{BotContext, audit_entry_for_user};
 use crate::db;
 use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::normalize_reason;
@@ -137,7 +138,7 @@ pub(super) fn build_timeout_modal_with_defaults<'a>(
 }
 
 pub(super) async fn process_dossier_timeout_modal(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
     user: &User,
     live_actor: &Member,
@@ -176,13 +177,9 @@ pub(super) async fn process_dossier_timeout_modal(
         reply_modal(ctx.http(), modal_sub, "You can't time out a bot.").await;
         return ModalActionOutcome::NoRefresh;
     }
-    if let Err(msg) = check_hierarchy_for_actor(
-        ctx.cache(),
-        ctx.framework().bot_id(),
-        guild_id,
-        live_actor,
-        &member,
-    ) {
+    if let Err(msg) =
+        check_hierarchy_for_actor(ctx.cache(), ctx.bot_id(), guild_id, live_actor, &member)
+    {
         reply_modal(ctx.http(), modal_sub, msg).await;
         return ModalActionOutcome::NoRefresh;
     }
@@ -293,7 +290,7 @@ pub(super) async fn process_dossier_timeout_modal(
     let dm_status = if !should_dm {
         "Skipped"
     } else {
-        let privacy_url = resolve_dm_privacy_url(&ctx.data(), guild_id.get()).await;
+        let privacy_url = resolve_dm_privacy_url(ctx.data(), guild_id.get()).await;
         if send_timeout_dm_v2(
             ctx.http(),
             member.user.id,
@@ -322,7 +319,7 @@ pub(super) async fn process_dossier_timeout_modal(
         .field("Moderator", format!("<@{}>", live_actor.user.id.get()))
         .field("DM Notice", dm_status)
         .block("Reason", &safe_reason);
-    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+    send_mod_log_v2(ctx.http(), ctx.data(), guild_id, log_card).await;
 
     let tail = if from_dossier {
         " Dossier refreshed."
@@ -362,7 +359,7 @@ pub(super) fn build_dossier_untimeout_modal<'a>(modal_id: &'a str, user: &User) 
 }
 
 pub(super) async fn process_dossier_untimeout_modal(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
     user: &User,
     live_actor: &Member,
@@ -386,13 +383,9 @@ pub(super) async fn process_dossier_untimeout_modal(
         .await;
         return ModalActionOutcome::NoRefresh;
     };
-    if let Err(msg) = check_hierarchy_for_actor(
-        ctx.cache(),
-        ctx.framework().bot_id(),
-        guild_id,
-        live_actor,
-        &member,
-    ) {
+    if let Err(msg) =
+        check_hierarchy_for_actor(ctx.cache(), ctx.bot_id(), guild_id, live_actor, &member)
+    {
         reply_modal(ctx.http(), modal_sub, msg).await;
         return ModalActionOutcome::NoRefresh;
     }
@@ -466,7 +459,7 @@ pub(super) async fn process_dossier_untimeout_modal(
         .field("Member", format!("<@{}>", member.user.id.get()))
         .field("Moderator", format!("<@{}>", live_actor.user.id.get()))
         .block("Reason", &safe_reason);
-    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+    send_mod_log_v2(ctx.http(), ctx.data(), guild_id, log_card).await;
 
     reply_modal(
         ctx.http(),

@@ -5,6 +5,7 @@ use serenity::{
 };
 use tracing::warn;
 
+use crate::bot::action::ActionCtx;
 use crate::bot::levels::show_rank_for_member;
 use crate::bot::moderation::{
     ModLogCard, build_note_modal, build_warn_modal, can_actor_manage_staff_notes_for,
@@ -175,7 +176,15 @@ pub async fn ctx_quick_warn(ctx: BotContext<'_>, user: User) -> Result<(), BotEr
         .await;
         return Ok(());
     };
-    let reply = match execute_warn_modal(ctx, guild_id, &user, &actor, &modal_sub).await {
+    let reply = match execute_warn_modal(
+        ActionCtx::from_command(ctx, &state),
+        guild_id,
+        &user,
+        &actor,
+        &modal_sub,
+    )
+    .await
+    {
         Ok(msg) | Err(msg) => msg,
     };
     reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
@@ -239,7 +248,15 @@ pub async fn ctx_add_staff_note(ctx: BotContext<'_>, user: User) -> Result<(), B
         .await;
         return Ok(());
     };
-    let reply = match save_note_from_modal(ctx, guild_id, &user, &actor, &modal_sub).await {
+    let reply = match save_note_from_modal(
+        ActionCtx::from_command(ctx, &state),
+        guild_id,
+        &user,
+        &actor,
+        &modal_sub,
+    )
+    .await
+    {
         Ok(note_id) => format!(
             "📝 Added staff note **#{note_id}** to **{}**.",
             user.display_name()

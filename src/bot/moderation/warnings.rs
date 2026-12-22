@@ -4,6 +4,7 @@ use serenity::{
     CreateSelectMenuOption, GuildId, Member, User,
 };
 
+use crate::bot::action::ActionCtx;
 use crate::bot::ui::{
     button_row, container, defer_modal_ephemeral, divider, open_command_modal, pagination_row,
     reply_modal_ephemeral, safe_v2_text, section_thumb, select_row, text, unicode_emoji,
@@ -245,7 +246,15 @@ pub async fn warn(
         return Ok(());
     };
 
-    let reply = match execute_warn_modal(ctx, guild_id, &member.user, &actor, &modal_sub).await {
+    let reply = match execute_warn_modal(
+        ActionCtx::from_command(ctx, &state),
+        guild_id,
+        &member.user,
+        &actor,
+        &modal_sub,
+    )
+    .await
+    {
         Ok(msg) | Err(msg) => msg,
     };
     reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;

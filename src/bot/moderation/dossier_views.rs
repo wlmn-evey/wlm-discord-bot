@@ -5,6 +5,7 @@ use serenity::{
 };
 use tracing::error;
 
+use crate::bot::action::ActionCtx;
 use crate::bot::approval::{ApprovalOutcome, approve_member_with_handle};
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
 use crate::bot::ui::{ModalValues, divider, modal_note, modal_text_input, safe_v2_text, text};
@@ -558,7 +559,7 @@ pub(crate) fn build_note_modal<'a>(modal_id: &'a str, user: &User) -> CreateModa
 }
 
 pub(crate) async fn save_note_from_modal(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
     user: &User,
     live_actor: &Member,
@@ -569,7 +570,7 @@ pub(crate) async fn save_note_from_modal(
         guild_id,
         live_actor,
         user.id,
-        &ctx.data(),
+        ctx.data(),
     ) {
         return Err(msg.to_string());
     }
