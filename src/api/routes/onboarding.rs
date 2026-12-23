@@ -8,12 +8,14 @@ use serde::{Deserialize, Serialize};
 use serenity::model::id::{ChannelId, GuildId, RoleId};
 use tracing::{info, warn};
 
-use crate::api::auth::{AdminAuth, ApiError, ModeratorAuth, WelcomeWagonAuth};
+use crate::api::auth::{AdminAuth, ApiError, ModeratorAuth, StaffAuth, WelcomeWagonAuth};
 use crate::bot::approval::{
     post_census_panel, post_roles_panel, resolve_reserved_extra_roles,
     validate_self_assignable_role_in_guild,
 };
-use crate::bot::welcome_wagon::{post_welcome_escalation_card, run_falling_off_sweep_once};
+use crate::bot::welcome_wagon::{
+    load_welcome_queue, post_welcome_escalation_card, run_falling_off_sweep_once,
+};
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::onboarding::{
@@ -1109,65 +1111,24 @@ pub struct UpdateWelcomeNoteRequest {
     pub notes: String,
 }
 
+/// Moderators can look here too, because hosts ask them for help. Only the welcome team can change
+/// anything, apart from resolving a call for help.
 pub async fn get_welcome_queue_api(
-    WelcomeWagonAuth(staff): WelcomeWagonAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Query(query): Query<WelcomeQueueQuery>,
 ) -> Result<Json<WelcomeQueueResponse>, ApiError> {
     let gid = staff.require_guild_id()?;
-    let gcfg = state.guild_config(gid).await;
+    let gcfg = state
+        .try_guild_config(gid)
+        .await
+        .map_err(|err| internal_db_error("guild_config", err))?;
     let viewer_uid = staff.user_id.parse::<u64>().ok().filter(|&v| v > 0);
 
-    let db_rows = welcome_queue::list_welcome_queue(&state.pool, gid, false)
+    let by_user = load_welcome_queue(&state, &gcfg)
         .await
         .map_err(map_onboarding_err)?;
-    let mut by_user: HashMap<u64, WelcomeQueueItemRow> = db_rows
-        .into_iter()
-        .filter_map(|r| from_db_id(r.user_id).map(|nz| (nz.get(), r)))
-        .collect();
-
-    // Seamlessly include any live cached New In Town members who don't yet have a DB queue row.
-    let mut bot_connected = false;
-    if let Some(handle) = state.discord_handle().await {
-        bot_connected = true;
-        if let Some(nit_raw) = gcfg.welcome_new_in_town_role_id
-            && let Some(guild) = handle.cache.guild(GuildId::new(gid))
-        {
-            let nit_role = RoleId::new(nit_raw);
-            for m in guild.members.iter() {
-                if m.user.bot() || !m.roles.contains(&nit_role) {
-                    continue;
-                }
-                let uid = m.user.id.get();
-                by_user.entry(uid).or_insert_with(|| {
-                    let joined = m
-                        .joined_at
-                        .map(|ts| {
-                            chrono::DateTime::from_timestamp(ts.unix_timestamp(), 0)
-                                .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-                                .unwrap_or_default()
-                        })
-                        .unwrap_or_default();
-                    WelcomeQueueItemRow {
-                        guild_id: gid as i64,
-                        user_id: uid as i64,
-                        status: "pending".to_string(),
-                        approved_at: joined.clone(),
-                        claimed_by: None,
-                        claimed_at: None,
-                        engaged_by: None,
-                        engaged_at: None,
-                        escalated_by: None,
-                        escalated_at: None,
-                        escalation_reason: None,
-                        falling_off_flagged_at: None,
-                        notes: String::new(),
-                        updated_at: joined,
-                    }
-                });
-            }
-        }
-    }
+    let bot_connected = state.discord_handle().await.is_some();
 
     let activity_map = db::activity::get_all_message_counts(&state.pool, gid)
         .await

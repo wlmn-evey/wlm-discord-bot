@@ -829,6 +829,17 @@ async fn onboarding_disabled_checks_api_fail_closed_mine_filter_and_inactive_gdp
     assert_eq!(checkin_ch_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     // 3. `?status=mine` aligns exactly with `counts.claimed_by_me` (excluding engaged items).
+    db::settings::upsert_guild_settings(
+        &pool,
+        TEST_GUILD_ID,
+        &db::settings::UpdateGuildSettings {
+            welcome_wagon_enabled: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    state.invalidate_guild_config(TEST_GUILD_ID);
     let u_claimed: u64 = 9_400_000_000_000_001;
     let u_engaged: u64 = 9_400_000_000_000_002;
     welcome_queue::enqueue_welcome_item(&pool, TEST_GUILD_ID, u_claimed, None)

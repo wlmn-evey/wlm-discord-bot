@@ -19,13 +19,174 @@ import { OverviewSkeleton } from '../components/Skeleton';
 import RadialHealthGauge from '../components/RadialHealthGauge';
 import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 
-const SECTION_LABELS = {
-  locks: 'channel locks',
-  suggestions: 'suggestion reviews',
-  ask_mod: 'Ask a Mod',
-  graduations: 'graduations',
-  jobs: 'automation history',
+/**
+ * How this page words each kind of waiting work. What is waiting, who can do it and in which order
+ * is decided by the server (`src/waiting/mod.rs`).
+ */
+const WAITING_KINDS = {
+  flag: {
+    tone: 'danger',
+    tag: 'Flags',
+    checking: 'channel flags',
+    title: (count) => `${pluralize(count, 'channel flag')} to check`,
+    detail: 'Someone asked a conversation to slow down or stop.',
+    cta: 'Review Flags',
+    to: '/moderation?scope=channel',
+  },
+  ask_mod: {
+    tone: 'warning',
+    tag: 'Ask a Mod',
+    checking: 'Ask a Mod',
+    title: (count) => `${pluralize(count, 'private question')} waiting for a reply`,
+    detail: 'Members sent them to your moderation team with Ask a Mod.',
+    cta: 'Open Inbox',
+    to: '/ask-a-mod?show=awaiting_staff',
+    canBeClaimed: true,
+  },
+  appeal: {
+    tone: 'warning',
+    tag: 'Appeals',
+    checking: 'appeals',
+    title: (count) => `${pluralize(count, 'appeal')} to decide`,
+    detail: 'An appeal that nobody decides is turned down automatically.',
+    cta: 'Review Appeals',
+    to: '/moderation?tab=appeals',
+  },
+  welcome_help: {
+    tone: 'warning',
+    tag: 'Welcome team',
+    checking: 'calls for help from the welcome team',
+    title: (count) => `${pluralize(count, 'newcomer')} the welcome team needs help with`,
+    detail: 'A welcome host asked the moderators to step in, or they asked for help themselves in a check-in.',
+    cta: 'See What They Wrote',
+    to: '/welcome-wagon?show=escalated',
+  },
+  announcement: {
+    tone: 'danger',
+    tag: 'Announcements',
+    checking: 'announcements',
+    title: (count) => `${pluralize(count, 'announcement')} may not have been sent`,
+    detail: 'Something went wrong when it was time to post. Check the channel before you reschedule.',
+    cta: 'Check Announcements',
+    to: '/announcements?show=failed',
+  },
+  privacy_request: {
+    tone: 'accent',
+    tag: 'Privacy',
+    checking: 'privacy requests',
+    title: (count) => `${pluralize(count, 'privacy request')} to answer`,
+    detail: 'Members were promised an answer within 30 days.',
+    cta: 'Open Requests',
+    to: '/privacy-admin',
+  },
+  waiting_room: {
+    tone: 'warning',
+    tag: 'Waiting room',
+    checking: 'the waiting room',
+    title: (count) => `${pluralize(count, 'member')} waiting for approval`,
+    detail: 'Review arrivals and let them in.',
+    cta: 'Open Waiting Room',
+    to: '/welcome-wagon?tab=waiting-room',
+  },
+  newcomer: {
+    tone: 'info',
+    tag: 'Welcome',
+    checking: 'newcomers',
+    title: (count) => `${pluralize(count, 'newcomer')} to welcome`,
+    detail: 'They were let in, and nobody has marked them as welcomed yet.',
+    cta: 'Open Welcome Queue',
+    to: '/welcome-wagon?show=to_welcome',
+    canBeClaimed: true,
+  },
+  question: {
+    tone: 'accent',
+    tag: 'Q&A',
+    checking: 'questions',
+    title: (count) => `${pluralize(count, 'question')} awaiting approval`,
+    detail: 'Members see a question once it is approved.',
+    cta: 'Check Questions',
+    to: '/qa',
+  },
+  answer: {
+    tone: 'accent',
+    tag: 'Q&A',
+    checking: 'answers',
+    title: (count) => `${pluralize(count, 'answer')} awaiting approval`,
+    detail: 'Members see an answer once it is approved.',
+    cta: 'Check Answers',
+    to: '/qa',
+  },
+  suggestion: {
+    tone: 'accent',
+    tag: 'Suggestions',
+    checking: 'suggestions',
+    title: (count) => `${pluralize(count, 'suggestion')} awaiting approval`,
+    detail: 'Approve or respond to community ideas before posting them for voting.',
+    cta: 'Review Queue',
+    to: '/suggestions',
+  },
+  automod_suggestion: {
+    tone: 'accent',
+    tag: 'Automod',
+    checking: 'automod proposals',
+    title: (count) => `${pluralize(count, 'automod change')} suggested by staff`,
+    detail: 'A rule only takes effect once an admin approves it.',
+    cta: 'Review Proposals',
+    to: '/automod?tab=proposals',
+  },
+  graduation: {
+    tone: 'success',
+    tag: 'Graduation',
+    checking: 'graduations',
+    title: (count) => `${pluralize(count, 'member')} ready to graduate`,
+    detail: 'They reached the activity milestone for new members.',
+    cta: 'Review Graduations',
+    to: '/welcome-wagon?tab=ready',
+    // Their date is when they joined, not since when they have been ready.
+    hasNoWait: true,
+  },
+  lock: {
+    tone: 'info',
+    tag: 'Channel locks',
+    checking: 'channel locks',
+    title: (count) => `${pluralize(count, 'channel')} to unlock by hand`,
+    detail: 'No end time is set, or the automatic unlock did not work. They stay locked until someone opens them.',
+    cta: 'Manage Locks',
+    to: '/moderation?tab=locks',
+  },
 };
+
+/** For a kind that the server learned about after this page was opened. */
+const NEW_KIND = {
+  tone: 'accent',
+  tag: 'New',
+  checking: 'something new',
+  title: (count) => `${pluralize(count, 'new job')} waiting`,
+  detail: 'This page is older than the server. Reload it to see what this is.',
+  cta: 'Reload This Page',
+  to: '/',
+  needsReload: true,
+};
+
+const wordsFor = (kind) => WAITING_KINDS[kind] ?? NEW_KIND;
+
+/** What to say instead when the person looking can't do it themself. */
+const SOMEONE_ELSE_CAN = {
+  a_moderator: 'Only a moderator can approve them. Check who needs help joining.',
+  another_moderator: 'Someone else has to decide: it is about you, it was your own decision, or it takes a higher role than yours.',
+};
+
+const ACCESS_LOST = [401, 403, 404];
+
+/** In place of a number that couldn't be counted. */
+const NOT_KNOWN = (
+  <>
+    <span aria-hidden="true">—</span>
+    <span className="sr-only">Not known right now</span>
+  </>
+);
+
+const list = new Intl.ListFormat('en-US', { type: 'conjunction' });
 
 function memberCoverage(overview) {
   if (!overview?.bot_logged_in || !overview.total_members || !overview.cached_members) {
@@ -40,87 +201,44 @@ function discordNotice(code) {
   return 'Discord is disconnected. Live member counts are unavailable.';
 }
 
-function buildAttentionItems({ overview, activeGuild, caps, gid, labels }) {
-  if (!overview) return [];
-  const items = [];
-  const canModerate = Boolean(caps && (caps.is_admin || caps.is_moderator));
-  const canWelcome = Boolean(caps && (caps.is_admin || caps.is_welcome_wagon));
-  const isAdmin = Boolean(caps && caps.is_admin);
+function claimedNote({ total, now }) {
+  const claimed = total - now;
+  if (claimed === 0) return '';
+  if (total === 1) return ' Someone else has claimed it.';
+  return claimed === total
+    ? ' Other people have claimed all of them.'
+    : ` ${formatNumber(claimed)} of them already claimed by someone else.`;
+}
 
-  const hasMembers = memberCoverage(overview) !== 'unavailable';
-  const unavailable = overview.unavailable_sections || [];
-
-  if (canModerate && !unavailable.includes('locks') && (overview.active_locks_count || 0) > 0) {
-    items.push({
-      id: 'locks',
-      tone: 'danger',
-      tag: 'Channel locks',
-      title: `${pluralize(overview.active_locks_count, 'channel')} currently locked`,
-      detail: 'Unlock channels when the conversation is ready to reopen.',
-      cta: 'Manage Locks',
-      to: guildPath(gid, '/moderation?tab=locks'),
-    });
+function waitingTime({ total, oldest, next_due: nextDue }, words) {
+  if (nextDue) {
+    const isOver = new Date(nextDue).getTime() < Date.now();
+    return { label: isOver ? 'Deadline passed:' : 'Next deadline:', value: nextDue };
   }
+  if (!oldest || words.hasNoWait) return null;
+  return { label: total > 1 ? 'Oldest:' : '', value: oldest };
+}
 
-  if (canModerate && (overview.open_flags_count || 0) > 0) {
-    items.push({
-      id: 'flags',
-      tone: 'warning',
-      tag: 'Flags',
-      title: `${pluralize(overview.open_flags_count, 'open flag')} to review`,
-      detail: 'Check active member warnings or channel flags that still need staff follow-up.',
-      cta: 'Review Flags',
-      to: guildPath(gid, '/moderation'),
+function buildAttentionItems({ waiting, activeGuild, isAdmin, gid }) {
+  // What this person can do comes before what they can only see, and what can't wait before the rest.
+  const urgency = (kind) => (kind.who_can === 'you' ? 0 : 2) + (kind.now > 0 ? 0 : 1);
+  const items = (waiting?.kinds ?? [])
+    .filter((kind) => kind.total > 0)
+    .sort((a, b) => urgency(a) - urgency(b))
+    .map((kind) => {
+      const words = wordsFor(kind.kind);
+      return {
+        id: kind.kind,
+        tone: words.tone,
+        tag: words.tag,
+        title: words.title(kind.total),
+        detail: SOMEONE_ELSE_CAN[kind.who_can] ?? words.detail + (words.canBeClaimed ? claimedNote(kind) : ''),
+        time: waitingTime(kind, words),
+        cta: words.cta,
+        to: guildPath(gid, words.to),
+        needsReload: words.needsReload,
+      };
     });
-  }
-
-  if (canModerate && !unavailable.includes('ask_mod') && (overview.active_ask_mod_count || 0) > 0) {
-    items.push({
-      id: 'ask-mod',
-      tone: 'info',
-      tag: 'Ask a Mod',
-      title: `${pluralize(overview.active_ask_mod_count, 'active Ask a Mod thread')}`,
-      detail: 'Private member questions currently open with your moderation team.',
-      cta: 'Open Inbox',
-      to: guildPath(gid, '/ask-a-mod'),
-    });
-  }
-
-  if (canModerate && !unavailable.includes('suggestions') && (overview.pending_suggestions_count || 0) > 0) {
-    items.push({
-      id: 'suggestions',
-      tone: 'accent',
-      tag: 'Suggestions',
-      title: `${pluralize(overview.pending_suggestions_count, 'suggestion')} awaiting approval`,
-      detail: 'Approve or respond to community ideas before posting them for voting.',
-      cta: 'Review Queue',
-      to: guildPath(gid, '/suggestions'),
-    });
-  }
-
-  if (canWelcome && hasMembers && overview.waiting_room_count > 0) {
-    items.push({
-      id: 'waiting',
-      tone: 'warning',
-      tag: 'Waiting room',
-      title: `${pluralize(overview.waiting_room_count, 'member')} waiting for approval`,
-      detail: 'Review arrivals and check who still needs help joining.',
-      cta: 'Open Waiting Room',
-      to: guildPath(gid, '/welcome-wagon?tab=waiting-room'),
-    });
-  }
-
-  if (canWelcome && hasMembers && !unavailable.includes('graduations') && overview.ready_for_graduation_count > 0) {
-    items.push({
-      id: 'graduations',
-      tone: 'success',
-      tag: 'Graduation',
-      title: `${pluralize(overview.ready_for_graduation_count, 'member')} ready to graduate`,
-      detail: `Review members with ${labels.newcomerRole} who reached the activity milestone.`,
-      cta: 'Review Graduations',
-      to: guildPath(gid, '/welcome-wagon?tab=ready'),
-    });
-  }
 
   if (activeGuild && !activeGuild.setup_completed && isAdmin) {
     items.push({
@@ -129,6 +247,7 @@ function buildAttentionItems({ overview, activeGuild, caps, gid, labels }) {
       tag: 'Setup Required',
       title: 'Finish initial server setup',
       detail: 'Pick your moderation channels, onboarding roles, and optional bot modules.',
+      time: null,
       cta: 'Open Setup',
       to: guildPath(gid, '/configuration'),
     });
@@ -153,7 +272,7 @@ function Dashboard({ user, activeGuild = null }) {
     [guildMeta, activeGuild]
   );
   const { openDossier, refreshTick } = useDossier();
-  const [snapshot, setOverview] = useState(null);
+  const [snapshot, setSnapshot] = useState(null);
   const [updatedAt, setUpdatedAt] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -166,9 +285,11 @@ function Dashboard({ user, activeGuild = null }) {
     }
   });
 
-  const overviewRef = useRef(null);
+  const snapshotRef = useRef(null);
   const gid = guildId || user?.guild_id || activeGuild?.guild_id || null;
-  const overview = snapshot && snapshot.guild_id === gid ? snapshot : null;
+  const isCurrentGuild = snapshot?.overview.guild_id === gid;
+  const overview = isCurrentGuild ? snapshot.overview : null;
+  const waiting = isCurrentGuild ? snapshot.waiting : null;
   const caps = user?.capabilities;
   const canModerate = Boolean(caps && (caps.is_admin || caps.is_moderator));
   const canWelcome = Boolean(caps && (caps.is_admin || caps.is_welcome_wagon));
@@ -195,34 +316,40 @@ function Dashboard({ user, activeGuild = null }) {
   const loadOverview = useCallback(
     async (isRefresh = false) => {
       const { signal, isCurrent } = overviewGuard.begin();
-      const hasData = overviewRef.current?.guild_id === gid;
+      const hasData = snapshotRef.current?.overview.guild_id === gid;
+      const show = (next) => {
+        snapshotRef.current = next;
+        setSnapshot(next);
+        setUpdatedAt(next && new Date().toISOString());
+      };
       try {
         if (isRefresh && hasData) setRefreshing(true);
         else {
           setLoading(true);
           setError(null);
         }
-        const data = await apiFetch('/api/overview', { signal, guildId: gid });
+        const [nextOverview, nextWaiting] = await Promise.all([
+          apiFetch('/api/overview', { signal, guildId: gid }),
+          apiFetch('/api/waiting', { signal, guildId: gid }).catch((err) => {
+            // A list from a moment ago is better than none, so then the whole refresh has failed.
+            if (hasData || isAbortError(err) || ACCESS_LOST.includes(err.status)) throw err;
+            // The rest of the page is still useful, and it says that this part is missing.
+            return null;
+          }),
+        ]);
         if (!isCurrent()) return;
-        if (!gid || data?.guild_id !== gid) {
-          overviewRef.current = null;
-          setOverview(null);
-          setUpdatedAt(null);
+        const isOtherGuild = (data) => data?.guild_id !== gid;
+        if (!gid || isOtherGuild(nextOverview) || (nextWaiting && isOtherGuild(nextWaiting))) {
+          show(null);
           setError('Could not verify the selected server. Return to Your Discord Servers and choose it again.');
           return;
         }
-        overviewRef.current = data;
-        setOverview(data);
-        setUpdatedAt(new Date().toISOString());
+        show({ overview: nextOverview, waiting: nextWaiting });
         setError(null);
       } catch (err) {
         if (isAbortError(err) || !isCurrent()) return;
-        if (!hasData || [401, 403, 404].includes(err.status)) {
-          // A revoked permission must not leave a staff snapshot on screen.
-          overviewRef.current = null;
-          setOverview(null);
-          setUpdatedAt(null);
-        }
+        // A revoked permission must not leave a staff snapshot on screen.
+        if (!hasData || ACCESS_LOST.includes(err.status)) show(null);
         setError(err.message || 'Could not load the server overview. Please try again.');
       } finally {
         if (isCurrent()) {
@@ -235,7 +362,7 @@ function Dashboard({ user, activeGuild = null }) {
   );
 
   useEffect(() => {
-    loadOverview(Boolean(overviewRef.current));
+    loadOverview(Boolean(snapshotRef.current));
   }, [refreshTick, loadOverview]);
 
   const toggleShortcuts = () => {
@@ -251,8 +378,8 @@ function Dashboard({ user, activeGuild = null }) {
   };
 
   const attentionItems = useMemo(
-    () => buildAttentionItems({ overview, activeGuild, caps, gid, labels }),
-    [overview, activeGuild, caps, gid, labels]
+    () => buildAttentionItems({ waiting, activeGuild, isAdmin, gid }),
+    [waiting, activeGuild, isAdmin, gid]
   );
 
   const roleShortcuts = useMemo(() => {
@@ -270,11 +397,13 @@ function Dashboard({ user, activeGuild = null }) {
         to: guildPath(gid, '/sam-reports'),
       },
     ];
-    if (canWelcome) {
+    if (canWelcome || canModerate) {
       list.unshift({
         id: 'ww',
         label: labels.welcomeTeamRole,
-        hint: 'Check waiting-room arrivals and graduate ready newcomers.',
+        hint: canWelcome
+          ? 'Check waiting-room arrivals and graduate ready newcomers.'
+          : 'Approve waiting-room arrivals and help the welcome team.',
         to: guildPath(gid, '/welcome-wagon'),
       });
     }
@@ -304,33 +433,53 @@ function Dashboard({ user, activeGuild = null }) {
 
   const serverLabel = overview?.guild_name || activeGuild?.name || 'Server Overview';
   const coverage = memberCoverage(overview);
-  const unavailable = (overview?.unavailable_sections || []).filter((key) => {
-    if (key === 'jobs') return true;
-    return key === 'graduations' ? canWelcome : canModerate;
-  });
+  const counted = useMemo(
+    () => new Map((waiting?.kinds ?? []).map((kind) => [kind.kind, kind])),
+    [waiting]
+  );
+  const gaps = waiting?.incomplete ?? [];
+  const isMissing = (section) => Boolean(overview?.unavailable_sections?.includes(section));
+  const jobsUnavailable = isMissing('jobs');
+  const peopleUncounted = isMissing('onboarding');
+  const named = (list) => list.map((gap) => wordsFor(gap.kind).checking);
+  const notSetUp = named(gaps.filter((gap) => gap.why === 'not_set_up'));
+  // Whatever the other reasons are, they can be over the next time someone looks.
+  const passing = gaps.filter((gap) => gap.why !== 'not_set_up');
+  const partlyChecked = named(passing.filter((gap) => counted.has(gap.kind)));
+  const unchecked = [
+    ...named(passing.filter((gap) => !counted.has(gap.kind))),
+    ...(peopleUncounted ? ['the onboarding numbers'] : []),
+    ...(jobsUnavailable ? ['automation history'] : []),
+  ];
+  // Only then may this page say that nothing is waiting.
+  const everythingChecked = Boolean(waiting && !error && gaps.length === 0);
   const showMembers = coverage !== 'unavailable';
-  const incomplete = Boolean(error || coverage !== 'complete' || unavailable.length || overview?.bot_error);
+  const canCheckAgain = Boolean(
+    error || coverage !== 'complete' || !waiting || passing.length || jobsUnavailable || peopleUncounted || overview?.bot_error
+  );
+  const incomplete = canCheckAgain || notSetUp.length > 0;
   const recentFlags = overview?.recent_flags || [];
   const jobs = overview?.scheduled_jobs || [];
-  const showReady = showMembers && !unavailable.includes('graduations');
 
   const ribbonMetrics = useMemo(() => {
     if (!overview) return [];
     const list = [];
-    if (canModerate) {
+    const flags = counted.get('flag');
+    if (flags) {
       list.push({
         id: 'flags',
-        value: formatNumber(overview.open_flags_count || 0),
-        label: 'Open Flags',
-        tone: (overview.open_flags_count || 0) > 0 ? 'warning' : 'success',
+        value: formatNumber(flags.total),
+        label: 'Channel Flags',
+        tone: flags.total > 0 ? 'warning' : 'success',
       });
     }
-    if (canWelcome && showReady) {
+    const ready = counted.get('graduation');
+    if (ready) {
       list.push({
         id: 'ready',
-        value: formatNumber(overview.ready_for_graduation_count || 0),
+        value: formatNumber(ready.total),
         label: coverage === 'partial' ? 'Ready so far' : 'Ready',
-        tone: (overview.ready_for_graduation_count || 0) > 0 ? 'success' : 'neutral',
+        tone: ready.total > 0 ? 'success' : 'neutral',
       });
     }
     if (showMembers) {
@@ -342,7 +491,7 @@ function Dashboard({ user, activeGuild = null }) {
       });
     }
     return list;
-  }, [overview, canModerate, canWelcome, coverage, showMembers, showReady]);
+  }, [overview, counted, coverage, showMembers]);
 
   return (
     <PageGuideLayout
@@ -436,10 +585,26 @@ function Dashboard({ user, activeGuild = null }) {
                 {coverage === 'partial' && (
                   <p>Loaded {formatNumber(overview.cached_members)} of {formatNumber(overview.total_members)} members. Onboarding counts may increase as more members load.</p>
                 )}
-                {unavailable.length > 0 && (
-                  <p>Could not check {unavailable.map((key) => SECTION_LABELS[key] || 'a staff queue').join(', ')}.</p>
+                {partlyChecked.length > 0 && <p>Some people may be missing from {list.format(partlyChecked)}.</p>}
+                {!waiting && <p>Could not check what is waiting for you.</p>}
+                {unchecked.length > 0 && <p>Could not check {list.format(unchecked)}.</p>}
+                {notSetUp.length > 0 && (
+                  <p>
+                    A role or channel is not set, so people may be missing from {list.format(notSetUp)}.{' '}
+                    {isAdmin ? (
+                      <>
+                        Choose it in{' '}
+                        <Link to={guildPath(gid, '/configuration')} className="font-semibold underline">
+                          Setup &amp; Settings
+                        </Link>
+                        .
+                      </>
+                    ) : (
+                      'Ask an admin to choose it in Setup & Settings.'
+                    )}
+                  </p>
                 )}
-                <p>Use Refresh to check again.</p>
+                {canCheckAgain && <p>Use Refresh to check again.</p>}
               </div>
             </div>
           )}
@@ -458,17 +623,17 @@ function Dashboard({ user, activeGuild = null }) {
               <span className="font-mono text-xs font-semibold text-ink-muted uppercase tabular-nums">
                 {attentionItems.length > 0
                   ? pluralize(attentionItems.length, 'queue')
-                  : incomplete ? 'Incomplete' : 'No items'}
+                  : everythingChecked ? 'No items' : 'Incomplete'}
               </span>
             </div>
 
             {attentionItems.length === 0 ? (
               <div className="px-5 sm:px-7 py-5 flex items-center gap-3">
-                {!incomplete && <CheckCircleIcon className="h-6 w-6 text-sage-ink shrink-0" aria-hidden="true" />}
+                {everythingChecked && <CheckCircleIcon className="h-6 w-6 text-sage-ink shrink-0" aria-hidden="true" />}
                 <p className="text-base text-ink-secondary">
-                  {incomplete
-                    ? 'No items to show from the available data. Some queues may be incomplete.'
-                    : 'No actions are waiting in the queues shown for your role.'}
+                  {everythingChecked
+                    ? 'Nothing is waiting for you right now.'
+                    : 'Nothing found so far, but not everything could be checked.'}
                 </p>
               </div>
             ) : (
@@ -477,6 +642,7 @@ function Dashboard({ user, activeGuild = null }) {
                   <li key={item.id}>
                     <Link
                       to={item.to}
+                      reloadDocument={item.needsReload}
                       className="group flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4 px-5 sm:px-7 py-4 hover:bg-hover/65 transition-colors"
                     >
                       <div className="min-w-0 space-y-1">
@@ -486,7 +652,15 @@ function Dashboard({ user, activeGuild = null }) {
                           </span>
                           <p className="text-base font-bold text-ink group-hover:text-accent-ink">{item.title}</p>
                         </div>
-                        <p className="text-sm text-ink-secondary max-w-[65ch]">{item.detail}</p>
+                        <p className="text-sm text-ink-secondary max-w-[65ch]">
+                          {item.detail}
+                          {item.time && (
+                            <span className="whitespace-nowrap text-ink-muted">
+                              {' · '}
+                              {item.time.label} <TimeDisplay value={item.time.value} />
+                            </span>
+                          )}
+                        </p>
                       </div>
                       <span className="inline-flex items-center gap-1.5 text-sm font-bold text-accent-ink group-hover:underline sm:max-w-[35%]">
                         {item.cta}
@@ -527,13 +701,13 @@ function Dashboard({ user, activeGuild = null }) {
                       <div className="pr-3">
                         <dt className="text-sm text-ink-muted">{labels.newcomerRole}</dt>
                         <dd className="font-mono text-lg font-bold text-ink mt-0.5 tabular-nums">
-                          {formatNumber(overview.new_in_town_count)}
+                          {peopleUncounted ? NOT_KNOWN : formatNumber(overview.new_in_town_count)}
                         </dd>
                       </div>
                       <div className="pl-3">
                         <dt className="text-sm text-ink-muted">{labels.waitingRoomRole}</dt>
                         <dd className="font-mono text-lg font-bold text-ink mt-0.5 tabular-nums">
-                          {formatNumber(overview.waiting_room_count)}
+                          {peopleUncounted ? NOT_KNOWN : formatNumber(overview.waiting_room_count)}
                         </dd>
                       </div>
                     </dl>
@@ -542,7 +716,7 @@ function Dashboard({ user, activeGuild = null }) {
                 ) : (
                   <p className="text-sm text-ink-muted">Live membership and onboarding counts are unavailable.</p>
                 )}
-                {canWelcome && (
+                {(canWelcome || canModerate) && (
                   <Link
                     to={guildPath(gid, '/welcome-wagon')}
                     className="inline-flex min-h-11 items-center gap-2 text-sm font-semibold text-accent-ink hover:underline"
@@ -579,9 +753,9 @@ function Dashboard({ user, activeGuild = null }) {
               <summary className="cursor-pointer px-5 sm:px-7 py-3 text-sm font-semibold text-ink hover:bg-hover">
                 Background Automations
               </summary>
-              {unavailable.includes('jobs') || jobs.length === 0 ? (
+              {jobsUnavailable || jobs.length === 0 ? (
                 <p className="px-5 sm:px-7 pb-4 text-sm text-ink-muted">
-                  {unavailable.includes('jobs') ? 'Automation history is unavailable.' : 'No automations to display.'}
+                  {jobsUnavailable ? 'Automation history is unavailable.' : 'No automations to display.'}
                 </p>
               ) : (
                 <div className="px-5 sm:px-7 pb-4">

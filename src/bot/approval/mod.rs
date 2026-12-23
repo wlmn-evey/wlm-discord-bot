@@ -43,6 +43,7 @@ pub use pronouns::{
     build_pronoun_nickname, build_waiting_room_card, matches_pronoun_policy,
     post_waiting_room_panel, pronoun_buttons_row, resolve_pronoun_config,
 };
+pub(crate) use pronouns::{extract_existing_pronouns, strip_existing_pronouns};
 pub use reconcile::{
     ExistingMemberPolicy, JOB_ONBOARDING_RECONCILE, MemberOnboardingInput, MissedJoinAction,
     RECONCILE_CIRCUIT_BREAKER_THRESHOLD, RECONCILE_MAX_BATCH_PER_PASS, ReconcileRehearsalCandidate,
@@ -51,8 +52,8 @@ pub use reconcile::{
     evaluate_reconcile_sweep_plan, is_member_at_or_above_bot, is_member_grandfathered,
     is_member_grandfathered_for_access, is_member_stranded_roleless,
     is_preexisting_member_for_welcome_enrollment, is_restricted_role, is_restricted_role_name,
-    is_staff_member, member_joined_at_utc, member_top_role_rank, parse_rfc3339_utc,
-    reconcile_missed_joins_once, resolve_effective_grandfather_cutoff,
+    is_staff_member, load_effective_grandfather_cutoff, member_joined_at_utc, member_top_role_rank,
+    parse_rfc3339_utc, reconcile_missed_joins_once, resolve_effective_grandfather_cutoff,
     spawn_onboarding_reconcile_task, trigger_missed_join_reconciliation,
 };
 pub(crate) use role_safety::{check_onboarding_grant, validate_onboarding_role_attrs};
@@ -63,6 +64,7 @@ pub use self_roles::{
     setup_roles_panel, validate_self_assignable_role_attrs, validate_self_assignable_role_in_guild,
     validate_self_assignable_role_name,
 };
+pub(crate) use waiting::WaitingRule;
 pub(crate) use waiting_room::submit_quick_approve;
 pub use waiting_room::waitingroom;
 

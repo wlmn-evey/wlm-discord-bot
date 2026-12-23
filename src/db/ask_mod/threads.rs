@@ -192,6 +192,41 @@ macro_rules! awaiting_staff_sql {
 /// as a staff reply.
 const AWAITING_STAFF_SQL: &str = awaiting_staff_sql!();
 
+/// A question that a member is waiting on staff to answer.
+#[derive(Debug, sqlx::FromRow)]
+pub struct AwaitingInquiry {
+    pub id: i64,
+    pub author_id: i64,
+    pub claimed_by: Option<i64>,
+    /// When they wrote the first thing that hasn't been answered yet.
+    pub waiting_since: String,
+}
+
+/// Every open question where staff didn't have the last word.
+pub async fn inquiries_awaiting_staff(
+    pool: &PgPool,
+    guild_id: u64,
+) -> AskModResult<Vec<AwaitingInquiry>> {
+    let rows = sqlx::query_as(concat!(
+        "SELECT id, author_id, claimed_by, ",
+        "  CASE WHEN last_staff_reply_at IS NULL THEN created_at ",
+        "  ELSE COALESCE(( ",
+        "    SELECT MIN(m.created_at) FROM ask_mod_messages m ",
+        "    WHERE m.inquiry_id = ask_mod_threads.id AND NOT m.is_staff AND m.id > ( ",
+        "      SELECT COALESCE(MAX(s.id), 0) FROM ask_mod_messages s ",
+        "      WHERE s.inquiry_id = ask_mod_threads.id AND s.is_staff ",
+        "    ) ",
+        "  ), last_message_at) END AS waiting_since ",
+        "FROM ask_mod_threads ",
+        "WHERE guild_id = $1 AND status IN ('open', 'claimed') AND ",
+        awaiting_staff_sql!()
+    ))
+    .bind(guild_id as i64)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 /// Returns `true` if the most recently recorded message in `inquiry_id` was NOT from staff.
 pub async fn is_latest_message_non_staff(
     pool: &PgPool,

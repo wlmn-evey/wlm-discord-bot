@@ -175,13 +175,21 @@ pub fn truncate_discord_audit_reason(raw: &str, max_encoded_bytes: usize) -> Str
 /// Convert an ISO-8601 / RFC 3339 timestamp string into a Discord dynamic relative timestamp (`<t:UNIX:R>`),
 /// falling back gracefully to inline code if parsing fails.
 pub fn format_discord_timestamp(iso: &str) -> String {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) {
-        return format!("<t:{}:R>", dt.timestamp());
+    match parse_stored_time(iso) {
+        Some(time) => format!("<t:{}:R>", time.timestamp()),
+        None => format!("`{iso}`"),
     }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(iso, "%Y-%m-%d %H:%M:%S") {
-        return format!("<t:{}:R>", naive.and_utc().timestamp());
+}
+
+/// Reads a time from a table that keeps it as text. Rows from before the move to PostgreSQL have it
+/// without the `T` and the `Z`.
+pub fn parse_stored_time(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(time) = chrono::DateTime::parse_from_rfc3339(text) {
+        return Some(time.to_utc());
     }
-    format!("`{iso}`")
+    chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|time| time.and_utc())
 }
 
 #[cfg(test)]

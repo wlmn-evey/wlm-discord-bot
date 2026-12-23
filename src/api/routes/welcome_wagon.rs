@@ -4,14 +4,15 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
-use poise::serenity_prelude::{GuildId, GuildMemberFlags, RoleId};
+use poise::serenity_prelude::{GuildId, RoleId};
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
 use super::entities::{enrich_mod_log_rows, resolve_guild_entities};
 use super::moderation::{ModLogsQuery, ModerationLogsResponse};
-use super::{internal_db_error, parse_optional_snowflake, resolve_graduation_threshold};
-use crate::api::auth::{ApiError, WelcomeWagonAuth};
+use super::{internal_db_error, parse_optional_snowflake};
+use crate::api::auth::{ApiError, StaffAuth, WelcomeWagonAuth};
+use crate::bot::approval::WaitingRule;
 use crate::bot::welcome_wagon::{SuggestReportError, run_suggest_graduates_once};
 use crate::db;
 use crate::db::moderation::ModerationLogFilter;
@@ -26,6 +27,7 @@ pub struct WelcomeWagonMemberDto {
     pub avatar_url: String,
     pub joined_at: Option<String>,
     pub message_count: i64,
+    /// They have written enough, and nobody has graduated them yet.
     pub ready_for_graduation: bool,
     pub graduation_queued: bool,
     pub queued_at: Option<String>,
@@ -107,18 +109,18 @@ pub async fn get_new_members(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
-    let gcfg = state.guild_config(guild_id_raw).await;
-    let Some(role_id_raw) = gcfg
-        .welcome_new_in_town_role_id
-        .filter(|_| gcfg.welcome_wagon_ready())
-    else {
+    let gcfg = state
+        .try_guild_config(guild_id_raw)
+        .await
+        .map_err(|err| internal_db_error("guild_config", err))?;
+    let Some(role_id_raw) = gcfg.newcomer_role_id() else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Welcome Wagon is not enabled or its required roles are not configured for this server yet.",
         ));
     };
 
-    let threshold = resolve_graduation_threshold(&state, guild_id_raw).await;
+    let threshold = gcfg.welcome_graduation_threshold;
     let queued_rows = db::graduations::list_pending_graduations(&state.pool, guild_id_raw)
         .await
         .map_err(|err| internal_db_error("list_pending_graduations", err))?;
@@ -204,7 +206,7 @@ pub async fn get_new_members(
                 avatar_url: m.avatar_url,
                 joined_at: m.joined_at,
                 message_count,
-                ready_for_graduation: message_count >= threshold,
+                ready_for_graduation: message_count >= threshold && queue_info.is_none(),
                 graduation_queued: queue_info.is_some(),
                 queued_at: queue_info.map(|(at, _)| (*at).to_string()),
                 queued_by_name: queue_info.and_then(|(_, by)| by.clone()),
@@ -374,11 +376,12 @@ pub async fn get_graduation_history(
     }))
 }
 
+/// Moderators can look here too: they are the ones who let people in.
 pub async fn get_waiting_room_members(
-    WelcomeWagonAuth(staff): WelcomeWagonAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Query(query): Query<WelcomeListQuery>,
-) -> Json<WaitingRoomResponse> {
+) -> Result<Json<WaitingRoomResponse>, ApiError> {
     let limit = query.limit.unwrap_or(100).clamp(1, 200);
     let offset = query.offset.unwrap_or(0);
     let search = query
@@ -389,96 +392,36 @@ pub async fn get_waiting_room_members(
         .map(str::to_lowercase);
 
     let Some(gid) = staff.guild_id_u64 else {
-        return Json(WaitingRoomResponse {
+        return Ok(Json(WaitingRoomResponse {
             bot_connected: false,
             count: 0,
             total: 0,
             limit,
             offset,
             members: vec![],
-        });
+        }));
     };
     let Some(handle) = state.discord_handle().await else {
-        return Json(WaitingRoomResponse {
+        return Ok(Json(WaitingRoomResponse {
             bot_connected: false,
             count: 0,
             total: 0,
             limit,
             offset,
             members: vec![],
-        });
+        }));
     };
-    let gcfg = state.guild_config(gid).await;
-    if !gcfg.approval_ready() {
-        return Json(WaitingRoomResponse {
-            bot_connected: true,
-            count: 0,
-            total: 0,
-            limit,
-            offset,
-            members: vec![],
-        });
-    }
-
-    let unapproved_role = gcfg.approval_unapproved_role_id.map(RoleId::new);
-    let member_role = gcfg.approval_member_role_id.map(RoleId::new);
-    let grandfather_cutoff = if gcfg.approval_existing_member_policy == "new_joins_only" {
-        gcfg.approval_grandfathered_before
-            .as_deref()
-            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-    } else {
-        None
-    };
-
+    let guild_id = GuildId::new(gid);
+    let rule = WaitingRule::load(&state, guild_id)
+        .await
+        .map_err(|err| internal_db_error("waiting_rule", err))?;
     let mut members: Vec<WaitingRoomMemberDto> = handle
         .cache
-        .guild(GuildId::new(gid))
+        .guild(guild_id)
         .map(|g| {
             g.members
                 .iter()
-                .filter(|m| {
-                    !m.user.bot()
-                        && m.user.id != g.owner_id
-                        && !m.pending()
-                        && !m.flags.contains(GuildMemberFlags::IS_GUEST)
-                })
-                .filter(|m| {
-                    let has_unapp = unapproved_role.is_some_and(|r| m.roles.contains(&r));
-                    let has_member = member_role.is_some_and(|r| m.roles.contains(&r));
-                    if !has_unapp && has_member {
-                        return false;
-                    }
-                    if !has_unapp && member_role.is_none() {
-                        return false;
-                    }
-                    if !has_unapp
-                        && let Some(cutoff) = grandfather_cutoff
-                        && let Some(joined) = m.joined_at
-                        && let Some(joined_dt) =
-                            DateTime::from_timestamp(joined.unix_timestamp(), 0)
-                        && joined_dt <= cutoff
-                    {
-                        return false;
-                    }
-                    let has_restricted = m.roles.iter().any(|rid| {
-                        gcfg.restricted_role_ids.contains(&rid.get())
-                            || g.roles.get(rid).is_some_and(|r| {
-                                crate::bot::approval::is_restricted_role_name(&r.name)
-                            })
-                    });
-                    if has_restricted {
-                        return false;
-                    }
-                    has_unapp
-                        || !crate::bot::approval::is_staff_member(
-                            &state.config,
-                            &gcfg,
-                            m.user.id.get(),
-                            &m.roles,
-                            g.member_permissions(m),
-                        )
-                })
+                .filter(|m| rule.check(&g, m).is_ok())
                 .map(|m| WaitingRoomMemberDto {
                     id: m.user.id.get().to_string(),
                     username: m.user.name.to_string(),
@@ -501,14 +444,14 @@ pub async fn get_waiting_room_members(
     let total = members.len();
     let page: Vec<WaitingRoomMemberDto> = members.into_iter().skip(offset).take(limit).collect();
 
-    Json(WaitingRoomResponse {
+    Ok(Json(WaitingRoomResponse {
         bot_connected: true,
         count: total,
         total,
         limit,
         offset,
         members: page,
-    })
+    }))
 }
 
 pub async fn send_graduation_report(

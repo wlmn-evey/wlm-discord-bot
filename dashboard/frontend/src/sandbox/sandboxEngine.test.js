@@ -422,6 +422,7 @@ describe('2,500-Member Interactive Sandbox Engine (Northwind Makers)', () => {
     // Supporting console routes render cleanly with 0 network fetch calls
     const expectedFields = {
       '/api/overview': 'bot_logged_in',
+      '/api/waiting': 'kinds',
       '/api/members/directory': 'filtered_count',
       '/api/welcome-wagon/new-members': 'pending_queue',
       '/api/welcome-wagon/queue': 'counts.claimed',

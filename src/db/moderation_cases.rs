@@ -959,7 +959,9 @@ pub async fn list_appeals(
                status, reviewer_id, reviewer_reason, timeout_at, resolved_at, created_at, updated_at
         FROM moderation_appeals
         WHERE guild_id = $1 AND ($2::text IS NULL OR status = $2)
-        ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC, id DESC
+        ORDER BY status = 'pending' DESC,
+                 CASE WHEN status = 'pending' THEN timeout_at END ASC,
+                 created_at DESC, id DESC
         LIMIT $3 OFFSET $4
         "#,
     )

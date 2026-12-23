@@ -865,6 +865,7 @@ async fn handle_event(
                 );
                 return Ok(());
             }
+            state.set_whole_member_list(gid, false);
             let icon_hash = guild.icon.as_ref().map(|h| h.to_string());
             if let Err(err) = crate::db::guilds::upsert_guild(
                 &state.pool,
@@ -960,6 +961,7 @@ async fn handle_event(
                     .is_none_or(|n| n == FULL_SYNC_CHUNK_NONCE)
                 && chunk.chunk_index.saturating_add(1) >= chunk.chunk_count
             {
+                state.set_whole_member_list(gid, true);
                 info!(
                     guild_id = gid,
                     chunk_count = chunk.chunk_count,

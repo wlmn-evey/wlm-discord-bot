@@ -8,6 +8,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiFetch, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
+import { useLinkedFilter } from '../hooks/useLinkedFilter';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
@@ -48,7 +49,13 @@ export default function AskAMod({ user, onDirtyChange }) {
   const [counts, setCounts] = useState(null);
   const [listResult, setListResult] = useState(null);
 
-  const [activeSubfilter, setActiveSubfilter] = useState('active'); // active | awaiting_staff | open | claimed | mine
+  // The local sign-in has no Discord account, so it can't have claimed anything.
+  const canClaim = Boolean(currentUserId && String(currentUserId) !== '0');
+  const [activeSubfilter, setActiveSubfilter] = useLinkedFilter(
+    'show',
+    ['awaiting_staff', 'open', 'claimed', ...(canClaim ? ['mine'] : [])],
+    'active'
+  );
   const [topicFilter, setTopicFilter] = useState('');
   const [searchText, setSearchText] = useState('');
   const [offset, setOffset] = useState(0);
@@ -100,7 +107,7 @@ export default function AskAMod({ user, onDirtyChange }) {
 
     if (tab === 'archive') {
       params.set('status', 'closed_all');
-    } else if (activeSubfilter === 'mine' && currentUserId && String(currentUserId) !== '0') {
+    } else if (activeSubfilter === 'mine') {
       params.set('status', 'claimed');
       params.set('claimed_by', String(currentUserId));
     } else {
@@ -567,9 +574,7 @@ export default function AskAMod({ user, onDirtyChange }) {
                     { key: 'awaiting_staff', label: 'Awaiting Staff' },
                     { key: 'open', label: 'Unclaimed' },
                     { key: 'claimed', label: 'Claimed' },
-                    ...(currentUserId && String(currentUserId) !== '0'
-                      ? [{ key: 'mine', label: 'Claimed by Me' }]
-                      : []),
+                    ...(canClaim ? [{ key: 'mine', label: 'Claimed by Me' }] : []),
                   ].map((chip) => (
                     <button
                       key={chip.key}

@@ -28,6 +28,7 @@ pub mod settings;
 pub mod step_up;
 pub mod suggestions;
 pub mod tomato;
+pub mod waiting;
 pub mod warnings;
 pub mod xp_ledger;
 

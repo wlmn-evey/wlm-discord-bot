@@ -37,6 +37,7 @@ use wlm_discord_bot::bot::moderation::handle_resolve_flag_modal;
 use wlm_discord_bot::config::AppConfig;
 use wlm_discord_bot::db;
 use wlm_discord_bot::db::profiles::UpsertProfileModalInput;
+use wlm_discord_bot::db::settings::UpdateGuildSettings;
 use wlm_discord_bot::db::warnings::FlagType;
 use wlm_discord_bot::state::{AppState, DiscordHandle};
 
@@ -1402,6 +1403,38 @@ async fn only_someone_who_is_still_waiting_is_approved() {
         assert!(shown.contains(why), "{shown}");
         assert_gives_back(&shown, "they/them");
         bot.assert_nothing_happened(why).await;
+    }
+}
+
+/// The role or channel may have been removed from the settings while the form was open. Then not
+/// even the nickname may change.
+#[tokio::test]
+async fn nobody_is_approved_while_approval_is_not_fully_set_up() {
+    for missing in [
+        "approval_member_role_id",
+        "approval_unapproved_role_id",
+        "approval_waiting_room_channel_id",
+    ] {
+        let bot = Bot::start().await;
+        db::guilds::upsert_guild(&bot.state.pool, GUILD, "Northwind", None, true)
+            .await
+            .unwrap();
+        let settings = UpdateGuildSettings {
+            approval_enabled: Some(true),
+            cleared_fields: vec![missing.to_string()],
+            ..Default::default()
+        };
+        db::settings::upsert_guild_settings(&bot.state.pool, GUILD, &settings)
+            .await
+            .unwrap();
+        bot.state.invalidate_guild_config(GUILD);
+
+        let id = format!("form:approve:{WAITING}");
+        let answers = [text("wr_approve_pronouns", "they/them")];
+        let shown = bot.send(HELPER, &id, &answers).await;
+        assert!(shown.contains("not fully set up"), "{missing}: {shown}");
+        assert_gives_back(&shown, "they/them");
+        bot.assert_nothing_happened(missing).await;
     }
 }
 

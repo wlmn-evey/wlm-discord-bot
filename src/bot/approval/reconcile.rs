@@ -86,28 +86,39 @@ pub fn parse_rfc3339_utc(raw: Option<&str>) -> Option<DateTime<Utc>> {
 /// 2. `gcfg.setup_completed_at`
 /// 3. `guilds.joined_at` (when the bot first joined/registered the guild)
 ///
-/// Returns `None` for `EnforceAll` or `AuditOnly`.
+/// Returns `None` for `EnforceAll` or `AuditOnly`, and when it can't be read, so that nobody is
+/// swept up by mistake. Anything that only shows who is waiting should say so instead, with
+/// [`load_effective_grandfather_cutoff`].
 pub async fn resolve_effective_grandfather_cutoff(
     pool: &sqlx::PgPool,
     guild_id: u64,
     gcfg: &ResolvedGuildConfig,
 ) -> Option<DateTime<Utc>> {
-    if ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy)
-        != ExistingMemberPolicy::NewJoinsOnly
-    {
-        return None;
-    }
-    if let Some(explicit) = parse_rfc3339_utc(gcfg.approval_grandfathered_before.as_deref()) {
-        return Some(explicit);
-    }
-    if let Some(setup_at) = parse_rfc3339_utc(gcfg.setup_completed_at.as_deref()) {
-        return Some(setup_at);
-    }
-    db::guilds::get_guild(pool, guild_id)
+    load_effective_grandfather_cutoff(pool, guild_id, gcfg)
         .await
         .ok()
         .flatten()
-        .and_then(|row| parse_rfc3339_utc(Some(&row.joined_at)))
+}
+
+/// See [`resolve_effective_grandfather_cutoff`].
+pub async fn load_effective_grandfather_cutoff(
+    pool: &sqlx::PgPool,
+    guild_id: u64,
+    gcfg: &ResolvedGuildConfig,
+) -> sqlx::Result<Option<DateTime<Utc>>> {
+    if ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy)
+        != ExistingMemberPolicy::NewJoinsOnly
+    {
+        return Ok(None);
+    }
+    if let Some(explicit) = parse_rfc3339_utc(gcfg.approval_grandfathered_before.as_deref()) {
+        return Ok(Some(explicit));
+    }
+    if let Some(setup_at) = parse_rfc3339_utc(gcfg.setup_completed_at.as_deref()) {
+        return Ok(Some(setup_at));
+    }
+    let guild = db::guilds::get_guild(pool, guild_id).await?;
+    Ok(guild.and_then(|row| parse_rfc3339_utc(Some(&row.joined_at))))
 }
 
 /// Convert a Serenity `Member`'s optional `joined_at` timestamp into a UTC `DateTime<Utc>`.

@@ -14,9 +14,9 @@ use poise::serenity_prelude as serenity;
 use serde::{Deserialize, Serialize};
 use serenity::{GuildId, OnlineStatus, Permissions};
 
-use super::{internal_db_error, resolve_graduation_threshold};
+use super::internal_db_error;
 use crate::api::auth::{ApiError, StaffAuth, StaffCapabilities, StaffSession};
-use crate::bot::approval::{matches_pronoun_policy, resolve_pronoun_config};
+use crate::bot::approval::{WaitingRule, matches_pronoun_policy, resolve_pronoun_config};
 use crate::bot::moderation::role_guard::is_privileged_or_staff_role;
 use crate::db;
 use crate::serde_snowflake::{from_db_id, parse_snowflake};
@@ -375,6 +375,7 @@ struct RawCachedMember {
     avatar_url: String,
     is_bot: bool,
     is_owner: bool,
+    is_waiting_room: bool,
     perms: Permissions,
     role_ids: Vec<u64>,
     joined_at_unix: Option<i64>,
@@ -619,8 +620,12 @@ async fn load_guild_snapshot(
         return Ok((cached, handle));
     }
 
-    let gcfg = state.guild_config(gid).await;
-    let threshold = resolve_graduation_threshold(state, gid).await;
+    let guild_id = GuildId::new(gid);
+    let waiting_rule = WaitingRule::load(state, guild_id)
+        .await
+        .map_err(|err| internal_db_error("waiting_rule", err))?;
+    let gcfg = waiting_rule.settings();
+    let threshold = gcfg.welcome_graduation_threshold;
     let Some(ref discord_handle) = handle else {
         return Ok((
             Arc::new(GuildSnapshotBundle {
@@ -636,8 +641,6 @@ async fn load_guild_snapshot(
             None,
         ));
     };
-
-    let guild_id = GuildId::new(gid);
 
     // Phase 1: Acquire Serenity's `cache.guild()` shard read guard ONLY long enough to extract
     // minimal lightweight projections (calling `member_permissions(m)` strictly once per member),
@@ -655,7 +658,7 @@ async fn load_guild_snapshot(
                     name: r.name.to_string(),
                     color: r.colour.0,
                     position: r.position,
-                    is_staff: is_privileged_or_staff_role(r.id.get(), r.permissions, &gcfg),
+                    is_staff: is_privileged_or_staff_role(r.id.get(), r.permissions, gcfg),
                 },
             );
         }
@@ -685,6 +688,7 @@ async fn load_guild_snapshot(
                 avatar_url: m.face(),
                 is_bot: m.user.bot(),
                 is_owner: uid == owner_id,
+                is_waiting_room: waiting_rule.check(&g, m).is_ok(),
                 perms: g.member_permissions(m),
                 role_ids: m.roles.iter().map(|r| r.get()).collect(),
                 joined_at_unix: m.joined_at.map(|ts| ts.unix_timestamp()),
@@ -767,18 +771,9 @@ async fn load_guild_snapshot(
     let tomato = db::tomato::get_all_member_tomato_briefs(&state.pool, &gcfg.tomato_scope_key, gid)
         .await
         .map_err(|err| internal_db_error("get_all_member_tomato_briefs", err))?;
-    let queued_set: HashSet<u64> = match db::graduations::list_pending_graduations(&state.pool, gid)
+    let queued_set = db::graduations::people_on_their_way(&state.pool, gid)
         .await
-    {
-        Ok(rows) => rows
-            .into_iter()
-            .filter_map(|q| from_db_id(q.user_id).map(|nz| nz.get()))
-            .collect(),
-        Err(err) => {
-            tracing::warn!(guild_id = gid, error = %err, "Failed to load pending graduations for member directory");
-            HashSet::new()
-        }
-    };
+        .map_err(|err| internal_db_error("people_on_their_way", err))?;
 
     let (warning_counts, note_counts) = if include_moderation_counts {
         let warns = db::warnings::get_user_warning_counts(&state.pool, gid)
@@ -795,7 +790,7 @@ async fn load_guild_snapshot(
     let now_unix = now.timestamp();
     let unapproved_role = gcfg.approval_unapproved_role_id;
     let member_role = gcfg.approval_member_role_id;
-    let new_in_town_role = gcfg.welcome_new_in_town_role_id;
+    let new_in_town_role = gcfg.newcomer_role_id();
     let ww_role = gcfg.welcome_wagon_role_id;
 
     let mut snapshots = Vec::with_capacity(raw.members.len());
@@ -822,7 +817,7 @@ async fn load_guild_snapshot(
         let role_ids: Vec<u64> = sorted_roles.into_iter().map(|(_, id, _)| id).collect();
 
         let caps =
-            capabilities_from_projection(uid, is_owner, m.perms, &m.role_ids, &state.config, &gcfg);
+            capabilities_from_projection(uid, is_owner, m.perms, &m.role_ids, &state.config, gcfg);
         let (is_admin_member, is_moderator_member, is_welcome_wagon_member, staff_tier) =
             classify_directory_staff_membership(
                 is_bot,
@@ -860,7 +855,7 @@ async fn load_guild_snapshot(
                     .is_none_or(|joined| ts.timestamp() >= joined)
         });
 
-        let is_waiting_room = !is_bot && unapproved_role.is_some_and(|ur| m.role_ids.contains(&ur));
+        let is_waiting_room = m.is_waiting_room;
         let is_new_in_town = !is_bot && new_in_town_role.is_some_and(|nr| m.role_ids.contains(&nr));
         let is_approved = if is_bot {
             false
@@ -871,7 +866,9 @@ async fn load_guild_snapshot(
         } else {
             db_approved
         };
-        let ready_for_graduation = is_new_in_town && message_count >= threshold;
+        let graduation_queued = queued_set.contains(&uid);
+        let ready_for_graduation =
+            is_new_in_town && message_count >= threshold && !graduation_queued;
         let onboarding_status = if is_bot {
             "bot"
         } else if is_waiting_room {
@@ -954,7 +951,7 @@ async fn load_guild_snapshot(
             is_waiting_room,
             is_new_in_town,
             ready_for_graduation,
-            graduation_queued: queued_set.contains(&uid),
+            graduation_queued,
             pronoun_compliant,
             xp,
             level,

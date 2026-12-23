@@ -346,7 +346,7 @@ pub(super) fn extract_existing_pronoun_sets(display_name: &str, pronoun_re: &Reg
 /// Extract the existing pronoun tag(s) from a display name when it already complies with `pronoun_re`,
 /// stripping surrounding parentheses/brackets (e.g., `"Alex (they/them)"` -> `Some("they/them")`,
 /// `"Alex (she/her) (they/them)"` -> `Some("she/her, they/them")`).
-pub(super) fn extract_existing_pronouns(display_name: &str, pronoun_re: &Regex) -> Option<String> {
+pub(crate) fn extract_existing_pronouns(display_name: &str, pronoun_re: &Regex) -> Option<String> {
     let interiors = trailing_pronoun_interiors(display_name, pronoun_re);
     if interiors.is_empty() {
         None
@@ -603,7 +603,7 @@ pub fn pronoun_buttons_row<'a>() -> CreateActionRow<'a> {
 
 /// Strip existing pronoun segments (including multi-set tags) from a member's current display name
 /// for modal pre-fill or nickname rebuilds.
-pub(super) fn strip_existing_pronouns(name: &str, pronoun_re: &Regex) -> String {
+pub(crate) fn strip_existing_pronouns(name: &str, pronoun_re: &Regex) -> String {
     let spans = find_pronoun_spans(name, pronoun_re);
     if spans.is_empty() {
         return name.trim().to_string();

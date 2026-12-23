@@ -39,6 +39,7 @@ mod roles_studio;
 mod sam;
 pub mod step_up;
 mod suggestions;
+mod waiting;
 mod warnings;
 mod welcome_wagon;
 mod welcome_wagon_actions;
@@ -381,6 +382,7 @@ pub use suggestions::{
     moderate_suggestion, update_suggestion_note, update_suggestion_settings,
     update_suggestion_status,
 };
+pub use waiting::get_waiting;
 pub use warnings::{CreateWarningRequest, CreateWarningResponse, create_warning};
 pub use welcome_wagon::{
     QueuedGraduationDto, SendReportResponse, WaitingRoomMemberDto, WaitingRoomResponse,
@@ -541,13 +543,6 @@ pub(super) async fn batch_active_warning_counts(
             std::collections::HashMap::new()
         }
     }
-}
-
-pub(super) async fn resolve_graduation_threshold(state: &AppState, guild_id: u64) -> i64 {
-    state
-        .guild_config(guild_id)
-        .await
-        .welcome_graduation_threshold
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

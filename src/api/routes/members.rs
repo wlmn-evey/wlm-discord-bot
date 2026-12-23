@@ -177,6 +177,12 @@ pub async fn search_members(
     Ok(Json(MemberSearchResponse { members }))
 }
 
+/// Graduating is always refused while the welcome team's part of the bot is switched off or isn't
+/// set up, so there is no button for it then.
+fn can_graduate(staff: &StaffSession, gcfg: &ResolvedGuildConfig) -> bool {
+    staff.capabilities.can_manage_welcome_wagon() && gcfg.welcome_wagon_ready()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_dossier_permissions_and_roles(
     handle: &crate::state::DiscordHandle,
@@ -201,7 +207,7 @@ fn compute_dossier_permissions_and_roles(
             vec![],
             vec![],
             DossierActorPermissionsDto {
-                can_graduate: staff.capabilities.can_manage_welcome_wagon(),
+                can_graduate: can_graduate(staff, gcfg),
                 can_manage_tomato: is_admin_session,
                 can_manage_xp: is_admin_session,
                 ..Default::default()
@@ -372,7 +378,7 @@ fn compute_dossier_permissions_and_roles(
         can_ban,
         can_manage_roles,
         can_promote_staff,
-        can_graduate: staff.capabilities.can_manage_welcome_wagon() && !target_is_bot,
+        can_graduate: can_graduate(staff, gcfg) && !target_is_bot,
         can_manage_tomato: is_admin_session && !target_is_bot,
         can_manage_xp: is_admin_session && !target_is_bot,
     };
@@ -446,7 +452,7 @@ pub async fn get_member_dossier(
             vec![],
             vec![],
             DossierActorPermissionsDto {
-                can_graduate: staff.capabilities.can_manage_welcome_wagon(),
+                can_graduate: can_graduate(&staff, &gcfg),
                 can_manage_tomato: staff.capabilities.is_admin,
                 can_manage_xp: staff.capabilities.is_admin,
                 ..Default::default()

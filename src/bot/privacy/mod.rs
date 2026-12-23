@@ -11,7 +11,7 @@ use crate::bot::ui::{button_row, container, divider, safe_v2_text, send_v2_defer
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::guilds::ResolvedGuildConfig;
-use crate::db::privacy::{self, consent_label, restriction_label};
+use crate::db::privacy::{self, DAYS_TO_ANSWER, consent_label, restriction_label};
 use crate::state::AppState;
 
 pub const JOB_PRIVACY_RETENTION: &str = "privacy_retention_cleanup";
@@ -371,13 +371,13 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
             vec![
                 text("### 📜 Your Data Rights"),
                 divider(),
-                text(
+                text(format!(
                     "• **Get a copy:** Download everything we hold about you in JSON or CSV\n\
                      • **Delete your data:** Erase your personal data and redact/anonymize your submissions\n\
                      • **Pause tracking:** Opt out of XP, games, Q&A, birthday announcements, or check-in DMs anytime\n\
                      • **Correct or object:** Ask staff to fix inaccurate records or stop a specific use\n\
-                     -# We respond to all formal requests within 30 days.",
-                ),
+                     -# We respond to all formal requests within {DAYS_TO_ANSWER} days.",
+                )),
             ],
         ),
     ];

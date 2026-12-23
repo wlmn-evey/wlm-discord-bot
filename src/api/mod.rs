@@ -273,6 +273,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/me", get(auth::me))
         .route("/auth/guilds", get(auth::list_my_guilds))
         .route("/overview", get(routes::get_overview))
+        .route("/waiting", get(routes::get_waiting))
         .route("/guild/metadata", get(routes::get_guild_metadata))
         // Roles, Priority Hierarchy & Channel Permissions Matrix
         .route("/roles", post(routes::create_role))

@@ -46,10 +46,10 @@ struct WaitingMemberEntry {
 async fn collect_waiting_members(
     ctx: BotContext<'_>,
     guild_id: GuildId,
+    rule: &WaitingRule<'_>,
     approved: &mut TakenOff,
 ) -> Vec<WaitingMemberEntry> {
     let state = ctx.data();
-    let rule = WaitingRule::load(&state, guild_id).await;
     let (re, _) = resolve_pronoun_config(&state, guild_id).await;
 
     let mut entries: Vec<WaitingMemberEntry> = ctx
@@ -257,8 +257,11 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    let gcfg = ctx.data().guild_config(guild_id.get()).await;
-    if !gcfg.approval_ready() {
+    ctx.defer_ephemeral().await?;
+
+    let state = ctx.data();
+    let mut rule = WaitingRule::load(&state, guild_id).await?;
+    if !rule.settings().approval_ready() {
         ctx.send(
             poise::CreateReply::default()
                 .content(
@@ -269,7 +272,6 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
         .await?;
         return Ok(());
     }
-    ctx.defer_ephemeral().await?;
 
     let inv_id = ctx.id();
     let approve_id = format!("wr_approve_{inv_id}");
@@ -284,14 +286,13 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
     };
 
     let mut approved = TakenOff::default();
-    let mut entries = collect_waiting_members(ctx, guild_id, &mut approved).await;
+    let mut entries = collect_waiting_members(ctx, guild_id, &rule, &mut approved).await;
     let (card, mut current_page, mut total_pages) = render_waiting_card(&entries, 1, Some(ctrl));
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     if entries.is_empty() {
         return Ok(());
     }
 
-    let state = ctx.data();
     let caller_id = ctx.author().id;
     let ids = [approve_id.clone(), prev_id.clone(), next_id.clone()];
     let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
@@ -364,7 +365,8 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
                 } else if cid == next_id {
                     current_page = (current_page + 1).min(total_pages);
                 }
-                entries = collect_waiting_members(ctx, guild_id, &mut approved).await;
+                rule.refresh().await;
+                entries = collect_waiting_members(ctx, guild_id, &rule, &mut approved).await;
                 let (updated, p, tp) = render_waiting_card(&entries, current_page, Some(ctrl));
                 current_page = p;
                 total_pages = tp;
@@ -384,7 +386,8 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
                     break;
                 }
                 approved.add(dealt_with);
-                entries = collect_waiting_members(ctx, guild_id, &mut approved).await;
+                rule.refresh().await;
+                entries = collect_waiting_members(ctx, guild_id, &rule, &mut approved).await;
                 let (updated, p, tp) = render_waiting_card(&entries, current_page, Some(ctrl));
                 current_page = p;
                 total_pages = tp;
@@ -410,9 +413,13 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
+/// It takes the switch, the waiting room's channel and both roles to let someone in.
+const NOT_SET_UP: &str = "Pronoun approval is switched off or not fully set up right now, so nobody was approved. An admin can check it in **Setup & Settings**.";
+
 /// Why approving someone would do nothing, or shouldn't be done from an old form.
 fn why_not(reason: NotWaiting, name: &str) -> String {
     match reason {
+        NotWaiting::NotUsed => NOT_SET_UP.into(),
         NotWaiting::Bot => "Bots don't need approval.".into(),
         NotWaiting::Owner => "The server's owner doesn't need approval.".into(),
         NotWaiting::StillScreening => format!(
@@ -447,17 +454,20 @@ pub(crate) async fn submit_quick_approve(
         reply,
         dealt_with: vec![user_id],
     };
-    let gcfg = state.guild_config(guild_id.get()).await;
-    if !gcfg.approval_ready() {
-        return Err("Pronoun approval isn't configured for this server anymore.".into());
-    }
     let member = ctx.live_member(guild_id, user_id).await?;
-    let rule = WaitingRule::load(state, guild_id).await;
+    let cant_check = "Couldn't check who is waiting right now. Please try again in a moment.";
+    let rule = WaitingRule::load(state, guild_id).await.map_err(|err| {
+        warn!(%guild_id, error = %err, "Couldn't check who is waiting");
+        cant_check
+    })?;
+    if !rule.settings().approval_ready() {
+        return Err(NOT_SET_UP.into());
+    }
     let checked = ctx
         .cache()
         .guild(guild_id)
         .map(|guild| rule.check(&guild, &member))
-        .ok_or("Couldn't check who is waiting right now. Please try again in a moment.")?;
+        .ok_or(cant_check)?;
     if let Err(reason) = checked {
         return Ok(off_the_list(Err(why_not(reason, member.display_name()))));
     }
@@ -548,6 +558,7 @@ pub(crate) async fn submit_quick_approve(
             )
             .await;
             let newcomer = if granted_new_in_town {
+                let gcfg = state.guild_config(guild_id.get()).await;
                 let label = crate::bot::role_display_name(
                     ctx.cache(),
                     guild_id,

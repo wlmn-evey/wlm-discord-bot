@@ -178,6 +178,14 @@ describe('Moderation page, CaseDetailModal, and AppealsQueueTab', () => {
     vi.restoreAllMocks();
   });
 
+  it('opens with the flags on channels when a link asks for them', async () => {
+    renderModeration({ initialEntry: '/g/100/moderation?scope=channel' });
+    expect(await screen.findByLabelText('Filter by scope')).toHaveValue('channel');
+    const lists = fetchSpy.mock.calls.map(([path]) => path).filter((path) => path.startsWith('/api/flags?'));
+    expect(lists).not.toHaveLength(0);
+    for (const path of lists) expect(path).toContain('scope=channel');
+  });
+
   it('recovers an incomplete policy and saves the full practice policy across tab changes', async () => {
     const user = userEvent.setup();
     const state = { modules: {} };

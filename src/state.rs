@@ -504,6 +504,8 @@ pub struct AppState {
     /// Short-TTL negative cache for Discord REST `404` guild-member lookups keyed by `(guild_id, user_id)`
     /// to prevent repeated sequential 404 storms during multi-guild auth listing.
     member_not_found_cache: Arc<DashMap<(u64, u64), Instant>>,
+    /// Servers whose whole member list has arrived since the bot last connected to them.
+    whole_member_lists: Arc<DashSet<u64>>,
     /// The lists and cards open in Discord right now, so a form can tell the one it came from
     /// that it is done.
     pub open_lists: Arc<OpenLists>,
@@ -613,6 +615,7 @@ impl AppState {
             public_qa_view_debounce: Arc::new(DashMap::new()),
             public_qa_view_debounce_last_prune: Arc::new(AtomicU64::new(0)),
             member_not_found_cache: Arc::new(DashMap::new()),
+            whole_member_lists: Arc::new(DashSet::new()),
             open_lists: Arc::new(OpenLists::new()),
             received_forms: Arc::new(DashMap::new()),
         }
@@ -1610,6 +1613,7 @@ impl AppState {
     /// Purge all guild-keyed in-memory runtime caches, locks, sessions, and cooldowns when the
     /// bot leaves a guild (`GuildDelete`) or reconciles offline removals on `Ready`.
     pub fn cleanup_guild_runtime_state(&self, guild_id: u64) {
+        self.whole_member_lists.remove(&guild_id);
         self.guild_config_cache.remove(&guild_id);
         self.xp_settings_cache.remove(&guild_id);
         self.xp_role_multipliers_cache.remove(&guild_id);
@@ -1706,11 +1710,14 @@ impl AppState {
 
     /// Resolve per-guild configuration from cache or PostgreSQL (never bleeds `.env` IDs into non-primary servers).
     /// Unknown/nonexistent guilds are resolved safely on demand without being inserted into `guild_config_cache`.
-    pub async fn guild_config(&self, guild_id: u64) -> Arc<ResolvedGuildConfig> {
+    /// Settings that can't be read are an error here. [`guild_config`](Self::guild_config) treats
+    /// everything optional as switched off then, which is the safe choice before doing something,
+    /// but wrong for anything that tells people what is there.
+    pub async fn try_guild_config(&self, guild_id: u64) -> sqlx::Result<Arc<ResolvedGuildConfig>> {
         let now = Instant::now();
         if let Some(entry) = self.guild_config_cache.get(&guild_id) {
             if now.saturating_duration_since(entry.0) < GUILD_CONFIG_CACHE_TTL {
-                return Arc::clone(&entry.1);
+                return Ok(Arc::clone(&entry.1));
             }
             drop(entry);
             self.guild_config_cache.remove_if(&guild_id, |_, (ts, _)| {
@@ -1718,33 +1725,38 @@ impl AppState {
             });
         }
 
-        match db::guilds::load_resolved_guild_config_with_existence(
-            &self.pool,
-            &self.config,
-            guild_id,
-        )
-        .await
-        {
-            Ok((resolved, exists_in_db_or_env)) => {
-                let arc = Arc::new(resolved);
-                let is_known = exists_in_db_or_env
-                    || self
-                        .discord_handle()
-                        .await
-                        .is_some_and(|h| h.cache.guild(GuildId::new(guild_id)).is_some());
-                if is_known {
-                    ensure_bounded_guild_config_capacity(
-                        &self.guild_config_cache,
-                        guild_id,
-                        now,
-                        GUILD_CONFIG_CACHE_TTL,
-                        MAX_GUILD_CONFIG_CACHE_ENTRIES,
-                    );
-                    self.guild_config_cache
-                        .insert(guild_id, (now, Arc::clone(&arc)));
-                }
-                arc
-            }
+        let (resolved, exists_in_db_or_env) =
+            db::guilds::load_resolved_guild_config_with_existence(
+                &self.pool,
+                &self.config,
+                guild_id,
+            )
+            .await?;
+        let arc = Arc::new(resolved);
+        let is_known = exists_in_db_or_env
+            || self
+                .discord_handle()
+                .await
+                .is_some_and(|h| h.cache.guild(GuildId::new(guild_id)).is_some());
+        if is_known {
+            ensure_bounded_guild_config_capacity(
+                &self.guild_config_cache,
+                guild_id,
+                now,
+                GUILD_CONFIG_CACHE_TTL,
+                MAX_GUILD_CONFIG_CACHE_ENTRIES,
+            );
+            self.guild_config_cache
+                .insert(guild_id, (now, Arc::clone(&arc)));
+        }
+        Ok(arc)
+    }
+
+    /// Like [`try_guild_config`](Self::try_guild_config), but always gives an answer: if the settings
+    /// can't be read, everything optional counts as switched off.
+    pub async fn guild_config(&self, guild_id: u64) -> Arc<ResolvedGuildConfig> {
+        match self.try_guild_config(guild_id).await {
+            Ok(config) => config,
             Err(err) => {
                 warn!(guild_id, error = %err, "Failed to load resolved guild config; falling back to safe defaults");
                 let is_env_primary = self.config.guild_id == Some(guild_id);
@@ -1972,6 +1984,20 @@ impl AppState {
     /// Clone the active Discord handle while dropping the `RwLockReadGuard` immediately.
     pub async fn discord_handle(&self) -> Option<DiscordHandle> {
         self.discord.read().await.clone()
+    }
+
+    /// Whether the bot knows everyone in this server. Discord sends the member list in pieces after
+    /// the bot has connected, and until the last one is in, nobody can be said to be missing.
+    pub fn has_whole_member_list(&self, guild_id: u64) -> bool {
+        self.whole_member_lists.contains(&guild_id)
+    }
+
+    pub fn set_whole_member_list(&self, guild_id: u64, is_whole: bool) {
+        if is_whole {
+            self.whole_member_lists.insert(guild_id);
+        } else {
+            self.whole_member_lists.remove(&guild_id);
+        }
     }
 
     pub async fn mark_bot_ready(&self, bot_tag: String, bot_id: u64, handle: DiscordHandle) {

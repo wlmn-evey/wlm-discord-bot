@@ -17,7 +17,7 @@ use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
-use super::newmembers_actions::BTN_WW_SUGGEST_QUICK_GRAD;
+use super::newmembers_actions::{BTN_WW_SUGGEST_QUICK_GRAD, load_ready_newcomers};
 use super::{GraduationInFlightGuard, chunk_lines};
 
 const JOB_SUGGEST_GRADUATES: &str = "suggest_graduates";
@@ -185,10 +185,21 @@ pub async fn run_suggest_graduates_once(
     };
 
     let threshold = gcfg.welcome_graduation_threshold;
+    let role_id = RoleId::new(new_in_town_raw);
+    let ready_newcomers = async || {
+        load_ready_newcomers(
+            &state.pool,
+            cache,
+            GuildId::new(guild_id),
+            role_id,
+            threshold,
+        )
+        .await
+        .map_err(|err| SuggestReportError::DatabaseFailed(err.to_string()))
+    };
 
     if gcfg.rehearsal_mode {
-        let role_id = RoleId::new(new_in_town_raw);
-        let Some((nit_role_name, report_channel_id, report_channel_name, new_members)) =
+        let Some((nit_role_name, report_channel_id, report_channel_name)) =
             cache.guild(GuildId::new(guild_id)).map(|g| {
                 let nit_name = g
                     .roles
@@ -202,13 +213,7 @@ pub async fn run_suggest_graduates_once(
                     .and_then(|cid| g.viewable_channels.get(&ChannelId::new(cid)))
                     .map(|ch| ch.base.name.to_string())
                     .unwrap_or_else(|| "welcome-wagon".to_string());
-                let members: Vec<(u64, String)> = g
-                    .members
-                    .iter()
-                    .filter(|m| !m.user.bot() && m.roles.contains(&role_id))
-                    .map(|m| (m.user.id.get(), m.display_name().to_string()))
-                    .collect();
-                (nit_name, rep_cid, rep_name, members)
+                (nit_name, rep_cid, rep_name)
             })
         else {
             return Err(SuggestReportError::DiscordFailed(
@@ -216,19 +221,11 @@ pub async fn run_suggest_graduates_once(
             ));
         };
 
-        let counts = db::activity::get_all_message_counts(&state.pool, guild_id)
-            .await
-            .map_err(|err| SuggestReportError::DatabaseFailed(err.to_string()))?;
-
-        let mut suggestions: Vec<(u64, String, i64)> = new_members
+        let suggestions: Vec<(u64, String, i64)> = ready_newcomers()
+            .await?
             .into_iter()
-            .filter_map(|(uid, name)| {
-                let count = counts.get(&uid).copied().unwrap_or(0);
-                (count >= threshold).then_some((uid, name, count))
-            })
+            .map(|m| (m.uid, m.name, m.msg_count))
             .collect();
-        suggestions.sort_by_key(|a| std::cmp::Reverse(a.2));
-
         let payload = build_welcome_graduation_shadow_event(
             guild_id,
             threshold,
@@ -271,40 +268,7 @@ pub async fn run_suggest_graduates_once(
         ));
     }
 
-    let role_id = RoleId::new(new_in_town_raw);
-    let Some(new_members): Option<Vec<(u64, String, Option<i64>)>> =
-        cache.guild(GuildId::new(guild_id)).map(|g| {
-            g.members
-                .iter()
-                .filter(|m| !m.user.bot() && m.roles.contains(&role_id))
-                .map(|m| {
-                    (
-                        m.user.id.get(),
-                        m.display_name().to_string(),
-                        m.joined_at.map(|ts| ts.unix_timestamp()),
-                    )
-                })
-                .collect()
-        })
-    else {
-        return Err(SuggestReportError::DiscordFailed(
-            "Guild is not cached yet.".into(),
-        ));
-    };
-
-    let counts = db::activity::get_all_message_counts(&state.pool, guild_id)
-        .await
-        .map_err(|err| SuggestReportError::DatabaseFailed(err.to_string()))?;
-
-    let mut suggestions: Vec<(u64, String, i64, Option<i64>)> = new_members
-        .into_iter()
-        .filter_map(|(uid, name, joined)| {
-            let count = counts.get(&uid).copied().unwrap_or(0);
-            (count >= threshold).then_some((uid, name, count, joined))
-        })
-        .collect();
-    suggestions.sort_by_key(|a| std::cmp::Reverse(a.2));
-
+    let suggestions = ready_newcomers().await?;
     let total_suggested = suggestions.len();
     if suggestions.is_empty() {
         return Ok(0);
@@ -312,11 +276,15 @@ pub async fn run_suggest_graduates_once(
 
     let lines: Vec<String> = suggestions
         .into_iter()
-        .map(|(uid, name, count, joined)| {
-            let joined_str = joined
+        .map(|m| {
+            let joined_str = m
+                .joined
                 .map(|ts| format!(" · joined <t:{ts}:R>"))
                 .unwrap_or_default();
-            format!("• **{name}** (<@{uid}>) · **{count} msgs**{joined_str}")
+            format!(
+                "• **{}** (<@{}>) · **{} msgs**{joined_str}",
+                m.name, m.uid, m.msg_count
+            )
         })
         .collect();
 

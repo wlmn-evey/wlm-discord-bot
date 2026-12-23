@@ -14,6 +14,7 @@ import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
 import { useModalEscape } from '../modalStack';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
+import { useLinkedFilter } from '../../hooks/useLinkedFilter';
 import ModalPortal from '../ModalPortal';
 import TimeDisplay from '../TimeDisplay';
 
@@ -46,13 +47,19 @@ export default function WelcomeQueueTab({
   queueData,
   user,
   canModerate,
+  canWelcome,
   isAdmin,
   onOpenDossier,
   onRefresh,
 }) {
   const toast = useToast();
   const { selectedGuildId } = useGuilds();
-  const [filter, setFilter] = useState('all');
+  // Without the welcome role, the calls for help are what there is to do here.
+  const [filter, setFilter] = useLinkedFilter(
+    'show',
+    ['all', 'to_welcome', 'pending', ...(canWelcome ? ['mine'] : []), 'falling_off', 'escalated', 'engaged'],
+    canWelcome ? 'all' : 'escalated'
+  );
   const [busyUserId, setBusyUserId] = useState(null);
   const [editingNoteId, setEditingNoteId] = useState(null);
   const [noteDraft, setNoteDraft] = useState('');
@@ -82,6 +89,7 @@ export default function WelcomeQueueTab({
   const items = useMemo(() => {
     const all = queueData?.items || [];
     return all.filter((item) => {
+      if (filter === 'to_welcome') return ['pending', 'claimed'].includes(item.status);
       if (filter === 'pending') return item.status === 'pending';
       if (filter === 'mine') {
         return myUserId && item.claimed_by === myUserId && ['claimed', 'escalated'].includes(item.status);
@@ -224,8 +232,9 @@ export default function WelcomeQueueTab({
 
   const filterOptions = [
     { id: 'all', label: `All Active (${queueData?.total ?? queueData?.items?.length ?? 0})` },
-    { id: 'pending', label: `Needs Welcome (${counts.pending})` },
-    { id: 'mine', label: `Claimed by Me (${counts.claimed_by_me})` },
+    { id: 'to_welcome', label: `To Welcome (${counts.pending + counts.claimed})` },
+    { id: 'pending', label: `Unclaimed (${counts.pending})` },
+    ...(canWelcome ? [{ id: 'mine', label: `Claimed by Me (${counts.claimed_by_me})` }] : []),
     { id: 'falling_off', label: `Falling Off (${counts.falling_off})` },
     { id: 'escalated', label: `Escalated (${counts.escalated})` },
     { id: 'engaged', label: `Engaged (${counts.engaged})` },
@@ -337,7 +346,7 @@ export default function WelcomeQueueTab({
 
                   {/* Primary Action Row */}
                   <div className="flex flex-wrap items-center gap-2">
-                    {!item.claimed_by && item.status !== 'engaged' && (
+                    {canWelcome && !item.claimed_by && item.status !== 'engaged' && (
                       <button
                         type="button"
                         disabled={busy}
@@ -348,7 +357,7 @@ export default function WelcomeQueueTab({
                         Claim
                       </button>
                     )}
-                    {claimedByMe && (
+                    {canWelcome && claimedByMe && (
                       <button
                         type="button"
                         disabled={busy}
@@ -368,7 +377,7 @@ export default function WelcomeQueueTab({
                         Take Over
                       </button>
                     )}
-                    {item.status !== 'engaged' ? (
+                    {canWelcome && (item.status !== 'engaged' ? (
                       <button
                         type="button"
                         disabled={busy}
@@ -388,8 +397,8 @@ export default function WelcomeQueueTab({
                         <ArrowUturnLeftIcon className="h-3.5 w-3.5" aria-hidden="true" />
                         Revert Engaged
                       </button>
-                    )}
-                    {item.status !== 'escalated' ? (
+                    ))}
+                    {item.status !== 'escalated' ? canWelcome && (
                       <button
                         type="button"
                         disabled={busy}
@@ -414,22 +423,24 @@ export default function WelcomeQueueTab({
                         </button>
                       )
                     )}
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => {
-                        if (isEditingNote) {
-                          setEditingNoteId(null);
-                        } else {
-                          setEditingNoteId(item.user_id);
-                          setNoteDraft(item.notes || '');
-                        }
-                      }}
-                      className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-card border border-line hover:bg-hover text-ink-secondary"
-                    >
-                      <PencilSquareIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                      {item.notes ? 'Edit Note' : 'Add Note'}
-                    </button>
+                    {canWelcome && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          if (isEditingNote) {
+                            setEditingNoteId(null);
+                          } else {
+                            setEditingNoteId(item.user_id);
+                            setNoteDraft(item.notes || '');
+                          }
+                        }}
+                        className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-card border border-line hover:bg-hover text-ink-secondary"
+                      >
+                        <PencilSquareIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                        {item.notes ? 'Edit Note' : 'Add Note'}
+                      </button>
+                    )}
                   </div>
                 </div>
 

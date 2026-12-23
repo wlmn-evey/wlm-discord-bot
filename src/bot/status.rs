@@ -1,11 +1,10 @@
+use std::sync::Arc;
+
 use chrono::Utc;
 use poise::serenity_prelude as serenity;
 use serenity::{ChannelId, ChannelType, Color, CreateAllowedMentions, Permissions, RoleId};
 
-use crate::bot::approval::{
-    ExistingMemberPolicy, is_member_stranded_roleless, is_restricted_role,
-    resolve_effective_grandfather_cutoff,
-};
+use crate::bot::approval::{ExistingMemberPolicy, WaitingRule};
 use crate::bot::moderation::is_staff_moderator;
 use crate::bot::setup_cmd::compute_bot_hierarchy_preflight;
 use crate::bot::ui::{container, divider, safe_v2_text, send_v2_deferred, text};
@@ -30,7 +29,16 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
     let state = ctx.data();
     let cfg = &state.config;
     let gid = guild_id.get();
-    let gcfg = state.guild_config(gid).await;
+    let waiting_rule = WaitingRule::load(&state, guild_id)
+        .await
+        .inspect_err(|err| {
+            tracing::warn!(guild_id = gid, error = %err, "/status DB error checking who is waiting");
+        })
+        .ok();
+    let gcfg = match &waiting_rule {
+        Some(rule) => Arc::clone(rule.settings()),
+        None => state.guild_config(gid).await,
+    };
     let bot_id = ctx.framework().bot_id();
     let started_at = state.runtime.read().await.started_at;
     let uptime = Utc::now().signed_duration_since(started_at);
@@ -46,7 +54,6 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
     };
 
     let policy = ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy);
-    let grandfather_cutoff = resolve_effective_grandfather_cutoff(&state.pool, gid, &gcfg).await;
 
     let ask_mod_cfg = db::ask_mod::settings::get_settings(&state.pool, gid)
         .await
@@ -435,54 +442,12 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
             }
         }
 
-        if gcfg.approval_enabled {
-            let unapp_r = gcfg.approval_unapproved_role_id.map(RoleId::new);
-            let member_r = gcfg.approval_member_role_id.map(RoleId::new);
-            for m in guild.members.iter() {
-                if m.user.bot()
-                    || m.user.id == guild.owner_id
-                    || m.pending()
-                    || m.flags.contains(serenity::GuildMemberFlags::IS_GUEST)
-                {
-                    continue;
-                }
-                let has_restricted = m.roles.iter().any(|rid| {
-                    is_restricted_role(
-                        rid.get(),
-                        guild.roles.get(rid).map(|r| r.name.as_str()),
-                        &gcfg,
-                    )
-                });
-                if has_restricted {
-                    continue;
-                }
-                let has_unapp = unapp_r.is_some_and(|r| m.roles.contains(&r));
-                let has_member = member_r.is_some_and(|r| m.roles.contains(&r));
-                if has_unapp {
-                    waiting_count += 1;
-                } else if member_r.is_some() {
-                    let is_staff = crate::bot::approval::is_staff_member(
-                        cfg,
-                        &gcfg,
-                        m.user.id.get(),
-                        &m.roles,
-                        guild.member_permissions(m),
-                    );
-                    let joined_dt = m
-                        .joined_at
-                        .and_then(|ts| chrono::DateTime::from_timestamp(ts.unix_timestamp(), 0));
-                    if is_member_stranded_roleless(
-                        has_unapp,
-                        has_member,
-                        m.roles.is_empty(),
-                        is_staff,
-                        has_restricted,
-                        joined_dt,
-                        policy,
-                        grandfather_cutoff,
-                    ) {
-                        stranded_count += 1;
-                    }
+        if let Some(rule) = &waiting_rule {
+            for member in guild.members.iter() {
+                match rule.check(&guild, member) {
+                    Ok(waiting) if waiting.stranded => stranded_count += 1,
+                    Ok(_) => waiting_count += 1,
+                    Err(_) => {}
                 }
             }
         }
@@ -491,6 +456,13 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
     }
 
     let mut db_error_count = 0usize;
+    let waiting_str = if waiting_rule.is_some() {
+        format!("**{waiting_count}** waiting (+{stranded_count} roleless)")
+    } else {
+        issues += 1;
+        db_error_count += 1;
+        "⚠️ DB error waiting".to_string()
+    };
     let active_flags_str = match db::warnings::count_active_flags(&state.pool, gid).await {
         Ok(n) => format!("**{n}**"),
         Err(err) => {
@@ -606,7 +578,7 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         String::new()
     };
     let queue_line = format!(
-        "🚩 {active_flags_str} open flags · 🔒 {active_locks_str} locked channels · ⏳ **{waiting_count}** waiting (+{stranded_count} roleless) · 🎓 {pending_grads_str} queued grads"
+        "🚩 {active_flags_str} open flags · 🔒 {active_locks_str} locked channels · ⏳ {waiting_str} · 🎓 {pending_grads_str} queued grads"
     );
 
     let bot_name = state.bot_display_name(Some(gid)).await;

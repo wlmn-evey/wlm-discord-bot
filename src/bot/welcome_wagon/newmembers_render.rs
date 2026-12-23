@@ -30,6 +30,15 @@ pub(super) struct NewMemberEntry {
     pub queue_status: String,
     pub claimed_by: Option<u64>,
     pub falling_off: bool,
+    /// Their graduation is already on its way.
+    pub graduating: bool,
+}
+
+impl NewMemberEntry {
+    /// They have written enough to graduate, and someone still has to see to it.
+    pub fn is_ready(&self, threshold: i64) -> bool {
+        self.msg_count >= threshold && !self.graduating
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,13 +129,10 @@ pub(super) fn render_newmembers_card<'a>(
     controls: Option<NewMembersControls<'_>>,
 ) -> (Vec<CreateComponent<'a>>, usize, usize, Vec<NewMemberEntry>) {
     let total_all = all_members.len();
-    let ready_count = all_members
-        .iter()
-        .filter(|m| m.msg_count >= threshold)
-        .count();
+    let ready_count = all_members.iter().filter(|m| m.is_ready(threshold)).count();
     let filtered: Vec<&NewMemberEntry> = all_members
         .iter()
-        .filter(|m| !ready_only || m.msg_count >= threshold)
+        .filter(|m| !ready_only || m.is_ready(threshold))
         .collect();
 
     let total_pages = filtered.len().div_ceil(NEW_MEMBERS_PER_PAGE).max(1);
@@ -146,15 +152,9 @@ pub(super) fn render_newmembers_card<'a>(
             } else {
                 "messages"
             };
-            if total_all == 1 {
-                format!(
-                    "Your **1** **{newcomer_role_label}** member hasn't hit **{threshold} {msg_word}** yet."
-                )
-            } else {
-                format!(
-                    "None of the **{total_all}** **{newcomer_role_label}** members have hit **{threshold} {msg_word}** yet."
-                )
-            }
+            format!(
+                "Nobody with the **{newcomer_role_label}** role is ready to graduate right now. It takes **{threshold} {msg_word}**."
+            )
         } else {
             format!("Nobody has the **{newcomer_role_label}** role right now.")
         }
@@ -162,7 +162,7 @@ pub(super) fn render_newmembers_card<'a>(
         let joined = page_items
             .iter()
             .map(|m| {
-                let badge = if m.msg_count >= threshold { "✅ " } else { "" };
+                let badge = if m.is_ready(threshold) { "✅ " } else { "" };
                 let queue_tag = match m.queue_status.as_str() {
                     "escalated" => " · 🚨 Escalated".to_string(),
                     "engaged" => " · 💚 Engaged".to_string(),
@@ -173,6 +173,7 @@ pub(super) fn render_newmembers_card<'a>(
                     _ => String::new(),
                 };
                 let quiet_tag = if m.falling_off { " · 🧭 Falling Off" } else { "" };
+                let graduating_tag = if m.graduating { " · 🎓 Graduation Queued" } else { "" };
                 let joined_str = m
                     .joined
                     .map(|ts| format!(" · joined <t:{ts}:R>"))
@@ -182,7 +183,7 @@ pub(super) fn render_newmembers_card<'a>(
                     .map(|ts| format!(" · last active <t:{ts}:R>"))
                     .unwrap_or_default();
                 format!(
-                    "{badge}**{}** (<@{}>) · **{}/{threshold}** msgs{queue_tag}{quiet_tag}{joined_str}{active_str}",
+                    "{badge}**{}** (<@{}>) · **{}/{threshold}** msgs{queue_tag}{quiet_tag}{graduating_tag}{joined_str}{active_str}",
                     m.name, m.uid, m.msg_count
                 )
             })
@@ -287,10 +288,13 @@ pub(super) fn build_quick_graduate_modal(
         .iter()
         .take(25)
         .map(|m| {
-            let desc = if m.msg_count >= threshold {
-                format!("Ready ({}/{} msgs)", m.msg_count, threshold)
+            let progress = format!("{}/{threshold} msgs", m.msg_count);
+            let desc = if m.graduating {
+                format!("Graduation queued ({progress})")
+            } else if m.is_ready(threshold) {
+                format!("Ready ({progress})")
             } else {
-                format!("{}/{} msgs so far", m.msg_count, threshold)
+                format!("{progress} so far")
             };
             CreateSelectMenuOption::new(truncate_chars(&m.name, 95), m.uid.to_string())
                 .description(desc)
@@ -422,4 +426,62 @@ pub(super) fn build_welcome_queue_action_modal(
             500,
         ),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn newcomer(uid: u64, name: &str, msg_count: i64, graduating: bool) -> NewMemberEntry {
+        NewMemberEntry {
+            uid,
+            name: name.to_string(),
+            msg_count,
+            joined: None,
+            last_active: None,
+            queue_status: "engaged".to_string(),
+            claimed_by: None,
+            falling_off: false,
+            graduating,
+        }
+    }
+
+    fn shown(everyone: &[NewMemberEntry], ready_only: bool) -> String {
+        let sort = NewMemberSort::MostActive;
+        let (card, ..) =
+            render_newmembers_card(everyone, 10, ready_only, sort, 1, "New In Town", None);
+        serde_json::to_string(&card).unwrap()
+    }
+
+    #[test]
+    fn someone_who_is_already_graduating_does_not_count_as_ready() {
+        let everyone = [
+            newcomer(1, "Nia", 10, false),
+            newcomer(2, "Ola", 50, true),
+            newcomer(3, "Pim", 9, false),
+        ];
+        let all = shown(&everyone, false);
+        assert!(all.contains("**1 / 3** ready"), "{all}");
+        assert!(all.contains("✅ **Nia**"), "{all}");
+        assert!(!all.contains("✅ **Ola**"), "{all}");
+        assert_eq!(all.matches("Graduation Queued").count(), 1, "{all}");
+
+        let ready = shown(&everyone, true);
+        assert!(ready.contains("Nia"), "{ready}");
+        assert!(!ready.contains("Ola") && !ready.contains("Pim"), "{ready}");
+
+        // "Nobody has written enough" would be wrong here.
+        let nobody = shown(&everyone[1..], true);
+        assert!(nobody.contains("ready to graduate right now"), "{nobody}");
+
+        let form = build_quick_graduate_modal(None, &everyone, 10, None, "New In Town");
+        let form = serde_json::to_string(&form).unwrap();
+        for words in [
+            "Ready (10/10 msgs)",
+            "Graduation queued (50/10 msgs)",
+            "9/10 msgs so far",
+        ] {
+            assert!(form.contains(words), "{words}: {form}");
+        }
+    }
 }

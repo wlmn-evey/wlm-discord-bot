@@ -146,7 +146,7 @@ const SAMPLE_INQUIRIES = [
   },
 ];
 
-function renderAskAMod({ isAdmin = true, onDirtyChange } = {}) {
+function renderAskAMod({ isAdmin = true, onDirtyChange, address = '/' } = {}) {
   const guildCtx = {
     activeGuild: { guild_id: GUILD_ID, name: 'Northwind Makers', is_primary: true },
     connectedGuilds: [
@@ -215,7 +215,7 @@ function renderAskAMod({ isAdmin = true, onDirtyChange } = {}) {
   };
 
   return render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={[address]}>
       <PreferencesProvider>
         <ToastProvider>
           <GuildContext.Provider value={guildCtx}>
@@ -263,6 +263,17 @@ describe('Ask a Mod queue and settings recovery', () => {
     await user.click(screen.getByRole('button', { name: 'Clear filters' }));
     expect(search).toHaveValue('');
     expect(await screen.findByText(subject)).toBeInTheDocument();
+  });
+
+  it('opens with the members who wait for a reply when a link asks for them', async () => {
+    const fetch = vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => (
+      path === '/api/ask-mod/settings' ? makeSettingsResponse() : makeInquiriesResponse(SAMPLE_INQUIRIES)
+    ));
+    renderAskAMod({ address: '/ask-a-mod?show=awaiting_staff' });
+    expect(await screen.findByText(SAMPLE_INQUIRIES[0].subject)).toBeInTheDocument();
+    const lists = fetch.mock.calls.map(([path]) => path).filter((path) => path.includes('/inquiries?'));
+    expect(lists).not.toHaveLength(0);
+    for (const path of lists) expect(path).toContain('status=awaiting_staff');
   });
 
   it('retries failed settings and keeps only edited fields across refresh and tab changes', async () => {

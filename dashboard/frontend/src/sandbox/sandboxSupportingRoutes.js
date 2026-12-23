@@ -3,6 +3,7 @@ import { sandboxDirectory, sandboxDossier, sandboxProfiles, sandboxProfileList }
 import { SandboxHttpError } from './runtime';
 import { handleCommunityRoute } from './sandboxCommunity';
 import { SANDBOX_IDS } from './sandboxFixtures';
+import { sandboxWaitingList } from './sandboxWaiting';
 import { computeBotHierarchy } from './sandboxSimulators';
 import { DEFAULT_FLAG_POLICY } from '../components/moderation/flagPolicyDefaults';
 
@@ -42,6 +43,33 @@ function sampleNewcomers(state) {
 
 function sampleWaitingRoom(state) {
   return state.sampleMembers.filter((m) => m.role_ids.includes(SANDBOX_IDS.ROLE_WAITING));
+}
+
+function sampleWelcomeQueue(state) {
+  state.welcomeQueue ??= state.sampleMembers
+    .filter(member => member.role_ids.includes(SANDBOX_IDS.ROLE_FRESH_FACES))
+    .slice(0, 3)
+    .map((member, index) => ({
+      id: index + 1,
+      user_id: member.user_id,
+      username: member.username,
+      display_name: member.display_name,
+      status: index === 0 ? 'claimed' : 'pending',
+      claimed_by: index === 0 ? '999999999999990101' : null,
+      claimed_by_name: index === 0 ? 'Alex (they/them)' : null,
+      notes: index === 0 ? 'Greeted in #welcome-chat.' : '',
+      claimed_at: index === 0 ? new Date().toISOString() : null,
+      message_count: member.message_count,
+      xp: member.xp,
+      approved_at: member.joined_at,
+      updated_at: member.joined_at,
+      avatar_url: member.avatar_url || null,
+      checkins_sent: 0,
+      checkins_pending: 0,
+      joined_at: member.joined_at,
+      created_at: member.joined_at,
+    }));
+  return state.welcomeQueue;
 }
 
 export function handleSupportingSandboxRoute(state, { pathname, searchParams, method, body }) {
@@ -85,6 +113,18 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
         ],
         recent_flags: [],
       },
+    };
+  }
+
+  if (method === 'GET' && pathname === '/api/waiting') {
+    return {
+      handled: true,
+      data: sandboxWaitingList({
+        waitingRoom: sampleWaitingRoom(state),
+        welcomeQueue: sampleWelcomeQueue(state),
+        readyToGraduate: sampleNewcomers(state).members.filter((m) => m.ready_for_graduation),
+        inquiries: state.modules.askMod.inquiries || [],
+      }),
     };
   }
 
@@ -183,33 +223,11 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
 
   const queueAction = pathname.match(/^\/api\/welcome-wagon\/queue\/(\d+)\/(claim|unclaim|engage|revert|note|escalate|resolve-escalation)$/);
   if ((method === 'GET' && pathname === '/api/welcome-wagon/queue') || queueAction) {
-    state.welcomeQueue ??= state.sampleMembers
-      .filter(member => member.role_ids.includes(SANDBOX_IDS.ROLE_FRESH_FACES))
-      .slice(0, 3)
-      .map((member, index) => ({
-        id: index + 1,
-        user_id: member.user_id,
-        username: member.username,
-        display_name: member.display_name,
-        status: index === 0 ? 'claimed' : 'pending',
-        claimed_by: index === 0 ? '999999999999990101' : null,
-        claimed_by_name: index === 0 ? 'Alex (they/them)' : null,
-        notes: index === 0 ? 'Greeted in #welcome-chat.' : '',
-        claimed_at: index === 0 ? new Date().toISOString() : null,
-        message_count: member.message_count,
-        xp: member.xp,
-        approved_at: member.joined_at,
-        updated_at: member.joined_at,
-        avatar_url: member.avatar_url || null,
-        checkins_sent: 0,
-        checkins_pending: 0,
-        joined_at: member.joined_at,
-        created_at: member.joined_at,
-      }));
+    const queue = sampleWelcomeQueue(state);
     if (queueAction) {
       const [, id, action] = queueAction;
       if (method !== (action === 'note' ? 'PUT' : 'POST')) return { handled: false };
-      const item = state.welcomeQueue.find(row => row.user_id === id);
+      const item = queue.find(row => row.user_id === id);
       if (!item) throw new SandboxHttpError('Welcome queue member not found.', { status: 404 });
       const now = new Date().toISOString();
       switch (action) {
@@ -278,7 +296,7 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
       return { handled: true, mutated: true, data: item };
     }
     const counts = { pending: 0, claimed: 0, engaged: 0, escalated: 0, falling_off: 0, claimed_by_me: 0 };
-    for (const item of state.welcomeQueue) {
+    for (const item of queue) {
       counts[item.status] += 1;
       if (item.falling_off_flagged_at) counts.falling_off += 1;
       if (item.claimed_by === SANDBOX_USER.user_id && ['claimed', 'escalated'].includes(item.status)) {
@@ -287,7 +305,7 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
     }
     return {
       handled: true,
-      data: { bot_connected: true, items: state.welcomeQueue, total: state.welcomeQueue.length, counts },
+      data: { bot_connected: true, items: queue, total: queue.length, counts },
     };
   }
 

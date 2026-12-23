@@ -1,3 +1,4 @@
+use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::db::admin_audit::{AuditCategory, AuditEntry, AuditSource, AuditTargetType};
@@ -143,6 +144,15 @@ pub async fn submit_dsr(
     ))
 }
 
+/// Everyone who sends a request is promised an answer within this many days.
+pub const DAYS_TO_ANSWER: i64 = 30;
+
+/// The last moment to answer a request that was sent at this time.
+pub fn answer_by(sent_at: DateTime<Utc>) -> DateTime<Utc> {
+    sent_at + Duration::days(DAYS_TO_ANSWER)
+}
+
+/// Open requests come first, the ones that have to be answered soonest at the top.
 pub async fn list_dsrs(
     pool: &PgPool,
     guild_id: u64,
@@ -180,7 +190,8 @@ pub async fn list_dsrs(
         WHERE guild_id = $1
           AND ($2::text IS NULL OR status = $2)
         ORDER BY
-            CASE WHEN status IN ('pending', 'in_progress') THEN 0 ELSE 1 END ASC,
+            status IN ('pending', 'in_progress') DESC,
+            CASE WHEN status IN ('pending', 'in_progress') THEN created_at END ASC,
             created_at DESC,
             id DESC
         LIMIT $3 OFFSET $4

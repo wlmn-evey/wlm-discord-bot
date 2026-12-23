@@ -215,6 +215,22 @@ describe('PrivacyAdmin', () => {
     expect(document.body.textContent).not.toMatch(/[—–]/);
   });
 
+  it('shows by when each request has to be answered, and which ones are too late', async () => {
+    const inDays = (days) => new Date(Date.now() + days * 86400000).toISOString();
+    mockPrivacyEndpoints({
+      dsrs: [
+        { ...SAMPLE_DSRS[0], due_at: inDays(-2) },
+        { ...SAMPLE_DSRS[1], due_at: inDays(9) },
+        { ...SAMPLE_DSRS[1], id: 43, status: 'completed', due_at: null },
+      ],
+    });
+    renderPrivacyAdmin();
+    await screen.findByText('3333...3333');
+    expect(screen.getByRole('columnheader', { name: 'Answer Due' })).toBeInTheDocument();
+    const dueCells = screen.getAllByRole('row').slice(1).map((row) => within(row).getAllByRole('cell')[6]);
+    expect(dueCells.map((cell) => cell.textContent)).toEqual(['Overdue: 2d ago', '9d from now', 'Answered']);
+  });
+
   it('displays the Decision 4A warning banner when PRIVACY_ARCHIVE_HASH_SECRET is missing', async () => {
     mockPrivacyEndpoints({ archiveSecretConfigured: false });
 

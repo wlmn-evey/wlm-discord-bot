@@ -40,7 +40,7 @@ pub use auth::{
 };
 pub(crate) use auth::{
     can_actor_manage_staff_notes_for, check_hierarchy, check_hierarchy_for_actor,
-    check_member_hierarchy_in_guild, check_member_hierarchy_in_guild_with_bot,
+    check_may_overrule, check_member_hierarchy_in_guild, check_member_hierarchy_in_guild_with_bot,
 };
 pub use ban_events::spawn_native_ban_audit_log;
 pub(crate) use ban_events::{apply_temporary_ban, clear_bot_ban_event, mark_bot_ban_event};
