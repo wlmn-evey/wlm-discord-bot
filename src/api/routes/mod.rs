@@ -545,13 +545,6 @@ pub(super) async fn batch_active_warning_counts(
     }
 }
 
-pub(super) async fn resolve_graduation_threshold(state: &AppState, guild_id: u64) -> i64 {
-    state
-        .guild_config(guild_id)
-        .await
-        .welcome_graduation_threshold
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AllowedChannelKinds {
     TextOrNews,

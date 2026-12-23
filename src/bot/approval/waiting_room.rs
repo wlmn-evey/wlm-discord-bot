@@ -257,8 +257,11 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    let gcfg = ctx.data().guild_config(guild_id.get()).await;
-    if !gcfg.approval_ready() {
+    ctx.defer_ephemeral().await?;
+
+    let state = ctx.data();
+    let mut rule = WaitingRule::load(&state, guild_id).await?;
+    if !rule.settings().approval_ready() {
         ctx.send(
             poise::CreateReply::default()
                 .content(
@@ -269,7 +272,6 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
         .await?;
         return Ok(());
     }
-    ctx.defer_ephemeral().await?;
 
     let inv_id = ctx.id();
     let approve_id = format!("wr_approve_{inv_id}");
@@ -283,8 +285,6 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
         next_id: &next_id,
     };
 
-    let state = ctx.data();
-    let mut rule = WaitingRule::load(&state, guild_id).await?;
     let mut approved = TakenOff::default();
     let mut entries = collect_waiting_members(ctx, guild_id, &rule, &mut approved).await;
     let (card, mut current_page, mut total_pages) = render_waiting_card(&entries, 1, Some(ctrl));

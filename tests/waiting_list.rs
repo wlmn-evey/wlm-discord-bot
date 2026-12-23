@@ -22,6 +22,7 @@ use wlm_discord_bot::api;
 use wlm_discord_bot::config::AppConfig;
 use wlm_discord_bot::db;
 use wlm_discord_bot::db::ask_mod::NewAskModMessage;
+use wlm_discord_bot::db::onboarding::welcome_queue;
 use wlm_discord_bot::db::settings::UpdateGuildSettings;
 use wlm_discord_bot::state::AppState;
 
@@ -1102,7 +1103,8 @@ async fn people_still_wait_when_a_role_or_channel_is_not_set() {
     );
 }
 
-/// Settings that can't be read say that everything is switched off, and then nobody would be waiting.
+/// Settings that can't be read would mean that everything is switched off, and then nobody would be
+/// waiting.
 #[tokio::test]
 async fn nobody_is_told_that_nothing_waits_when_the_settings_cannot_be_read() {
     let server = Server::with_people(newcomer_and_waiting()).await;
@@ -1120,7 +1122,6 @@ async fn nobody_is_told_that_nothing_waits_when_the_settings_cannot_be_read() {
         "/api/welcome-wagon/queue",
         "/api/welcome-wagon/new-members",
         "/api/members/directory",
-        "/api/overview",
     ] {
         let (status, answer) = server.send(ADMIN, Method::GET, page, None).await;
         assert_eq!(
@@ -1129,28 +1130,93 @@ async fn nobody_is_told_that_nothing_waits_when_the_settings_cannot_be_read() {
             "{page}: {answer}"
         );
     }
+
+    // There is more on the home page than these numbers, so it says that they are missing.
+    let overview = server.page(ADMIN, "/api/overview").await;
+    assert_eq!(overview["unavailable_sections"], json!(["onboarding"]));
 }
 
 #[tokio::test]
 async fn parts_that_are_switched_off_have_nothing_waiting() {
     let server = Server::with_people(newcomer_and_waiting()).await;
-    server.queue(MEMBER, "escalated").await;
-    server
-        .change_settings(UpdateGuildSettings {
-            approval_enabled: Some(false),
-            welcome_wagon_enabled: Some(false),
-            ..Default::default()
-        })
-        .await;
+    server.has_written(NEWCOMER, 50).await;
+    // The roles stay chosen, and people still have them.
+    server.set("approval_enabled", false).await;
+    server.set("welcome_wagon_enabled", false).await;
     // Even though not everyone in the server is known.
     server.state.set_whole_member_list(GUILD, false);
     let list = server.list(ADMIN).await;
     assert_eq!(list.totals(), []);
     assert_eq!(list.incomplete(), NO_GAPS);
-    // The page behind it is empty too.
+
+    // The other pages agree, and nobody is offered something that would be refused.
     let queue = server.page(ADMIN, "/api/welcome-wagon/queue").await;
     assert_eq!(queue["total"], 0);
-    assert_eq!(queue["counts"]["escalated"], 0);
+    let overview = server.page(ADMIN, "/api/overview").await;
+    for number in [
+        "waiting_room_count",
+        "new_in_town_count",
+        "ready_for_graduation_count",
+    ] {
+        assert_eq!(overview[number], 0, "{number}");
+    }
+    let stats = server.page(ADMIN, "/api/members/stats").await;
+    assert_eq!(stats["onboarding"]["ready_for_graduation"], 0);
+    let newcomer = format!("/api/members/{NEWCOMER}");
+    let person = server.page(ADMIN, &newcomer).await;
+    assert_eq!(person["actor_permissions"]["can_graduate"], false);
+
+    server.set("welcome_wagon_enabled", true).await;
+    let person = server.page(ADMIN, &newcomer).await;
+    assert_eq!(person["actor_permissions"]["can_graduate"], true);
+}
+
+/// Check-in messages have their own switch, and whoever asks for help in one is told that the hosts
+/// know about it.
+#[tokio::test]
+async fn a_call_for_help_is_seen_while_the_welcome_team_is_switched_off() {
+    let server = Server::with_people(newcomer_and_waiting()).await;
+    server.set("welcome_wagon_enabled", false).await;
+    welcome_queue::escalate_welcome_item(
+        server.pool(),
+        GUILD,
+        MEMBER,
+        None,
+        "Member requested help via Check-In DM #1",
+    )
+    .await
+    .unwrap();
+    let expected = [MEMBER.to_string()];
+
+    let list = server.list(MODERATOR).await;
+    assert_eq!(list.ids("welcome_help"), expected);
+    assert_eq!(list.items("welcome_help")[0]["asked_by"], Value::Null);
+    // The page behind it lists the same people, and not the newcomer who only has the role.
+    let queue = server.page(MODERATOR, "/api/welcome-wagon/queue").await;
+    let people: Vec<&Value> = queue["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["user_id"])
+        .collect();
+    assert_eq!(people, expected.each_ref());
+    assert_eq!(queue["counts"]["escalated"], 1);
+}
+
+/// Otherwise people who are already graduating would be offered for graduation once more.
+#[tokio::test]
+async fn nobody_is_ready_to_graduate_if_it_is_not_known_who_is_already_graduating() {
+    let server = Server::with_people(newcomer_and_waiting()).await;
+    server
+        .run("ALTER TABLE graduation_queue RENAME TO unreadable")
+        .await;
+    assert_eq!(
+        server.list(ADMIN).await.incomplete(),
+        [("graduation", "failed")]
+    );
+    let members = "/api/members/directory";
+    let (status, answer) = server.send(ADMIN, Method::GET, members, None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
 }
 
 #[tokio::test]

@@ -210,6 +210,13 @@ impl ResolvedGuildConfig {
             && self.welcome_new_in_town_role_id.is_some()
     }
 
+    /// The role of members who still need a welcome. While the welcome team's part of the bot is
+    /// switched off, the role can stay chosen, but having it doesn't make anyone a newcomer.
+    pub fn newcomer_role_id(&self) -> Option<u64> {
+        self.welcome_new_in_town_role_id
+            .filter(|_| self.welcome_wagon_enabled)
+    }
+
     /// Effective community / organization display name for this guild (falls back to
     /// `ORGANIZATION_NAME` env config, then guild name, then a neutral default).
     pub fn effective_organization_name(&self, app_config: &AppConfig) -> String {

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use chrono::Utc;
 use poise::serenity_prelude as serenity;
 use serenity::{ChannelId, ChannelType, Color, CreateAllowedMentions, Permissions, RoleId};
@@ -27,7 +29,16 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
     let state = ctx.data();
     let cfg = &state.config;
     let gid = guild_id.get();
-    let gcfg = state.guild_config(gid).await;
+    let waiting_rule = WaitingRule::load(&state, guild_id)
+        .await
+        .inspect_err(|err| {
+            tracing::warn!(guild_id = gid, error = %err, "/status DB error checking who is waiting");
+        })
+        .ok();
+    let gcfg = match &waiting_rule {
+        Some(rule) => Arc::clone(rule.settings()),
+        None => state.guild_config(gid).await,
+    };
     let bot_id = ctx.framework().bot_id();
     let started_at = state.runtime.read().await.started_at;
     let uptime = Utc::now().signed_duration_since(started_at);
@@ -43,12 +54,6 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
     };
 
     let policy = ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy);
-    let waiting_rule = WaitingRule::load(&state, guild_id)
-        .await
-        .inspect_err(|err| {
-            tracing::warn!(guild_id = gid, error = %err, "/status DB error checking who is waiting");
-        })
-        .ok();
 
     let ask_mod_cfg = db::ask_mod::settings::get_settings(&state.pool, gid)
         .await

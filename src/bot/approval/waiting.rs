@@ -72,7 +72,7 @@ impl<'a> WaitingRule<'a> {
     }
 
     /// The server's settings that this goes by.
-    pub(crate) fn settings(&self) -> &ResolvedGuildConfig {
+    pub(crate) fn settings(&self) -> &Arc<ResolvedGuildConfig> {
         &self.gcfg
     }
 

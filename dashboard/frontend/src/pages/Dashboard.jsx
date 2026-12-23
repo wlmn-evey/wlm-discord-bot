@@ -57,7 +57,7 @@ const WAITING_KINDS = {
     tag: 'Welcome team',
     checking: 'calls for help from the welcome team',
     title: (count) => `${pluralize(count, 'newcomer')} the welcome team needs help with`,
-    detail: 'A welcome host asked the moderators to step in.',
+    detail: 'A welcome host asked the moderators to step in, or they asked for help themselves in a check-in.',
     cta: 'See What They Wrote',
     to: '/welcome-wagon?show=escalated',
   },
@@ -177,6 +177,14 @@ const SOMEONE_ELSE_CAN = {
 };
 
 const ACCESS_LOST = [401, 403, 404];
+
+/** In place of a number that couldn't be counted. */
+const NOT_KNOWN = (
+  <>
+    <span aria-hidden="true">—</span>
+    <span className="sr-only">Not known right now</span>
+  </>
+);
 
 const list = new Intl.ListFormat('en-US', { type: 'conjunction' });
 
@@ -430,7 +438,9 @@ function Dashboard({ user, activeGuild = null }) {
     [waiting]
   );
   const gaps = waiting?.incomplete ?? [];
-  const jobsUnavailable = Boolean(overview?.unavailable_sections?.includes('jobs'));
+  const isMissing = (section) => Boolean(overview?.unavailable_sections?.includes(section));
+  const jobsUnavailable = isMissing('jobs');
+  const peopleUncounted = isMissing('onboarding');
   const named = (list) => list.map((gap) => wordsFor(gap.kind).checking);
   const notSetUp = named(gaps.filter((gap) => gap.why === 'not_set_up'));
   // Whatever the other reasons are, they can be over the next time someone looks.
@@ -438,13 +448,14 @@ function Dashboard({ user, activeGuild = null }) {
   const partlyChecked = named(passing.filter((gap) => counted.has(gap.kind)));
   const unchecked = [
     ...named(passing.filter((gap) => !counted.has(gap.kind))),
+    ...(peopleUncounted ? ['the onboarding numbers'] : []),
     ...(jobsUnavailable ? ['automation history'] : []),
   ];
   // Only then may this page say that nothing is waiting.
   const everythingChecked = Boolean(waiting && !error && gaps.length === 0);
   const showMembers = coverage !== 'unavailable';
   const canCheckAgain = Boolean(
-    error || coverage !== 'complete' || !waiting || passing.length || jobsUnavailable || overview?.bot_error
+    error || coverage !== 'complete' || !waiting || passing.length || jobsUnavailable || peopleUncounted || overview?.bot_error
   );
   const incomplete = canCheckAgain || notSetUp.length > 0;
   const recentFlags = overview?.recent_flags || [];
@@ -690,13 +701,13 @@ function Dashboard({ user, activeGuild = null }) {
                       <div className="pr-3">
                         <dt className="text-sm text-ink-muted">{labels.newcomerRole}</dt>
                         <dd className="font-mono text-lg font-bold text-ink mt-0.5 tabular-nums">
-                          {formatNumber(overview.new_in_town_count)}
+                          {peopleUncounted ? NOT_KNOWN : formatNumber(overview.new_in_town_count)}
                         </dd>
                       </div>
                       <div className="pl-3">
                         <dt className="text-sm text-ink-muted">{labels.waitingRoomRole}</dt>
                         <dd className="font-mono text-lg font-bold text-ink mt-0.5 tabular-nums">
-                          {formatNumber(overview.waiting_room_count)}
+                          {peopleUncounted ? NOT_KNOWN : formatNumber(overview.waiting_room_count)}
                         </dd>
                       </div>
                     </dl>

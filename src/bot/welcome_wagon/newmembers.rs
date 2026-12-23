@@ -33,7 +33,7 @@ pub async fn newmembers(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    let gcfg = ctx.data().try_guild_config(guild_id.get()).await?;
     let host_label = crate::bot::role_display_name(
         ctx.cache(),
         guild_id,

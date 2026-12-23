@@ -1,4 +1,4 @@
-//! The welcome queue: everyone who was let in and still needs a welcome.
+//! The welcome queue: everyone who was let in and hasn't settled in yet.
 
 use std::collections::HashMap;
 
@@ -12,15 +12,14 @@ use crate::db::onboarding::welcome_queue::{self, WelcomeQueueItemRow};
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
-/// Everyone in the welcome queue who hasn't graduated or left, by their ID. Nobody if the server
-/// doesn't use the welcome team's part of the bot.
+/// Everyone in the welcome queue who hasn't graduated or left, by their ID.
+///
+/// That includes calls for help while the welcome team's part of the bot is switched off. Check-in
+/// messages have their own switch, and whoever asks for help in one was told that the hosts know.
 pub(crate) async fn load_welcome_queue(
     state: &AppState,
     settings: &ResolvedGuildConfig,
 ) -> OnboardingResult<HashMap<u64, WelcomeQueueItemRow>> {
-    if !settings.welcome_wagon_enabled {
-        return Ok(HashMap::new());
-    }
     let rows = welcome_queue::list_welcome_queue(&state.pool, settings.guild_id, false).await?;
     let mut queue: HashMap<u64, WelcomeQueueItemRow> = rows
         .into_iter()
@@ -30,7 +29,7 @@ pub(crate) async fn load_welcome_queue(
     let guild = discord
         .as_ref()
         .and_then(|discord| discord.cache.guild(GuildId::new(settings.guild_id)));
-    if let (Some(guild), Some(role)) = (guild, settings.welcome_new_in_town_role_id) {
+    if let (Some(guild), Some(role)) = (guild, settings.newcomer_role_id()) {
         add_unlisted_newcomers(&mut queue, &guild, RoleId::new(role));
     }
     Ok(queue)

@@ -278,6 +278,17 @@ describe('staff overview', () => {
     expect(screen.getByRole('link', { name: /Open Waiting Room/ })).toBeInTheDocument();
   });
 
+  it('does not show a zero for people who could not be counted', async () => {
+    mockHome(waitingList([]), {
+      ...overview, new_in_town_count: 0, waiting_room_count: 0, unavailable_sections: ['onboarding'],
+    });
+    renderHome({ is_moderator: true });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not check the onboarding numbers.');
+    const people = screen.getByRole('heading', { name: 'People & Onboarding' }).parentElement;
+    const numbers = [...people.querySelectorAll('dd')].map((number) => number.textContent);
+    expect(numbers).toEqual(['—Not known right now', '—Not known right now']);
+  });
+
   it.each([
     [{ is_admin: true }, 'Choose it in Setup & Settings.', ['/g/' + guildId + '/configuration']],
     [{ is_welcome_wagon: true }, 'Ask an admin to choose it in Setup & Settings.', []],

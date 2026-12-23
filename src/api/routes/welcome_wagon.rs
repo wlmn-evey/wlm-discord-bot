@@ -10,7 +10,7 @@ use tracing::{error, warn};
 
 use super::entities::{enrich_mod_log_rows, resolve_guild_entities};
 use super::moderation::{ModLogsQuery, ModerationLogsResponse};
-use super::{internal_db_error, parse_optional_snowflake, resolve_graduation_threshold};
+use super::{internal_db_error, parse_optional_snowflake};
 use crate::api::auth::{ApiError, StaffAuth, WelcomeWagonAuth};
 use crate::bot::approval::WaitingRule;
 use crate::bot::welcome_wagon::{SuggestReportError, run_suggest_graduates_once};
@@ -113,17 +113,14 @@ pub async fn get_new_members(
         .try_guild_config(guild_id_raw)
         .await
         .map_err(|err| internal_db_error("guild_config", err))?;
-    let Some(role_id_raw) = gcfg
-        .welcome_new_in_town_role_id
-        .filter(|_| gcfg.welcome_wagon_enabled)
-    else {
+    let Some(role_id_raw) = gcfg.newcomer_role_id() else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Welcome Wagon is not enabled or its required roles are not configured for this server yet.",
         ));
     };
 
-    let threshold = resolve_graduation_threshold(&state, guild_id_raw).await;
+    let threshold = gcfg.welcome_graduation_threshold;
     let queued_rows = db::graduations::list_pending_graduations(&state.pool, guild_id_raw)
         .await
         .map_err(|err| internal_db_error("list_pending_graduations", err))?;

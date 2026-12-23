@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -12,7 +13,7 @@ use serenity::model::permissions::Permissions;
 use serenity::model::user::OnlineStatus;
 
 use super::entities::{WarningDto, enrich_warning_rows};
-use super::{internal_db_error, resolve_graduation_threshold};
+use super::internal_db_error;
 use crate::api::auth::{ApiError, StaffAuth};
 use crate::bot::approval::WaitingRule;
 use crate::bot::moderation::role_guard::role_staff_tag;
@@ -498,13 +499,21 @@ pub async fn get_overview(
     let is_admin_or_owner = staff.is_bot_owner || staff.capabilities.is_admin;
     let bot_error = sanitize_bot_error_for_staff(raw_bot_error.as_deref(), is_admin_or_owner);
     let guild_id_raw = staff.guild_id_u64;
-    let gcfg = match guild_id_raw {
-        Some(gid) => Some(state.guild_config(gid).await),
+    let mut unavailable_sections = Vec::new();
+    // The settings decide who counts as waiting or as new. If they can't be read, nobody can be
+    // counted, but everything else on the page is still useful.
+    let waiting_rule = match guild_id_raw {
+        Some(gid) => overview_section(
+            WaitingRule::load(&state, GuildId::new(gid)).await.map(Some),
+            "onboarding",
+            &mut unavailable_sections,
+        ),
         None => None,
     };
-    let threshold = match guild_id_raw {
-        Some(gid) => resolve_graduation_threshold(&state, gid).await,
-        None => state.config.welcome_graduation_threshold,
+    let gcfg = match (&waiting_rule, guild_id_raw) {
+        (Some(rule), _) => Some(Arc::clone(rule.settings())),
+        (None, Some(gid)) => Some(state.guild_config(gid).await),
+        (None, None) => None,
     };
 
     let (
@@ -517,10 +526,10 @@ pub async fn get_overview(
     ) = if let (Some(gid), Some(cfg), Some(handle)) =
         (guild_id_raw, gcfg.as_deref(), state.discord_handle().await)
     {
-        let new_role = cfg.welcome_new_in_town_role_id.map(RoleId::new);
-        let waiting_rule = WaitingRule::load(&state, GuildId::new(gid))
-            .await
-            .map_err(|err| internal_db_error("waiting_rule", err))?;
+        let new_role = waiting_rule
+            .as_ref()
+            .and_then(|rule| rule.settings().newcomer_role_id())
+            .map(RoleId::new);
         handle
             .cache
             .guild(GuildId::new(gid))
@@ -544,11 +553,10 @@ pub async fn get_overview(
                             .collect()
                     })
                     .unwrap_or_default();
-                let waiting = g
-                    .members
-                    .iter()
-                    .filter(|m| waiting_rule.check(&g, m).is_ok())
-                    .count();
+                let waiting = waiting_rule.as_ref().map_or(0, |rule| {
+                    let members = g.members.iter();
+                    members.filter(|m| rule.check(&g, m).is_ok()).count()
+                });
                 (
                     Some(g.name.to_string()),
                     u64::from(g.member_count.get()),
@@ -570,9 +578,8 @@ pub async fn get_overview(
         )
     };
 
-    let mut unavailable_sections = Vec::new();
     let new_in_town_count = new_member_ids.len();
-    let ready_for_graduation_count = if let Some(gid) = guild_id_raw
+    let ready_for_graduation_count = if let (Some(gid), Some(cfg)) = (guild_id_raw, gcfg.as_deref())
         && !new_member_ids.is_empty()
     {
         // Someone whose graduation is already on its way isn't waiting for anyone.
@@ -589,7 +596,7 @@ pub async fn get_overview(
         )
         .bind(gid as i64)
         .bind(&new_ids_i64)
-        .bind(threshold)
+        .bind(cfg.welcome_graduation_threshold)
         .fetch_one(&state.pool)
         .await;
         overview_section(
