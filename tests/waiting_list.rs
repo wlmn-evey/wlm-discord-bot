@@ -834,14 +834,16 @@ async fn the_list_agrees_with_who_may_decide_an_appeal() {
         (ADMIN, OWNER, OWNER, "another_moderator"),
         // Someone who ranks above them.
         (ADMIN, OWNER, MODERATOR, "another_moderator"),
-        // It takes a higher role to take back what someone on the team did.
+        // Moderators can accept appeals about each other's penalties, but not about an admin's.
         (MEMBER, HOST, MODERATOR, "you"),
-        (MEMBER, OTHER_MODERATOR, MODERATOR, "another_moderator"),
+        (MEMBER, OTHER_MODERATOR, MODERATOR, "you"),
         (MEMBER, ADMIN, MODERATOR, "another_moderator"),
         (MEMBER, MODERATOR, ADMIN, "you"),
         (MEMBER, OWNER, ADMIN, "another_moderator"),
-        // Nobody can tell which role they had.
-        (MEMBER, LEFT, ADMIN, "another_moderator"),
+        (MEMBER, OWNER, MODERATOR, "another_moderator"),
+        // An appeal isn't stuck if they have left.
+        (MEMBER, LEFT, MODERATOR, "you"),
+        (MEMBER, LEFT, ADMIN, "you"),
         (MEMBER, LEFT, OWNER, "you"),
         // What the bot did by itself is nobody's decision.
         (MEMBER, AUTOMOD, MODERATOR, "you"),

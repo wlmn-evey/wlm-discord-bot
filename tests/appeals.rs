@@ -876,6 +876,40 @@ async fn the_list_says_if_the_bot_cannot_lift_a_timeout() {
 }
 
 #[tokio::test]
+async fn a_moderator_can_accept_an_appeal_about_a_colleague_but_not_void_the_case() {
+    let server = Server::start().await;
+    let case_id = server.give(MODERATOR, "timeout", MEMBER).await;
+    let void = json!({"reason": "Wrong person", "reverse": true});
+    let path = format!("/api/moderation/cases/{case_id}/void");
+    let (code, answer) = server
+        .send(OTHER_MODERATOR, Method::POST, &path, Some(void))
+        .await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{answer}");
+    assert_says(&answer.to_string(), "higher role");
+    assert!(server.is_timed_out());
+
+    let appeal = server.appeal(MEMBER, case_id).await;
+    let (code, answer) = server.decide(MODERATOR, appeal, "overturned", LIFT).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{answer}");
+    let (code, answer) = server
+        .decide(OTHER_MODERATOR, appeal, "overturned", LIFT)
+        .await;
+    assert_eq!(code, StatusCode::OK, "{answer}");
+    assert_eq!(answer["penalty_now"], "lifted");
+    assert!(!server.is_timed_out());
+
+    // An admin's penalty stays out of reach.
+    let by_admin = server.waiting(ADMIN, "timeout", 48).await;
+    for decision in ["overturned", "reduced"] {
+        let (code, answer) = server
+            .decide(OTHER_MODERATOR, by_admin, decision, LEAVE_IT)
+            .await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{answer}");
+        assert_says(&answer.to_string(), "only an admin can take it back");
+    }
+}
+
+#[tokio::test]
 async fn the_reason_why_someone_cannot_decide_fits() {
     let server = Server::start().await;
     let cannot = |appeal: i64, who: u64| {
@@ -890,11 +924,17 @@ async fn the_reason_why_someone_cannot_decide_fits() {
         cannot(own, MODERATOR).await,
         json!({"turn_down": why, "accept": why, "lift": why})
     );
-    // A colleague of the same rank can turn it down, but not accept it.
-    let colleague = cannot(own, OTHER_MODERATOR).await;
-    assert_eq!(colleague["turn_down"], Value::Null);
-    assert_says(colleague["accept"].as_str().unwrap(), "higher role");
+    assert_eq!(cannot(own, OTHER_MODERATOR).await, everything);
     assert_eq!(cannot(own, ADMIN).await, everything);
+
+    // Moderators can turn down an appeal about an admin's penalty, but not accept it.
+    let by_admin = server.waiting(ADMIN, "timeout", 48).await;
+    let why = "An admin gave this penalty, so only an admin can take it back.";
+    assert_eq!(
+        cannot(by_admin, MODERATOR).await,
+        json!({"turn_down": null, "accept": why, "lift": why})
+    );
+    assert_eq!(cannot(by_admin, OTHER_ADMIN).await, everything);
 
     // What automod did can be taken back by anyone, but not everyone may lift a ban.
     let automatic = server.waiting(AUTOMOD, "ban", 48).await;
