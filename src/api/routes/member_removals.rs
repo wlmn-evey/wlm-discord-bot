@@ -16,8 +16,7 @@ use super::member_actions::{
 };
 use crate::api::auth::{ApiError, ModeratorAuth, StaffSession};
 use crate::bot::moderation::{
-    ModLogCard, clear_bot_ban_event, mark_bot_ban_event, resolve_dm_privacy_url, send_ban_dm_v2,
-    send_kick_dm_v2, send_mod_log_v2,
+    ModLogCard, Penalty, PenaltyNotice, clear_bot_ban_event, mark_bot_ban_event, send_mod_log_v2,
 };
 use crate::db;
 use crate::serde_snowflake::{
@@ -231,28 +230,16 @@ pub async fn kick_member(
     )?;
 
     let target_name = target_member.display_name().to_string();
-    let guild_name = handle
-        .cache
-        .guild(guild_id)
-        .map(|g| g.name.to_string())
-        .unwrap_or_else(|| "the server".to_string());
 
     let reserved_case_id = db::moderation::reserve_case_id(&state.pool).await.ok();
 
-    let dm_sent = if payload.dm_user {
-        let privacy_url = resolve_dm_privacy_url(&state, gid).await;
-        send_kick_dm_v2(
-            &handle.http,
-            target_id,
-            &guild_name,
-            &safe_reason,
-            privacy_url.as_deref(),
-            reserved_case_id,
-        )
-        .await
-    } else {
-        false
+    let notice = PenaltyNotice {
+        guild_id,
+        penalty: Penalty::Kick,
+        reason: &safe_reason,
+        case_id: reserved_case_id,
     };
+    let dm_sent = payload.dm_user && notice.send(&handle.http, &state, target_id).await;
     let dm_status = if !payload.dm_user {
         "Skipped"
     } else if dm_sent {
@@ -479,11 +466,6 @@ pub async fn ban_member(
         .as_ref()
         .map(|m| m.display_name().to_string())
         .unwrap_or_else(|| format!("User {}", target_id.get()));
-    let guild_name = handle
-        .cache
-        .guild(guild_id)
-        .map(|g| g.name.to_string())
-        .unwrap_or_else(|| "the server".to_string());
 
     let purge_label = format_purge_window(payload.delete_message_seconds);
     let audit_reason = match &purge_label {
@@ -509,42 +491,27 @@ pub async fn ban_member(
         None
     };
     let temp_ban_until_unix = prepared.as_ref().map(|p| p.expires_at.timestamp());
-    let dm_reason = match temp_ban_until_unix {
-        Some(ts) => format!("{safe_reason}\n\n**Temporary Ban Expires:** <t:{ts}:F> (<t:{ts}:R>)"),
-        None => safe_reason.clone(),
-    };
 
     let reserved_case_id = match &prepared {
         Some(p) => Some(p.case_id),
         None => db::moderation::reserve_case_id(&state.pool).await.ok(),
     };
 
-    let dm_sent = if payload.dm_user && current_member.is_some() {
-        let privacy_url = resolve_dm_privacy_url(&state, gid).await;
-        if payload.softban {
-            send_kick_dm_v2(
-                &handle.http,
-                target_id,
-                &guild_name,
-                &safe_reason,
-                privacy_url.as_deref(),
-                reserved_case_id,
-            )
-            .await
+    let notice = PenaltyNotice {
+        guild_id,
+        penalty: if payload.softban {
+            Penalty::Kick
         } else {
-            send_ban_dm_v2(
-                &handle.http,
-                target_id,
-                &guild_name,
-                &dm_reason,
-                privacy_url.as_deref(),
-                reserved_case_id,
-            )
-            .await
-        }
-    } else {
-        false
+            Penalty::Ban {
+                until: temp_ban_until_unix,
+            }
+        },
+        reason: &safe_reason,
+        case_id: reserved_case_id,
     };
+    let dm_sent = payload.dm_user
+        && current_member.is_some()
+        && notice.send(&handle.http, &state, target_id).await;
     let dm_status = if current_member.is_none() {
         "Not in server (banned by ID)"
     } else if !payload.dm_user {

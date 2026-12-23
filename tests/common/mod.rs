@@ -661,6 +661,8 @@ struct MockGuildData {
     members: std::collections::HashMap<u64, serenity::model::guild::Member>,
     channels: Vec<serenity::model::channel::GuildChannel>,
     next_channel_list: Option<Vec<serenity::model::channel::GuildChannel>>,
+    /// Who is banned, with the reason that Discord keeps.
+    bans: std::collections::HashMap<u64, Option<String>>,
 }
 
 #[allow(dead_code)]
@@ -858,6 +860,7 @@ impl MockDiscordServer {
                     members: members_by_id,
                     channels: spec.channels,
                     next_channel_list: None,
+                    bans: std::collections::HashMap::new(),
                 },
             );
         }
@@ -1045,6 +1048,142 @@ impl MockDiscordServer {
                             None => (
                                 StatusCode::NOT_FOUND,
                                 Json(json!({"code": 10007, "message": "Unknown Member"})),
+                            )
+                                .into_response(),
+                        }
+                    },
+                )
+                .patch(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath((gid, uid)): AxumPath<(u64, u64)>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        let path = format!("/api/v10/guilds/{gid}/members/{uid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("PATCH", &path, &headers, &body)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(member) = guard
+                            .guilds
+                            .get_mut(&gid)
+                            .and_then(|g| g.members.get_mut(&uid))
+                        else {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10007, "message": "Unknown Member"})),
+                            )
+                                .into_response();
+                        };
+                        if let Some(until) = body.get("communication_disabled_until") {
+                            member.communication_disabled_until =
+                                serde_json::from_value(until.clone()).unwrap();
+                        }
+                        (StatusCode::OK, Json(json!(member))).into_response()
+                    },
+                )
+                .delete(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath((gid, uid)): AxumPath<(u64, u64)>,
+                     headers: HeaderMap| async move {
+                        let path = format!("/api/v10/guilds/{gid}/members/{uid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("DELETE", &path, &headers, &Value::Null)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let left = guard
+                            .guilds
+                            .get_mut(&gid)
+                            .and_then(|g| g.members.remove(&uid));
+                        match left {
+                            Some(_) => StatusCode::NO_CONTENT.into_response(),
+                            None => (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10007, "message": "Unknown Member"})),
+                            )
+                                .into_response(),
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/v10/guilds/{guild_id}/bans/{user_id}",
+                get(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath((gid, uid)): AxumPath<(u64, u64)>,
+                     headers: HeaderMap| async move {
+                        let path = format!("/api/v10/guilds/{gid}/bans/{uid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("GET", &path, &headers, &Value::Null)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.guilds.get(&gid).and_then(|g| g.bans.get(&uid)) {
+                            Some(reason) => {
+                                let mut user = User::default();
+                                user.id = UserId::new(uid);
+                                user.name = format!("user-{uid}").parse().unwrap();
+                                let ban = json!({"reason": reason, "user": user});
+                                (StatusCode::OK, Json(ban)).into_response()
+                            }
+                            None => (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10026, "message": "Unknown Ban"})),
+                            )
+                                .into_response(),
+                        }
+                    },
+                )
+                .put(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath((gid, uid)): AxumPath<(u64, u64)>,
+                     headers: HeaderMap| async move {
+                        let path = format!("/api/v10/guilds/{gid}/bans/{uid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("PUT", &path, &headers, &Value::Null)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        // Discord gives it back the way it was written.
+                        let reason = headers.get("x-audit-log-reason").and_then(|reason| {
+                            let form = [b"reason=", reason.as_bytes()].concat();
+                            let (_, reason) = url::form_urlencoded::parse(&form).next()?;
+                            Some(reason.into_owned())
+                        });
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(g) = guard.guilds.get_mut(&gid) {
+                            g.members.remove(&uid);
+                            g.bans.insert(uid, reason);
+                        }
+                        StatusCode::NO_CONTENT.into_response()
+                    },
+                )
+                .delete(
+                    |AxumState(shared): AxumState<Arc<MockDiscordShared>>,
+                     AxumPath((gid, uid)): AxumPath<(u64, u64)>,
+                     headers: HeaderMap| async move {
+                        let path = format!("/api/v10/guilds/{gid}/bans/{uid}");
+                        if let Some(st) =
+                            shared.record_and_check_failure("DELETE", &path, &headers, &Value::Null)
+                        {
+                            return (st, Json(json!({"message": "injected error"})))
+                                .into_response();
+                        }
+                        let mut guard = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let lifted = guard.guilds.get_mut(&gid).and_then(|g| g.bans.remove(&uid));
+                        match lifted {
+                            Some(_) => StatusCode::NO_CONTENT.into_response(),
+                            None => (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"code": 10026, "message": "Unknown Ban"})),
                             )
                                 .into_response(),
                         }
@@ -1482,6 +1621,67 @@ impl MockDiscordServer {
             .unwrap_or_else(|e| e.into_inner())
             .requests
             .clone()
+    }
+
+    /// Bans someone as if it was done in Discord. The bot isn't told.
+    #[allow(dead_code)]
+    pub fn ban(&self, guild_id: u64, user_id: u64, reason: &str) {
+        let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guild = guard.guilds.get_mut(&guild_id).unwrap();
+        guild.members.remove(&user_id);
+        guild.bans.insert(user_id, Some(reason.to_string()));
+    }
+
+    /// Lifts a ban as if it was done in Discord. The bot isn't told.
+    #[allow(dead_code)]
+    pub fn lift_ban(&self, guild_id: u64, user_id: u64) {
+        let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guild = guard.guilds.get_mut(&guild_id).unwrap();
+        guild.bans.remove(&user_id).unwrap();
+    }
+
+    #[allow(dead_code)]
+    pub fn is_member(&self, guild_id: u64, user_id: u64) -> bool {
+        let guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.guilds[&guild_id].members.contains_key(&user_id)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_banned(&self, guild_id: u64, user_id: u64) -> bool {
+        let guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.guilds[&guild_id].bans.contains_key(&user_id)
+    }
+
+    /// Times someone out as if it was done in Discord, or ends that. The bot isn't told.
+    #[allow(dead_code)]
+    pub fn set_timeout(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        until: Option<serenity::model::Timestamp>,
+    ) {
+        let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guild = guard.guilds.get_mut(&guild_id).unwrap();
+        let member = guild.members.get_mut(&user_id).unwrap();
+        member.communication_disabled_until = until;
+    }
+
+    #[allow(dead_code)]
+    pub fn timed_out_until(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+    ) -> Option<serenity::model::Timestamp> {
+        let guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.guilds[&guild_id].members[&user_id].communication_disabled_until
+    }
+
+    /// Lets someone leave the server. The bot isn't told.
+    #[allow(dead_code)]
+    pub fn leave(&self, guild_id: u64, user_id: u64) {
+        let mut guard = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guild = guard.guilds.get_mut(&guild_id).unwrap();
+        guild.members.remove(&user_id);
     }
 
     /// Simulate a guild listing that predates the current per-channel response.

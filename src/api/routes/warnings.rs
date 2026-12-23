@@ -9,8 +9,8 @@ use super::flags::format_staff_actor;
 use super::{default_true, internal_db_error};
 use crate::api::auth::{ApiError, ModeratorAuth};
 use crate::bot::moderation::{
-    ModLogCard, check_member_hierarchy_in_guild_with_bot, resolve_item_button, send_mod_log_v2,
-    send_warning_dm_v2,
+    ModLogCard, Penalty, PenaltyNotice, check_member_hierarchy_in_guild_with_bot,
+    resolve_item_button, send_mod_log_v2,
 };
 use crate::db;
 use crate::db::warnings::FlagType;
@@ -224,25 +224,19 @@ pub async fn create_warning(
 
     let mut dm_sent = false;
     if let Some(handle) = handle {
-        let guild_name = handle
-            .cache
-            .guild(GuildId::new(gid))
-            .map(|g| g.name.to_string())
-            .unwrap_or_else(|| "the server".to_string());
         let color = match flag_type {
             FlagType::Yellow => Color::from_rgb(250, 204, 21),
             FlagType::Red => Color::RED,
         };
         if payload.dm_user {
-            dm_sent = send_warning_dm_v2(
-                &handle.http,
-                UserId::new(uid_nz.get()),
-                &guild_name,
-                flag_type,
-                &safe_reason,
+            let notice = PenaltyNotice {
+                guild_id: GuildId::new(gid),
+                penalty: Penalty::Warning(flag_type),
+                reason: &safe_reason,
                 case_id,
-            )
-            .await;
+            };
+            let member = UserId::new(uid_nz.get());
+            dm_sent = notice.send(&handle.http, &state, member).await;
         }
         let dm_status = if !payload.dm_user {
             "Skipped"

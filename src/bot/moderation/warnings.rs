@@ -20,7 +20,8 @@ use crate::serde_snowflake::{
 use super::auth::{check_hierarchy, is_staff_moderator, resolve_live_member};
 use super::dossier_warn::build_warn_modal_with_defaults;
 use super::flag_manage::autocomplete_all_flags;
-use super::mod_log::{ModLogCard, resolve_item_button, send_mod_log_v2, send_warning_dm_v2};
+use super::mod_log::{ModLogCard, resolve_item_button, send_mod_log_v2};
+use super::notices::{Penalty, PenaltyNotice};
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum WarningSeverity {
@@ -137,27 +138,19 @@ pub async fn warn(
         )
         .await;
 
-        let guild_name = ctx
-            .cache()
-            .guild(guild_id)
-            .map(|g| g.name.to_string())
-            .unwrap_or_else(|| "the server".to_string());
         let dm_color = match flag_type {
             FlagType::Yellow => Color::from_rgb(250, 204, 21),
             FlagType::Red => Color::RED,
         };
+        let notice = PenaltyNotice {
+            guild_id,
+            penalty: Penalty::Warning(flag_type),
+            reason: &safe_reason,
+            case_id: Some(case_id),
+        };
         let dm_status = if !notify.unwrap_or(true) {
             "Skipped"
-        } else if send_warning_dm_v2(
-            ctx.http(),
-            member.user.id,
-            &guild_name,
-            flag_type,
-            &safe_reason,
-            Some(case_id),
-        )
-        .await
-        {
+        } else if notice.send(ctx.http(), &ctx.data(), member.user.id).await {
             "DM sent"
         } else {
             "Couldn't DM (DMs off)"

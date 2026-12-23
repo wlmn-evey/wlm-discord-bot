@@ -134,6 +134,7 @@ pub struct PortalAppealCaseBriefDto {
     pub reason: String,
     pub created_at: String,
     pub appeal_status: Option<String>,
+    pub appeal_result: Option<db::moderation_cases::AppealResult>,
 }
 
 #[derive(Debug, Serialize)]
@@ -605,16 +606,14 @@ pub async fn get_member_portal(
         .iter()
         .take(5)
         .map(|c| {
-            let appeal_status = appeal_rows
-                .iter()
-                .find(|a| a.case_id == c.id)
-                .map(|a| a.status.clone());
+            let appeal = appeal_rows.iter().find(|a| a.case_id == c.id);
             PortalAppealCaseBriefDto {
                 id: c.id,
                 action: c.action.clone(),
                 reason: c.reason.clone(),
                 created_at: c.created_at.clone(),
-                appeal_status,
+                appeal_status: appeal.map(|a| a.status.clone()),
+                appeal_result: appeal.map(|a| a.result()),
             }
         })
         .collect();

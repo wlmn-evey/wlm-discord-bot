@@ -293,7 +293,7 @@ pub fn build_privacy_rights_pointer(public_dsr_url: Option<&str>) -> Option<Stri
         .map(str::trim)
         .filter(|u| u.starts_with("https://") || u.starts_with("http://"))?;
     Some(format!(
-        "**Your data rights**\nYou can request a copy of your data or ask us to delete it at any time — even if you are no longer in the server — using our request form: {clean}"
+        "**Your data rights**\nYou can ask for a copy of your data, or ask us to delete it, at any time, even if you are no longer in the server. Use our request form: {clean}"
     ))
 }
 
@@ -429,6 +429,7 @@ mod tests {
         assert!(ptr.contains("https://bot.wlmn.org/privacy/request"));
         assert!(!ptr.contains("GDPR"));
         assert!(!ptr.contains("Art."));
+        assert!(!ptr.contains(['—', '–']));
     }
 
     #[test]

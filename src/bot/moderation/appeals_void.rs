@@ -1,33 +1,36 @@
+use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use poise::serenity_prelude as serenity;
 use serenity::{Color, CreateAllowedMentions, EditMember, GenericId, GuildId, Permissions, UserId};
 use tracing::{info, warn};
 
 use crate::bot::automod::humanize_mod_action;
+use crate::bot::retry::is_not_found;
 use crate::bot::ui::{container, divider, safe_v2_text, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditEntry, AuditTargetType};
-use crate::db::moderation_cases::{self, APPEAL_WINDOW_HOURS, ModCaseError, ReversalEligibility};
+use crate::db::moderation_cases::{
+    self, APPEAL_WINDOW_HOURS, ModCaseError, PenaltyNow, Reversal, ReversalEligibility,
+    can_be_lifted, penalty_name,
+};
 use crate::serde_snowflake::{
-    DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES, from_db_id, truncate_chars,
+    DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES, from_db_id, parse_stored_time, truncate_chars,
     truncate_discord_audit_reason,
 };
 use crate::state::AppState;
 
-use super::auth::{check_hierarchy, format_moderator_mention, is_staff_moderator};
+use super::appeals::announce_appeal;
+use super::auth::{check_hierarchy, is_staff_moderator};
 use super::ban_events::{clear_bot_ban_event, mark_bot_ban_event};
-use super::mod_log::{
-    ModLogCard, humanize_appeal_status, resolve_dm_privacy_url, send_appeal_resolution_dm_v2,
-    send_mod_log_v2,
-};
+use super::mod_log::{ModLogCard, send_mod_log_v2};
+use super::notices::AppealNotice;
 use super::removals_modals::member_has_guild_perm;
 use super::role_guard::{RoleRank, top_role_rank};
 
 pub const JOB_TEMP_BAN_EXPIRY: &str = "temp_ban_expiry";
-pub const JOB_APPEAL_TIMEOUT: &str = "appeal_timeout_sweep";
 
 fn format_discord_ts(iso: &str) -> String {
     DateTime::parse_from_rfc3339(iso)
@@ -46,12 +49,6 @@ fn friendly_case_error(err: ModCaseError) -> String {
             "Something went wrong on our end. Please try again in a moment.".to_string()
         }
     }
-}
-
-fn parse_audit_reason_id(prefix: &str, audit_reason: &str) -> Option<i64> {
-    let rest = audit_reason.strip_prefix(prefix)?;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<i64>().ok()
 }
 
 /// Clamp a Discord `X-Audit-Log-Reason` header string so its URL percent-encoded byte length
@@ -322,194 +319,294 @@ pub(crate) async fn verify_temp_ban_lift(
     }
 }
 
-/// Best-effort reversal of an active Discord penalty (`ban`/`tempban` -> unban, `timeout` -> enable communication)
-/// for a voided case or overturned appeal. Verifies active-case eligibility so voiding an older
-/// case never unbans or untimeouts a newer active penalty.
-pub async fn reverse_case_discord_action(
-    http: &serenity::Http,
-    state: &AppState,
-    guild_id: GuildId,
-    action: &str,
-    target_user_id: u64,
-    audit_reason: &str,
-) -> String {
-    if !matches!(action, "ban" | "tempban" | "timeout") {
-        return "No active Discord penalty to reverse".to_string();
-    }
+/// How far apart the end of a timeout on Discord and the end according to its case may be. A case is
+/// written down a moment after the timeout begins, and its length is in whole minutes.
+const SAME_TIMEOUT: chrono::Duration = chrono::Duration::minutes(2);
 
-    let resolved_case_id = if let Some(cid) = parse_audit_reason_id("Case #", audit_reason) {
-        Some(cid)
-    } else if let Some(appeal_id) = parse_audit_reason_id("Appeal #", audit_reason) {
-        match moderation_cases::get_appeal(&state.pool, guild_id.get(), appeal_id).await {
-            Ok(Some(appeal)) => Some(appeal.case_id),
-            Ok(None) => None,
-            Err(err) => {
-                warn!(
-                    guild_id = guild_id.get(),
-                    appeal_id,
-                    error = %err,
-                    "Failed to resolve case ID for appeal reversal; failing closed"
-                );
-                return "Skipped Discord reversal: couldn't verify active case state".to_string();
-            }
-        }
-    } else {
-        None
-    };
-
-    let Some(case_id) = resolved_case_id else {
-        return "Skipped Discord reversal: could not identify case ID for active-case verification"
-            .to_string();
-    };
-
-    reverse_case_discord_action_for_case(
-        http,
-        state,
-        guild_id,
-        case_id,
-        action,
-        target_user_id,
-        audit_reason,
-    )
-    .await
+/// The penalty of one case, as it stands on Discord. If they got a newer one of the same kind, that
+/// one stays. That includes a timeout given in Discord itself, which has no case. A ban given there
+/// has one, unless the bot was offline.
+#[derive(Debug, Clone, Copy)]
+pub struct CasePenalty<'a> {
+    pub guild_id: GuildId,
+    pub case_id: i64,
+    pub action: &'a str,
+    /// `None` if the case doesn't name anyone anymore.
+    pub member: Option<UserId>,
 }
 
-/// Case-aware reversal of an active Discord penalty (`ban`/`tempban` -> unban, `timeout` -> enable communication).
-/// Only reverses when `case_id` is the target's latest non-voided ban/timeout (and matches the
-/// active `temp_bans.case_id` for `tempban`); otherwise skips Discord reversal and explains why.
-pub async fn reverse_case_discord_action_for_case(
-    http: &serenity::Http,
-    state: &AppState,
-    guild_id: GuildId,
-    case_id: i64,
-    action: &str,
-    target_user_id: u64,
-    audit_reason: &str,
-) -> String {
-    let active_temp_ban_id = match moderation_cases::check_case_reversal_eligibility(
-        &state.pool,
-        guild_id.get(),
-        case_id,
-        action,
-        target_user_id,
-    )
-    .await
-    {
-        Ok(ReversalEligibility::Allowed { active_temp_ban_id }) => active_temp_ban_id,
-        Ok(ReversalEligibility::Skip(reason)) => return reason,
-        Err(err) => {
-            warn!(
-                guild_id = guild_id.get(),
-                case_id,
-                user_id = target_user_id,
-                error = %err,
-                "Failed to verify active case eligibility before Discord reversal; failing closed"
-            );
-            return "Skipped Discord reversal: couldn't verify active case state".to_string();
-        }
-    };
+/// A ban or a timeout that this case gave and that still applies.
+struct StillApplies {
+    http: Arc<serenity::Http>,
+    member: UserId,
+    /// If it's a ban that ends by itself.
+    timer: Option<i64>,
+}
 
-    let safe_audit_reason = clamp_audit_log_reason(audit_reason);
-    let target = UserId::new(target_user_id);
-    match action {
-        "ban" | "tempban" => {
-            if let Some(timer_id) = active_temp_ban_id {
-                match verify_temp_ban_lift(state, guild_id, target, timer_id).await {
-                    Err(message) => return message.into(),
-                    Ok(false) => {
-                        if let Err(err) = moderation_cases::mark_temp_ban_lifted_by_id(
-                            &state.pool,
-                            guild_id.get(),
-                            timer_id,
-                            &safe_audit_reason,
-                        )
-                        .await
-                        {
-                            warn!(guild_id=guild_id.get(), timer_id, error=%err, "Could not retire an absent temporary ban");
-                        }
-                        return "User was already unbanned in Discord".into();
-                    }
-                    Ok(true) => {}
-                }
-            }
-            mark_bot_ban_event(state, guild_id.get(), target_user_id, false);
-            match http
-                .remove_ban(guild_id, target, Some(safe_audit_reason.as_str()))
-                .await
-            {
-                Ok(()) => {
-                    if let Some(tb_id) = active_temp_ban_id
-                        && let Err(err) = moderation_cases::mark_temp_ban_lifted_by_id(
-                            &state.pool,
-                            guild_id.get(),
-                            tb_id,
-                            &safe_audit_reason,
-                        )
-                        .await
-                    {
-                        warn!(
-                            guild_id = guild_id.get(),
-                            temp_ban_id = tb_id,
-                            user_id = target_user_id,
-                            error = %err,
-                            "Failed to mark temp ban lifted after Discord unban reversal"
-                        );
-                    }
-                    "Unbanned in Discord".to_string()
-                }
-                Err(serenity::Error::Http(ref e))
-                    if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
-                {
-                    clear_bot_ban_event(state, guild_id.get(), target_user_id, false);
-                    if let Some(tb_id) = active_temp_ban_id
-                        && let Err(err) = moderation_cases::mark_temp_ban_lifted_by_id(
-                            &state.pool,
-                            guild_id.get(),
-                            tb_id,
-                            &safe_audit_reason,
-                        )
-                        .await
-                    {
-                        warn!(
-                            guild_id = guild_id.get(),
-                            temp_ban_id = tb_id,
-                            user_id = target_user_id,
-                            error = %err,
-                            "Failed to mark already-unbanned temp ban lifted"
-                        );
-                    }
-                    "User was already unbanned in Discord".to_string()
-                }
-                Err(err) => {
-                    clear_bot_ban_event(state, guild_id.get(), target_user_id, false);
-                    warn!(user_id = target_user_id, error = %err, "Failed to reverse ban in Discord");
-                    "Could not unban automatically in Discord (check bot permissions)".to_string()
-                }
-            }
+impl CasePenalty<'_> {
+    /// Lifts it on Discord, if it still applies.
+    pub async fn lift(&self, state: &AppState, why: &str) -> Reversal {
+        let penalty = match self.find(state).await {
+            Ok(penalty) => penalty,
+            Err(reversal) => return reversal,
+        };
+        let why = clamp_audit_log_reason(why);
+        match self.action {
+            "timeout" => self.lift_timeout(&penalty, &why).await,
+            _ => self.lift_ban(state, &penalty, &why).await,
         }
-        "timeout" => match guild_id
-            .edit_member(
+    }
+
+    /// What became of it, without lifting it.
+    pub async fn look(&self, state: &AppState) -> Reversal {
+        match self.find(state).await {
+            Ok(_) => self.not_lifted("wasn't lifted and still applies."),
+            Err(reversal) => reversal,
+        }
+    }
+
+    /// Finds what there is to lift. The error says what became of it otherwise. Discord says whether
+    /// they have a ban or a timeout now, and the records only say whose it is.
+    async fn find(&self, state: &AppState) -> Result<StillApplies, Reversal> {
+        if !can_be_lifted(self.action) {
+            return Err(Reversal::nothing_to_lift());
+        }
+        let Some(member) = self.member else {
+            return Err(Reversal::new(
+                PenaltyNow::Unknown,
+                "The case doesn't name anyone anymore, so nothing was lifted.",
+            ));
+        };
+        let eligible = moderation_cases::check_case_reversal_eligibility(
+            &state.pool,
+            self.guild_id.get(),
+            self.case_id,
+            self.action,
+            member.get(),
+        );
+        let on_record = match eligible.await {
+            Ok(ReversalEligibility::Skip(reversal)) => return Err(reversal),
+            Ok(on_record) => on_record,
+            Err(err) => {
+                warn!(case_id = self.case_id, error = %err, "Couldn't check what a case can lift");
+                return Err(self.unknown("couldn't be checked, so it wasn't lifted."));
+            }
+        };
+        let Some(discord) = state.discord_handle().await else {
+            return Err(self.unknown("wasn't lifted, because the bot isn't connected to Discord."));
+        };
+        if self.action == "timeout" {
+            self.find_timeout(state, discord.http, member, on_record)
+                .await
+        } else {
+            self.find_ban(state, discord.http, member, on_record).await
+        }
+    }
+
+    async fn find_ban(
+        &self,
+        state: &AppState,
+        http: Arc<serenity::Http>,
+        member: UserId,
+        on_record: ReversalEligibility,
+    ) -> Result<StillApplies, Reversal> {
+        let is_banned = match http.get_ban(self.guild_id, member).await {
+            Ok(ban) => ban.is_some(),
+            Err(err) => {
+                warn!(case_id = self.case_id, error = %err, "Couldn't look up a ban");
+                return Err(self.unknown(
+                    "couldn't be checked, so it wasn't lifted. Check that the bot may ban members, then lift it in Discord.",
+                ));
+            }
+        };
+        let timer = match on_record {
+            ReversalEligibility::Allowed { active_temp_ban_id } => active_temp_ban_id,
+            _ if !is_banned => return Err(self.had_ended()),
+            other => return Err(self.replaced(&other)),
+        };
+        let still_applies = match timer {
+            Some(timer) => verify_temp_ban_lift(state, self.guild_id, member, timer)
+                .await
+                .map_err(|why| {
+                    let now = if is_banned {
+                        PenaltyNow::NotLifted
+                    } else {
+                        PenaltyNow::Unknown
+                    };
+                    Reversal::new(now, why)
+                })?,
+            None => is_banned,
+        };
+        if still_applies {
+            return Ok(StillApplies {
                 http,
-                target,
-                EditMember::new()
-                    .enable_communication()
-                    .audit_log_reason(&safe_audit_reason),
-            )
-            .await
-        {
-            Ok(_) => "Timeout lifted in Discord".to_string(),
-            Err(serenity::Error::Http(ref e))
-                if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
-            {
-                "Member is no longer in the server".to_string()
+                member,
+                timer,
+            });
+        }
+        // A timer has nothing left to do once someone lifted the ban in Discord.
+        self.stop_timer(state, timer, "The ban was already lifted in Discord.")
+            .await;
+        Err(self.had_ended())
+    }
+
+    async fn find_timeout(
+        &self,
+        state: &AppState,
+        http: Arc<serenity::Http>,
+        member: UserId,
+        on_record: ReversalEligibility,
+    ) -> Result<StillApplies, Reversal> {
+        let end = self.end_on_record(state).await?;
+        let is_latest = matches!(on_record, ReversalEligibility::Allowed { .. });
+        let until = match self.guild_id.member(&http, member).await {
+            Ok(member) => member
+                .communication_disabled_until
+                .and_then(|until| DateTime::from_timestamp(until.unix_timestamp(), 0))
+                .filter(|until| *until > Utc::now()),
+            // Discord doesn't say anything about a timeout of someone who left. The case only tells
+            // when it's over for sure, because someone could have lifted it before.
+            Err(err) if is_not_found(&err) => {
+                let is_over = is_latest && end.is_some_and(|end| end <= Utc::now());
+                return Err(if is_over {
+                    self.had_ended()
+                } else {
+                    self.member_left()
+                });
             }
             Err(err) => {
-                warn!(user_id = target_user_id, error = %err, "Failed to reverse timeout in Discord");
-                "Could not lift timeout automatically in Discord (check bot permissions)"
-                    .to_string()
+                warn!(case_id = self.case_id, error = %err, "Couldn't look up a timeout");
+                return Err(
+                    self.unknown("couldn't be checked, so it wasn't lifted. Check it in Discord.")
+                );
             }
-        },
-        _ => "No active Discord penalty to reverse".to_string(),
+        };
+        let Some(until) = until else {
+            return Err(self.had_ended());
+        };
+        // One that ends at another time was given later. Workaround: the records should name it, but
+        // timeouts given in Discord itself aren't recorded yet (issue #115).
+        let is_this_one = end.is_some_and(|end| (until - end).abs() <= SAME_TIMEOUT);
+        if is_latest && is_this_one {
+            Ok(StillApplies {
+                http,
+                member,
+                timer: None,
+            })
+        } else {
+            Err(self.replaced(&on_record))
+        }
+    }
+
+    /// When a timeout ends according to its case. Only very old cases don't know.
+    async fn end_on_record(&self, state: &AppState) -> Result<Option<DateTime<Utc>>, Reversal> {
+        let case = moderation_cases::get_case(&state.pool, self.guild_id.get(), self.case_id)
+            .await
+            .map_err(|err| {
+                warn!(case_id = self.case_id, error = %err, "Couldn't look up when a timeout ends");
+                self.unknown("couldn't be checked, so it wasn't lifted.")
+            })?;
+        Ok(case.and_then(|case| {
+            let length = chrono::Duration::try_minutes(case.duration_minutes?)?;
+            parse_stored_time(&case.created_at)?.checked_add_signed(length)
+        }))
+    }
+
+    async fn lift_ban(&self, state: &AppState, ban: &StillApplies, why: &str) -> Reversal {
+        let (guild, member) = (self.guild_id.get(), ban.member.get());
+        mark_bot_ban_event(state, guild, member, false);
+        let lifted = ban
+            .http
+            .remove_ban(self.guild_id, ban.member, Some(why))
+            .await;
+        if lifted.is_err() {
+            clear_bot_ban_event(state, guild, member, false);
+        }
+        let reversal = match lifted {
+            Ok(()) => Reversal::new(PenaltyNow::Lifted, "The ban was lifted."),
+            Err(err) if is_not_found(&err) => self.had_ended(),
+            Err(err) => {
+                warn!(case_id = self.case_id, error = %err, "Couldn't lift a ban");
+                return self.not_lifted(
+                    "couldn't be lifted. Check that the bot may ban members, then lift it in Discord.",
+                );
+            }
+        };
+        self.stop_timer(state, ban.timer, why).await;
+        reversal
+    }
+
+    async fn lift_timeout(&self, timeout: &StillApplies, why: &str) -> Reversal {
+        let edit = EditMember::new()
+            .enable_communication()
+            .audit_log_reason(why);
+        let lifted = self
+            .guild_id
+            .edit_member(&timeout.http, timeout.member, edit)
+            .await;
+        match lifted {
+            Ok(_) => Reversal::new(PenaltyNow::Lifted, "The timeout was lifted."),
+            Err(err) if is_not_found(&err) => self.member_left(),
+            Err(err) => {
+                warn!(case_id = self.case_id, error = %err, "Couldn't lift a timeout");
+                self.not_lifted(
+                    "couldn't be lifted. Check that the bot may time out members, then lift it in Discord.",
+                )
+            }
+        }
+    }
+
+    async fn stop_timer(&self, state: &AppState, timer: Option<i64>, why: &str) {
+        let Some(timer) = timer else {
+            return;
+        };
+        let guild = self.guild_id.get();
+        if let Err(err) =
+            moderation_cases::mark_temp_ban_lifted_by_id(&state.pool, guild, timer, why).await
+        {
+            warn!(case_id = self.case_id, timer, error = %err, "Couldn't stop the timer of a ban");
+        }
+    }
+
+    fn not_lifted(&self, why: &str) -> Reversal {
+        let name = penalty_name(self.action);
+        Reversal::new(PenaltyNow::NotLifted, format!("The {name} {why}"))
+    }
+
+    fn unknown(&self, why: &str) -> Reversal {
+        Reversal {
+            now: PenaltyNow::Unknown,
+            ..self.not_lifted(why)
+        }
+    }
+
+    /// They have one now, but it isn't this case's.
+    fn replaced(&self, on_record: &ReversalEligibility) -> Reversal {
+        let name = penalty_name(self.action);
+        let newest = match on_record {
+            ReversalEligibility::Replaced { newer: Some(newer) } => {
+                format!(" The newest one on record is Case #{newer}.")
+            }
+            _ => String::new(),
+        };
+        Reversal::new(
+            PenaltyNow::NewerPenalty,
+            format!("They have another {name} now, which stays.{newest}"),
+        )
+    }
+
+    fn had_ended(&self) -> Reversal {
+        let name = penalty_name(self.action);
+        Reversal::new(
+            PenaltyNow::HadEnded,
+            format!("The {name} had already ended."),
+        )
+    }
+
+    fn member_left(&self) -> Reversal {
+        self.unknown(
+            "couldn't be checked or lifted, because they aren't in the server. It ends by itself.",
+        )
     }
 }
 
@@ -626,29 +723,16 @@ pub async fn submit(
                     divider(),
                     text(safe_v2_text(
                         &format!(
-                            "**Case:** #{} ({action_label})\n**Status:** Pending Review\n**Review Window:** {APPEAL_WINDOW_HOURS} hours (until {deadline})\n\nA different staff member (never the moderator who issued the original action) will review your appeal. Use `/appeal status` to check progress anytime.",
-                            appeal.case_id
+                            "**About:** {action_label} (Case #{})\n**Result:** {}\n**Answer By:** {deadline}\n\nA moderator who didn't give the penalty decides within {APPEAL_WINDOW_HOURS} hours. If nobody does, the penalty stands. Use `/appeal status` to see how it stands.",
+                            appeal.case_id,
+                            appeal.result().label()
                         ),
                         1_500,
                     )),
                 ],
             );
             send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
-
-            let log_card = ModLogCard::new(
-                format!("📩 New Moderation Appeal #{}", appeal.id),
-                Color::BLURPLE,
-            )
-            .field("Member", format!("<@{uid}> (`{uid}`)"))
-            .field("Case", format!("#{} ({action_label})", appeal.case_id))
-            .field(
-                "Original Moderator",
-                format_moderator_mention(appeal.original_moderator_id),
-            )
-            .field("Review Deadline", deadline)
-            .block("Appeal Reason", &appeal.reason)
-            .footer("Review in the Staff Console → Flags & Moderation → Appeals");
-            send_mod_log_v2(ctx.http(), &state, guild_id, log_card).await;
+            announce_appeal(ctx.http(), &state, &appeal).await;
         }
         Err(err) => {
             ctx.say(format!("⚠️ {}", friendly_case_error(err))).await?;
@@ -681,13 +765,15 @@ pub async fn status(
                 .await?;
             return Ok(());
         };
-        let decision = a
-            .reviewer_reason
-            .as_deref()
-            .map(|r| format!("\n**Decision Note:** {r}"))
+        let why = a
+            .why()
+            .map(|why| format!("\n**Why:** {why}"))
             .unwrap_or_default();
         let action_label = humanize_mod_action(&a.action);
-        let status_label = humanize_appeal_status(&a.status);
+        let when = match &a.resolved_at {
+            Some(closed_at) => format!("**Closed:** {}", format_discord_ts(closed_at)),
+            None => format!("**Answer By:** {}", format_discord_ts(&a.timeout_at)),
+        };
         let card = container(
             Color::BLURPLE,
             vec![
@@ -695,9 +781,9 @@ pub async fn status(
                 divider(),
                 text(safe_v2_text(
                     &format!(
-                        "**Action:** {action_label}\n**Status:** {status_label}\n**Submitted:** {}\n**Review Window Ends:** {}{decision}",
+                        "**About:** {action_label}\n**Result:** {}\n**Submitted:** {}\n{when}{why}",
+                        a.result().label(),
                         format_discord_ts(&a.created_at),
-                        format_discord_ts(&a.timeout_at),
                     ),
                     1_500,
                 )),
@@ -721,15 +807,12 @@ pub async fn status(
         .take(10)
         .map(|a| {
             let action_label = humanize_mod_action(&a.action);
-            let status_label = humanize_appeal_status(&a.status);
-            let note = a
-                .reviewer_reason
-                .as_deref()
-                .map(|r| format!(" · *{r}*"))
-                .unwrap_or_default();
+            let why = a.why().map(|why| format!(" · *{why}*")).unwrap_or_default();
             format!(
-                "• **Appeal #{}** (Case #{} · {action_label}): **{status_label}**{note}",
-                a.id, a.case_id
+                "• **Appeal #{}** (Case #{} · {action_label}): **{}**{why}",
+                a.id,
+                a.case_id,
+                a.result().label()
             )
         })
         .collect::<Vec<_>>()
@@ -1052,52 +1135,35 @@ pub async fn modundo(
     };
     let voided = outcome.case;
 
-    let reversal_status = if !should_reverse {
-        "Skipped (`reverse: false`)".to_string()
-    } else if let Some(target_uid) = target_uid_opt {
-        reverse_case_discord_action_for_case(
-            ctx.http(),
-            &state,
-            guild_id,
-            case_id,
-            &voided.action,
-            target_uid,
-            &format!("Case #{case_id} voided by staff: {reason}"),
-        )
-        .await
+    let penalty = CasePenalty {
+        guild_id,
+        case_id,
+        action: &voided.action,
+        member: target_uid_opt.map(UserId::new),
+    };
+    let reversal = if should_reverse {
+        penalty
+            .lift(
+                &state,
+                &format!("Case #{case_id} voided by staff: {reason}"),
+            )
+            .await
     } else {
-        "No target user on this case".to_string()
+        penalty.look(&state).await
     };
 
-    // Notify the appellant whenever voiding this case automatically overturned an open appeal (`MOD-14`).
-    let mut auto_overturned_appeal_dm: Option<(i64, bool)> = None;
-    if let Some(ref appeal) = outcome.auto_overturned_appeal
-        && let Some(appellant_uid) = from_db_id(appeal.appellant_id)
-    {
-        let guild_name = ctx
-            .cache()
-            .guild(guild_id)
-            .map(|g| g.name.to_string())
-            .unwrap_or_else(|| "the server".to_string());
-        let privacy_url = resolve_dm_privacy_url(&state, guild_id.get()).await;
-        let dm_note = appeal
-            .reviewer_reason
-            .as_deref()
-            .unwrap_or("Underlying moderation case was voided by staff.");
-        let dm_ok = send_appeal_resolution_dm_v2(
-            ctx.http(),
-            UserId::new(appellant_uid.get()),
-            &guild_name,
-            appeal.id,
-            appeal.case_id,
-            &appeal.action,
-            "overturned",
-            dm_note,
-            privacy_url.as_deref(),
-        )
-        .await;
-        auto_overturned_appeal_dm = Some((appeal.id, dm_ok));
-    }
+    // An appeal that was waiting is accepted with it.
+    let closed_appeal = match &outcome.auto_overturned_appeal {
+        Some(appeal) => {
+            let notice = AppealNotice {
+                appeal,
+                penalty: Some(reversal.now),
+            };
+            let told = notice.send(ctx.http(), &state).await;
+            Some(notice.for_staff(told))
+        }
+        None => None,
+    };
 
     let mut audit = audit_entry(
         ctx,
@@ -1115,7 +1181,7 @@ pub async fn modundo(
         "case_id": case_id,
         "original_action": voided.action,
         "reverse": should_reverse,
-        "reversal_status": reversal_status,
+        "reversal_status": reversal.for_staff,
         "resolved_warning_id": outcome.resolved_warning_id,
         "auto_overturned_appeal_id": outcome.auto_overturned_appeal.as_ref().map(|a| a.id),
         "reason": voided.void_reason.as_deref().unwrap_or(&reason),
@@ -1128,19 +1194,15 @@ pub async fn modundo(
     let voided_action_label = humanize_mod_action(&voided.action);
     let mut log_card = ModLogCard::new(format!("↩️ Case #{case_id} Voided"), Color::TEAL)
         .field("Original Action", voided_action_label.as_ref())
-        .field("Voided By", format!("<@{actor_id}>"))
-        .field("Discord Reversal", &reversal_status);
+        .field("Voided By", format!("<@{actor_id}>"));
+    if let Some(note) = reversal.note() {
+        log_card = log_card.field("On Discord", note);
+    }
     if let Some(wid) = outcome.resolved_warning_id {
         log_card = log_card.field("Linked Warning", format!("#{wid} marked resolved"));
     }
-    if let Some((appeal_id, dm_ok)) = auto_overturned_appeal_dm {
-        log_card = log_card.field(
-            "Linked Appeal",
-            format!(
-                "Appeal #{appeal_id} auto-overturned ({})",
-                if dm_ok { "DM sent" } else { "DMs closed" }
-            ),
-        );
+    if let Some(appeal) = &closed_appeal {
+        log_card = log_card.field("Appeal", appeal);
     }
     if let Some(tid) = voided.target_user_id.and_then(from_db_id) {
         log_card = log_card.field("Target", format!("<@{}> (`{}`)", tid.get(), tid.get()));
@@ -1151,15 +1213,14 @@ pub async fn modundo(
     );
     send_mod_log_v2(ctx.http(), &state, guild_id, log_card).await;
 
-    let appeal_suffix = match auto_overturned_appeal_dm {
-        Some((appeal_id, true)) => format!(" · Appeal #{appeal_id} auto-overturned (DM sent)"),
-        Some((appeal_id, false)) => format!(" · Appeal #{appeal_id} auto-overturned (DMs closed)"),
-        None => String::new(),
-    };
-    ctx.say(format!(
-        "↩️ Voided Case **#{case_id}** ({voided_action_label}) · {reversal_status}{appeal_suffix}."
-    ))
-    .await?;
+    let mut reply = format!("↩️ Voided Case **#{case_id}** ({voided_action_label}).");
+    if let Some(note) = reversal.note() {
+        reply += &format!(" {note}");
+    }
+    if let Some(appeal) = closed_appeal {
+        reply += &format!(" {appeal}.");
+    }
+    ctx.say(reply).await?;
     Ok(())
 }
 
@@ -1477,82 +1538,6 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
                                     }
                                 }
                             }
-                        }
-                    }
-                }
-            }
-        }
-    });
-}
-
-/// Background worker running every 15 minutes to auto-uphold pending appeals past their 72h deadline.
-pub fn spawn_appeal_timeout_task(state: AppState) {
-    let worker_state = state.clone();
-    state.spawn_tracked(async move {
-        let state = worker_state;
-        let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                _ = state.shutdown.cancelled() => break,
-                _ = interval.tick() => {
-                    // Require an online Discord handle BEFORE expiring appeals so appellant DMs
-                    // and #mod-log notices are never silently dropped during bot downtime.
-                    let Some(handle) = state.discord_handle().await else {
-                        continue;
-                    };
-                    let active_guilds = state.active_guild_ids().await;
-                    for gid in active_guilds {
-                        let expired = match moderation_cases::expire_overdue_appeals(&state.pool, gid).await {
-                            Ok(rows) => rows,
-                            Err(err) => {
-                                warn!(guild_id = gid, error = %err, "Appeal timeout sweep failed");
-                                continue;
-                            }
-                        };
-                        let _ = db::jobs::record_run(&state.pool, gid, JOB_APPEAL_TIMEOUT).await;
-                        if expired.is_empty() {
-                            continue;
-                        }
-                        let guild_id = GuildId::new(gid);
-                        let guild_name = handle
-                            .cache
-                            .guild(guild_id)
-                            .map(|g| g.name.to_string())
-                            .unwrap_or_else(|| "the server".to_string());
-                        let privacy_url = resolve_dm_privacy_url(&state, gid).await;
-
-                        for appeal in expired {
-                            if let Some(uid_nz) = from_db_id(appeal.appellant_id) {
-                                let _ = send_appeal_resolution_dm_v2(
-                                    &handle.http,
-                                    UserId::new(uid_nz.get()),
-                                    &guild_name,
-                                    appeal.id,
-                                    appeal.case_id,
-                                    &appeal.action,
-                                    "upheld",
-                                    appeal.reviewer_reason.as_deref().unwrap_or(
-                                        "The 72-hour review window elapsed without a staff decision.",
-                                    ),
-                                    privacy_url.as_deref(),
-                                )
-                                .await;
-                            }
-                            let card = ModLogCard::new(
-                                format!("⏰ Appeal #{} Auto-Upheld (72h Window Elapsed)", appeal.id),
-                                Color::ORANGE,
-                            )
-                            .field(
-                                "Case",
-                                format!(
-                                    "#{} ({})",
-                                    appeal.case_id,
-                                    humanize_mod_action(&appeal.action)
-                                ),
-                            )
-                            .field("Member", format!("<@{}> (`{}`)", appeal.appellant_id, appeal.appellant_id));
-                            send_mod_log_v2(&handle.http, &state, guild_id, card).await;
                         }
                     }
                 }

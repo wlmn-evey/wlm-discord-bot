@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use poise::serenity_prelude as serenity;
 use serde::{Deserialize, Serialize};
-use serenity::{Color, GuildId, Permissions, UserId};
+use serenity::{Color, GuildId, UserId};
 
 use super::default_true;
 use super::entities::{ModerationLogDto, enrich_mod_log_rows, resolve_guild_entities};
@@ -13,15 +13,17 @@ use super::flags::format_staff_actor;
 use super::member_removals::verify_actor_ban_permission;
 use crate::api::auth::{ApiError, MemberAuth, ModeratorAuth, StaffSession};
 use crate::bot::moderation::{
-    ModLogCard, check_may_overrule, check_member_hierarchy_in_guild,
-    check_member_hierarchy_in_guild_with_bot, clear_bot_ban_event, format_moderator_mention,
-    mark_bot_ban_event, resolve_dm_privacy_url, reverse_case_discord_action,
-    send_appeal_resolution_dm_v2, send_mod_log_v2,
+    AppealNotice, CasePenalty, MayDecide, ModLogCard, announce_appeal, announce_decision,
+    check_may_lift, check_may_overrule, check_member_hierarchy_in_guild,
+    check_member_hierarchy_in_guild_with_bot, clear_bot_ban_event, mark_bot_ban_event,
+    send_mod_log_v2,
 };
 use crate::db;
 use crate::db::moderation_cases::{
-    self, AppealRow, CaseCommentRow, ModCaseError, ModerationTemplateRow, TempBanRow, TemplateInput,
+    self, AppealResult, AppealRow, CaseCommentRow, ModCaseError, ModerationTemplateRow, PenaltyNow,
+    Reversal, TempBanRow, TemplateInput, can_be_lifted,
 };
+use crate::db::waiting::{PendingAppeal, pending_appeals};
 use crate::serde_snowflake::{from_db_id, parse_snowflake};
 use crate::state::AppState;
 
@@ -39,14 +41,6 @@ pub(super) fn map_case_error(err: ModCaseError) -> ApiError {
             ApiError::with_code(StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg)
         }
         ModCaseError::Database(msg) => super::internal_db_error("moderation_cases", msg),
-    }
-}
-
-fn required_reversal_permission(action: &str) -> Option<Permissions> {
-    match action {
-        "ban" | "tempban" => Some(Permissions::BAN_MEMBERS),
-        "timeout" => Some(Permissions::MODERATE_MEMBERS),
-        _ => None,
     }
 }
 
@@ -70,11 +64,7 @@ async fn verify_case_action_authority(
     check_original_mod_hierarchy: bool,
     allow_owner_self: bool,
 ) -> Result<Option<crate::state::DiscordHandle>, ApiError> {
-    let required_perm = if will_reverse {
-        required_reversal_permission(action)
-    } else {
-        None
-    };
+    let will_lift = will_reverse && can_be_lifted(action);
 
     if staff_uid == 0 {
         if !staff.capabilities.can_moderate() {
@@ -85,7 +75,7 @@ async fn verify_case_action_authority(
             ));
         }
         let handle = state.discord_handle().await;
-        if required_perm.is_some() && handle.is_none() {
+        if will_lift && handle.is_none() {
             return Err(ApiError::with_code(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "bot_offline",
@@ -106,7 +96,7 @@ async fn verify_case_action_authority(
                 "You cannot void or review a moderation action targeting your own account.",
             ));
         }
-        if required_perm.is_some() {
+        if will_lift {
             return Err(ApiError::with_code(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "bot_offline",
@@ -198,33 +188,13 @@ async fn verify_case_action_authority(
             ));
         }
 
-        let actor_member = guild.members.get(&actor_id);
-        let actor_perms = actor_member
-            .map(|m| guild.member_permissions(m))
-            .unwrap_or_else(Permissions::empty);
-
-        if let Some(perm) = required_perm
-            && !is_owner
-        {
-            if actor_member.is_none() {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "Could not verify your live server permissions right now.",
-                ));
-            }
-            if !actor_perms.administrator() && !actor_perms.contains(perm) {
-                let msg = if perm == Permissions::BAN_MEMBERS {
-                    "Discord's Ban Members or Administrator permission is required to reverse a ban."
-                } else {
-                    "Discord's Moderate Members or Administrator permission is required to reverse a timeout."
-                };
-                return Err((StatusCode::FORBIDDEN, "forbidden", msg));
-            }
+        if will_lift {
+            check_may_lift(&guild, actor_id, action, &state.config.bot_owner_ids)
+                .map_err(|msg| (StatusCode::FORBIDDEN, "forbidden", msg))?;
         }
 
         if let Some(ref tm) = target_member {
-            let hier = if will_reverse && required_perm.is_some() {
+            let hier = if will_lift {
                 check_member_hierarchy_in_guild_with_bot(
                     &guild,
                     bot_id,
@@ -233,12 +203,7 @@ async fn verify_case_action_authority(
                     &state.config.bot_owner_ids,
                 )
             } else {
-                check_member_hierarchy_in_guild(
-                    &guild,
-                    actor_id,
-                    tm,
-                    &state.config.bot_owner_ids,
-                )
+                check_member_hierarchy_in_guild(&guild, actor_id, tm, &state.config.bot_owner_ids)
             };
             if let Err(msg) = hier {
                 return Err((StatusCode::FORBIDDEN, "forbidden", msg));
@@ -281,6 +246,7 @@ pub struct MemberAppealCaseDto {
     pub created_at: String,
     pub already_appealed: bool,
     pub appeal_status: Option<String>,
+    pub appeal_result: Option<AppealResult>,
 }
 
 #[derive(Debug, Serialize)]
@@ -290,10 +256,28 @@ pub struct MemberAppealDto {
     pub action: String,
     pub reason: String,
     pub status: String,
+    pub result: AppealResult,
     pub reviewer_reason: Option<String>,
     pub timeout_at: String,
     pub resolved_at: Option<String>,
     pub created_at: String,
+}
+
+impl From<AppealRow> for MemberAppealDto {
+    fn from(appeal: AppealRow) -> Self {
+        Self {
+            result: appeal.result(),
+            reviewer_reason: appeal.why().map(str::to_string),
+            id: appeal.id,
+            case_id: appeal.case_id,
+            action: appeal.action,
+            reason: appeal.reason,
+            status: appeal.status,
+            timeout_at: appeal.timeout_at,
+            resolved_at: appeal.resolved_at,
+            created_at: appeal.created_at,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -348,24 +332,12 @@ pub async fn list_my_appeals(
                 created_at: c.created_at,
                 already_appealed: existing.is_some(),
                 appeal_status: existing.map(|a| a.status.clone()),
+                appeal_result: existing.map(AppealRow::result),
             }
         })
         .collect();
 
-    let appeals = appeal_rows
-        .into_iter()
-        .map(|a| MemberAppealDto {
-            id: a.id,
-            case_id: a.case_id,
-            action: a.action,
-            reason: a.reason,
-            status: a.status,
-            reviewer_reason: a.reviewer_reason,
-            timeout_at: a.timeout_at,
-            resolved_at: a.resolved_at,
-            created_at: a.created_at,
-        })
-        .collect();
+    let appeals = appeal_rows.into_iter().map(MemberAppealDto::from).collect();
 
     Ok(Json(MemberAppealsOverviewResponse {
         guild_id: gid.to_string(),
@@ -394,35 +366,10 @@ pub async fn submit_my_appeal(
             .await
             .map_err(map_case_error)?;
 
-    if let Some(handle) = state.discord_handle().await {
-        let log_card = ModLogCard::new(
-            format!("📩 New Moderation Appeal #{} (Web)", appeal.id),
-            Color::BLURPLE,
-        )
-        .field("Member", format!("{} (`{uid}`)", member.display_name))
-        .field("Case", format!("#{} (`{}`)", appeal.case_id, appeal.action))
-        .field(
-            "Original Moderator",
-            format_moderator_mention(appeal.original_moderator_id),
-        )
-        .block("Appeal Reason", &appeal.reason);
-        send_mod_log_v2(&handle.http, &state, GuildId::new(gid), log_card).await;
+    if let Some(discord) = state.discord_handle().await {
+        announce_appeal(&discord.http, &state, &appeal).await;
     }
-
-    Ok((
-        StatusCode::CREATED,
-        Json(MemberAppealDto {
-            id: appeal.id,
-            case_id: appeal.case_id,
-            action: appeal.action,
-            reason: appeal.reason,
-            status: appeal.status,
-            reviewer_reason: appeal.reviewer_reason,
-            timeout_at: appeal.timeout_at,
-            resolved_at: appeal.resolved_at,
-            created_at: appeal.created_at,
-        }),
-    ))
+    Ok((StatusCode::CREATED, Json(appeal.into())))
 }
 
 // ── Staff Case Detail, Comments & Voiding (`ModeratorAuth`) ─────────────────
@@ -446,8 +393,11 @@ pub struct StaffAppealDto {
     pub original_moderator_id: String,
     pub original_moderator_name: String,
     pub action: String,
+    /// Why the penalty was given.
+    pub case_reason: Option<String>,
     pub reason: String,
     pub status: String,
+    pub result: AppealResult,
     pub reviewer_id: Option<String>,
     pub reviewer_name: Option<String>,
     pub reviewer_reason: Option<String>,
@@ -455,6 +405,26 @@ pub struct StaffAppealDto {
     pub resolved_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// `None` once it is decided.
+    pub cannot: Option<CannotDecideDto>,
+}
+
+/// Why the person who is asking can't decide about an appeal in some way. `None` where they can.
+#[derive(Debug, Serialize)]
+pub struct CannotDecideDto {
+    pub turn_down: Option<&'static str>,
+    pub accept: Option<&'static str>,
+    pub lift: Option<&'static str>,
+}
+
+impl From<MayDecide> for CannotDecideDto {
+    fn from(may: MayDecide) -> Self {
+        Self {
+            turn_down: may.turn_down.err(),
+            accept: may.accept.err(),
+            lift: may.lift.err(),
+        }
+    }
 }
 
 async fn enrich_comments(
@@ -481,9 +451,42 @@ async fn enrich_comments(
         .collect()
 }
 
+/// What the database knows about some appeals besides the appeals themselves.
+struct AppealDetails {
+    waiting: Vec<PendingAppeal>,
+    case_reasons: HashMap<i64, String>,
+}
+
+impl AppealDetails {
+    async fn load(state: &AppState, guild_id: u64, cases: &[i64]) -> Result<Self, ApiError> {
+        Ok(Self {
+            waiting: pending_appeals(&state.pool, guild_id)
+                .await
+                .map_err(|err| super::internal_db_error("pending_appeals", err))?,
+            case_reasons: moderation_cases::reasons_of_cases(&state.pool, guild_id, cases)
+                .await
+                .map_err(|err| super::internal_db_error("reasons_of_cases", err))?,
+        })
+    }
+}
+
 async fn enrich_appeals(
     state: &AppState,
     guild_id: u64,
+    staff: &StaffSession,
+    rows: Vec<AppealRow>,
+) -> Result<Vec<StaffAppealDto>, ApiError> {
+    let cases: Vec<i64> = rows.iter().map(|row| row.case_id).collect();
+    let details = AppealDetails::load(state, guild_id, &cases).await?;
+    Ok(describe_appeals(state, guild_id, staff, &details, rows).await)
+}
+
+/// Can't fail, so that a decision that is saved never looks as if it wasn't.
+async fn describe_appeals(
+    state: &AppState,
+    guild_id: u64,
+    staff: &StaffSession,
+    details: &AppealDetails,
     rows: Vec<AppealRow>,
 ) -> Vec<StaffAppealDto> {
     let mut uids = HashSet::new();
@@ -499,8 +502,24 @@ async fn enrich_appeals(
         }
     }
     let entities = resolve_guild_entities(state, guild_id, &uids, &HashSet::new()).await;
+    let me = parse_snowflake(&staff.user_id)
+        .ok()
+        .map(|id| UserId::new(id.get()));
+    let discord = state.discord_handle().await;
+    let bot = discord.as_ref().map(|it| it.cache.current_user().id);
+    let server = discord
+        .as_ref()
+        .and_then(|discord| discord.cache.guild(GuildId::new(guild_id)));
+    let known = server.as_deref().zip(bot);
     rows.into_iter()
         .map(|r| StaffAppealDto {
+            result: r.result(),
+            reviewer_reason: r.why().map(str::to_string),
+            cannot: details
+                .waiting
+                .iter()
+                .find(|appeal| appeal.id == r.id && r.result() == AppealResult::Waiting)
+                .map(|appeal| MayDecide::about(appeal, me, known, state).into()),
             id: r.id,
             case_id: r.case_id,
             appellant_name: entities.user_name(r.appellant_id),
@@ -508,11 +527,11 @@ async fn enrich_appeals(
             original_moderator_name: entities.user_name(r.original_moderator_id),
             original_moderator_id: r.original_moderator_id.to_string(),
             action: r.action,
+            case_reason: details.case_reasons.get(&r.case_id).cloned(),
             reason: r.reason,
             status: r.status,
             reviewer_name: r.reviewer_id.map(|id| entities.user_name(id)),
             reviewer_id: r.reviewer_id.map(|id| id.to_string()),
-            reviewer_reason: r.reviewer_reason,
             timeout_at: r.timeout_at,
             resolved_at: r.resolved_at,
             created_at: r.created_at,
@@ -576,8 +595,8 @@ pub async fn get_moderation_case_detail(
         .await
         .map_err(map_case_error)?
     {
-        Some(a) => enrich_appeals(&state, gid, vec![a])
-            .await
+        Some(a) => enrich_appeals(&state, gid, &staff, vec![a])
+            .await?
             .into_iter()
             .next(),
         None => None,
@@ -641,7 +660,9 @@ pub struct VoidCaseRequest {
 #[derive(Debug, Serialize)]
 pub struct VoidCaseResponse {
     pub case: ModerationLogDto,
-    pub reversal_status: String,
+    pub penalty_now: PenaltyNow,
+    /// What to tell whoever did it about the penalty, if there is anything to tell.
+    pub reversal_status: Option<String>,
 }
 
 pub async fn void_moderation_case(
@@ -714,64 +735,34 @@ pub async fn void_moderation_case(
     .map_err(map_case_error)?;
     let voided = outcome.case;
 
-    let reversal_status = if !payload.reverse {
-        "Skipped (reverse disabled)".to_string()
-    } else if let Some(tid) = target_uid {
-        if let Some(ref handle) = handle {
-            reverse_case_discord_action(
-                &handle.http,
-                &state,
-                guild_id,
-                &voided.action,
-                tid,
-                &format!(
-                    "Case #{case_id} voided via dashboard: {}",
-                    payload.reason.trim()
-                ),
-            )
-            .await
-        } else {
-            "No Discord reversal required for this action".to_string()
-        }
+    let penalty = CasePenalty {
+        guild_id,
+        case_id,
+        action: &voided.action,
+        member: target_uid.map(UserId::new),
+    };
+    let reversal = if payload.reverse {
+        let why = format!(
+            "Case #{case_id} voided via dashboard: {}",
+            payload.reason.trim()
+        );
+        penalty.lift(&state, &why).await
     } else {
-        "No target user on this case".to_string()
+        penalty.look(&state).await
     };
 
-    // Notify the appellant whenever voiding this case automatically overturned an open appeal (`MOD-14`).
-    let mut auto_overturned_appeal_dm: Option<(i64, bool)> = None;
-    if let Some(ref appeal) = outcome.auto_overturned_appeal
-        && let Some(appellant_uid) = from_db_id(appeal.appellant_id)
-    {
-        let dm_handle = match handle.as_ref() {
-            Some(h) => Some(h.clone()),
-            None => state.discord_handle().await,
-        };
-        if let Some(ref dm_handle) = dm_handle {
-            let guild_name = dm_handle
-                .cache
-                .guild(guild_id)
-                .map(|g| g.name.to_string())
-                .unwrap_or_else(|| "the server".to_string());
-            let privacy_url = resolve_dm_privacy_url(&state, gid).await;
-            let dm_note = appeal
-                .reviewer_reason
-                .as_deref()
-                .unwrap_or("Underlying moderation case was voided by staff.");
-            let dm_ok = send_appeal_resolution_dm_v2(
-                &dm_handle.http,
-                UserId::new(appellant_uid.get()),
-                &guild_name,
-                appeal.id,
-                appeal.case_id,
-                &appeal.action,
-                "overturned",
-                dm_note,
-                privacy_url.as_deref(),
-            )
-            .await;
-            auto_overturned_appeal_dm = Some((appeal.id, dm_ok));
+    // An appeal that was waiting is accepted with it.
+    let closed_appeal = match (&outcome.auto_overturned_appeal, &handle) {
+        (Some(appeal), Some(handle)) => {
+            let notice = AppealNotice {
+                appeal,
+                penalty: Some(reversal.now),
+            };
+            let told = notice.send(&handle.http, &state).await;
+            Some(notice.for_staff(told))
         }
-    }
+        _ => None,
+    };
 
     if let Some(ref handle) = handle {
         let mut card = ModLogCard::new(
@@ -782,23 +773,15 @@ pub async fn void_moderation_case(
         .field(
             "Voided By",
             format_staff_actor(&staff.display_name, staff_uid),
-        )
-        .field("Discord Reversal", &reversal_status);
+        );
+        if let Some(note) = reversal.note() {
+            card = card.field("On Discord", note);
+        }
         if let Some(wid) = outcome.resolved_warning_id {
             card = card.field("Linked Warning", format!("#{wid} marked resolved"));
         }
-        if let Some((aid, dm_ok)) = auto_overturned_appeal_dm {
-            card = card.field(
-                "Pending Appeal",
-                format!(
-                    "#{aid} auto-overturned ({})",
-                    if dm_ok {
-                        "appellant DM sent"
-                    } else {
-                        "DM closed"
-                    }
-                ),
-            );
+        if let Some(appeal) = &closed_appeal {
+            card = card.field("Appeal", appeal);
         }
         if let Some(tid) = voided.target_user_id.and_then(from_db_id) {
             card = card.field("Target", format!("<@{}> (`{}`)", tid.get(), tid.get()));
@@ -826,7 +809,7 @@ pub async fn void_moderation_case(
         "case_id": case_id,
         "original_action": voided.action,
         "reverse": payload.reverse,
-        "reversal_status": reversal_status,
+        "reversal_status": reversal.for_staff,
         "resolved_warning_id": outcome.resolved_warning_id,
         "auto_overturned_appeal_id": outcome.auto_overturned_appeal.as_ref().map(|a| a.id),
     }));
@@ -838,7 +821,8 @@ pub async fn void_moderation_case(
     let mut enriched = enrich_mod_log_rows(&state, gid, vec![voided]).await;
     Ok(Json(VoidCaseResponse {
         case: enriched.remove(0),
-        reversal_status,
+        penalty_now: reversal.now,
+        reversal_status: reversal.note().map(str::to_string),
     }))
 }
 
@@ -871,7 +855,7 @@ pub async fn list_staff_appeals(
         moderation_cases::list_appeals(&state.pool, gid, query.status.as_deref(), limit, offset)
             .await
             .map_err(map_case_error)?;
-    let appeals = enrich_appeals(&state, gid, rows).await;
+    let appeals = enrich_appeals(&state, gid, &staff, rows).await?;
     Ok(Json(StaffAppealsListResponse {
         appeals,
         total,
@@ -893,6 +877,9 @@ pub struct ResolveAppealRequest {
 #[derive(Debug, Serialize)]
 pub struct ResolveAppealResponse {
     pub appeal: StaffAppealDto,
+    /// What became of the penalty, if the appeal was accepted.
+    pub penalty_now: Option<PenaltyNow>,
+    /// What to tell whoever decided about the penalty, if there is anything to tell.
     pub reversal_status: Option<String>,
     pub dm_sent: bool,
 }
@@ -918,33 +905,12 @@ pub async fn resolve_staff_appeal(
                     format!("Appeal #{appeal_id} was not found."),
                 )
             })?;
-    if existing.status != "pending" {
-        return Err(ApiError::with_code(
-            StatusCode::CONFLICT,
-            "conflict",
-            format!(
-                "Appeal #{appeal_id} has already been resolved ({}).",
-                existing.status
-            ),
-        ));
+    if existing.result() != AppealResult::Waiting {
+        return Err(map_case_error(existing.already_closed()));
     }
-
-    // Strict conflict-of-interest pre-checks using COALESCE(NULLIF(a.appellant_id, 0), ml.target_user_id)
-    // and COALESCE(NULLIF(a.original_moderator_id, 0), ml.moderator_id) (also enforced atomically inside DB UPDATE).
-    if staff_uid > 0 && target_uid == Some(staff_uid) {
-        return Err(ApiError::with_code(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Conflict of interest: you cannot review an appeal for a moderation action against your own account.",
-        ));
-    }
-    if staff_uid > 0 && effective_orig_mod_id == staff_uid as i64 {
-        return Err(ApiError::with_code(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Conflict of interest: you cannot review an appeal for a moderation action you issued.",
-        ));
-    }
+    // It's checked again when the decision is saved.
+    moderation_cases::check_not_involved(staff_uid, target_uid, effective_orig_mod_id)
+        .map_err(|why| ApiError::with_code(StatusCode::FORBIDDEN, "forbidden", why))?;
 
     let clean_status = payload.status.trim().to_ascii_lowercase();
     let will_reverse =
@@ -965,6 +931,7 @@ pub async fn resolve_staff_appeal(
     )
     .await?;
 
+    let details = AppealDetails::load(&state, gid, &[existing.case_id]).await?;
     let resolved = moderation_cases::resolve_appeal(
         &state.pool,
         gid,
@@ -976,91 +943,41 @@ pub async fn resolve_staff_appeal(
     .await
     .map_err(map_case_error)?;
 
-    let mut reversal_status = None;
-    let mut dm_sent = false;
-
-    if let Some(ref handle) = handle {
-        if resolved.status == "overturned"
-            && payload.reverse_action
-            && let Some(uid) = target_uid
-        {
-            let outcome = reverse_case_discord_action(
-                &handle.http,
-                &state,
-                guild_id,
-                &resolved.action,
-                uid,
-                &format!("Appeal #{appeal_id} overturned"),
-            )
-            .await;
-            reversal_status = Some(outcome);
-        }
-
-        if payload.dm_user
-            && let Some(uid) = target_uid
-        {
-            let guild_name = handle
-                .cache
-                .guild(guild_id)
-                .map(|g| g.name.to_string())
-                .unwrap_or_else(|| "the server".to_string());
-            let privacy_url = resolve_dm_privacy_url(&state, gid).await;
-            dm_sent = send_appeal_resolution_dm_v2(
-                &handle.http,
-                UserId::new(uid),
-                &guild_name,
-                resolved.id,
-                resolved.case_id,
-                &resolved.action,
-                &resolved.status,
-                resolved
-                    .reviewer_reason
-                    .as_deref()
-                    .unwrap_or(&payload.reason),
-                privacy_url.as_deref(),
-            )
-            .await;
-        }
-
-        let color = match resolved.status.as_str() {
-            "overturned" => Color::DARK_GREEN,
-            "reduced" => Color::GOLD,
-            _ => Color::ORANGE,
+    let reversal = if resolved.result() == AppealResult::Accepted {
+        let penalty = CasePenalty {
+            guild_id,
+            case_id: resolved.case_id,
+            action: &resolved.action,
+            member: target_uid.map(UserId::new),
         };
-        let mut card = ModLogCard::new(
-            format!(
-                "⚖️ Appeal #{} {} (Dashboard)",
-                resolved.id,
-                resolved.status.to_ascii_uppercase()
-            ),
-            color,
-        )
-        .field(
-            "Case",
-            format!("#{} (`{}`)", resolved.case_id, resolved.action),
-        )
-        .field(
-            "Appellant",
-            match target_uid {
-                Some(uid) => format!("<@{uid}> (`{uid}`)"),
-                None => "Erased Member (`0`)".to_string(),
-            },
-        )
-        .field(
-            "Reviewer",
-            format_staff_actor(&staff.display_name, staff_uid),
-        );
-        if let Some(ref rev) = reversal_status {
-            card = card.field("Discord Reversal", rev);
+        Some(if payload.reverse_action {
+            let why = format!("Appeal #{appeal_id} was accepted");
+            penalty.lift(&state, &why).await
+        } else {
+            penalty.look(&state).await
+        })
+    } else {
+        None
+    };
+
+    let mut dm_sent = false;
+    if let Some(handle) = &handle {
+        if payload.dm_user {
+            let notice = AppealNotice {
+                appeal: &resolved,
+                penalty: reversal.as_ref().map(|reversal| reversal.now),
+            };
+            dm_sent = notice.send(&handle.http, &state).await;
         }
-        card = card.block(
-            "Reviewer Reason",
-            resolved
-                .reviewer_reason
-                .as_deref()
-                .unwrap_or(&payload.reason),
-        );
-        send_mod_log_v2(&handle.http, &state, guild_id, card).await;
+        let decided_by = format_staff_actor(&staff.display_name, staff_uid);
+        announce_decision(
+            &handle.http,
+            &state,
+            &resolved,
+            decided_by,
+            reversal.as_ref(),
+        )
+        .await;
     }
 
     let mut appeal_entry = super::audit_log::staff_audit_entry(
@@ -1069,8 +986,10 @@ pub async fn resolve_staff_appeal(
         db::admin_audit::AuditCategory::Moderation,
         "moderation.appeal_resolved",
         format!(
-            "Resolved appeal #{} for case #{} ({})",
-            resolved.id, resolved.case_id, resolved.status
+            "Appeal #{} about Case #{}: {}",
+            resolved.id,
+            resolved.case_id,
+            resolved.result().label()
         ),
     )
     .target(
@@ -1082,7 +1001,7 @@ pub async fn resolve_staff_appeal(
         "appeal_id": resolved.id,
         "case_id": resolved.case_id,
         "status": resolved.status,
-        "reversal_status": reversal_status,
+        "reversal_status": reversal.as_ref().map(|reversal| &reversal.for_staff),
         "dm_sent": dm_sent,
     }));
     if let Some(uid) = target_uid {
@@ -1090,10 +1009,14 @@ pub async fn resolve_staff_appeal(
     }
     db::admin_audit::record(&state.pool, appeal_entry).await;
 
-    let mut enriched = enrich_appeals(&state, gid, vec![resolved]).await;
+    let mut enriched = describe_appeals(&state, gid, &staff, &details, vec![resolved]).await;
     Ok(Json(ResolveAppealResponse {
         appeal: enriched.remove(0),
-        reversal_status,
+        penalty_now: reversal.as_ref().map(|reversal| reversal.now),
+        reversal_status: reversal
+            .as_ref()
+            .and_then(Reversal::note)
+            .map(str::to_string),
         dm_sent,
     }))
 }

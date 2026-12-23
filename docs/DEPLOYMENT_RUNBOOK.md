@@ -69,7 +69,7 @@ When maintaining a server-local `docker-compose.yml` on the VPS (instead of laye
   - Givebutter sends `GIVEBUTTER_WEBHOOK_SECRET` directly in the `Signature` HTTP header (`POST /api/webhooks/givebutter`). Never expose this endpoint over plain HTTP.
   - Set `DISCORD_REDIRECT_URI=https://<your-domain>/api/auth/callback` so session cookies enable `Secure` + `HttpOnly` + `SameSite=Lax`, Axum emits `Strict-Transport-Security`, and same-origin CSRF checks enforce `https://`.
 - **Configure `TRUSTED_PROXY_IPS`:** Set `TRUSTED_PROXY_IPS` to the exact IP or CIDR of your reverse proxy (e.g. `127.0.0.1,::1` for host-local nginx/Caddy, or your Docker/VPC proxy CIDR). Without this, `X-Forwarded-For` / `X-Real-IP` are ignored and all proxied clients share one rate-limit bucket.
-- **Set `DASHBOARD_ORIGIN`:** Set to your public HTTPS dashboard origin(s) (comma-separated if multiple). Keep `PUBLIC_API_ORIGINS` strictly to external sites that consume `/api/public/*` or `/api/member/*`.
+- **Set `DASHBOARD_ORIGIN`:** Set to your public HTTPS dashboard origin(s) (comma-separated if multiple). Keep `PUBLIC_API_ORIGINS` strictly to external sites that consume `/api/public/*` or `/api/member/*`. The first public address is also the one the bot links to in Discord. Without one (for example with only `localhost`), a message about a penalty can't link to the appeal form and tells the member to contact the moderators.
 - **Set strong secrets:** `SESSION_SECRET` (`openssl rand -hex 64`), `PRIVACY_ARCHIVE_HASH_SECRET` (`>=32` chars), and `DONATION_CLAIM_HASH_SECRET` (`>=32` chars, if using Givebutter).
 - **Check `ALLOWED_GUILD_IDS`:** Leave empty for self-service multi-server mode, or verify every entry is a valid Discord snowflake (invalid tokens fail closed at startup).
 

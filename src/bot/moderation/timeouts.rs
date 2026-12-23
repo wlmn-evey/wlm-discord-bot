@@ -11,7 +11,8 @@ use crate::serde_snowflake::normalize_reason;
 
 use super::auth::check_hierarchy;
 use super::dossier_timeout::build_timeout_modal_with_defaults;
-use super::mod_log::{ModLogCard, resolve_dm_privacy_url, send_mod_log_v2, send_timeout_dm_v2};
+use super::mod_log::{ModLogCard, send_mod_log_v2};
+use super::notices::{Penalty, PenaltyNotice};
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum TimeoutUnit {
@@ -191,32 +192,21 @@ pub async fn timeout(
         )
         .await;
 
-        let guild_name = ctx
-            .cache()
-            .guild(guild_id)
-            .map(|g| g.name.to_string())
-            .unwrap_or_else(|| "the server".to_string());
-
+        let notice = PenaltyNotice {
+            guild_id,
+            penalty: Penalty::Timeout {
+                length: human_dur.to_string(),
+                until: until_unix,
+            },
+            reason: &safe_reason,
+            case_id,
+        };
         let dm_status = if !notify.unwrap_or(true) {
             "Skipped"
+        } else if notice.send(ctx.http(), &ctx.data(), member.user.id).await {
+            "DM sent"
         } else {
-            let privacy_url = resolve_dm_privacy_url(&ctx.data(), guild_id.get()).await;
-            if send_timeout_dm_v2(
-                ctx.http(),
-                member.user.id,
-                &guild_name,
-                human_dur,
-                until_unix,
-                &safe_reason,
-                privacy_url.as_deref(),
-                case_id,
-            )
-            .await
-            {
-                "DM sent"
-            } else {
-                "Couldn't DM (DMs off)"
-            }
+            "Couldn't DM (DMs off)"
         };
 
         let mut log_card = ModLogCard::new("🔇 Member Timed Out", Color::ORANGE);

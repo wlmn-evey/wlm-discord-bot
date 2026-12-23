@@ -48,7 +48,7 @@ const WAITING_KINDS = {
     tag: 'Appeals',
     checking: 'appeals',
     title: (count) => `${pluralize(count, 'appeal')} to decide`,
-    detail: 'An appeal that nobody decides is turned down automatically.',
+    detail: 'If nobody decides in time, the penalty stands.',
     cta: 'Review Appeals',
     to: '/moderation?tab=appeals',
   },

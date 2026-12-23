@@ -620,12 +620,23 @@ impl AppConfig {
             };
             return Some(format!("{}://{authority}/donate", parsed.scheme()));
         }
-        self.dashboard_origin
-            .split(',')
-            .next()
-            .map(|s| s.trim().trim_end_matches('/'))
-            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
-            .map(|origin| format!("{origin}/donate"))
+        self.website_page("/donate")
+    }
+
+    /// The address of a page of the website, for a link in a Discord message. `page` starts with a
+    /// slash and may have a query. `None` if no public address is set: a link to the computer the
+    /// bot runs on helps nobody else.
+    pub fn website_page(&self, page: &str) -> Option<String> {
+        let website = self.dashboard_origin.split(',').find_map(|address| {
+            let address = url::Url::parse(address.trim()).ok()?;
+            let is_public = match address.host()? {
+                url::Host::Domain(name) => name != "localhost" && !name.ends_with(".localhost"),
+                url::Host::Ipv4(ip) => !ip.is_loopback() && !ip.is_unspecified(),
+                url::Host::Ipv6(ip) => !ip.is_loopback() && !ip.is_unspecified(),
+            };
+            (matches!(address.scheme(), "https" | "http") && is_public).then_some(address)
+        })?;
+        website.join(page).ok().map(String::from)
     }
 }
 
@@ -682,6 +693,41 @@ mod tests {
         assert!(missing.contains(&"DISCORD_BOT_TOKEN".to_string()));
         assert!(cfg.guild_id.is_none());
         assert!(cfg.flag_moderator_role_ids.is_empty());
+    }
+
+    #[test]
+    fn links_lead_to_the_first_public_address_of_the_website() {
+        let page = |addresses: &str| {
+            let map = HashMap::from([("DASHBOARD_ORIGIN".to_string(), addresses.to_string())]);
+            AppConfig::from_map(&map).website_page("/appeals?guild_id=7&case=42")
+        };
+        for addresses in [
+            "https://bot.example.org",
+            "https://bot.example.org/",
+            // Whatever else is in the address isn't part of the link.
+            "https://bot.example.org/old?guild_id=123#old, https://other.example.org",
+            "http://localhost:5173, https://bot.example.org",
+        ] {
+            assert_eq!(
+                page(addresses).as_deref(),
+                Some("https://bot.example.org/appeals?guild_id=7&case=42"),
+                "{addresses}"
+            );
+        }
+        // These all lead to the reader's own computer, or nowhere.
+        for addresses in [
+            "",
+            "http://localhost:5173",
+            "http://LOCALHOST:5173",
+            "http://bot.localhost",
+            "http://127.0.0.1:5173",
+            "http://0.0.0.0:5173",
+            "http://[::1]:5173",
+            "ftp://bot.example.org",
+            "bot.example.org",
+        ] {
+            assert_eq!(page(addresses), None, "{addresses}");
+        }
     }
 
     #[test]

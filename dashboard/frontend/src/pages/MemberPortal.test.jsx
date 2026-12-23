@@ -304,7 +304,7 @@ describe('Wave D Member Portal Unification, Copy Cleanup & Cross-Guild Safety', 
           guild_id: GUILD_B, appeals: [],
           cases: [42, 43].map((id) => ({
             id, action: 'warn_yellow', reason: 'Spam', created_at: '2026-12-07T00:00:00Z',
-            already_appealed: submit.mock.calls.length > 0, appeal_status: 'pending',
+            already_appealed: submit.mock.calls.length > 0, appeal_result: 'waiting',
           })),
         };
       }
@@ -327,7 +327,7 @@ describe('Wave D Member Portal Unification, Copy Cleanup & Cross-Guild Safety', 
     expect(screen.queryByRole('button', { name: 'Appeal Case #42' })).toBeNull();
     failReload = false;
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    await screen.findAllByText('Appealed (pending)');
+    await screen.findAllByText('Waiting for a decision');
     expect(submit).toHaveBeenCalledExactlyOnceWith(GUILD_B, { case_id: 42, reason: 'Please review the context.' });
   });
 

@@ -6,7 +6,7 @@ use poise::serenity_prelude as serenity;
 use serenity::{
     ComponentInteraction, CreateAllowedMentions, CreateComponent, CreateInteractionResponse,
     CreateInteractionResponseMessage, CreateMessage, EditInteractionResponse, Message,
-    MessageFlags, ReactionType,
+    MessageFlags, ReactionType, UserId,
 };
 use tracing::warn;
 
@@ -43,6 +43,20 @@ pub fn v2_channel_message<'a>(
         .flags(MessageFlags::IS_COMPONENTS_V2)
         .components(components)
         .allowed_mentions(allowed_mentions)
+}
+
+/// Sends someone a card in private. `false` if it didn't reach them, mostly because they don't take
+/// private messages from the bot.
+pub async fn send_private_card(
+    http: &serenity::Http,
+    member: UserId,
+    card: CreateComponent<'_>,
+) -> bool {
+    let Ok(chat) = member.create_dm_channel(http).await else {
+        return false;
+    };
+    let message = v2_channel_message(vec![card], CreateAllowedMentions::new());
+    chat.id.widen().send_message(http, message).await.is_ok()
 }
 
 /// Send a Components V2 payload on an already-deferred slash command context (ephemeral or public).

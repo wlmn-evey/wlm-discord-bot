@@ -71,8 +71,8 @@ async fn void_case_auto_closes_pending_appeal_and_prevents_timeout_auto_uphold()
             .reviewer_reason
             .as_deref()
             .unwrap_or("")
-            .contains("voided"),
-        "expected reviewer_reason to note voiding, got {:?}",
+            .contains("took this penalty back: Confirmed wrong user ID"),
+        "expected reviewer_reason to say why, got {:?}",
         after.reviewer_reason
     );
 
@@ -80,10 +80,10 @@ async fn void_case_auto_closes_pending_appeal_and_prevents_timeout_auto_uphold()
         .await
         .unwrap();
     assert!(
-        comments
-            .iter()
-            .any(|c| c.content.contains("[APPEAL OVERTURNED]")),
-        "expected [APPEAL OVERTURNED] audit comment"
+        comments.iter().any(|c| c
+            .content
+            .contains(&format!("Appeal #{}: Accepted.", appeal.id))),
+        "expected a comment about the appeal"
     );
 
     // Even if timeout_at is in the past, expire_overdue_appeals must never auto-uphold it.
@@ -176,9 +176,9 @@ async fn active_case_reversal_guard_blocks_superseded_cases_and_allows_active_on
         moderation_cases::check_case_reversal_eligibility(&pool, GUILD_ID, ban1, "ban", TARGET_A)
             .await
             .unwrap();
-    assert!(
-        matches!(elig_ban1, ReversalEligibility::Skip(ref msg) if msg.contains(&format!("#{ban2}"))),
-        "expected Skip mentioning newer case #{ban2}, got {elig_ban1:?}"
+    assert_eq!(
+        elig_ban1,
+        ReversalEligibility::Replaced { newer: Some(ban2) }
     );
 
     // Voiding latest ban2 IS allowed to reverse Discord ban (even right after void_case marks it voided).
@@ -249,7 +249,12 @@ async fn active_case_reversal_guard_blocks_superseded_cases_and_allows_active_on
     )
     .await
     .unwrap();
-    assert!(matches!(elig_tb1, ReversalEligibility::Skip(_)));
+    assert_eq!(
+        elig_tb1,
+        ReversalEligibility::Replaced {
+            newer: Some(tb_case_2)
+        }
+    );
 
     // Active tempban matching `temp_bans.case_id` must be allowed with its exact `temp_bans.id`.
     let elig_tb2 = moderation_cases::check_case_reversal_eligibility(
@@ -273,7 +278,10 @@ async fn active_case_reversal_guard_blocks_superseded_cases_and_allows_active_on
     )
     .await
     .unwrap();
-    assert!(matches!(elig_tb2_after_lift, ReversalEligibility::Skip(_)));
+    assert_eq!(
+        elig_tb2_after_lift,
+        ReversalEligibility::Replaced { newer: None }
+    );
 
     // 3. Timeouts: older timeout must not lift newer active timeout.
     let to1 = db::moderation::record_action(
@@ -304,7 +312,7 @@ async fn active_case_reversal_guard_blocks_superseded_cases_and_allows_active_on
     )
     .await
     .unwrap();
-    assert!(matches!(elig_to1, ReversalEligibility::Skip(_)));
+    assert_eq!(elig_to1, ReversalEligibility::Replaced { newer: Some(to2) });
 
     moderation_cases::void_case(&pool, GUILD_ID, to2, MOD_TWO, "Lifting active timeout")
         .await

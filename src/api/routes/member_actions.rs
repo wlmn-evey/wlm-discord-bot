@@ -12,8 +12,7 @@ use super::default_true;
 use super::flags::format_staff_actor;
 use crate::api::auth::{ApiError, ModeratorAuth, StaffSession};
 use crate::bot::moderation::{
-    ModLogCard, check_member_hierarchy_in_guild, resolve_dm_privacy_url, send_mod_log_v2,
-    send_timeout_dm_v2,
+    ModLogCard, Penalty, PenaltyNotice, check_member_hierarchy_in_guild, send_mod_log_v2,
 };
 use crate::db;
 use crate::serde_snowflake::{normalize_reason, parse_snowflake};
@@ -297,11 +296,6 @@ pub async fn timeout_member(
         })?;
 
     let human_dur = format_timeout_minutes(payload.duration_minutes);
-    let guild_name = handle
-        .cache
-        .guild(guild_id)
-        .map(|g| g.name.to_string())
-        .unwrap_or_else(|| "the server".to_string());
 
     let case_id = db::moderation::record_case(
         &state.pool,
@@ -335,22 +329,16 @@ pub async fn timeout_member(
     )
     .await;
 
-    let dm_sent = if payload.dm_user {
-        let privacy_url = resolve_dm_privacy_url(&state, gid).await;
-        send_timeout_dm_v2(
-            &handle.http,
-            target_id,
-            &guild_name,
-            &human_dur,
-            until_unix,
-            &safe_reason,
-            privacy_url.as_deref(),
-            case_id,
-        )
-        .await
-    } else {
-        false
+    let notice = PenaltyNotice {
+        guild_id,
+        penalty: Penalty::Timeout {
+            length: human_dur.clone(),
+            until: until_unix,
+        },
+        reason: &safe_reason,
+        case_id,
     };
+    let dm_sent = payload.dm_user && notice.send(&handle.http, &state, target_id).await;
     let dm_status = if !payload.dm_user {
         "Skipped"
     } else if dm_sent {

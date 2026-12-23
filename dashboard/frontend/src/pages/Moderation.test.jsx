@@ -52,6 +52,8 @@ const SAMPLE_APPEAL = {
   original_moderator_name: 'OtherMod',
   reason: 'I misunderstood the topic guideline and deleted the post.',
   status: 'pending',
+  result: 'waiting',
+  cannot: { turn_down: null, accept: null, lift: null },
   timeout_at: '2026-12-09T11:00:00Z',
 };
 
@@ -436,7 +438,6 @@ describe('Moderation page, CaseDetailModal, and AppealsQueueTab', () => {
             appealsData={{ appeals: [SAMPLE_APPEAL], total: 1 }}
             statusFilter="pending"
             onStatusFilterChange={vi.fn()}
-            currentUserId={CURRENT_MOD_ID}
             onOpenDossier={vi.fn()}
             onInspectCase={vi.fn()}
             onResolved={vi.fn()}
@@ -445,7 +446,7 @@ describe('Moderation page, CaseDetailModal, and AppealsQueueTab', () => {
       </PreferencesProvider>
     );
 
-    const reviewBtn = screen.getByRole('button', { name: 'Review' });
+    const reviewBtn = screen.getByRole('button', { name: 'Review appeal #501' });
     await user.click(reviewBtn);
 
     const dialog = await screen.findByRole('dialog', { name: /Review Appeal #501/i });

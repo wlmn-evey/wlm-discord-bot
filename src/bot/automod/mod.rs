@@ -17,15 +17,13 @@ use tracing::{error, info, warn};
 
 use crate::bot::moderation::role_guard::top_role_rank;
 use crate::bot::moderation::{
-    ModLogCard, clear_bot_ban_event, guild_member_is_staff_moderator, is_staff_moderator,
-    mark_bot_ban_event, resolve_dm_privacy_url, send_mod_log_v2,
+    ModLogCard, clear_bot_ban_event, data_rights, guild_member_is_staff_moderator, how_to_appeal,
+    is_staff_moderator, mark_bot_ban_event, send_mod_log_v2,
 };
 use crate::bot::rehearsal::{
     DEFAULT_NOISY_DEBOUNCE_SECS, EVENT_AUTOMOD_TRIGGER, SEVERITY_WARNING, ShadowEventPayload,
 };
-use crate::bot::ui::{
-    container, divider, safe_v2_text, send_v2_deferred, text, v2_channel_message,
-};
+use crate::bot::ui::{container, divider, safe_v2_text, send_private_card, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditEntry, AuditTargetType};
@@ -553,18 +551,12 @@ fn build_automod_member_action_summary(
 fn build_automod_dm_body(
     hit: &RuleMatch,
     member_action_summary: &str,
-    case_id: Option<i64>,
-    is_removal: bool,
     escalation: Option<&EscalationTrackPreview>,
 ) -> String {
-    let is_enforce = hit.tier == "enforce";
     let mut body = format!(
         "**Rule:** {}\n**Action:** {member_action_summary}",
         hit.rule_name
     );
-    if let Some(cid) = case_id {
-        body.push_str(&format!("\n**Case ID:** `#{cid}`"));
-    }
     if let Some(esc) = escalation
         && let Some(ref next) = esc.next_tier
     {
@@ -593,41 +585,20 @@ fn build_automod_dm_body(
             "\n**Heads-up:** Further rule breaks in this category may lead to **{step_text}**."
         ));
     }
-    if is_enforce {
-        if is_removal {
-            if let Some(cid) = case_id {
-                body.push_str(&format!(
-                    "\n\nIf you believe this was a mistake, you can submit an appeal through the server's Member Appeals web portal referencing **Case #{cid}**."
-                ));
-            } else {
-                body.push_str(
-                    "\n\nIf you believe this was a mistake, you can submit an appeal through the server's Member Appeals web portal.",
-                );
-            }
-        } else if let Some(cid) = case_id {
-            body.push_str(&format!(
-                "\n\nIf you believe this was a mistake, you can request a staff review with `/appeal submit case_id:{cid}`."
-            ));
-        } else {
-            body.push_str(
-                "\n\nIf you believe this was a mistake, you can request a staff review with `/appeal submit`.",
-            );
-        }
-    }
     body
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn send_automod_dm(
     http: &serenity::Http,
+    state: &AppState,
+    guild_id: GuildId,
     user_id: UserId,
     guild_name: &str,
     hit: &RuleMatch,
     member_action_summary: &str,
     case_id: Option<i64>,
-    is_removal: bool,
     escalation: Option<&EscalationTrackPreview>,
-    public_dsr_url: Option<&str>,
 ) -> bool {
     let is_enforce = hit.tier == "enforce";
     let (color, title) = if is_enforce {
@@ -642,35 +613,19 @@ async fn send_automod_dm(
         )
     };
 
-    let body = build_automod_dm_body(hit, member_action_summary, case_id, is_removal, escalation);
-
+    let body = build_automod_dm_body(hit, member_action_summary, escalation);
     let mut children = vec![
         text(format!("## {title}")),
         divider(),
         text(safe_v2_text(&body, 1_500)),
     ];
-    if is_enforce
-        && matches!(hit.action.as_str(), "timeout" | "kick" | "ban")
-        && let Some(pointer) = db::privacy::build_privacy_rights_pointer(public_dsr_url)
-    {
-        children.push(divider());
-        children.push(text(safe_v2_text(&pointer, 600)));
+    if is_enforce {
+        children.extend(how_to_appeal(&state.config, guild_id, case_id));
+        if matches!(hit.action.as_str(), "timeout" | "kick" | "ban") {
+            children.extend(data_rights(state, guild_id).await);
+        }
     }
-
-    let Ok(dm) = user_id.create_dm_channel(http).await else {
-        return false;
-    };
-    dm.id
-        .widen()
-        .send_message(
-            http,
-            v2_channel_message(
-                vec![container(color, children)],
-                CreateAllowedMentions::new(),
-            ),
-        )
-        .await
-        .is_ok()
+    send_private_card(http, user_id, container(color, children)).await
 }
 
 struct MemberEvalSnapshot {
@@ -1254,12 +1209,12 @@ pub async fn evaluate_and_enforce_message_with_handles(
             };
             let dm_ok = send_automod_dm(
                 http,
+                state,
+                guild_id,
                 msg.author.id,
                 &snap.guild_name,
                 &hit,
                 dm_action_text,
-                None,
-                false,
                 None,
                 None,
             )
@@ -1317,7 +1272,6 @@ pub async fn evaluate_and_enforce_message_with_handles(
                 ),
                 DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES,
             );
-            let privacy_url = resolve_dm_privacy_url(state, gid).await;
 
             let mut case_db_failed = false;
             let mut pre_removal_dm_mismatch = false;
@@ -1357,14 +1311,14 @@ pub async fn evaluate_and_enforce_message_with_handles(
                         .ok();
                 let dm_ok = send_automod_dm(
                     http,
+                    state,
+                    guild_id,
                     msg.author.id,
                     &snap.guild_name,
                     &hit,
                     &member_dm_summary,
                     cid,
-                    false,
                     escalation.as_ref(),
-                    privacy_url.as_deref(),
                 )
                 .await;
                 (cid, mod_log_summary, dm_ok)
@@ -1446,14 +1400,14 @@ pub async fn evaluate_and_enforce_message_with_handles(
                                 .ok();
                         let dm_ok = send_automod_dm(
                             http,
+                            state,
+                            guild_id,
                             msg.author.id,
                             &snap.guild_name,
                             &hit,
                             &member_dm_summary,
                             cid,
-                            false,
                             escalation.as_ref(),
-                            privacy_url.as_deref(),
                         )
                         .await;
                         (cid, mod_log_summary, dm_ok)
@@ -1476,14 +1430,14 @@ pub async fn evaluate_and_enforce_message_with_handles(
                         // Send DM BEFORE kicking so Discord shares a guild and delivers the notice.
                         let dm_ok = send_automod_dm(
                             http,
+                            state,
+                            guild_id,
                             msg.author.id,
                             &snap.guild_name,
                             &hit,
                             &member_dm_summary,
                             reserved_cid,
-                            true,
                             pre_escalation.as_ref(),
-                            privacy_url.as_deref(),
                         )
                         .await;
                         let kicked = match guild_id
@@ -1605,14 +1559,14 @@ pub async fn evaluate_and_enforce_message_with_handles(
                         // Send DM BEFORE banning so Discord shares a guild and delivers the notice.
                         let dm_ok = send_automod_dm(
                             http,
+                            state,
+                            guild_id,
                             msg.author.id,
                             &snap.guild_name,
                             &hit,
                             &member_dm_summary,
                             reserved_cid,
-                            true,
                             pre_escalation.as_ref(),
-                            privacy_url.as_deref(),
                         )
                         .await;
                         mark_bot_ban_event(state, gid, uid, true);
@@ -1776,14 +1730,14 @@ pub async fn evaluate_and_enforce_message_with_handles(
                                 .ok();
                         let dm_ok = send_automod_dm(
                             http,
+                            state,
+                            guild_id,
                             msg.author.id,
                             &snap.guild_name,
                             &hit,
                             &member_dm_summary,
                             cid,
-                            false,
                             escalation.as_ref(),
-                            privacy_url.as_deref(),
                         )
                         .await;
                         (cid, mod_log_summary, dm_ok)
@@ -2795,7 +2749,7 @@ mod tests {
             "Your message was removed and you were timed out for 15 minutes."
         );
 
-        let dm_body = build_automod_dm_body(&hit, &warn_summary, Some(42), false, Some(&esc));
+        let dm_body = build_automod_dm_body(&hit, &warn_summary, Some(&esc));
         assert!(dm_body.contains("Temporary Ban"));
         assert!(dm_body.contains("**Heads-up:**"));
         assert!(!dm_body.contains("score"));

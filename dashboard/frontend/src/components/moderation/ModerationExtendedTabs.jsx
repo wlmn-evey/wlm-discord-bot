@@ -1,27 +1,98 @@
-import React, { useRef, useState } from 'react';
+import React, { useState } from 'react';
 import {
   ClockIcon,
   PencilSquareIcon,
   PlusIcon,
-  ScaleIcon,
   TrashIcon,
-  XMarkIcon,
 } from '@heroicons/react/24/outline';
 import { apiFetch } from '../../api';
 import { useToast } from '../../context/ToastContext';
-import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { actionBadgeClasses, formatNumber, humanizeAction } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
+import AppealResultBadge from '../AppealResultBadge';
 import ConfirmDialog from '../ConfirmDialog';
-import ModalPortal from '../ModalPortal';
-import { useModalEscape } from '../modalStack';
+import AppealDialog from './AppealDialog';
 
-const APPEAL_BADGES = {
-  pending: 'bg-ochre-bg text-ochre-ink border-ochre-border',
-  upheld: 'bg-clay-bg text-clay-ink border-clay-border',
-  reduced: 'bg-sky-bg text-sky-ink border-sky-border',
-  overturned: 'bg-sage-bg text-sage-ink border-sage-border',
-};
+// An appeal that ran out is stored like one that was turned down: the penalty stands.
+const APPEAL_FILTERS = [
+  ['pending', 'Waiting'],
+  ['', 'All Appeals'],
+  ['overturned', 'Accepted'],
+  ['reduced', 'Partly Accepted'],
+  ['upheld', 'Penalty Stands'],
+];
+
+/** What someone should know about an appeal before they open it. */
+function whatTheyCannotDo(cannot) {
+  if (cannot?.turn_down) return cannot.turn_down;
+  return cannot?.accept ? 'You can turn it down, but not accept it.' : null;
+}
+
+/** Who appeals what, in their own words, and how it stands. Side by side where there is room. */
+function AppealItem({ appeal, onOpen, onOpenDossier, onInspectCase }) {
+  const waiting = appeal.result === 'waiting';
+  const limits = whatTheyCannotDo(appeal.cannot);
+  const canDecide = waiting && !appeal.cannot?.turn_down;
+  return (
+    <li className="grid gap-x-6 gap-y-3 p-4 sm:px-5 text-sm hover:bg-hover/60 transition-colors @2xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)_14rem]">
+      <div className="space-y-1 [overflow-wrap:anywhere]">
+        <p className="text-ink">
+          <strong>Appeal #{appeal.id}</strong> from{' '}
+          <button
+            type="button"
+            onClick={() => onOpenDossier(appeal.appellant_id, appeal.appellant_name)}
+            className="text-left font-semibold text-accent-ink hover:underline"
+          >
+            {appeal.appellant_name}
+          </button>
+        </p>
+        <p className="text-xs text-ink-muted">
+          <button
+            type="button"
+            onClick={() => onInspectCase(appeal.case_id)}
+            className="text-left text-accent-ink hover:underline"
+          >
+            Case #{appeal.case_id} ({humanizeAction(appeal.action)})
+          </button>{' '}
+          by {appeal.original_moderator_name}
+        </p>
+      </div>
+      <div className="space-y-1 text-ink-secondary [overflow-wrap:anywhere]">
+        <p className="line-clamp-3">{appeal.reason}</p>
+        {appeal.reviewer_reason && (
+          <p className="text-xs text-ink-muted">
+            <strong className="text-ink">Decision ({appeal.reviewer_name}):</strong> {appeal.reviewer_reason}
+          </p>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div className="space-y-1 text-xs">
+          <AppealResultBadge result={appeal.result} />
+          {waiting && (
+            <p className="text-ink-muted">
+              Due <TimeDisplay value={appeal.timeout_at} />
+            </p>
+          )}
+          {limits && <p className="text-ochre-ink">{limits}</p>}
+        </div>
+        {waiting && (
+          <button
+            type="button"
+            onClick={onOpen}
+            aria-label={`${canDecide ? 'Review' : 'Read'} appeal #${appeal.id}`}
+            className={`wlm-pressable min-h-11 rounded-lg px-4 py-2 text-sm font-semibold transition-colors ${
+              canDecide
+                ? 'bg-accent hover:bg-accent-hover text-on-accent'
+                : 'bg-canvas hover:bg-hover border border-line text-ink'
+            }`}
+          >
+            {canDecide ? 'Review' : 'Read'}
+          </button>
+        )}
+      </div>
+    </li>
+  );
+}
 
 export function AppealsQueueTab({
   queueState,
@@ -31,85 +102,33 @@ export function AppealsQueueTab({
   offset = 0,
   setOffset,
   pageSize = 50,
-  currentUserId,
   onOpenDossier,
   onInspectCase,
   onResolved,
 }) {
-  const toast = useToast();
-  const [activeAppeal, setActiveAppeal] = useState(null);
-  const [decision, setDecision] = useState('overturned');
-  const [decisionReason, setDecisionReason] = useState('');
-  const [reverseAction, setReverseAction] = useState(true);
-  const [dmUser, setDmUser] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const appealDialogRef = useRef(null);
-
-  useFocusTrap(appealDialogRef, Boolean(activeAppeal));
-  useModalEscape(Boolean(activeAppeal), () => setActiveAppeal(null), busy);
-
-  const openResolve = (appeal) => {
-    setActiveAppeal(appeal);
-    setDecision('overturned');
-    setDecisionReason('');
-    setReverseAction(true);
-    setDmUser(true);
-  };
-
-  const handleResolve = async (e) => {
-    e.preventDefault();
-    if (!activeAppeal || !decisionReason.trim() || busy) return;
-    setBusy(true);
-    try {
-      const res = await apiFetch(`/api/moderation/appeals/${activeAppeal.id}/resolve`, {
-        method: 'POST',
-        body: JSON.stringify({
-          status: decision,
-          reason: decisionReason.trim(),
-          reverse_action: reverseAction,
-          dm_user: dmUser,
-        }),
-      });
-      toast.success(
-        `Appeal #${activeAppeal.id} marked ${res.appeal.status}${
-          res.reversal_status ? ` · ${res.reversal_status}` : ''
-        }.`
-      );
-      setActiveAppeal(null);
-      await onResolved?.();
-    } catch (err) {
-      toast.error(err.message || 'Could not resolve appeal.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const isCoiBlocked =
-    activeAppeal &&
-    currentUserId &&
-    String(currentUserId) !== '0' &&
-    String(currentUserId) === String(activeAppeal.original_moderator_id);
+  const [openAppeal, setOpenAppeal] = useState(null);
 
   return (
     <div className="divide-y divide-line bg-card">
       <div className="bg-inset/40 px-4 sm:px-5 py-3 flex flex-wrap items-center gap-2">
-        {['pending', '', 'upheld', 'reduced', 'overturned'].map((st) => (
+        {APPEAL_FILTERS.map(([status, label]) => (
           <button
-            key={st || 'all'}
+            key={label}
             type="button"
-            onClick={() => onStatusFilterChange(st)}
-            className={`rounded-lg px-3 py-1.5 text-xs font-semibold border transition-colors capitalize ${
-              statusFilter === st
+            aria-pressed={statusFilter === status}
+            onClick={() => onStatusFilterChange(status)}
+            className={`rounded-lg px-3 py-1.5 text-xs font-semibold border transition-colors ${
+              statusFilter === status
                 ? 'bg-accent-soft border-accent text-accent-ink'
                 : 'bg-card border-line text-ink-secondary hover:text-ink hover:bg-hover'
             }`}
           >
-            {st || 'All Appeals'}
+            {label}
           </button>
         ))}
       </div>
 
-      <div className="overflow-x-auto bg-card">
+      <div className="@container bg-card">
         {!appealsData ? (
           queueState || <p className="p-6 text-sm text-ink-muted">Loading appeals...</p>
         ) : appealsData.appeals.length === 0 ? (
@@ -117,105 +136,17 @@ export function AppealsQueueTab({
             No moderation appeals match this filter.
           </p>
         ) : (
-          <table className="w-full text-left text-sm">
-            <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
-              <tr>
-                <th className="py-3 px-4">Appeal / Case</th>
-                <th className="py-3 px-4">Member</th>
-                <th className="py-3 px-4">Appeal Reason</th>
-                <th className="py-3 px-4">Issued By</th>
-                <th className="py-3 px-4">Status</th>
-                <th className="py-3 px-4 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line">
-              {appealsData.appeals.map((a) => {
-                const selfIssued =
-                  currentUserId &&
-                  String(currentUserId) !== '0' &&
-                  String(currentUserId) === String(a.original_moderator_id);
-                return (
-                  <tr key={a.id} className="hover:bg-hover/60 transition-colors">
-                    <td className="py-3 px-4 whitespace-nowrap">
-                      <div className="font-mono text-xs font-semibold text-ink tabular-nums">
-                        Appeal #{a.id}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => onInspectCase(a.case_id)}
-                        className="text-xs text-accent-ink hover:underline"
-                      >
-                        Case #{a.case_id} ({humanizeAction(a.action)})
-                      </button>
-                    </td>
-                    <td className="py-3 px-4 whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => onOpenDossier(a.appellant_id, a.appellant_name)}
-                        className="text-accent-ink hover:underline font-semibold text-xs"
-                      >
-                        {a.appellant_name}
-                      </button>
-                    </td>
-                    <td className="py-3 px-4 text-xs text-ink-secondary max-w-md">
-                      <p className="line-clamp-2">{a.reason}</p>
-                      {a.reviewer_reason && (
-                        <p className="text-ink-muted mt-1">
-                          <strong className="text-ink">Decision ({a.reviewer_name}):</strong>{' '}
-                          {a.reviewer_reason}
-                        </p>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-xs text-ink-muted whitespace-nowrap">
-                      {a.original_moderator_name}
-                    </td>
-                    <td className="py-3 px-4 whitespace-nowrap">
-                      <span
-                        className={`inline-flex rounded-md border px-2 py-0.5 text-xs font-semibold capitalize ${
-                          APPEAL_BADGES[a.status] || 'bg-inset text-ink-secondary border-line'
-                        }`}
-                      >
-                        {a.status}
-                      </span>
-                      {a.status === 'pending' && (
-                        <div className="text-[11px] text-ink-muted mt-0.5">
-                          Due <TimeDisplay value={a.timeout_at} />
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap">
-                      {a.status === 'pending' ? (
-                        <button
-                          type="button"
-                          onClick={() => openResolve(a)}
-                          title={
-                            selfIssued
-                              ? 'Conflict of interest: another moderator must resolve this appeal'
-                              : 'Review and resolve this appeal'
-                          }
-                          className={`wlm-pressable rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
-                            selfIssued
-                              ? 'bg-ochre-bg text-ochre-ink border border-ochre-border'
-                              : 'bg-accent hover:bg-accent-hover text-on-accent'
-                          }`}
-                        >
-                          {selfIssued ? 'COI Locked' : 'Review'}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => onInspectCase(a.case_id)}
-                          className="wlm-pressable rounded-lg bg-canvas hover:bg-hover border border-line px-3 py-1.5 text-xs font-semibold text-ink"
-                        >
-                          Case
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+          <ul className="divide-y divide-line">
+            {appealsData.appeals.map((a) => (
+              <AppealItem
+                key={a.id}
+                appeal={a}
+                onOpen={() => setOpenAppeal(a)}
+                onOpenDossier={onOpenDossier}
+                onInspectCase={onInspectCase}
+              />
+            ))}
+          </ul>
         )}
       </div>
 
@@ -250,126 +181,13 @@ export function AppealsQueueTab({
         </div>
       )}
 
-      {activeAppeal && (
-        <ModalPortal>
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4"
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Review Appeal #${activeAppeal.id}`}
-          >
-          <div
-            className="fixed inset-0 backdrop-blur-xs"
-            style={{ backgroundColor: 'var(--scrim)' }}
-            onClick={() => !busy && setActiveAppeal(null)}
-            aria-hidden="true"
-          />
-          <div
-            ref={appealDialogRef}
-            tabIndex={-1}
-            className="wlm-popover relative z-10 rounded-2xl max-w-lg w-full p-6 space-y-4 focus:outline-none"
-          >
-            <div className="flex items-start justify-between gap-3">
-              <h3 className="font-display text-base font-bold text-ink flex items-center gap-2">
-                <ScaleIcon className="h-5 w-5 text-accent-ink" aria-hidden="true" />
-                Review Appeal #{activeAppeal.id} (Case #{activeAppeal.case_id})
-              </h3>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => !busy && setActiveAppeal(null)}
-                aria-label="Close appeal review dialog"
-                className="text-ink-muted hover:text-ink p-1 disabled:opacity-50"
-              >
-                <XMarkIcon className="h-5 w-5" aria-hidden="true" />
-              </button>
-            </div>
-
-            <div className="rounded-lg bg-inset border border-line p-3.5 text-xs text-ink-secondary space-y-1">
-              <p className="text-ink-muted">
-                Appellant: <strong className="text-ink">{activeAppeal.appellant_name}</strong> ·
-                Original Moderator:{' '}
-                <strong className="text-ink">{activeAppeal.original_moderator_name}</strong>
-              </p>
-              <p className="whitespace-pre-wrap pt-1 text-ink">{activeAppeal.reason}</p>
-            </div>
-
-            {isCoiBlocked ? (
-              <div className="rounded-lg bg-ochre-bg border border-ochre-border p-4 text-xs text-ochre-ink">
-                <strong>Conflict of interest lock:</strong> You issued the original moderation action on Case #{activeAppeal.case_id}. Another moderator or administrator must review this appeal.
-              </div>
-            ) : (
-              <form onSubmit={handleResolve} className="space-y-3">
-                <div>
-                  <label className="block text-xs font-semibold text-ink-secondary mb-1">
-                    Decision
-                  </label>
-                  <select
-                    value={decision}
-                    onChange={(e) => setDecision(e.target.value)}
-                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
-                  >
-                    <option value="overturned">Overturned (voids case &amp; optionally reverses penalty)</option>
-                    <option value="reduced">Reduced (partial relief noted on case)</option>
-                    <option value="upheld">Upheld (original action stands)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-ink-secondary mb-1">
-                    Explanation (sent to member if DM enabled)
-                  </label>
-                  <textarea
-                    rows={3}
-                    required
-                    maxLength={1000}
-                    value={decisionReason}
-                    onChange={(e) => setDecisionReason(e.target.value)}
-                    placeholder="Explain the review outcome clearly..."
-                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted"
-                  />
-                </div>
-                {decision === 'overturned' && (
-                  <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={reverseAction}
-                      onChange={(e) => setReverseAction(e.target.checked)}
-                      className="rounded border-line bg-canvas accent-sage-fill"
-                    />
-                    Automatically unban or lift active timeout in Discord
-                  </label>
-                )}
-                <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={dmUser}
-                    onChange={(e) => setDmUser(e.target.checked)}
-                    className="rounded border-line bg-canvas accent-accent"
-                  />
-                  Send plain-English decision DM to the member
-                </label>
-                <div className="flex justify-end gap-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => !busy && setActiveAppeal(null)}
-                    className="wlm-pressable rounded-lg bg-canvas hover:bg-hover border border-line disabled:opacity-50 px-4 py-2 text-xs font-semibold text-ink"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={busy || !decisionReason.trim()}
-                    className="wlm-pressable rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-50 px-4 py-2 text-xs font-semibold text-on-accent"
-                  >
-                    {busy ? 'Saving...' : 'Confirm Decision'}
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
-          </div>
-        </ModalPortal>
+      {openAppeal && (
+        <AppealDialog
+          key={openAppeal.id}
+          appeal={openAppeal}
+          onClose={() => setOpenAppeal(null)}
+          onDecided={onResolved}
+        />
       )}
     </div>
   );

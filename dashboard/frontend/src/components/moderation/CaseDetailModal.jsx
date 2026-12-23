@@ -8,7 +8,9 @@ import { apiFetch, isAbortError } from '../../api';
 import { useToast } from '../../context/ToastContext';
 import { useAbortableRequest } from '../../hooks/useAbortableRequest';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
+import { announceDecision, lastsOnDiscord, penaltyName } from '../../utils/appeals';
 import { actionBadgeClasses, humanizeAction } from '../../utils/format';
+import AppealResultBadge from '../AppealResultBadge';
 import TimeDisplay from '../TimeDisplay';
 import ConfirmDialog from '../ConfirmDialog';
 import ModalPortal from '../ModalPortal';
@@ -112,7 +114,7 @@ export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
           reverse: voidReverse,
         }),
       });
-      toast.success(`Voided Case #${caseId} (${res.reversal_status}).`);
+      announceDecision(toast, `Voided Case #${caseId}.`, res);
       setVoidReason('');
       setConfirmVoid(false);
       await loadDetail(caseId, { silent: true });
@@ -130,6 +132,9 @@ export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
 
   const c = detail?.case;
   const isVoidable = Boolean(c && VOIDABLE_ACTIONS.has(c.action));
+  const lasts = lastsOnDiscord(c?.action);
+  const penalty = penaltyName(c?.action);
+  const waitingAppeal = detail?.appeal?.result === 'waiting' ? detail.appeal : null;
 
   return (
     <>
@@ -228,9 +233,11 @@ export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
 
               {detail.appeal && (
                 <div className="rounded-xl bg-sky-bg border border-sky-border p-4 text-xs space-y-1.5">
-                  <p className="font-semibold text-sky-ink">
-                    Linked Appeal <span className="font-mono tabular-nums">#{detail.appeal.id}</span> ·
-                    Status: <span className="font-mono uppercase">{detail.appeal.status}</span>
+                  <p className="font-semibold text-sky-ink flex flex-wrap items-center gap-2">
+                    <span>
+                      Appeal <span className="font-mono tabular-nums">#{detail.appeal.id}</span>
+                    </span>
+                    <AppealResultBadge result={detail.appeal.result} />
                   </p>
                   <p className="text-ink">{detail.appeal.reason}</p>
                   {detail.appeal.reviewer_reason && (
@@ -309,15 +316,22 @@ export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
                     placeholder="Why is this case being voided? (required)"
                     className="w-full rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted"
                   />
-                  <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={voidReverse}
-                      onChange={(e) => setVoidReverse(e.target.checked)}
-                      className="rounded border-line-strong bg-card accent-ochre-fill"
-                    />
-                    Automatically reverse active Discord ban or timeout if applicable
-                  </label>
+                  {lasts && (
+                    <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={voidReverse}
+                        onChange={(e) => setVoidReverse(e.target.checked)}
+                        className="rounded border-line-strong bg-card accent-ochre-fill"
+                      />
+                      Lift the {penalty} on Discord too
+                    </label>
+                  )}
+                  {waitingAppeal && (
+                    <p className="text-xs text-ink-secondary">
+                      This also accepts Appeal #{waitingAppeal.id}. The member is told so and can read what you write here.
+                    </p>
+                  )}
                   <button
                     type="submit"
                     disabled={busy || !voidReason.trim()}
@@ -342,11 +356,16 @@ export default function CaseDetailModal({ caseId, onClose, onUpdated }) {
         open={confirmVoid}
         variant="warning"
         title={`Void Case #${caseId}?`}
-        description={
-          voidReverse
-            ? `This will mark Case #${caseId} (${humanizeAction(c?.action)}) as voided with reason "${voidReason.trim()}" and immediately attempt to reverse any active Discord ban or timeout.`
-            : `This will mark Case #${caseId} (${humanizeAction(c?.action)}) as voided with reason "${voidReason.trim()}" without changing current Discord bans or timeouts.`
-        }
+        description={[
+          `Case #${caseId} (${humanizeAction(c?.action)}) stays in the history as voided, with the reason "${voidReason.trim()}".`,
+          lasts &&
+            (voidReverse
+              ? `The ${penalty} is lifted on Discord if it still applies.`
+              : `The ${penalty} isn’t lifted on Discord.`),
+          waitingAppeal && `Appeal #${waitingAppeal.id} is accepted.`,
+        ]
+          .filter(Boolean)
+          .join(' ')}
         confirmLabel="Void Case"
         busy={busy}
         onConfirm={executeVoidCase}

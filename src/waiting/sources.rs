@@ -13,7 +13,7 @@ use crate::bot::approval::{
     WaitingRule, extract_existing_pronouns, member_joined_at_utc, resolve_pronoun_config,
     strip_existing_pronouns,
 };
-use crate::bot::moderation::{check_may_overrule, check_member_hierarchy_in_guild};
+use crate::bot::moderation::MayDecide;
 use crate::bot::welcome_wagon::load_welcome_queue;
 use crate::db::guilds::ResolvedGuildConfig;
 use crate::db::waiting::{self, PendingAppeal, PendingPost};
@@ -152,36 +152,13 @@ impl<'a> Desk<'a> {
         })))
     }
 
-    /// Nobody decides about their own penalty, about one they gave, or about someone who ranks
-    /// above them. And whoever could turn an appeal down but never accept it can't really decide.
-    /// It's all checked again when someone decides; this is so they don't try in vain.
+    /// Whoever could turn an appeal down but never accept it can't really decide about it.
     fn who_decides(&self, appeal: &PendingAppeal) -> WhoCan {
-        let user = |id: i64| from_db_id(id).map(|id| UserId::new(id.get()));
-        let Some(me) = self.viewer.user_id else {
-            return WhoCan::You;
-        };
-        let appellant = appeal.appellant_id.and_then(user);
-        let issuer = user(appeal.moderator_id);
-        if [appellant, issuer].contains(&Some(me)) {
-            return WhoCan::AnotherModerator;
-        }
-        let Some(server) = self.server() else {
-            return WhoCan::You;
-        };
-        // Someone the bot doesn't see has left, unless it doesn't know everyone yet.
-        let knows_everyone = self.state.has_whole_member_list(self.guild_id.get());
-        let is_known = |id: UserId| knows_everyone || server.members.get(&id).is_some();
-        if !is_known(me) {
-            return WhoCan::You;
-        }
-        let member = |id: Option<UserId>| id.and_then(|id| server.members.get(&id));
-        let owners = &self.state.config.bot_owner_ids;
-        let ranks_above_appellant = member(appellant).is_none_or(|appellant| {
-            check_member_hierarchy_in_guild(&server, me, appellant, owners).is_ok()
-        });
-        let may_accept = issuer.is_some_and(|issuer| !is_known(issuer))
-            || check_may_overrule(&server, me, appeal.moderator_id, member(issuer), owners).is_ok();
-        if ranks_above_appellant && may_accept {
+        let bot = self.discord.as_ref().map(|it| it.cache.current_user().id);
+        let server = self.server();
+        let known = server.as_deref().zip(bot);
+        let may = MayDecide::about(appeal, self.viewer.user_id, known, self.state);
+        if may.turn_down.is_ok() && may.accept.is_ok() {
             WhoCan::You
         } else {
             WhoCan::AnotherModerator
