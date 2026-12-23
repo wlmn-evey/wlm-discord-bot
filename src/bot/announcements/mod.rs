@@ -18,6 +18,7 @@ use crate::serde_snowflake::from_db_id;
 use crate::state::{AppState, DiscordHandle};
 
 pub use profile_cmd::profile;
+pub(crate) use profile_cmd::{submit_profile_clear, submit_profile_edit};
 
 pub const JOB_SCHEDULED_MESSAGES: &str = "scheduled_messages";
 pub const JOB_BIRTHDAY_ANNOUNCEMENTS: &str = "birthday_announcements";

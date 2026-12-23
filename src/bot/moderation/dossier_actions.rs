@@ -1,19 +1,17 @@
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ComponentInteraction, ComponentInteractionCollector, ComponentInteractionDataKind,
-    CreateAllowedMentions, CreateInteractionResponse, CreateInteractionResponseFollowup,
-    EditInteractionResponse, GuildId, Member, ModalInteraction, User,
+    ComponentInteractionCollector, ComponentInteractionDataKind, CreateAllowedMentions,
+    CreateInteractionResponse, CreateInteractionResponseFollowup, EditInteractionResponse, GuildId,
+    Member, User,
 };
 use tracing::warn;
 
 use crate::bot::BotContext;
-use crate::bot::action::ActionCtx;
+use crate::bot::forms::{Form, ListEvent, OpenList, open_from_list};
 use crate::bot::ui::{
-    PendingModal, V2_COLLECTOR_MAX_SECS, defer_modal_ephemeral, edit_v2_deferred,
-    reply_modal_ephemeral, revoked_access_card, spawn_ephemeral_click_notice,
+    V2_COLLECTOR_MAX_SECS, edit_v2_deferred, revoked_access_card, spawn_ephemeral_click_notice,
 };
 use crate::bot::welcome_wagon::member_has_welcome_wagon_permission_with_config;
 use crate::db::warnings::WarningRow;
@@ -23,22 +21,14 @@ use super::auth::{
     member_can_timeout, member_is_staff_moderator, resolve_live_member,
 };
 use super::dossier::build_dossier_card;
-use super::dossier_timeout::{
-    build_dossier_timeout_modal, build_dossier_untimeout_modal, process_dossier_timeout_modal,
-    process_dossier_untimeout_modal,
-};
+use super::dossier_timeout::{build_timeout_modal, build_untimeout_modal};
 use super::dossier_views::{
     DossierTab, build_note_modal, handle_dossier_approve, handle_dossier_graduate,
-    save_note_from_modal,
 };
-use super::dossier_warn::{build_warn_modal, process_warn_modal};
-use super::flag_resolve_modal::{
-    ResolveSubmitOutcome, build_resolve_flag_modal, can_actor_resolve_warning,
-    execute_resolve_flag_modal,
-};
+use super::dossier_warn::build_warn_modal;
+use super::flag_resolve_modal::{build_resolve_flag_modal, can_actor_resolve_warning};
 
-const DOSSIER_IDLE_SECS: u64 = 180;
-const MODAL_WAIT_SECS: u64 = 120;
+const DOSSIER_IDLE: Duration = Duration::from_secs(180);
 
 pub(super) struct DossierActionButtons {
     pub tab_id: String,
@@ -51,27 +41,6 @@ pub(super) struct DossierActionButtons {
     pub graduate_id: String,
     pub allow_timeout: bool,
     pub allow_graduate: bool,
-}
-
-pub(super) enum ModalActionOutcome {
-    Refreshed(Option<Box<Member>>),
-    NoRefresh,
-}
-
-#[derive(Clone, Copy)]
-enum PendingModalKind {
-    Note,
-    Warn,
-    Timeout,
-    Untimeout,
-    ResolveWarn(i64),
-}
-
-enum LoopEvent {
-    Component(ComponentInteraction),
-    Modal(ModalInteraction),
-    ModalExpired,
-    Stop,
 }
 
 pub(super) async fn run_dossier_action_loop(
@@ -100,9 +69,7 @@ pub(super) async fn run_dossier_action_loop(
         .stream();
 
     let mut tab = DossierTab::Overview;
-    let mut seq = 0u32;
-    let mut pending_modal: Option<PendingModal<'_, PendingModalKind>> = None;
-    let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(DOSSIER_IDLE_SECS);
+    let mut open_card = OpenList::new(ctx, DOSSIER_IDLE);
     let mut revoked = false;
     // Retain a REST-resolved snapshot of the target member when absent from Serenity's cache so
     // Warn / Timeout / Untimeout buttons still work without false "isn't in the server anymore" errors.
@@ -116,25 +83,9 @@ pub(super) async fn run_dossier_action_loop(
     };
 
     loop {
-        let event = match pending_modal.as_mut() {
-            Some(pm) => tokio::select! {
-                _ = state.shutdown.cancelled() => LoopEvent::Stop,
-                _ = tokio::time::sleep_until(idle_deadline) => LoopEvent::Stop,
-                c = comp_stream.next() => c.map_or(LoopEvent::Stop, LoopEvent::Component),
-                m = pm.next() => m.map_or(LoopEvent::ModalExpired, LoopEvent::Modal),
-            },
-            None => tokio::select! {
-                _ = state.shutdown.cancelled() => LoopEvent::Stop,
-                res = tokio::time::timeout_at(idle_deadline, comp_stream.next()) => {
-                    res.ok().flatten().map_or(LoopEvent::Stop, LoopEvent::Component)
-                }
-            },
-        };
-
-        match event {
-            LoopEvent::Stop => break,
-            LoopEvent::ModalExpired => pending_modal = None,
-            LoopEvent::Component(comp) => {
+        match open_card.next(&mut comp_stream).await {
+            ListEvent::Stop => break,
+            ListEvent::Click(comp) => {
                 if comp.user.id != caller_id {
                     spawn_ephemeral_click_notice(
                         ctx.serenity_context().http.clone(),
@@ -166,8 +117,7 @@ pub(super) async fn run_dossier_action_loop(
                     break;
                 };
 
-                idle_deadline =
-                    tokio::time::Instant::now() + Duration::from_secs(DOSSIER_IDLE_SECS);
+                open_card.keep_open();
                 buttons.allow_timeout = member_can_timeout(ctx.cache(), guild_id, &actor);
                 buttons.allow_graduate = member_has_welcome_wagon_permission_with_config(
                     ctx.cache(),
@@ -176,8 +126,6 @@ pub(super) async fn run_dossier_action_loop(
                     &state,
                     &gcfg,
                 );
-                pending_modal = None;
-                seq = seq.wrapping_add(1);
                 let cid = comp.data.custom_id.as_str();
 
                 if cid == buttons.tab_id {
@@ -233,17 +181,9 @@ pub(super) async fn run_dossier_action_loop(
                         );
                         continue;
                     }
-                    let modal_id = format!("dossier_res_modal_{}_{seq}", ctx.id());
-                    let modal = build_resolve_flag_modal(modal_id.clone(), row);
-                    pending_modal = PendingModal::open(
-                        ctx,
-                        &comp,
-                        &modal_id,
-                        modal,
-                        PendingModalKind::ResolveWarn(wid),
-                        MODAL_WAIT_SECS,
-                    )
-                    .await;
+                    let id = Form::Resolve { flag_id: wid }.id(Some(&open_card));
+                    let form = build_resolve_flag_modal(id, row);
+                    open_from_list(ctx.http(), &comp, form).await;
                 } else if cid == buttons.note_id {
                     if let Err(err_msg) = can_actor_manage_staff_notes_for(
                         ctx.cache(),
@@ -259,17 +199,8 @@ pub(super) async fn run_dossier_action_loop(
                         );
                         continue;
                     }
-                    let modal_id = format!("dossier_note_modal_{}_{seq}", ctx.id());
-                    let modal = build_note_modal(&modal_id, user);
-                    pending_modal = PendingModal::open(
-                        ctx,
-                        &comp,
-                        &modal_id,
-                        modal,
-                        PendingModalKind::Note,
-                        MODAL_WAIT_SECS,
-                    )
-                    .await;
+                    let form = build_note_modal(Some(&open_card), user);
+                    open_from_list(ctx.http(), &comp, form).await;
                 } else if cid == buttons.warn_id {
                     if user.bot() || user.id == caller_id {
                         spawn_ephemeral_click_notice(
@@ -306,17 +237,8 @@ pub(super) async fn run_dossier_action_loop(
                         );
                         continue;
                     }
-                    let modal_id = format!("dossier_warn_modal_{}_{seq}", ctx.id());
-                    let modal = build_warn_modal(&modal_id, user);
-                    pending_modal = PendingModal::open(
-                        ctx,
-                        &comp,
-                        &modal_id,
-                        modal,
-                        PendingModalKind::Warn,
-                        MODAL_WAIT_SECS,
-                    )
-                    .await;
+                    let form = build_warn_modal(Some(&open_card), user);
+                    open_from_list(ctx.http(), &comp, form).await;
                 } else if cid == buttons.timeout_id {
                     if !buttons.allow_timeout {
                         spawn_ephemeral_click_notice(
@@ -361,17 +283,8 @@ pub(super) async fn run_dossier_action_loop(
                         );
                         continue;
                     }
-                    let modal_id = format!("dossier_timeout_modal_{}_{seq}", ctx.id());
-                    let modal = build_dossier_timeout_modal(&modal_id, user);
-                    pending_modal = PendingModal::open(
-                        ctx,
-                        &comp,
-                        &modal_id,
-                        modal,
-                        PendingModalKind::Timeout,
-                        MODAL_WAIT_SECS,
-                    )
-                    .await;
+                    let form = build_timeout_modal(Some(&open_card), user);
+                    open_from_list(ctx.http(), &comp, form).await;
                 } else if cid == buttons.untimeout_id {
                     if !buttons.allow_timeout {
                         spawn_ephemeral_click_notice(
@@ -408,17 +321,8 @@ pub(super) async fn run_dossier_action_loop(
                         );
                         continue;
                     }
-                    let modal_id = format!("dossier_untimeout_modal_{}_{seq}", ctx.id());
-                    let modal = build_dossier_untimeout_modal(&modal_id, user);
-                    pending_modal = PendingModal::open(
-                        ctx,
-                        &comp,
-                        &modal_id,
-                        modal,
-                        PendingModalKind::Untimeout,
-                        MODAL_WAIT_SECS,
-                    )
-                    .await;
+                    let form = build_untimeout_modal(Some(&open_card), user);
+                    open_from_list(ctx.http(), &comp, form).await;
                 } else if cid == buttons.approve_id {
                     if comp.defer_ephemeral(ctx.http()).await.is_err() {
                         continue;
@@ -469,41 +373,15 @@ pub(super) async fn run_dossier_action_loop(
                     }
                 }
             }
-            LoopEvent::Modal(modal_sub) => {
-                let Some(kind) = pending_modal.take().map(|pm| pm.tag) else {
-                    continue;
-                };
-                if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
-                    continue;
-                }
-                if modal_sub.guild_id != Some(guild_id) {
-                    reply_modal_ephemeral(
-                        ctx.http(),
-                        &modal_sub,
-                        "This form only works in the server where you opened the dossier.",
-                    )
-                    .await;
-                    continue;
-                }
+            ListEvent::FormDone { .. } => {
                 let gcfg = state.guild_config(guild_id.get()).await;
-                let live_actor =
-                    resolve_live_member(ctx, guild_id, caller_id, modal_sub.member.as_deref())
-                        .await;
-                let Some(actor) = live_actor
+                let Some(actor) = resolve_live_member(ctx, guild_id, caller_id, None)
+                    .await
                     .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
                 else {
-                    reply_modal_ephemeral(
-                        ctx.http(),
-                        &modal_sub,
-                        "Your staff permissions changed, so nothing was applied.",
-                    )
-                    .await;
                     revoked = true;
                     break;
                 };
-
-                idle_deadline =
-                    tokio::time::Instant::now() + Duration::from_secs(DOSSIER_IDLE_SECS);
                 buttons.allow_timeout = member_can_timeout(ctx.cache(), guild_id, &actor);
                 buttons.allow_graduate = member_has_welcome_wagon_permission_with_config(
                     ctx.cache(),
@@ -512,92 +390,18 @@ pub(super) async fn run_dossier_action_loop(
                     &state,
                     &gcfg,
                 );
-
-                let outcome = match kind {
-                    PendingModalKind::Note => {
-                        process_note_modal(ctx, guild_id, user, &actor, &modal_sub).await
-                    }
-                    PendingModalKind::Warn => {
-                        process_warn_modal(
-                            ActionCtx::from_command(ctx, &state),
-                            guild_id,
-                            user,
-                            &actor,
-                            &modal_sub,
-                        )
-                        .await
-                    }
-                    PendingModalKind::Timeout => {
-                        process_dossier_timeout_modal(
-                            ActionCtx::from_command(ctx, &state),
-                            guild_id,
-                            user,
-                            &actor,
-                            &modal_sub,
-                            true,
-                        )
-                        .await
-                    }
-                    PendingModalKind::Untimeout => {
-                        process_dossier_untimeout_modal(
-                            ActionCtx::from_command(ctx, &state),
-                            guild_id,
-                            user,
-                            &actor,
-                            &modal_sub,
-                        )
-                        .await
-                    }
-                    PendingModalKind::ResolveWarn(wid) => {
-                        match execute_resolve_flag_modal(
-                            ctx.serenity_context(),
-                            &state,
-                            guild_id,
-                            wid,
-                            &actor,
-                            &modal_sub,
-                            false,
-                        )
-                        .await
-                        {
-                            ResolveSubmitOutcome::Resolved { message } => {
-                                reply_modal_ephemeral(
-                                    ctx.http(),
-                                    &modal_sub,
-                                    format!("{message} Dossier refreshed."),
-                                )
-                                .await;
-                                ModalActionOutcome::Refreshed(None)
-                            }
-                            ResolveSubmitOutcome::AlreadyResolved { message } => {
-                                reply_modal_ephemeral(ctx.http(), &modal_sub, message).await;
-                                ModalActionOutcome::Refreshed(None)
-                            }
-                            ResolveSubmitOutcome::Failed { message } => {
-                                reply_modal_ephemeral(ctx.http(), &modal_sub, message).await;
-                                ModalActionOutcome::NoRefresh
-                            }
-                        }
-                    }
-                };
-
-                if let ModalActionOutcome::Refreshed(fresh_member) = outcome {
-                    if let Some(ref fm) = fresh_member {
-                        resolved_member = Some((**fm).clone());
-                    }
-                    if let Ok((updated, warns)) = build_dossier_card(
-                        ctx,
-                        guild_id,
-                        user,
-                        tab,
-                        Some(&buttons),
-                        fresh_member.map(|m| *m),
-                    )
-                    .await
-                    {
+                // Discord's own update about a timeout can arrive after this does, so ask for the
+                // member again instead of trusting the cache.
+                let fresh = guild_id.member(ctx.http(), user.id).await.ok();
+                if fresh.is_some() {
+                    resolved_member.clone_from(&fresh);
+                }
+                match build_dossier_card(ctx, guild_id, user, tab, Some(&buttons), fresh).await {
+                    Ok((updated, warns)) => {
                         active_warns = warns;
                         edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
                     }
+                    Err(err) => warn!(error = %err, "Failed to refresh /dossier after a form"),
                 }
             }
         }
@@ -618,46 +422,5 @@ pub(super) async fn run_dossier_action_loop(
         build_dossier_card(ctx, guild_id, user, tab, None, None).await
     {
         edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
-    }
-}
-
-pub(super) async fn reply_modal(
-    http: &serenity::Http,
-    modal: &ModalInteraction,
-    text: impl Into<String>,
-) {
-    reply_modal_ephemeral(http, modal, text).await;
-}
-
-async fn process_note_modal(
-    ctx: BotContext<'_>,
-    guild_id: GuildId,
-    user: &User,
-    live_actor: &Member,
-    modal_sub: &ModalInteraction,
-) -> ModalActionOutcome {
-    let state = ctx.data();
-    match save_note_from_modal(
-        ActionCtx::from_command(ctx, &state),
-        guild_id,
-        user,
-        live_actor,
-        modal_sub,
-    )
-    .await
-    {
-        Ok(note_id) => {
-            reply_modal(
-                ctx.http(),
-                modal_sub,
-                format!("📝 Added note **#{note_id}** and refreshed the dossier above."),
-            )
-            .await;
-            ModalActionOutcome::Refreshed(None)
-        }
-        Err(msg) => {
-            reply_modal(ctx.http(), modal_sub, msg).await;
-            ModalActionOutcome::NoRefresh
-        }
     }
 }

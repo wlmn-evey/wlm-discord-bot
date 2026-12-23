@@ -523,12 +523,19 @@ pub async fn resolve_welcome_escalation(
     row.ok_or_else(|| OnboardingError::Conflict("This member is not currently escalated.".into()))
 }
 
+/// A handoff note that was saved.
+pub struct SavedWelcomeNote {
+    pub row: WelcomeQueueItemRow,
+    /// The note that was there before, if it said something else.
+    pub replaced: Option<String>,
+}
+
 pub async fn update_welcome_notes(
     pool: &PgPool,
     guild_id: u64,
     user_id: u64,
     notes: &str,
-) -> OnboardingResult<WelcomeQueueItemRow> {
+) -> OnboardingResult<SavedWelcomeNote> {
     let cleaned = notes.trim();
     if cleaned.chars().count() > 1000 {
         return Err(OnboardingError::Validation(
@@ -536,12 +543,23 @@ pub async fn update_welcome_notes(
         ));
     }
 
+    let mut tx = pool.begin().await?;
+    // This adds the person if they weren't in the queue yet, and holds on to their entry until the
+    // new note is saved. So of two notes saved at the same moment, one always knows about the other.
+    let before: String = sqlx::query_scalar(
+        "INSERT INTO welcome_queue_items (guild_id, user_id, status, approved_at, updated_at)
+         VALUES ($1, $2, 'pending', utc_now_iso(), utc_now_iso())
+         ON CONFLICT (guild_id, user_id) DO UPDATE SET updated_at = utc_now_iso()
+         RETURNING notes",
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
     let row: WelcomeQueueItemRow = sqlx::query_as(
-        "INSERT INTO welcome_queue_items (guild_id, user_id, status, approved_at, notes, updated_at)
-         VALUES ($1, $2, 'pending', utc_now_iso(), $3, utc_now_iso())
-         ON CONFLICT (guild_id, user_id) DO UPDATE SET
-             notes = $3,
-             updated_at = utc_now_iso()
+        "UPDATE welcome_queue_items
+         SET notes = $3, updated_at = utc_now_iso()
+         WHERE guild_id = $1 AND user_id = $2
          RETURNING guild_id, user_id, status, approved_at, claimed_by, claimed_at,
                    engaged_by, engaged_at, escalated_by, escalated_at, escalation_reason,
                    falling_off_flagged_at, notes, updated_at",
@@ -549,9 +567,12 @@ pub async fn update_welcome_notes(
     .bind(guild_id as i64)
     .bind(user_id as i64)
     .bind(cleaned)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
-    Ok(row)
+    tx.commit().await?;
+
+    let replaced = (!before.is_empty() && before != row.notes).then_some(before);
+    Ok(SavedWelcomeNote { row, replaced })
 }
 
 pub async fn mark_welcome_graduated(

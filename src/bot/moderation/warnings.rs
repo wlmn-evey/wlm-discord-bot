@@ -4,10 +4,10 @@ use serenity::{
     CreateSelectMenuOption, GuildId, Member, User,
 };
 
-use crate::bot::action::ActionCtx;
+use crate::bot::forms::open_from_command;
 use crate::bot::ui::{
-    button_row, container, defer_modal_ephemeral, divider, open_command_modal, pagination_row,
-    reply_modal_ephemeral, safe_v2_text, section_thumb, select_row, text, unicode_emoji,
+    button_row, container, divider, pagination_row, safe_v2_text, section_thumb, select_row, text,
+    unicode_emoji,
 };
 use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
@@ -17,14 +17,10 @@ use crate::serde_snowflake::{
     format_discord_timestamp, from_db_id, normalize_reason, truncate_chars,
 };
 
-use super::auth::{
-    check_hierarchy, is_staff_moderator, member_is_staff_moderator, resolve_live_member,
-};
-use super::dossier_warn::{build_warn_modal_with_defaults, execute_warn_modal};
+use super::auth::{check_hierarchy, is_staff_moderator, resolve_live_member};
+use super::dossier_warn::build_warn_modal_with_defaults;
 use super::flag_manage::autocomplete_all_flags;
 use super::mod_log::{ModLogCard, resolve_item_button, send_mod_log_v2, send_warning_dm_v2};
-
-const WARN_MODAL_WAIT_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum WarningSeverity {
@@ -210,55 +206,14 @@ pub async fn warn(
     }
 
     // Open Modals V2 dialog directly when severity or reason is omitted, preserving any pre-filled options.
-    let modal_id = format!("warn_cmd_modal_{}", ctx.id());
-    let default_sev = severity.map(FlagType::from).unwrap_or(FlagType::Yellow);
-    let default_notify = notify.unwrap_or(true);
-    let modal = build_warn_modal_with_defaults(
-        &modal_id,
+    let form = build_warn_modal_with_defaults(
+        None,
         &member.user,
-        default_sev,
+        severity.map_or(FlagType::Yellow, FlagType::from),
         cleaned_reason,
-        default_notify,
+        notify.unwrap_or(true),
     );
-    let Some(modal_sub) = open_command_modal(ctx, &modal_id, modal, WARN_MODAL_WAIT_SECS).await?
-    else {
-        return Ok(());
-    };
-
-    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
-        return Ok(());
-    }
-
-    let state = ctx.data();
-    let gcfg = state.guild_config(guild_id.get()).await;
-    let live_actor =
-        resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref()).await;
-    let Some(actor) = live_actor
-        .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
-        .filter(|_| modal_sub.guild_id == Some(guild_id))
-    else {
-        reply_modal_ephemeral(
-            ctx.http(),
-            &modal_sub,
-            "Your moderator permissions changed, so nothing was applied.",
-        )
-        .await;
-        return Ok(());
-    };
-
-    let reply = match execute_warn_modal(
-        ActionCtx::from_command(ctx, &state),
-        guild_id,
-        &member.user,
-        &actor,
-        &modal_sub,
-    )
-    .await
-    {
-        Ok(msg) | Err(msg) => msg,
-    };
-    reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
-    Ok(())
+    open_from_command(ctx, form).await
 }
 
 /// Delete a mistaken warning or flag by its ID.

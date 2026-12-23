@@ -101,6 +101,19 @@ npm run build
 
 ---
 
+## Discord Forms
+
+Someone can take a long time over a form (a Discord modal), and the bot may restart meanwhile. A form opened through [`src/bot/forms/`](src/bot/forms/mod.rs) still works whenever it arrives. The top of that file lists the steps for adding one. Also:
+
+- Check everything again when the form is sent: that the person may still do this, and that the member, channel or message is still there and belongs to this server. A form's ID comes from outside, like any other input. `ctx.live_member` and `ctx.find_place` ([`src/bot/lookup.rs`](src/bot/lookup.rs)) do the looking up.
+- Return `Err` whenever something the person typed wasn't saved. They then get all of it back.
+- Don't change how an existing form's ID is written, because people may have that form open during an update. If it needs to hold something new, keep reading the old version too.
+- Add the form to [`tests/forms_never_lost.rs`](tests/forms_never_lost.rs), which sends each form to a bot that has only just started.
+
+`clippy.toml` rejects the library functions that wait for a form in memory.
+
+---
+
 ## Frontend & Accessibility Standards
 
 Before modifying UI components or styles, read [`DESIGN.md`](DESIGN.md) and [`PRODUCT.md`](PRODUCT.md):

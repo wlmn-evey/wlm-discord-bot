@@ -1,22 +1,20 @@
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, ChannelType, Color, ComponentInteraction, ComponentInteractionCollector,
+    ButtonStyle, ChannelId, ChannelType, Color, ComponentInteractionCollector,
     ComponentInteractionDataKind, CreateAllowedMentions, CreateButton, CreateComponent,
     CreateInteractionResponse, CreateModal, CreateRadioGroupOption, CreateSelectMenu,
     CreateSelectMenuKind, CreateSelectMenuOption, GenericChannelId, GuildChannel, GuildId,
-    ModalInteraction,
 };
 use tracing::warn;
 
+use crate::bot::forms::{Form, FormResult, ListEvent, OpenList, Submission, open_from_list};
 use crate::bot::moderation::resolve_live_member;
 use crate::bot::ui::{
-    ModalValues, PendingModal, V2_COLLECTOR_MAX_SECS, button_row, container, defer_modal_ephemeral,
-    divider, edit_v2_deferred, modal_note, modal_radio, modal_select_menu, reply_modal_ephemeral,
-    revoked_access_card, safe_v2_text, select_row, send_text_followup, send_v2_deferred,
-    spawn_ephemeral_click_notice, text, unicode_emoji,
+    V2_COLLECTOR_MAX_SECS, button_row, container, divider, edit_v2_deferred, modal_note,
+    modal_radio, modal_select_menu, revoked_access_card, safe_v2_text, select_row,
+    send_text_followup, send_v2_deferred, spawn_ephemeral_click_notice, text, unicode_emoji,
 };
 use crate::bot::{BotContext, BotError, audit_entry, audit_entry_for_user};
 use crate::db;
@@ -28,8 +26,7 @@ use super::{is_admin_or_owner, member_is_admin_or_owner};
 
 const FIELD_SKIP_ACTION: &str = "sam_skip_action";
 const FIELD_SKIP_CHANNELS: &str = "sam_skip_channels";
-const SKIP_LIST_IDLE_SECS: u64 = 120;
-const SKIP_MODAL_WAIT_SECS: u64 = 120;
+const SKIP_LIST_IDLE: Duration = Duration::from_secs(120);
 
 fn classify_exclusion_kind(kind: ChannelType) -> Option<(SamExclusionTarget, &'static str)> {
     match kind {
@@ -540,8 +537,8 @@ async fn render_skip_list_card<'a>(
     Ok(vec![container(Color::DARK_GREY, children)])
 }
 
-fn build_skip_list_modal<'a>(modal_id: &'a str) -> CreateModal<'a> {
-    CreateModal::new(modal_id, "Manage SAM Skip List").components(vec![
+fn build_skip_list_modal(list: &OpenList) -> CreateModal<'static> {
+    CreateModal::new(Form::SkipList.id(Some(list)), "Manage SAM Skip List").components(vec![
         modal_note(
             "Pick one or more text channels, announcement channels, or categories to add to or remove from the SAM skip list.",
         ),
@@ -575,11 +572,143 @@ fn build_skip_list_modal<'a>(modal_id: &'a str) -> CreateModal<'a> {
     ])
 }
 
-enum SkipLoopEvent {
-    Component(ComponentInteraction),
-    Modal(ModalInteraction),
-    ModalExpired,
-    Stop,
+/// Makes the changes picked on the Manage SAM Skip List form.
+pub(crate) async fn submit_skip_list(form: Submission<'_>) -> FormResult {
+    let Submission {
+        ctx,
+        guild_id,
+        actor,
+        modal,
+    } = form;
+    let state = ctx.data();
+    let vals = form.values();
+    let add = vals.radio(FIELD_SKIP_ACTION) != Some("remove");
+    let (verb, prep, op) = if add {
+        ("Excluded", "from", "add")
+    } else {
+        ("Re-included", "in", "remove")
+    };
+
+    let picked = vals.select_values(FIELD_SKIP_CHANNELS);
+    if picked.is_empty() {
+        return Err("Please pick at least one channel or category.".into());
+    }
+    let (mut changed, mut unchanged, mut failed, mut not_found) = (0usize, 0usize, 0usize, 0usize);
+    for raw in picked {
+        let Ok(id) = parse_snowflake(raw) else {
+            not_found += 1;
+            continue;
+        };
+        let raw_id = id.get();
+        let known = ctx.cache().guild(guild_id).and_then(|g| {
+            let channel = g.viewable_channels.get(&ChannelId::new(raw_id))?;
+            Some((channel.base.kind, channel.base.name.to_string()))
+        });
+        // Discord sends the details of picked channels along with the form.
+        let known = known.or_else(|| {
+            let channels = &modal.data.resolved.channels;
+            let base = channels.get(&GenericChannelId::new(raw_id))?.base();
+            let name = base.name.as_ref().map(ToString::to_string);
+            Some((base.kind, name.unwrap_or_else(|| raw_id.to_string())))
+        });
+        let Some((target, kind_label, name)) = known.and_then(|(kind, name)| {
+            classify_exclusion_kind(kind).map(|(target, label)| (target, label, name))
+        }) else {
+            not_found += 1;
+            continue;
+        };
+        match db::settings::mutate_sam_exclusion(&state.pool, guild_id.get(), target, raw_id, add)
+            .await
+        {
+            Ok(res) if res.changed => changed += 1,
+            Ok(_) => {
+                unchanged += 1;
+                continue;
+            }
+            Err(err) => {
+                warn!(
+                    guild_id = guild_id.get(),
+                    target_id = raw_id,
+                    add,
+                    error = %err,
+                    "Failed mutating SAM skip list from modal"
+                );
+                failed += 1;
+                continue;
+            }
+        }
+        state.invalidate_guild_config(guild_id.get());
+        if add && matches!(target, SamExclusionTarget::Channel) {
+            let _ = db::sam::delete_channel_report(&state.pool, guild_id.get(), raw_id).await;
+        }
+        let _ = db::moderation::record_action(
+            &state.pool,
+            guild_id.get(),
+            "config_updated",
+            None,
+            Some(raw_id),
+            actor.user.id.get(),
+            &format!("{verb} {kind_label} #{name} ({raw_id}) {prep} SAM checks"),
+        )
+        .await;
+        let _ = db::admin_audit::record(
+            &state.pool,
+            audit_entry_for_user(
+                &actor.user,
+                guild_id.get(),
+                AuditCategory::Config,
+                "config.sam_exclusion_updated",
+                format!("{verb} {kind_label} #{name} {prep} SAM checks"),
+            )
+            .target(
+                AuditTargetType::Channel,
+                raw_id.to_string(),
+                format!("#{name}"),
+            )
+            .details(serde_json::json!({
+                "op": op,
+                "kind": kind_label,
+                "channel_id": raw_id.to_string(),
+            })),
+        )
+        .await;
+    }
+
+    let items = |count: usize| format!("**{count}** {}", if count == 1 { "item" } else { "items" });
+    let mut lines = Vec::new();
+    if changed > 0 && add {
+        lines.push(format!(
+            "✅ Added {} to the SAM skip list. Run `/sam-update` if you excluded categories.",
+            items(changed)
+        ));
+    } else if changed > 0 {
+        lines.push(format!(
+            "✅ Removed {} from the SAM skip list. Run `/sam-update` to include them again.",
+            items(changed)
+        ));
+    }
+    if unchanged > 0 {
+        let state = if add { "already on" } else { "not on" };
+        lines.push(format!("ℹ️ Skipped {} {state} the list.", items(unchanged)));
+    }
+    if not_found > 0 {
+        lines.push(format!(
+            "⚠️ Couldn't find {} in this server. Use `/sam-exclude remove` for deleted ones.",
+            items(not_found)
+        ));
+    }
+    if failed > 0 {
+        lines.push(format!(
+            "❌ Couldn't save {} right now. Please try again in a moment.",
+            items(failed)
+        ));
+    }
+    let reply = lines.join("\n");
+    if failed + not_found > 0 {
+        Err(reply)
+    } else {
+        Ok(reply)
+    }
 }
 
 /// List channels and categories SAM is currently skipping.
@@ -618,32 +747,13 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
         .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
         .stream();
 
-    let mut seq = 0u32;
-    let mut pending_modal: Option<PendingModal<'_>> = None;
-    let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(SKIP_LIST_IDLE_SECS);
+    let mut open_list = OpenList::new(ctx, SKIP_LIST_IDLE);
     let mut revoked = false;
 
     loop {
-        let event = match pending_modal.as_mut() {
-            Some(pm) => tokio::select! {
-                _ = state.shutdown.cancelled() => SkipLoopEvent::Stop,
-                _ = tokio::time::sleep_until(idle_deadline) => SkipLoopEvent::Stop,
-                c = comp_stream.next() => c.map_or(SkipLoopEvent::Stop, SkipLoopEvent::Component),
-                m = pm.next() => m.map_or(SkipLoopEvent::ModalExpired, SkipLoopEvent::Modal),
-            },
-            None => tokio::select! {
-                _ = state.shutdown.cancelled() => SkipLoopEvent::Stop,
-                res = tokio::time::timeout_at(idle_deadline, comp_stream.next()) => match res {
-                    Ok(Some(c)) => SkipLoopEvent::Component(c),
-                    _ => SkipLoopEvent::Stop,
-                },
-            },
-        };
-
-        match event {
-            SkipLoopEvent::Stop => break,
-            SkipLoopEvent::ModalExpired => pending_modal = None,
-            SkipLoopEvent::Component(comp) => {
+        match open_list.next(&mut comp_stream).await {
+            ListEvent::Stop => break,
+            ListEvent::Click(comp) => {
                 if comp.user.id != caller_id {
                     spawn_ephemeral_click_notice(
                         ctx.serenity_context().http.clone(),
@@ -668,8 +778,7 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
                     break;
                 }
 
-                idle_deadline =
-                    tokio::time::Instant::now() + Duration::from_secs(SKIP_LIST_IDLE_SECS);
+                open_list.keep_open();
                 if comp.data.custom_id.as_str() == remove_sel_id {
                     let selected = match &comp.data.kind {
                         ComponentInteractionDataKind::StringSelect { values } => {
@@ -773,194 +882,16 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
                     continue;
                 }
 
-                seq = seq.wrapping_add(1);
-                let modal_id = format!("sam_skip_modal_{inv_id}_{seq}");
-                pending_modal = PendingModal::open(
-                    ctx,
-                    &comp,
-                    &modal_id,
-                    build_skip_list_modal(&modal_id),
-                    (),
-                    SKIP_MODAL_WAIT_SECS,
-                )
-                .await;
+                open_from_list(ctx.http(), &comp, build_skip_list_modal(&open_list)).await;
             }
-            SkipLoopEvent::Modal(modal_sub) => {
-                pending_modal = None;
-                if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
-                    continue;
-                }
-                let live_actor =
-                    resolve_live_member(ctx, guild_id, caller_id, modal_sub.member.as_deref())
-                        .await;
-                let Some(actor) = live_actor
-                    .filter(|m| member_is_admin_or_owner(ctx.cache(), guild_id, m, &state))
-                    .filter(|_| modal_sub.guild_id == Some(guild_id))
-                else {
-                    reply_modal_ephemeral(
-                        ctx.http(),
-                        &modal_sub,
-                        "Your admin permissions changed, so nothing was updated.",
-                    )
-                    .await;
+            ListEvent::FormDone { .. } => {
+                let still_admin = resolve_live_member(ctx, guild_id, caller_id, None)
+                    .await
+                    .is_some_and(|m| member_is_admin_or_owner(ctx.cache(), guild_id, &m, &state));
+                if !still_admin {
                     revoked = true;
                     break;
-                };
-                idle_deadline =
-                    tokio::time::Instant::now() + Duration::from_secs(SKIP_LIST_IDLE_SECS);
-
-                let vals = ModalValues::extract(&modal_sub.data.components);
-                let add = vals.radio(FIELD_SKIP_ACTION) != Some("remove");
-                let selected_ids: Vec<u64> = vals
-                    .select_values(FIELD_SKIP_CHANNELS)
-                    .iter()
-                    .filter_map(|s| s.parse::<u64>().ok())
-                    .collect();
-
-                let mut changed = 0usize;
-                let mut failed = 0usize;
-                let mut skipped_uncached = 0usize;
-                for raw_id in &selected_ids {
-                    let classified = ctx
-                        .cache()
-                        .guild(guild_id)
-                        .and_then(|g| {
-                            g.viewable_channels
-                                .iter()
-                                .find(|c| c.id.get() == *raw_id)
-                                .and_then(|c| {
-                                    classify_exclusion_target(c)
-                                        .map(|(t, lbl)| (t, lbl, c.base.name.to_string()))
-                                })
-                        })
-                        .or_else(|| {
-                            modal_sub
-                                .data
-                                .resolved
-                                .channels
-                                .get(&GenericChannelId::new(*raw_id))
-                                .and_then(|ch| {
-                                    let base = ch.base();
-                                    classify_exclusion_kind(base.kind).map(|(t, lbl)| {
-                                        let name = base
-                                            .name
-                                            .as_deref()
-                                            .map(ToString::to_string)
-                                            .unwrap_or_else(|| raw_id.to_string());
-                                        (t, lbl, name)
-                                    })
-                                })
-                        });
-                    let Some((target, kind_label, name)) = classified else {
-                        skipped_uncached += 1;
-                        continue;
-                    };
-                    match db::settings::mutate_sam_exclusion(
-                        &state.pool,
-                        guild_id.get(),
-                        target,
-                        *raw_id,
-                        add,
-                    )
-                    .await
-                    {
-                        Ok(res) if res.changed => {
-                            changed += 1;
-                            state.invalidate_guild_config(guild_id.get());
-                            if add && matches!(target, SamExclusionTarget::Channel) {
-                                let _ = db::sam::delete_channel_report(
-                                    &state.pool,
-                                    guild_id.get(),
-                                    *raw_id,
-                                )
-                                .await;
-                            }
-                            let verb = if add { "Excluded" } else { "Re-included" };
-                            let prep = if add { "from" } else { "in" };
-                            let _ = db::moderation::record_action(
-                                &state.pool,
-                                guild_id.get(),
-                                "config_updated",
-                                None,
-                                Some(*raw_id),
-                                actor.user.id.get(),
-                                &format!(
-                                    "{verb} {kind_label} #{name} ({raw_id}) {prep} SAM checks"
-                                ),
-                            )
-                            .await;
-                            let _ = db::admin_audit::record(
-                                &state.pool,
-                                audit_entry_for_user(
-                                    &actor.user,
-                                    guild_id.get(),
-                                    AuditCategory::Config,
-                                    "config.sam_exclusion_updated",
-                                    format!("{verb} {kind_label} #{name} {prep} SAM checks"),
-                                )
-                                .target(
-                                    AuditTargetType::Channel,
-                                    raw_id.to_string(),
-                                    format!("#{name}"),
-                                )
-                                .details(serde_json::json!({
-                                    "op": if add { "add" } else { "remove" },
-                                    "kind": kind_label,
-                                    "channel_id": raw_id.to_string(),
-                                })),
-                            )
-                            .await;
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            warn!(
-                                guild_id = guild_id.get(),
-                                target_id = *raw_id,
-                                add,
-                                error = %err,
-                                "Failed mutating SAM skip list from modal"
-                            );
-                            failed += 1;
-                        }
-                    }
                 }
-
-                let uncached_note = if skipped_uncached > 0 {
-                    format!(
-                        " ({skipped_uncached} couldn't be resolved from cache — use `/sam-exclude remove` for deleted items.)"
-                    )
-                } else {
-                    String::new()
-                };
-                let reply = if changed == 0 && failed > 0 {
-                    "❌ Couldn't update the SAM skip list right now. Please try again in a moment."
-                        .to_string()
-                } else if changed == 0 {
-                    if add {
-                        format!(
-                            "ℹ️ Everything you picked is already on the skip list.{uncached_note}"
-                        )
-                    } else {
-                        format!("ℹ️ None of those were on the skip list.{uncached_note}")
-                    }
-                } else {
-                    let item_word = if changed == 1 { "item" } else { "items" };
-                    let fail_note = if failed > 0 {
-                        format!(" ({failed} couldn't be saved.)")
-                    } else {
-                        String::new()
-                    };
-                    if add {
-                        format!(
-                            "✅ Added **{changed}** {item_word} to the SAM skip list and refreshed the list above.{fail_note}{uncached_note} Run `/sam-update` if you excluded categories."
-                        )
-                    } else {
-                        format!(
-                            "✅ Removed **{changed}** {item_word} from the SAM skip list and refreshed the list above.{fail_note}{uncached_note} Run `/sam-update` to include them again."
-                        )
-                    }
-                };
-                reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
                 if let Ok(updated) =
                     render_skip_list_card(ctx, guild_id, Some(&manage_id), Some(&remove_sel_id))
                         .await

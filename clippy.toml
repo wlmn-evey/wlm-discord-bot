@@ -1,0 +1,14 @@
+# People can take a long time over a Discord form (a modal), and the bot may restart meanwhile.
+# Everything below waits for the form in memory, so it loses what they typed. Use
+# `crate::bot::forms` instead, which handles a form whenever it arrives.
+disallowed-types = [
+    { path = "serenity::collector::ModalInteractionCollector", reason = "forms are lost when the wait ends; use `crate::bot::forms`" },
+    { path = "serenity::collector::CollectModalInteractions", reason = "forms are lost when the wait ends; use `crate::bot::forms`" },
+    { path = "serenity::collector::CreateQuickModal", reason = "forms are lost when the wait ends; use `crate::bot::forms`" },
+]
+disallowed-methods = [
+    { path = "poise::modal::execute_modal", reason = "forms are lost when the wait ends; use `crate::bot::forms`" },
+    { path = "poise::modal::execute_modal_on_component_interaction", reason = "forms are lost when the wait ends; use `crate::bot::forms`" },
+    { path = "poise::modal::Modal::execute", reason = "forms are lost when the wait ends; use `crate::bot::forms`" },
+    { path = "poise::modal::Modal::execute_with_defaults", reason = "forms are lost when the wait ends; use `crate::bot::forms`" },
+]

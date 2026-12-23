@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use poise::serenity_prelude as serenity;
-use serenity::{GenericChannelId, UserId};
+use serenity::{GenericChannelId, GuildId, User, UserId};
 
 use crate::bot::BotContext;
 use crate::state::AppState;
@@ -71,5 +71,19 @@ impl<'a> ActionCtx<'a> {
 
     pub fn bot_id(self) -> UserId {
         self.cache.current_user().id
+    }
+
+    /// Looks someone up by their ID, whether or not they are still in the server.
+    pub async fn find_user(self, guild_id: GuildId, user_id: UserId) -> Option<User> {
+        let member = self.cache.guild(guild_id).and_then(|guild| {
+            guild
+                .members
+                .get(&user_id)
+                .map(|member| member.user.clone())
+        });
+        match member {
+            Some(user) => Some(user),
+            None => self.http.get_user(user_id).await.ok(),
+        }
     }
 }

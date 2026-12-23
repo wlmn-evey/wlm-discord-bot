@@ -1,20 +1,18 @@
 use chrono::{Duration as ChronoDuration, Utc};
 use poise::serenity_prelude as serenity;
 use serenity::{
-    Color, CreateModal, CreateRadioGroupOption, EditMember, GuildId, InputTextStyle, Member,
-    ModalInteraction, Timestamp, User,
+    Color, CreateModal, CreateRadioGroupOption, EditMember, InputTextStyle, Timestamp, User, UserId,
 };
 use tracing::error;
 
-use crate::bot::action::ActionCtx;
 use crate::bot::audit_entry_for_user;
-use crate::bot::ui::{ModalValues, modal_checkbox, modal_note, modal_radio, modal_text_input};
+use crate::bot::forms::{Form, FormResult, OpenList, Submission};
+use crate::bot::ui::{modal_checkbox, modal_note, modal_radio, modal_text_input};
 use crate::db;
 use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::normalize_reason;
 
 use super::auth::{check_hierarchy_for_actor, member_can_timeout};
-use super::dossier_actions::{ModalActionOutcome, reply_modal};
 use super::mod_log::{ModLogCard, resolve_dm_privacy_url, send_mod_log_v2, send_timeout_dm_v2};
 
 const FIELD_TIMEOUT_DUR: &str = "dossier_timeout_dur";
@@ -69,17 +67,17 @@ fn format_timeout_seconds_human(total_secs: i64) -> String {
     }
 }
 
-pub(super) fn build_dossier_timeout_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
-    build_timeout_modal_with_defaults(modal_id, user, None, None, true)
+pub(super) fn build_timeout_modal(list: Option<&OpenList>, user: &User) -> CreateModal<'static> {
+    build_timeout_modal_with_defaults(list, user, None, None, true)
 }
 
-pub(super) fn build_timeout_modal_with_defaults<'a>(
-    modal_id: &'a str,
+pub(super) fn build_timeout_modal_with_defaults(
+    list: Option<&OpenList>,
     user: &User,
     custom_duration: Option<(i64, String)>,
     default_reason: Option<&str>,
     default_dm: bool,
-) -> CreateModal<'a> {
+) -> CreateModal<'static> {
     let mut reason_opt = default_reason.map(|s| s.to_string());
     if let Some(ref mut s) = reason_opt
         && s.chars().count() > 450
@@ -105,7 +103,7 @@ pub(super) fn build_timeout_modal_with_defaults<'a>(
             .push(CreateRadioGroupOption::new(label, val).default_selection(selected_secs == secs));
     }
 
-    CreateModal::new(modal_id, "Timeout Member").components(vec![
+    CreateModal::new(Form::Timeout { user: user.id }.id(list), "Timeout Member").components(vec![
         modal_note(format!(
             "Timing out **{}** (`{}`).",
             user.display_name(),
@@ -137,54 +135,24 @@ pub(super) fn build_timeout_modal_with_defaults<'a>(
     ])
 }
 
-pub(super) async fn process_dossier_timeout_modal(
-    ctx: ActionCtx<'_>,
-    guild_id: GuildId,
-    user: &User,
-    live_actor: &Member,
-    modal_sub: &ModalInteraction,
-    from_dossier: bool,
-) -> ModalActionOutcome {
-    if !member_can_timeout(ctx.cache(), guild_id, live_actor) {
-        reply_modal(
-            ctx.http(),
-            modal_sub,
-            "You no longer have Moderate Members permission.",
-        )
-        .await;
-        return ModalActionOutcome::NoRefresh;
+/// Times someone out as filled in on the Timeout Member form.
+pub(crate) async fn submit_timeout(form: Submission<'_>, user_id: UserId) -> FormResult {
+    let Submission {
+        ctx,
+        guild_id,
+        actor,
+        ..
+    } = form;
+    if !member_can_timeout(ctx.cache(), guild_id, actor) {
+        return Err("You no longer have Moderate Members permission.".into());
     }
-    if user.bot() || user.id == live_actor.user.id {
-        reply_modal(
-            ctx.http(),
-            modal_sub,
-            "You can't time out yourself or a bot.",
-        )
-        .await;
-        return ModalActionOutcome::NoRefresh;
+    let member = ctx.live_member(guild_id, user_id).await?;
+    if member.user.bot() || member.user.id == actor.user.id {
+        return Err("You can't time out yourself or a bot.".into());
     }
+    check_hierarchy_for_actor(ctx.cache(), ctx.bot_id(), guild_id, actor, &member)?;
 
-    let Ok(member) = guild_id.member(ctx.http(), user.id).await else {
-        reply_modal(
-            ctx.http(),
-            modal_sub,
-            "That person isn't in the server anymore.",
-        )
-        .await;
-        return ModalActionOutcome::NoRefresh;
-    };
-    if member.user.bot() {
-        reply_modal(ctx.http(), modal_sub, "You can't time out a bot.").await;
-        return ModalActionOutcome::NoRefresh;
-    }
-    if let Err(msg) =
-        check_hierarchy_for_actor(ctx.cache(), ctx.bot_id(), guild_id, live_actor, &member)
-    {
-        reply_modal(ctx.http(), modal_sub, msg).await;
-        return ModalActionOutcome::NoRefresh;
-    }
-
-    let vals = ModalValues::extract(&modal_sub.data.components);
+    let vals = form.values();
     const MAX_TIMEOUT_SECS: i64 = 28 * 86_400 - 30;
     let total_secs = vals
         .radio(FIELD_TIMEOUT_DUR)
@@ -194,28 +162,19 @@ pub(super) async fn process_dossier_timeout_modal(
     let human_dur = format_timeout_seconds_human(total_secs);
     let should_dm = vals.checkbox(FIELD_TIMEOUT_DM).unwrap_or(true);
     let Some(raw_reason) = vals.text(FIELD_TIMEOUT_REASON) else {
-        reply_modal(
-            ctx.http(),
-            modal_sub,
-            "Please enter a reason for the timeout.",
-        )
-        .await;
-        return ModalActionOutcome::NoRefresh;
+        return Err("Please enter a reason for the timeout.".into());
     };
     let safe_reason = normalize_reason(raw_reason, 450);
 
     let until_unix = (Utc::now() + ChronoDuration::seconds(total_secs)).timestamp();
     let Ok(until_ts) = Timestamp::from_unix_timestamp(until_unix) else {
-        reply_modal(
-            ctx.http(),
-            modal_sub,
-            "Something went wrong calculating that timeout length. Try a different duration.",
-        )
-        .await;
-        return ModalActionOutcome::NoRefresh;
+        return Err(
+            "Something went wrong calculating that timeout length. Try a different duration."
+                .into(),
+        );
     };
 
-    let updated_member = match guild_id
+    if let Err(err) = guild_id
         .edit_member(
             ctx.http(),
             member.user.id,
@@ -225,18 +184,12 @@ pub(super) async fn process_dossier_timeout_modal(
         )
         .await
     {
-        Ok(m) => m,
-        Err(err) => {
-            error!(user_id = member.user.id.get(), error = %err, "Failed to apply dossier timeout");
-            reply_modal(
-                ctx.http(),
-                modal_sub,
-                "Couldn't time them out. Make sure I have Moderate Members permission and a higher role.",
-            )
-            .await;
-            return ModalActionOutcome::NoRefresh;
-        }
-    };
+        error!(user_id = member.user.id.get(), error = %err, "Failed to time out member");
+        return Err(
+            "Couldn't time them out. Make sure I have Moderate Members permission and a higher role."
+                .into(),
+        );
+    }
 
     let duration_minutes = ((total_secs + 59) / 60).max(1);
     let case_id = match db::moderation::record_case(
@@ -245,7 +198,7 @@ pub(super) async fn process_dossier_timeout_modal(
         "timeout",
         Some(member.user.id.get()),
         Some(ctx.channel_id().get()),
-        live_actor.user.id.get(),
+        actor.user.id.get(),
         &format!("{human_dur}: {safe_reason}"),
         "conduct",
         db::moderation::default_severity_weight("timeout"),
@@ -259,7 +212,7 @@ pub(super) async fn process_dossier_timeout_modal(
                 guild_id = guild_id.get(),
                 user_id = member.user.id.get(),
                 error = %err,
-                "Failed to record dossier timeout case in moderation_logs"
+                "Failed to record timeout case in moderation_logs"
             );
             None
         }
@@ -267,7 +220,7 @@ pub(super) async fn process_dossier_timeout_modal(
     let _ = db::admin_audit::record(
         &ctx.data().pool,
         audit_entry_for_user(
-            &live_actor.user,
+            &actor.user,
             guild_id.get(),
             AuditCategory::Moderation,
             "moderation.member_timed_out",
@@ -316,30 +269,19 @@ pub(super) async fn process_dossier_timeout_modal(
     let log_card = log_card
         .field("Member", format!("<@{}>", member.user.id.get()))
         .field("Duration", format!("{human_dur} (ends <t:{until_unix}:R>)"))
-        .field("Moderator", format!("<@{}>", live_actor.user.id.get()))
+        .field("Moderator", format!("<@{}>", actor.user.id.get()))
         .field("DM Notice", dm_status)
         .block("Reason", &safe_reason);
     send_mod_log_v2(ctx.http(), ctx.data(), guild_id, log_card).await;
 
-    let tail = if from_dossier {
-        " Dossier refreshed."
-    } else {
-        ""
-    };
-    reply_modal(
-        ctx.http(),
-        modal_sub,
-        format!(
-            "🔇 Timed out **{}** for **{human_dur}** (ends <t:{until_unix}:R>) · {dm_status}.{tail}",
-            member.display_name()
-        ),
-    )
-    .await;
-    ModalActionOutcome::Refreshed(Some(Box::new(updated_member)))
+    Ok(format!(
+        "🔇 Timed out **{}** for **{human_dur}** (ends <t:{until_unix}:R>) · {dm_status}.",
+        member.display_name()
+    ))
 }
 
-pub(super) fn build_dossier_untimeout_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
-    CreateModal::new(modal_id, "Lift Timeout").components(vec![
+pub(super) fn build_untimeout_modal(list: Option<&OpenList>, user: &User) -> CreateModal<'static> {
+    CreateModal::new(Form::Untimeout { user: user.id }.id(list), "Lift Timeout").components(vec![
         modal_note(format!(
             "Ending the active timeout for **{}** (`{}`) early.",
             user.display_name(),
@@ -358,57 +300,36 @@ pub(super) fn build_dossier_untimeout_modal<'a>(modal_id: &'a str, user: &User) 
     ])
 }
 
-pub(super) async fn process_dossier_untimeout_modal(
-    ctx: ActionCtx<'_>,
-    guild_id: GuildId,
-    user: &User,
-    live_actor: &Member,
-    modal_sub: &ModalInteraction,
-) -> ModalActionOutcome {
-    if !member_can_timeout(ctx.cache(), guild_id, live_actor) {
-        reply_modal(
-            ctx.http(),
-            modal_sub,
-            "You no longer have Moderate Members permission.",
-        )
-        .await;
-        return ModalActionOutcome::NoRefresh;
+/// Ends someone's timeout early, with the reason from the Lift Timeout form if there is one.
+pub(crate) async fn submit_untimeout(form: Submission<'_>, user_id: UserId) -> FormResult {
+    let Submission {
+        ctx,
+        guild_id,
+        actor,
+        ..
+    } = form;
+    if !member_can_timeout(ctx.cache(), guild_id, actor) {
+        return Err("You no longer have Moderate Members permission.".into());
     }
-    let Ok(member) = guild_id.member(ctx.http(), user.id).await else {
-        reply_modal(
-            ctx.http(),
-            modal_sub,
-            "That person isn't in the server anymore.",
-        )
-        .await;
-        return ModalActionOutcome::NoRefresh;
-    };
-    if let Err(msg) =
-        check_hierarchy_for_actor(ctx.cache(), ctx.bot_id(), guild_id, live_actor, &member)
-    {
-        reply_modal(ctx.http(), modal_sub, msg).await;
-        return ModalActionOutcome::NoRefresh;
-    }
+    let member = ctx.live_member(guild_id, user_id).await?;
+    check_hierarchy_for_actor(ctx.cache(), ctx.bot_id(), guild_id, actor, &member)?;
     let is_timed_out = member
         .communication_disabled_until
         .is_some_and(|ts| ts.unix_timestamp() > Utc::now().timestamp());
     if !is_timed_out {
-        reply_modal(
-            ctx.http(),
-            modal_sub,
-            format!("ℹ️ **{}** isn't timed out anymore.", member.display_name()),
-        )
-        .await;
-        return ModalActionOutcome::Refreshed(Some(Box::new(member)));
+        return Err(format!(
+            "ℹ️ **{}** isn't timed out anymore.",
+            member.display_name()
+        ));
     }
 
-    let vals = ModalValues::extract(&modal_sub.data.components);
-    let safe_reason = vals
+    let safe_reason = form
+        .values()
         .text(FIELD_UNTIMEOUT_REASON)
         .map(|r| normalize_reason(r, 450))
         .unwrap_or_else(|| "Timeout lifted early".to_string());
 
-    let updated_member = match guild_id
+    if let Err(err) = guild_id
         .edit_member(
             ctx.http(),
             member.user.id,
@@ -418,18 +339,12 @@ pub(super) async fn process_dossier_untimeout_modal(
         )
         .await
     {
-        Ok(m) => m,
-        Err(err) => {
-            error!(user_id = member.user.id.get(), error = %err, "Failed to lift dossier timeout");
-            reply_modal(
-                ctx.http(),
-                modal_sub,
-                "Couldn't remove their timeout. Make sure I have Moderate Members permission and a higher role.",
-            )
-            .await;
-            return ModalActionOutcome::NoRefresh;
-        }
-    };
+        error!(user_id = member.user.id.get(), error = %err, "Failed to lift timeout");
+        return Err(
+            "Couldn't remove their timeout. Make sure I have Moderate Members permission and a higher role."
+                .into(),
+        );
+    }
 
     let _ = db::moderation::record_action(
         &ctx.data().pool,
@@ -437,14 +352,14 @@ pub(super) async fn process_dossier_untimeout_modal(
         "untimeout",
         Some(member.user.id.get()),
         Some(ctx.channel_id().get()),
-        live_actor.user.id.get(),
+        actor.user.id.get(),
         &safe_reason,
     )
     .await;
     let _ = db::admin_audit::record(
         &ctx.data().pool,
         audit_entry_for_user(
-            &live_actor.user,
+            &actor.user,
             guild_id.get(),
             AuditCategory::Moderation,
             "moderation.member_untimed_out",
@@ -457,18 +372,12 @@ pub(super) async fn process_dossier_untimeout_modal(
 
     let log_card = ModLogCard::new("🔊 Member Timeout Lifted", Color::DARK_GREEN)
         .field("Member", format!("<@{}>", member.user.id.get()))
-        .field("Moderator", format!("<@{}>", live_actor.user.id.get()))
+        .field("Moderator", format!("<@{}>", actor.user.id.get()))
         .block("Reason", &safe_reason);
     send_mod_log_v2(ctx.http(), ctx.data(), guild_id, log_card).await;
 
-    reply_modal(
-        ctx.http(),
-        modal_sub,
-        format!(
-            "🔊 Removed timeout from **{}**. Dossier refreshed.",
-            member.display_name()
-        ),
-    )
-    .await;
-    ModalActionOutcome::Refreshed(Some(Box::new(updated_member)))
+    Ok(format!(
+        "🔊 Removed timeout from **{}**.",
+        member.display_name()
+    ))
 }

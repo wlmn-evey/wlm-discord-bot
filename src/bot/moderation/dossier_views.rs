@@ -1,14 +1,15 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    Color, CreateContainerComponent, CreateModal, GuildId, InputTextStyle, Member,
-    ModalInteraction, RoleId, User,
+    Color, CreateContainerComponent, CreateModal, GuildId, InputTextStyle, Member, RoleId, User,
+    UserId,
 };
 use tracing::error;
 
 use crate::bot::action::ActionCtx;
 use crate::bot::approval::{ApprovalOutcome, approve_member_with_handle};
+use crate::bot::forms::{Form, FormResult, OpenList, Submission};
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
-use crate::bot::ui::{ModalValues, divider, modal_note, modal_text_input, safe_v2_text, text};
+use crate::bot::ui::{divider, modal_note, modal_text_input, safe_v2_text, text};
 use crate::bot::welcome_wagon::{
     GraduationInFlightGuard, verify_discord_welcome_wagon_target_authority,
 };
@@ -18,6 +19,8 @@ use crate::db::admin_audit::AuditCategory;
 use crate::db::moderation::ModerationLogFilter;
 use crate::db::warnings::{WarningFilter, WarningRow};
 use crate::serde_snowflake::{format_discord_timestamp, tail_chars, truncate_chars};
+
+use super::notes::resolve_target_identity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DossierTab {
@@ -378,8 +381,11 @@ pub(super) async fn handle_dossier_approve(
     if !gcfg.approval_ready() {
         return "The server's approval roles aren't configured yet.".into();
     }
-    let Ok(member) = guild_id.member(ctx.http(), user.id).await else {
-        return "That person isn't in the server anymore.".into();
+    let state = ctx.data();
+    let action_ctx = ActionCtx::from_command(ctx, &state);
+    let member = match action_ctx.live_member(guild_id, user.id).await {
+        Ok(member) => member,
+        Err(why) => return why.into(),
     };
     match approve_member_with_handle(
         ctx.http(),
@@ -441,8 +447,11 @@ pub(super) async fn handle_dossier_graduate(
     else {
         return "Welcome Wagon isn't enabled or fully configured yet.".into();
     };
-    let Ok(member) = guild_id.member(ctx.http(), user.id).await else {
-        return "That person isn't in the server anymore.".into();
+    let state = ctx.data();
+    let action_ctx = ActionCtx::from_command(ctx, &state);
+    let member = match action_ctx.live_member(guild_id, user.id).await {
+        Ok(member) => member,
+        Err(why) => return why.into(),
     };
     let role_id = RoleId::new(nit_id);
     if let Err(msg) = verify_discord_welcome_wagon_target_authority(
@@ -538,8 +547,9 @@ pub(super) async fn handle_dossier_graduate(
     )
 }
 
-pub(crate) fn build_note_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
-    CreateModal::new(modal_id, "Add Staff Note").components(vec![
+pub(crate) fn build_note_modal(list: Option<&OpenList>, user: &User) -> CreateModal<'static> {
+    let id = Form::Note { user: user.id }.id(list);
+    CreateModal::new(id, "Add Staff Note").components(vec![
         modal_note(format!(
             "Private note for **{}** (`{}`).",
             user.display_name(),
@@ -558,40 +568,42 @@ pub(crate) fn build_note_modal<'a>(modal_id: &'a str, user: &User) -> CreateModa
     ])
 }
 
-pub(crate) async fn save_note_from_modal(
-    ctx: ActionCtx<'_>,
-    guild_id: GuildId,
-    user: &User,
-    live_actor: &Member,
-    modal_sub: &ModalInteraction,
-) -> Result<i64, String> {
-    if let Err(msg) = super::auth::can_actor_manage_staff_notes_for(
+/// Saves the note typed in the Add Staff Note form.
+pub(crate) async fn submit_note(form: Submission<'_>, user_id: UserId) -> FormResult {
+    let Submission {
+        ctx,
+        guild_id,
+        actor,
+        ..
+    } = form;
+    super::auth::can_actor_manage_staff_notes_for(
         ctx.cache(),
         guild_id,
-        live_actor,
-        user.id,
+        actor,
+        user_id,
         ctx.data(),
-    ) {
-        return Err(msg.to_string());
-    }
-    let vals = ModalValues::extract(&modal_sub.data.components);
-    let Some(raw) = vals.text(FIELD_NOTE_BODY) else {
+    )?;
+    let values = form.values();
+    let Some(raw) = values.text(FIELD_NOTE_BODY) else {
         return Err("Please enter a note first.".into());
     };
+    let Some(user) = ctx.find_user(guild_id, user_id).await else {
+        return Err("Couldn't look that person up right now. Please try again.".into());
+    };
+    let (target_name, _) = resolve_target_identity(ctx.cache(), guild_id, &user);
     let safe_text = truncate_chars(raw, 450);
-    let author_name = live_actor.display_name().to_string();
 
     let inserted = db::notes::add_note(
         &ctx.data().pool,
         guild_id.get(),
-        user.id.get(),
-        live_actor.user.id.get(),
-        &author_name,
+        user_id.get(),
+        actor.user.id.get(),
+        actor.display_name(),
         &safe_text,
     )
     .await
     .map_err(|err| {
-        error!(user_id = user.id.get(), error = %err, "Failed to save staff note from modal");
+        error!(user_id = user_id.get(), error = %err, "Failed to save staff note");
         "Couldn't save that note right now. Please try again.".to_string()
     })?;
 
@@ -599,9 +611,9 @@ pub(crate) async fn save_note_from_modal(
         &ctx.data().pool,
         guild_id.get(),
         "note",
-        Some(user.id.get()),
+        Some(user_id.get()),
         None,
-        live_actor.user.id.get(),
+        actor.user.id.get(),
         &format!("Staff note #{} added", inserted.id),
     )
     .await;
@@ -609,20 +621,19 @@ pub(crate) async fn save_note_from_modal(
     let _ = db::admin_audit::record(
         &ctx.data().pool,
         audit_entry_for_user(
-            &live_actor.user,
+            &actor.user,
             guild_id.get(),
             AuditCategory::Moderation,
             "moderation.note_added",
-            format!(
-                "Added staff note #{} to {}",
-                inserted.id,
-                user.display_name()
-            ),
+            format!("Added staff note #{} to {target_name}", inserted.id),
         )
-        .target_member(user.id.get(), user.display_name())
+        .target_member(user_id.get(), &target_name)
         .details(serde_json::json!({ "note_id": inserted.id })),
     )
     .await;
 
-    Ok(inserted.id)
+    Ok(format!(
+        "📝 Added staff note **#{}** to **{target_name}**.",
+        inserted.id
+    ))
 }

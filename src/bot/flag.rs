@@ -8,18 +8,18 @@ use poise::serenity_prelude as serenity;
 use serenity::{
     ChannelId, ChannelType, Color, CreateAllowedMentions, CreateButton, CreateComponent,
     CreateModal, CreateTextDisplay, EditMessage, GenericChannelId, GuildId, GuildMemberFlags,
-    InputTextStyle, Member, MessageFlags, ModalInteraction, Permissions, RoleId, UserId,
+    InputTextStyle, Member, MessageFlags, Permissions, RoleId, ThreadId, UserId,
 };
 use tracing::{error, warn};
 
 use crate::bot::action::ActionCtx;
-use crate::bot::moderation::{
-    ModLogCard, member_is_staff_moderator, resolve_item_button, resolve_live_member,
-};
+use crate::bot::forms::{Form, FormResult, Submission, open_from_command};
+use crate::bot::lookup::{NoPlace, Place};
+use crate::bot::moderation::{ModLogCard, member_is_staff_moderator, resolve_item_button};
+use crate::bot::retry::is_not_found;
 use crate::bot::ui::{
-    ModalValues, button_row, container, defer_modal_ephemeral, divider, modal_checkbox, modal_note,
-    modal_text_input, open_command_modal, reply_modal_ephemeral, safe_v2_text, text,
-    v2_channel_message,
+    button_row, container, divider, modal_checkbox, modal_note, modal_text_input, safe_v2_text,
+    text, v2_channel_message,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
@@ -30,7 +30,6 @@ use crate::state::AppState;
 
 const FIELD_FLAG_REASON: &str = "flag_modal_reason";
 const FIELD_RED_PING: &str = "flag_modal_ping_roles";
-const FLAG_MODAL_WAIT_SECS: u64 = 120;
 
 /// Per-member cooldown between channel flags in the same server (immediate `/yellow` -> `/red`
 /// escalation always bypasses this cooldown). Staff moderators are exempt.
@@ -141,16 +140,22 @@ pub(crate) struct ChannelFlagAccessInput {
     pub can_send: bool,
     pub is_thread: bool,
     pub is_private_thread: bool,
-    pub is_current_channel: bool,
     pub thread_locked_or_archived: bool,
     pub can_manage_threads: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChannelFlagAccess {
+    Allowed,
+    /// It's a private thread, so being allowed in the channel around it isn't enough.
+    IfInThread,
+}
+
 pub(crate) fn evaluate_channel_flag_access(
     input: ChannelFlagAccessInput,
-) -> Result<(), &'static str> {
+) -> Result<ChannelFlagAccess, &'static str> {
     if input.is_owner_or_admin {
-        return Ok(());
+        return Ok(ChannelFlagAccess::Allowed);
     }
     if !input.can_view {
         return Err(if input.is_thread {
@@ -160,22 +165,22 @@ pub(crate) fn evaluate_channel_flag_access(
         });
     }
     if input.is_staff {
-        return Ok(());
+        return Ok(ChannelFlagAccess::Allowed);
     }
     if input.is_thread {
-        if input.is_private_thread && !input.is_current_channel && !input.can_manage_threads {
-            return Err("Run this command directly inside that private thread to flag it.");
-        }
         if input.thread_locked_or_archived && !input.can_manage_threads {
             return Err("That thread is locked or archived, so it can't be flagged right now.");
         }
         if !input.can_send {
             return Err("You can only flag threads where you have permission to chat.");
         }
+        if input.is_private_thread && !input.can_manage_threads {
+            return Ok(ChannelFlagAccess::IfInThread);
+        }
     } else if !input.can_send {
         return Err("You can only flag channels where you have permission to chat.");
     }
-    Ok(())
+    Ok(ChannelFlagAccess::Allowed)
 }
 
 pub(crate) fn check_flag_cooldown_window(
@@ -688,116 +693,103 @@ async fn check_member_can_flag_channel(
         is_waiting_room_channel,
     })?;
 
-    let is_current_channel = target == ctx.channel_id();
-
-    let eval_channel = |guild: &serenity::Guild, ch: &serenity::GuildChannel| {
-        if !matches!(
-            ch.base.kind,
-            ChannelType::Text | ChannelType::News | ChannelType::Voice
-        ) {
-            return Err("Pick a text channel, announcement channel, or thread.");
-        }
-        let perms = guild.user_permissions_in(ch, member);
-        evaluate_channel_flag_access(ChannelFlagAccessInput {
-            is_staff,
-            is_owner_or_admin: guild.owner_id == member.user.id || perms.administrator(),
-            can_view: perms.contains(Permissions::VIEW_CHANNEL),
-            can_send: perms.contains(Permissions::SEND_MESSAGES),
-            is_thread: false,
-            is_private_thread: false,
-            is_current_channel,
-            thread_locked_or_archived: false,
-            can_manage_threads: false,
-        })
-    };
-
-    let eval_thread = |guild: &serenity::Guild, th: &serenity::GuildThread| {
-        let Some(parent) = guild.viewable_channels.get(&th.parent_id) else {
-            return Err("Couldn't verify permissions on that thread's channel.");
-        };
-        let perms = guild.user_permissions_in(parent, member);
-        evaluate_channel_flag_access(ChannelFlagAccessInput {
-            is_staff,
-            is_owner_or_admin: guild.owner_id == member.user.id || perms.administrator(),
-            can_view: perms.contains(Permissions::VIEW_CHANNEL),
-            can_send: perms.contains(Permissions::SEND_MESSAGES_IN_THREADS),
-            is_thread: true,
-            is_private_thread: th.base.kind == ChannelType::PrivateThread,
-            is_current_channel,
-            thread_locked_or_archived: th.thread_metadata.locked() || th.thread_metadata.archived(),
-            can_manage_threads: perms.contains(Permissions::MANAGE_THREADS),
-        })
-    };
-
-    let cached_check = ctx.cache().guild(guild_id).and_then(|guild| {
-        if let Some(ch) = guild.viewable_channels.get(&ChannelId::new(target.get())) {
-            return Some(eval_channel(&guild, ch));
-        }
-        let th = guild.threads.iter().find(|t| t.id.get() == target.get())?;
-        Some(eval_thread(&guild, th))
-    });
-    if let Some(res) = cached_check {
-        return res;
-    }
-
-    match ctx.http().get_channel(target).await {
-        Ok(serenity::Channel::GuildViewable(ch)) if ch.base.guild_id == guild_id => ctx
-            .cache()
-            .guild(guild_id)
-            .map(|g| eval_channel(&g, &ch))
-            .unwrap_or(Err(
-                "Couldn't verify your permissions in that channel right now.",
-            )),
-        Ok(serenity::Channel::GuildThread(th)) if th.base.guild_id == guild_id => ctx
-            .cache()
-            .guild(guild_id)
-            .map(|g| eval_thread(&g, &th))
-            .unwrap_or(Err(
-                "Couldn't verify your permissions in that thread right now.",
-            )),
-        _ => Err(if is_staff {
-            "Pick a text channel or thread in this server that you can view."
-        } else {
-            "Pick a text channel or thread in this server where you can chat."
-        }),
-    }
-}
-
-struct ModalFlagSubmission {
-    modal_sub: ModalInteraction,
-    reason: String,
-    allow_role_ping: bool,
-    is_staff: bool,
-}
-
-async fn prompt_flag_modal(
-    ctx: BotContext<'_>,
-    guild_id: GuildId,
-    target_channel: GenericChannelId,
-    is_red: bool,
-    initial_is_staff: bool,
-) -> Result<Option<ModalFlagSubmission>, BotError> {
-    let modal_id = format!(
-        "flag_{}_modal_{}",
-        if is_red { "red" } else { "yellow" },
-        ctx.id()
+    let Place { channel, thread } =
+        ctx.find_place(guild_id, target)
+            .await
+            .map_err(|why| match why {
+                NoPlace::Unknown => "Couldn't verify your permissions in that channel right now.",
+                _ if is_staff => "Pick a text channel or thread in this server that you can view.",
+                _ => "Pick a text channel or thread in this server where you can chat.",
+            })?;
+    let is_text_channel = matches!(
+        channel.base.kind,
+        ChannelType::Text | ChannelType::News | ChannelType::Voice
     );
-    let title = if is_red {
-        "Raise Red Flag"
-    } else {
-        "Raise Yellow Flag"
+    if thread.is_none() && !is_text_channel {
+        return Err("Pick a text channel, announcement channel, or thread.");
+    }
+
+    let access = {
+        let guild = ctx
+            .cache()
+            .guild(guild_id)
+            .ok_or("Couldn't verify your permissions in that channel right now.")?;
+        let perms = guild.user_permissions_in(&channel, member);
+        evaluate_channel_flag_access(ChannelFlagAccessInput {
+            is_staff,
+            is_owner_or_admin: guild.owner_id == member.user.id || perms.administrator(),
+            can_view: perms.contains(Permissions::VIEW_CHANNEL),
+            can_send: perms.contains(if thread.is_some() {
+                Permissions::SEND_MESSAGES_IN_THREADS
+            } else {
+                Permissions::SEND_MESSAGES
+            }),
+            is_thread: thread.is_some(),
+            is_private_thread: thread
+                .as_ref()
+                .is_some_and(|t| t.base.kind == ChannelType::PrivateThread),
+            thread_locked_or_archived: thread
+                .as_ref()
+                .is_some_and(|t| t.thread_metadata.locked() || t.thread_metadata.archived()),
+            can_manage_threads: perms.contains(Permissions::MANAGE_THREADS),
+        })?
+    };
+    match (access, thread) {
+        (ChannelFlagAccess::IfInThread, Some(thread)) => {
+            check_member_is_in_thread(ctx, thread.id, member.user.id).await
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Only Discord knows who is in a private thread. It is asked once, because the command has to
+/// open its form within 3 seconds.
+async fn check_member_is_in_thread(
+    ctx: ActionCtx<'_>,
+    thread: ThreadId,
+    user_id: UserId,
+) -> Result<(), &'static str> {
+    match ctx
+        .http()
+        .get_thread_channel_member(thread, user_id, false)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(err) if is_not_found(&err) => {
+            Err("You're not in that private thread, so you can't flag it.")
+        }
+        Err(err) => {
+            warn!(thread_id = thread.get(), error = %err, "Failed to check who is in a thread");
+            Err("Couldn't check whether you're in that thread right now. Please try again.")
+        }
+    }
+}
+
+fn build_flag_modal(
+    kind: FlagType,
+    channel: GenericChannelId,
+    is_staff: bool,
+) -> CreateModal<'static> {
+    let (title, notice, placeholder) = match kind {
+        FlagType::Red => (
+            "Raise Red Flag",
+            format!(
+                "Posting an anonymous urgent stop notice in <#{channel}> and alerting moderators right away."
+            ),
+            "Optional: what's happening that needs moderators right away?",
+        ),
+        FlagType::Yellow => (
+            "Raise Yellow Flag",
+            format!(
+                "Posting an anonymous gentle reminder in <#{channel}> and alerting moderators."
+            ),
+            "Optional: what's making this channel feel tense or uncomfortable?",
+        ),
     };
     let mut fields = vec![modal_note(format!(
-        "Posting an anonymous {} in <#{}> and alerting moderators{}. Your name and note are private to moderators and never shown in chat.",
-        if is_red {
-            "urgent stop notice"
-        } else {
-            "gentle reminder"
-        },
-        target_channel.get(),
-        if is_red { " right away" } else { "" },
+        "{notice} Your name and note are private to moderators and never shown in chat."
     ))];
-    if is_red && initial_is_staff {
+    if kind == FlagType::Red && is_staff {
         fields.push(modal_checkbox(
             "Ping Staff Roles",
             "Notify moderator roles in the staff alert channel right away.",
@@ -807,78 +799,47 @@ async fn prompt_flag_modal(
     }
     fields.push(modal_text_input(
         "Private Note for Moderators (Optional)",
-        "Optional — only moderators see this, never shown in chat.",
+        "Only moderators see this. It's never shown in chat.",
         FIELD_FLAG_REASON,
         InputTextStyle::Paragraph,
-        Some(
-            if is_red {
-                "Optional: what's happening that needs moderators right away?"
-            } else {
-                "Optional: what's making this channel feel tense or uncomfortable?"
-            }
-            .into(),
-        ),
+        Some(placeholder.into()),
         None,
         false,
         450,
     ));
+    CreateModal::new(Form::Flag { kind, channel }.id(None), title).components(fields)
+}
 
-    let modal = CreateModal::new(modal_id.clone(), title).components(fields);
-    let Some(modal_sub) = open_command_modal(ctx, &modal_id, modal, FLAG_MODAL_WAIT_SECS).await?
-    else {
-        return Ok(None);
-    };
-
-    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
-        return Ok(None);
-    }
-
-    let state = ctx.data();
-    let gcfg = state.guild_config(guild_id.get()).await;
-    let live_member = if modal_sub.guild_id == Some(guild_id) {
-        resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref()).await
-    } else {
-        None
-    };
-    let Some(member) = live_member else {
-        reply_modal_ephemeral(
-            ctx.http(),
-            &modal_sub,
-            "Couldn't verify your server membership right now, so nothing was posted.",
-        )
-        .await;
-        return Ok(None);
-    };
-
-    let is_staff = member_is_staff_moderator(ctx.cache(), guild_id, &member, &state, &gcfg);
-    if let Err(msg) = check_member_can_flag_channel(
-        ActionCtx::from_command(ctx, &state),
+/// Raises the flag filled in on the Raise Flag form.
+pub(crate) async fn submit_flag(
+    form: Submission<'_>,
+    kind: FlagType,
+    channel: GenericChannelId,
+) -> FormResult {
+    let Submission {
+        ctx,
         guild_id,
-        &member,
-        target_channel,
-        is_staff,
-        &gcfg,
-    )
-    .await
-    {
-        reply_modal_ephemeral(ctx.http(), &modal_sub, msg).await;
-        return Ok(None);
-    }
+        actor,
+        ..
+    } = form;
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    let is_staff = member_is_staff_moderator(ctx.cache(), guild_id, actor, ctx.data(), &gcfg);
+    check_member_can_flag_channel(ctx, guild_id, actor, channel, is_staff, &gcfg).await?;
 
-    let vals = ModalValues::extract(&modal_sub.data.components);
-    let reason = vals.text(FIELD_FLAG_REASON).unwrap_or("").to_string();
-    let allow_role_ping = if is_staff {
-        vals.checkbox(FIELD_RED_PING).unwrap_or(true)
-    } else {
-        true
-    };
-
-    Ok(Some(ModalFlagSubmission {
-        modal_sub,
-        reason,
+    let vals = form.values();
+    let note = vals.text(FIELD_FLAG_REASON).unwrap_or("");
+    let allow_role_ping = !is_staff || vals.checkbox(FIELD_RED_PING).unwrap_or(true);
+    execute_flag_with_safeguards(
+        ctx,
+        guild_id,
+        actor,
+        channel,
+        kind,
+        note,
         allow_role_ping,
         is_staff,
-    }))
+    )
+    .await
 }
 
 async fn resolve_verified_guild_channel(
@@ -1080,7 +1041,12 @@ pub(crate) fn format_red_reply(
 }
 
 enum FlagExecution {
-    Posted { reply: String, flag_id: Option<i64> },
+    Posted {
+        reply: String,
+        flag_id: Option<i64>,
+        /// Whether the alert and the private note reached at least one staff channel or moderator.
+        moderators_told: bool,
+    },
     SendFailed(String),
 }
 
@@ -1280,6 +1246,7 @@ async fn execute_yellow_flag(
             ask_mod_ready,
         ),
         flag_id,
+        moderators_told: channel_posted,
     }
 }
 
@@ -1595,12 +1562,14 @@ async fn execute_red_flag(
             ask_mod_ready,
         ),
         flag_id,
+        moderators_told: channel_posted || notified > 0,
     }
 }
 
 /// Raise a flag, rechecking the member's restriction, daily cap and cooldown first.
 ///
-/// `Ok` means the notice is up in the channel. `Err` says why nothing was posted.
+/// `Ok` means the notice is up in the channel and moderators were told. `Err` says what didn't
+/// happen: either nothing was posted, or it was and no moderator could be reached.
 #[allow(clippy::too_many_arguments)]
 async fn execute_flag_with_safeguards(
     ctx: ActionCtx<'_>,
@@ -1695,7 +1664,11 @@ async fn execute_flag_with_safeguards(
     drop(submission_guard);
 
     match outcome {
-        FlagExecution::Posted { reply, flag_id } => {
+        FlagExecution::Posted {
+            reply,
+            flag_id,
+            moderators_told,
+        } => {
             if is_staff {
                 record_staff_channel_flag(
                     state,
@@ -1717,7 +1690,11 @@ async fn execute_flag_with_safeguards(
                 is_staff,
             )
             .await;
-            Ok(reply)
+            if moderators_told {
+                Ok(reply)
+            } else {
+                Err(reply)
+            }
         }
         FlagExecution::SendFailed(reply) => {
             if let Some(c) = claim {
@@ -1883,21 +1860,7 @@ async fn run_flag_command(
         return Ok(());
     }
 
-    if let Some(sub) = prompt_flag_modal(ctx, guild_id, target_channel, is_red, is_staff).await? {
-        let (Ok(reply) | Err(reply)) = execute_flag_with_safeguards(
-            ActionCtx::from_command(ctx, &state),
-            guild_id,
-            &member,
-            target_channel,
-            flag_type,
-            &sub.reason,
-            sub.allow_role_ping,
-            sub.is_staff,
-        )
-        .await;
-        reply_modal_ephemeral(ctx.http(), &sub.modal_sub, reply).await;
-    }
-    Ok(())
+    open_from_command(ctx, build_flag_modal(flag_type, target_channel, is_staff)).await
 }
 
 /// Ask chat to cool down a tense or uncomfortable conversation and alert moderators privately.
@@ -1993,7 +1956,6 @@ mod tests {
             can_send: true,
             is_thread: false,
             is_private_thread: false,
-            is_current_channel: true,
             thread_locked_or_archived: false,
             can_manage_threads: false,
         };
@@ -2036,20 +1998,32 @@ mod tests {
             .is_ok()
         );
 
-        // Member cannot target someone else's private thread from another channel,
-        // but CAN flag a private thread they are currently inside.
-        let other_private_thread = ChannelFlagAccessInput {
+        // In a private thread it also matters whether the member is in it, unless they are staff or
+        // can see every thread.
+        let private_thread = ChannelFlagAccessInput {
             is_thread: true,
             is_private_thread: true,
-            is_current_channel: false,
             ..base_ch
         };
-        assert!(evaluate_channel_flag_access(other_private_thread).is_err());
-        let current_private_thread = ChannelFlagAccessInput {
-            is_current_channel: true,
-            ..other_private_thread
-        };
-        assert!(evaluate_channel_flag_access(current_private_thread).is_ok());
+        assert_eq!(
+            evaluate_channel_flag_access(private_thread),
+            Ok(ChannelFlagAccess::IfInThread)
+        );
+        for everyone_else in [
+            ChannelFlagAccessInput {
+                is_staff: true,
+                ..private_thread
+            },
+            ChannelFlagAccessInput {
+                can_manage_threads: true,
+                ..private_thread
+            },
+        ] {
+            assert_eq!(
+                evaluate_channel_flag_access(everyone_else),
+                Ok(ChannelFlagAccess::Allowed)
+            );
+        }
     }
 
     #[test]

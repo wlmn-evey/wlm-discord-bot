@@ -1582,7 +1582,8 @@ pub async fn update_welcome_queue_note_api(
         .get();
     let row = welcome_queue::update_welcome_notes(&state.pool, gid, target_uid, &payload.notes)
         .await
-        .map_err(map_onboarding_err)?;
+        .map_err(map_onboarding_err)?
+        .row;
     // Metadata only — never persist private welcome queue note text in admin_audit_logs.
     let note_len = payload.notes.trim().chars().count();
     let _ = db::admin_audit::record(
