@@ -1,7 +1,7 @@
 import React from 'react';
 import axe from 'axe-core';
 import { MemoryRouter } from 'react-router-dom';
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as api from '../api';
@@ -39,6 +39,33 @@ const overview = {
   sam_channels_count: 0,
   avg_sam_health_score: null,
 };
+
+const kind = (name, total = 1, more = {}) => ({
+  kind: name, total, now: total, oldest: null, next_due: null, who_can: 'you', ...more,
+});
+
+const waitingList = (kinds, incomplete = []) => ({
+  guild_id: guildId, checked_at: '2026-12-22T12:00:00Z', kinds, items: [], incomplete,
+});
+
+/** Answers both requests of the page. An error as an answer makes that request fail. */
+function mockHome(waiting, summary = overview) {
+  const answers = { '/api/overview': summary, '/api/waiting': waiting };
+  const fetch = vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => {
+    if (answers[path] instanceof Error) throw answers[path];
+    return answers[path];
+  });
+  return { fetch, answers };
+}
+
+const refused = () => Object.assign(new Error('Access denied'), { status: 403 });
+
+async function triageRows() {
+  const triage = await screen.findByRole('region', { name: 'Needs Attention Now' });
+  return within(triage).queryAllByRole('link');
+}
+
+const hoursFromNow = (hours) => new Date(Date.now() + hours * 3600000).toISOString();
 
 function renderHome(capabilities, activeGuild = oak) {
   const openDossier = vi.fn();
@@ -89,18 +116,21 @@ afterEach(() => {
 });
 
 describe('staff overview', () => {
-  it('puts urgent work first, scopes links to the server and keeps all admin shortcuts reachable', async () => {
+  it('puts what this person can do first, scopes links to the server and keeps all shortcuts reachable', async () => {
     const user = userEvent.setup();
-    const fetch = vi.spyOn(api, 'apiFetch').mockResolvedValue(overview);
+    const { fetch } = mockHome(waitingList([
+      kind('appeal', 1, { who_can: 'another_moderator' }), kind('waiting_room', 3),
+      kind('newcomer', 2, { now: 0 }), kind('question', 1, { now: 0 }), kind('lock', 0),
+    ]));
     renderHome({ is_admin: true }, { ...oak, setup_completed: false });
     expect(screen.getByRole('status', { name: 'Loading server overview' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeDisabled();
-    const triage = await screen.findByRole('region', { name: 'Needs Attention Now' });
-    expect(fetch).toHaveBeenCalledWith('/api/overview', expect.objectContaining({ guildId }));
-    expect(within(triage).getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual([
-      '/moderation?tab=locks', '/moderation', '/ask-a-mod', '/suggestions',
-      '/welcome-wagon?tab=waiting-room', '/welcome-wagon?tab=ready', '/configuration',
+    expect((await triageRows()).map((link) => link.getAttribute('href'))).toEqual([
+      '/welcome-wagon?tab=waiting-room', '/welcome-wagon', '/qa', '/moderation?tab=appeals', '/configuration',
     ].map((path) => '/g/' + guildId + path));
+    for (const path of ['/api/overview', '/api/waiting']) {
+      expect(fetch).toHaveBeenCalledWith(path, expect.objectContaining({ guildId }));
+    }
     const toggle = screen.getByRole('button', { name: /Quick Shortcuts/ });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     toggle.focus();
@@ -109,88 +139,177 @@ describe('staff overview', () => {
     expect(screen.getByRole('link', { name: /Setup & Settings/ })).toHaveAttribute('href', '/g/' + guildId + '/configuration');
   });
 
+  it.each([
+    ['flag', '2 channel flags to check', '/moderation?scope=channel'],
+    ['ask_mod', '2 members waiting for a reply', '/ask-a-mod?show=awaiting_staff'],
+    ['appeal', '2 appeals to decide', '/moderation?tab=appeals'],
+    ['welcome_help', '2 newcomers the welcome team needs help with', '/welcome-wagon?show=escalated'],
+    ['announcement', '2 announcements not sent', '/announcements?show=failed'],
+    ['privacy_request', '2 privacy requests to answer', '/privacy-admin'],
+    ['waiting_room', '2 members waiting for approval', '/welcome-wagon?tab=waiting-room'],
+    ['newcomer', '2 newcomers to welcome', '/welcome-wagon'],
+    ['question', '2 questions awaiting approval', '/qa'],
+    ['answer', '2 answers awaiting approval', '/qa'],
+    ['suggestion', '2 suggestions awaiting approval', '/suggestions'],
+    ['automod_suggestion', '2 automod changes suggested by staff', '/automod?tab=proposals'],
+    ['graduation', '2 members ready to graduate', '/welcome-wagon?tab=ready'],
+    ['lock', '2 channels still locked', '/moderation?tab=locks'],
+    ['something_newer', '2 new jobs waiting', ''],
+  ])('says what waits and where to do it: %s', async (name, title, path) => {
+    mockHome(waitingList([kind(name, 2)]));
+    renderHome({ is_admin: true });
+    const [row, ...others] = await triageRows();
+    expect(others).toEqual([]);
+    expect(row).toHaveTextContent(title);
+    expect(row).toHaveAttribute('href', '/g/' + guildId + path);
+    expect(screen.queryByText(/Nothing is waiting/)).toBeNull();
+  });
+
+  it('knows every kind of work that the practice server lists', () => {
+    const state = createInitialSandboxState();
+    const { data } = handleSupportingSandboxRoute(state, { pathname: '/api/waiting', method: 'GET' });
+    expect(data.kinds).toHaveLength(14);
+    mockHome({ ...data, guild_id: guildId, kinds: data.kinds.map((row) => ({ ...row, total: 1 })) });
+    renderHome({ is_admin: true });
+    return waitFor(async () => {
+      expect(await triageRows()).toHaveLength(14);
+      expect(screen.queryByText('New')).toBeNull();
+    });
+  });
+
+  it('says since when people wait, when it is due, and what others already took on', async () => {
+    mockHome(waitingList([
+      kind('ask_mod', 3, { now: 2, oldest: hoursFromNow(-5) }),
+      kind('appeal', 1, { oldest: hoursFromNow(-60), next_due: hoursFromNow(12) }),
+      kind('privacy_request', 1, { next_due: hoursFromNow(-48) }),
+      kind('newcomer', 1, { now: 0, oldest: hoursFromNow(-3) }),
+      kind('graduation', 2, { now: 0, oldest: hoursFromNow(-700) }),
+    ]));
+    renderHome({ is_admin: true });
+    const [askMod, appeal, privacy, newcomer, graduation] = await triageRows();
+    expect(askMod).toHaveTextContent('1 of them already claimed by someone else. · Oldest: 5h ago');
+    expect(appeal).toHaveTextContent('Next deadline: 12h from now');
+    expect(privacy).toHaveTextContent('Deadline passed: 2d ago');
+    expect(newcomer).toHaveTextContent('Someone else has claimed it. · 3h ago');
+    expect(graduation).not.toHaveTextContent('ago');
+  });
+
+  it('only says that nothing is waiting after it checked everything', async () => {
+    const user = userEvent.setup();
+    const { answers } = mockHome(waitingList([kind('flag', 0)], ['suggestion']));
+    renderHome({ is_moderator: true });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not check suggestions.');
+    expect(screen.getByText(/not everything could be checked/)).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing is waiting/)).toBeNull();
+    answers['/api/waiting'] = waitingList([kind('flag', 0), kind('suggestion', 0)]);
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByText('Nothing is waiting for you right now.')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('passes accessibility checks with the staff queues and shortcuts open', async () => {
     const user = userEvent.setup();
-    vi.spyOn(api, 'apiFetch').mockResolvedValue({ ...overview, avg_sam_health_score: 67, sam_channels_count: 4 });
+    mockHome(
+      waitingList([kind('flag', 2, { oldest: hoursFromNow(-2) }), kind('appeal', 1, { next_due: hoursFromNow(9) })], ['newcomer']),
+      { ...overview, avg_sam_health_score: 67, sam_channels_count: 4 }
+    );
     renderHome({ is_admin: true });
     await user.click(await screen.findByRole('button', { name: /Quick Shortcuts/ }));
     await checkAccessibility();
   });
 
-  it('hides moderation data and actions from the welcome team', async () => {
-    vi.spyOn(api, 'apiFetch').mockResolvedValue(overview);
+  it('hides moderation data from the welcome team and says who can let people in', async () => {
+    mockHome(waitingList([kind('waiting_room', 3, { who_can: 'a_moderator' }), kind('newcomer', 2)]));
     renderHome({ is_welcome_wagon: true });
-    expect(await screen.findByRole('link', { name: /Review Graduations/ })).toBeInTheDocument();
+    const [newcomers, waitingRoom] = await triageRows();
+    expect(newcomers).toHaveTextContent('2 newcomers to welcome');
+    expect(waitingRoom).toHaveTextContent('Only a moderator can approve them.');
     expect(screen.getByRole('link', { name: 'Find a Member' })).toHaveAttribute('href', '/g/' + guildId + '/members');
-    expect(screen.queryByRole('link', { name: /Member Profiles|Manage Locks|Review Flags|Open Inbox|Review Queue/ })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Member Profiles' })).toBeNull();
     expect(screen.queryByText('Private staff note')).toBeNull();
   });
 
   it('gives moderators access to member profiles and a keyboard path to the flagged member’s dossier', async () => {
     const user = userEvent.setup();
-    vi.spyOn(api, 'apiFetch').mockResolvedValue(overview);
+    mockHome(waitingList([]));
     const openDossier = renderHome({ is_moderator: true });
     expect(await screen.findByRole('link', { name: 'Member Profiles' })).toHaveAttribute('href', '/g/' + guildId + '/announcements?tab=profiles');
-    expect(screen.queryByRole('link', { name: /Waiting Room|Graduations|Open Setup/ })).toBeNull();
+    expect(screen.queryByRole('link', { name: /Open Setup/ })).toBeNull();
     screen.getByRole('button', { name: 'Open staff dossier for Sky' }).focus();
     await user.keyboard('{Enter}');
     expect(openDossier).toHaveBeenCalledWith(overview.recent_flags[0].user_id, 'Sky');
   });
 
   it('never reports an empty queue when Discord is offline', async () => {
-    vi.spyOn(api, 'apiFetch').mockResolvedValue({ ...overview, bot_logged_in: false, bot_error: 'bot_disconnected' });
+    mockHome(waitingList([], ['newcomer', 'graduation']), { ...overview, bot_logged_in: false, bot_error: 'bot_disconnected' });
     renderHome({ is_welcome_wagon: true });
     expect(await screen.findByRole('alert')).toHaveTextContent('Discord is disconnected');
-    expect(screen.queryByText(/bot_disconnected|No actions are waiting/)).toBeNull();
-    expect(screen.queryByRole('link', { name: /Waiting Room|Graduations/ })).toBeNull();
-    expect(screen.getByText(/Some queues may be incomplete/)).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not check newcomers, graduations.');
+    expect(screen.queryByText(/bot_disconnected|Nothing is waiting/)).toBeNull();
+    expect(screen.getByText(/not everything could be checked/)).toBeInTheDocument();
   });
 
   it('labels partial counts, identifies unavailable checks and preserves usable queues', async () => {
-    vi.spyOn(api, 'apiFetch').mockResolvedValue({
-      ...overview, cached_members: 60, unavailable_sections: ['locks', 'ask_mod', 'graduations', 'jobs'],
-    });
+    mockHome(
+      waitingList([kind('waiting_room', 3)], ['lock', 'ask_mod', 'waiting_room']),
+      { ...overview, cached_members: 60, unavailable_sections: ['jobs'] }
+    );
     renderHome({ is_admin: true });
     const warning = await screen.findByRole('alert');
     expect(warning).toHaveTextContent('Loaded 60 of 100 members');
-    expect(warning).toHaveTextContent('Could not check channel locks, Ask a Mod, graduations, automation history');
-    expect(screen.queryByRole('link', { name: /Manage Locks|Open Inbox|Review Graduations/ })).toBeNull();
+    expect(warning).toHaveTextContent('Some people may be missing from the waiting room.');
+    expect(warning).toHaveTextContent('Could not check channel locks, Ask a Mod, automation history.');
     expect(screen.getByRole('link', { name: /Open Waiting Room/ })).toBeInTheDocument();
   });
 
   it('labels stale data on refresh failure and removes it when access is revoked', async () => {
     const user = userEvent.setup();
-    vi.spyOn(api, 'apiFetch').mockResolvedValueOnce(overview)
-      .mockRejectedValueOnce(new Error('Timed out'))
-      .mockRejectedValueOnce(Object.assign(new Error('Access denied'), { status: 403 }))
-      .mockResolvedValueOnce(overview);
+    const { answers } = mockHome(waitingList([kind('flag', 2)]));
     renderHome({ is_moderator: true });
     await screen.findByText('Private staff note');
-    await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Showing the last successful check');
-    expect(screen.getByText('Private staff note')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Access denied');
-    expect(screen.queryByText('Private staff note')).toBeNull();
-    await user.click(screen.getByRole('button', { name: 'Try Again' }));
-    expect(await screen.findByText('Private staff note')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).toBeNull();
+    for (const path of ['/api/overview', '/api/waiting']) {
+      const works = answers[path];
+      answers[path] = new Error('Timed out');
+      await user.click(screen.getByRole('button', { name: 'Refresh' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('Showing the last successful check');
+      expect(screen.getByText('Private staff note')).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: /2 channel flags/ })).toBeInTheDocument();
+      answers[path] = refused();
+      await user.click(screen.getByRole('button', { name: 'Refresh' }));
+      expect(await screen.findByText(/Access denied/)).toBeInTheDocument();
+      expect(screen.queryByText('Private staff note')).toBeNull();
+      expect(screen.queryByRole('link', { name: /channel flags/ })).toBeNull();
+      answers[path] = works;
+      await user.click(screen.getByRole('button', { name: 'Try Again' }));
+      expect(await screen.findByText('Private staff note')).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).toBeNull();
+    }
   });
 
-  it('rejects a response for a different guild', async () => {
-    vi.spyOn(api, 'apiFetch').mockResolvedValue({ ...overview, guild_id: '555111222333444556' });
+  it('shows the rest of the page when only the list cannot be loaded', async () => {
+    mockHome(new Error('Timed out'));
+    renderHome({ is_moderator: true });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not check what is waiting for you.');
+    expect(screen.getByText('Private staff note')).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing is waiting/)).toBeNull();
+  });
+
+  it.each(['/api/overview', '/api/waiting'])('rejects a response for a different guild: %s', async (path) => {
+    const { answers } = mockHome(waitingList([kind('flag', 2)]));
+    answers[path] = { ...answers[path], guild_id: '555111222333444556' };
     renderHome({ is_admin: true });
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not verify the selected server');
     expect(screen.queryByText('Private staff note')).toBeNull();
+    expect(screen.queryByRole('link', { name: /channel flags/ })).toBeNull();
   });
 
   it('counts only sandbox records staff can actually act on', () => {
     const state = createInitialSandboxState();
     state.config.welcome_graduation_threshold = 80;
     state.sampleMembers = [
-      { role_ids: [SANDBOX_IDS.ROLE_FRESH_FACES], message_count: 80 },
-      { role_ids: [SANDBOX_IDS.ROLE_FRESH_FACES], message_count: 79 },
-      { role_ids: [SANDBOX_IDS.ROLE_WAITING], message_count: 100 },
+      { user_id: '1', role_ids: [SANDBOX_IDS.ROLE_FRESH_FACES], message_count: 80 },
+      { user_id: '2', role_ids: [SANDBOX_IDS.ROLE_FRESH_FACES], message_count: 79 },
+      { user_id: '3', role_ids: [SANDBOX_IDS.ROLE_WAITING], message_count: 100 },
     ];
     state.modules.askMod.inquiries = ['open', 'claimed', 'resolved'].map((status) => ({ status }));
     const get = (pathname) => handleSupportingSandboxRoute(state, { pathname, method: 'GET' }).data;
@@ -207,6 +326,13 @@ describe('staff overview', () => {
     expect(newcomers.members).toHaveLength(newcomers.total);
     expect(newcomers.ready_count).toBe(data.ready_for_graduation_count);
     expect(get('/api/welcome-wagon/history').total_count).toBe(0);
+    const list = get('/api/waiting');
+    const totals = Object.fromEntries(list.kinds.map(({ kind: name, total }) => [name, total]));
+    expect(totals).toMatchObject({
+      ask_mod: 2, waiting_room: waiting.total, newcomer: get('/api/welcome-wagon/queue').total,
+      graduation: newcomers.ready_count, flag: 0, appeal: 0, lock: 0,
+    });
+    expect(list.items).toHaveLength(Object.values(totals).reduce((sum, total) => sum + total, 0));
   });
 });
 

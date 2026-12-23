@@ -33,6 +33,11 @@ const STATUS_BADGES = {
   rejected: 'bg-clay-bg text-clay-ink border-clay-border',
 };
 
+/** Requests that were answered have no deadline anymore. */
+function isOverdue({ due_at: dueAt }) {
+  return Boolean(dueAt) && new Date(dueAt).getTime() < Date.now();
+}
+
 function formatSteps(steps, actions) {
   const matches = (steps || []).filter((s) => actions.includes(s.action) && s.row_count > 0);
   if (matches.length === 0) return 'None';
@@ -689,19 +694,20 @@ export default function PrivacyAdmin() {
                       <th className="px-4 py-3 text-left">Identity</th>
                       <th className="px-4 py-3 text-left">Status</th>
                       <th className="px-4 py-3 text-left">Submitted</th>
+                      <th className="px-4 py-3 text-left">Answer Due</th>
                       <th className="px-4 py-3 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-line">
                     {loading && dsrs.length === 0 ? (
                       <tr>
-                        <td colSpan={7} className="px-4 py-10 text-center text-ink-muted">
+                        <td colSpan={8} className="px-4 py-10 text-center text-ink-muted">
                           Loading data requests...
                         </td>
                       </tr>
                     ) : dsrs.length === 0 ? (
                       <tr>
-                        <td colSpan={7} className="px-4 py-10 text-center text-ink-muted">
+                        <td colSpan={8} className="px-4 py-10 text-center text-ink-muted">
                           No data requests found for this filter.
                         </td>
                       </tr>
@@ -742,6 +748,10 @@ export default function PrivacyAdmin() {
                           </td>
                           <td className="px-4 py-3 text-xs text-ink-muted">
                             <TimeDisplay value={r.created_at} />
+                          </td>
+                          <td className={`px-4 py-3 text-xs ${isOverdue(r) ? 'font-semibold text-clay-ink' : 'text-ink-muted'}`}>
+                            {isOverdue(r) && 'Overdue: '}
+                            <TimeDisplay value={r.due_at} fallback="Answered" />
                           </td>
                           <td className="px-4 py-3 text-right">
                             <button

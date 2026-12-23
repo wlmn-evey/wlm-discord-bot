@@ -8,6 +8,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiFetch, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
+import { useLinkedFilter } from '../hooks/useLinkedFilter';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
@@ -48,7 +49,8 @@ export default function AskAMod({ user, onDirtyChange }) {
   const [counts, setCounts] = useState(null);
   const [listResult, setListResult] = useState(null);
 
-  const [activeSubfilter, setActiveSubfilter] = useState('active'); // active | awaiting_staff | open | claimed | mine
+  // active | awaiting_staff | open | claimed | mine
+  const [activeSubfilter, setActiveSubfilter] = useState(useLinkedFilter('show', ['awaiting_staff'], 'active'));
   const [topicFilter, setTopicFilter] = useState('');
   const [searchText, setSearchText] = useState('');
   const [offset, setOffset] = useState(0);

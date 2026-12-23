@@ -1,4 +1,5 @@
 import React from 'react';
+import { MemoryRouter } from 'react-router-dom';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -124,7 +125,7 @@ const MOCK_PROPOSALS = [
   },
 ];
 
-function renderAutomodShield(user) {
+function renderAutomodShield(user, address = '/') {
   const metadataValue = {
     textChannels: [{ id: '400000000000000001', name: 'welcome' }],
     roles: [{ id: '500000000000000001', name: 'Members' }],
@@ -135,13 +136,15 @@ function renderAutomodShield(user) {
   };
 
   return render(
-    <PreferencesProvider>
-      <ToastProvider>
-        <GuildMetadataContext.Provider value={metadataValue}>
-          <AutomodShield user={user} />
-        </GuildMetadataContext.Provider>
-      </ToastProvider>
-    </PreferencesProvider>
+    <MemoryRouter initialEntries={[address]}>
+      <PreferencesProvider>
+        <ToastProvider>
+          <GuildMetadataContext.Provider value={metadataValue}>
+            <AutomodShield user={user} />
+          </GuildMetadataContext.Provider>
+        </ToastProvider>
+      </PreferencesProvider>
+    </MemoryRouter>
   );
 }
 
@@ -162,6 +165,12 @@ describe('Automod proposal API helpers & navigation gating (Decision 6B)', () =>
     expect(
       automodItem.allowed({ is_admin: false, is_moderator: false, is_welcome_wagon: false })
     ).toBe(false);
+  });
+
+  it('shows Welcome Wagon to moderators, who let people in and answer calls for help there', () => {
+    const { allowed } = ALL_NAV_ITEMS.find((item) => item.href === '/welcome-wagon');
+    expect([{ is_admin: true }, { is_moderator: true }, { is_welcome_wagon: true }, {}].map(allowed))
+      .toEqual([true, true, true, false]);
   });
 
   it('calls exact REST routes and payloads for Automod proposal helpers', async () => {
@@ -367,6 +376,12 @@ describe('AutomodShield Decision 6B role permissions & proposal workflow', () =>
 
     // Zero em dashes or en dashes in rendered UI text
     expect(document.body.textContent).not.toMatch(/[—–]/);
+  });
+
+  it('opens with the suggestions of staff when a link asks for them', async () => {
+    renderAutomodShield({ user_id: '1', capabilities: { is_admin: true } }, '/automod?tab=proposals');
+    expect(await screen.findByText('Auto-Ban Phishing Bot')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /Suggestions|Proposals/i })).toHaveAttribute('aria-selected', 'true');
   });
 
   it('restricts non-admin Moderators to shadow CRUD, provides Suggest Promotion / Suggest Rule workflows, and lets them withdraw their own pending suggestion using user_id', async () => {

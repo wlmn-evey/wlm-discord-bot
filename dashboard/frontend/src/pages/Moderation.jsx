@@ -11,6 +11,7 @@ import {
   TrashIcon,
 } from '@heroicons/react/24/outline';
 import { apiFetch } from '../api';
+import { useLinkedFilter } from '../hooks/useLinkedFilter';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
@@ -112,7 +113,7 @@ function Moderation({ user }) {
   // Flags & Warnings state
   const [flagStatus, setFlagStatus] = useState('active');
   const [flagSeverity, setFlagSeverity] = useState('');
-  const [flagScope, setFlagScope] = useState('');
+  const [flagScope, setFlagScope] = useState(useLinkedFilter('scope', ['user', 'channel'], ''));
   const [flagChannel, setFlagChannel] = useState('');
   const [flagSearch, setFlagSearch] = useState('');
   const [flagOffset, setFlagOffset] = useState(0);

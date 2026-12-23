@@ -179,9 +179,9 @@ export const PAGE_GUIDES = {
   dashboard: {
     title: 'How the Overview Works',
     tagline:
-      'A quick summary of your community, waiting room, moderation queue, and scheduled background tasks.',
+      'Everything that is waiting for you, with a quick summary of your community and scheduled background tasks.',
     whatYouCanDo: [
-      'See members waiting to be approved or ready to graduate from New In Town right away.',
+      'See what is waiting for you, most urgent first. This page only says that nothing is waiting once it has checked everything.',
       'Check whether automated checks (hourly pronoun checks, daily suggestions, and channel health checks) ran recently.',
       'Click any member name in Recent Flags to open their full Staff Dossier without leaving this page.',
     ],
@@ -204,6 +204,7 @@ export const PAGE_GUIDES = {
       'Configure Check-Ins & Quiet to send up to 3 post-approval check-in DMs (honoring member opt-outs) and highlight quiet newcomers with 0 messages and 0 XP.',
       'Set up /roles self-assignable role groups and Onboarding Census dropdowns in Self-Roles & Census, post permanent panels to Discord, and review anonymous census totals.',
       'Use New In Town, Waiting Room, and History to track graduation progress, approve waiting newcomers, and batch-graduate ready members.',
+      'Moderators without the welcome role see only the Welcome Queue and the Waiting Room, to let people in and to resolve what the welcome team escalated.',
     ],
     safetyNotes: [
       'Self-assignable roles and Census role mappings automatically block @everyone, managed roles, staff, system, and supporter roles, privileged permissions, and roles above the bot.',

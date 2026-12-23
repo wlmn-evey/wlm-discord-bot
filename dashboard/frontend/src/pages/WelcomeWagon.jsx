@@ -25,6 +25,9 @@ import WelcomeQueueTab from '../components/welcome/WelcomeQueueTab';
 import CheckinsFallingOffTab from '../components/welcome/CheckinsFallingOffTab';
 import OnboardingRolesCensusTab from '../components/welcome/OnboardingRolesCensusTab';
 
+/** What moderators can use here without being on the welcome team. */
+const MODERATOR_TABS = ['welcome-queue', 'waiting-room'];
+
 function WelcomeWagon({ user }) {
   const toast = useToast();
   const guildMeta = useGuildMetadata();
@@ -34,14 +37,19 @@ function WelcomeWagon({ user }) {
     user?.capabilities && (user.capabilities.is_admin || user.capabilities.is_moderator)
   );
   const isAdmin = Boolean(user?.capabilities && user.capabilities.is_admin);
+  // Moderators come here to let people in and to answer the welcome team's calls for help. The rest
+  // of the page is the welcome team's own work.
+  const canWelcome = Boolean(isAdmin || user?.capabilities?.is_welcome_wagon);
+  const canOpen = useCallback((panel) => canWelcome || MODERATOR_TABS.includes(panel), [canWelcome]);
 
   const liveActionsPaused = guildMeta.rehearsalMode && !isSandboxGuildId(guildMeta.guildId);
   const [query, setQuery] = useSearchParams();
   const requestedTab = query.get('tab');
-  const readyOnly = requestedTab === 'ready';
+  const readyOnly = requestedTab === 'ready' && canOpen('new-members');
   const tab = readyOnly
     ? 'new-members'
     : ['new-members', 'waiting-room', 'history', 'checkins', 'roles-census'].includes(requestedTab)
+      && canOpen(requestedTab)
       ? requestedTab
       : 'welcome-queue';
   const [data, setData] = useState(null);
@@ -92,28 +100,25 @@ function WelcomeWagon({ user }) {
           setLoading(true);
           setError(null);
         }
-        const [newRes, queueRes, waitRes, histRes] = await Promise.allSettled([
-          apiFetch('/api/welcome-wagon/new-members', { signal }),
-          apiFetch('/api/welcome-wagon/queue', { signal }),
-          apiFetch('/api/welcome-wagon/waiting-room', { signal }),
-          apiFetch('/api/welcome-wagon/history?limit=50', { signal }),
-        ]);
+        const panels = [
+          ['welcome-queue', '/api/welcome-wagon/queue', setQueueData],
+          ['new-members', '/api/welcome-wagon/new-members', setData],
+          ['waiting-room', '/api/welcome-wagon/waiting-room', setWaitingRoom],
+          ['history', '/api/welcome-wagon/history?limit=50', setHistory],
+        ].filter(([panel]) => canOpen(panel));
+        const results = await Promise.allSettled(panels.map(([, path]) => apiFetch(path, { signal })));
         if (!isCurrent()) return;
         const failures = {};
-        for (const [panel, result, assign] of [
-          ['new-members', newRes, setData],
-          ['welcome-queue', queueRes, setQueueData],
-          ['waiting-room', waitRes, setWaitingRoom],
-          ['history', histRes, setHistory],
-        ]) {
+        panels.forEach(([panel, , assign], index) => {
+          const result = results[index];
           assign(result.status === 'fulfilled' ? result.value : null);
           if (result.status === 'rejected') {
             failures[panel] = result.reason?.message || 'This section could not be loaded.';
           }
-        }
+        });
         setPanelErrors(failures);
-        if (Object.keys(failures).length === 4) {
-          throw queueRes.reason || newRes.reason;
+        if (Object.keys(failures).length === panels.length) {
+          throw results[0].reason;
         }
         loadedRef.current = true;
         setError(null);
@@ -127,7 +132,7 @@ function WelcomeWagon({ user }) {
         }
       }
     },
-    [loadGuard, pageGuard]
+    [canOpen, loadGuard, pageGuard]
   );
 
   useEffect(() => {
@@ -284,7 +289,13 @@ function WelcomeWagon({ user }) {
   const selectedMemberObjs = filteredMembers.filter(
     (m) => !m.graduation_queued && selectedIds.includes(m.id)
   );
-  const pendingWelcomeCount = queueData ? queueData.counts?.pending ?? 0 : null;
+  // What there is to do in the queue: moderators are only needed there when a host asks for help.
+  const queueJob = useMemo(() => {
+    const [status, words] = canWelcome
+      ? ['pending', { label: 'Needs Welcome', some: 'Unclaimed', none: 'All greeted' }]
+      : ['escalated', { label: 'Needs Help', some: 'Asked for a moderator', none: 'Nobody needs help' }];
+    return { ...words, count: queueData ? queueData.counts?.[status] ?? 0 : null };
+  }, [canWelcome, queueData]);
   const fallingOffCount = queueData ? queueData.counts?.falling_off ?? 0 : null;
   const welcomeQueueCount = queueData?.total ?? queueData?.items?.length ?? null;
   const newInTownCount = data?.bot_connected === false ? null : data?.total ?? data?.members?.length ?? null;
@@ -336,11 +347,11 @@ function WelcomeWagon({ user }) {
     () => [
       {
         id: 'welcome',
-        label: 'Needs Welcome',
-        value: pendingWelcomeCount === null ? '—' : formatNumber(pendingWelcomeCount),
-        tone: pendingWelcomeCount > 0 ? 'warning' : 'success',
+        label: queueJob.label,
+        value: queueJob.count === null ? '—' : formatNumber(queueJob.count),
+        tone: queueJob.count > 0 ? 'warning' : 'success',
       },
-      {
+      ...(canWelcome ? [{
         id: 'quiet',
         label: 'Quiet',
         value: fallingOffCount === null ? '—' : formatNumber(fallingOffCount),
@@ -351,7 +362,7 @@ function WelcomeWagon({ user }) {
         label: 'Ready',
         value: readyCount === null ? '—' : formatNumber(readyCount),
         tone: readyCount > 0 ? 'success' : 'neutral',
-      },
+      }] : []),
       {
         id: 'waiting',
         label: labels.waitingRoomRole,
@@ -359,7 +370,7 @@ function WelcomeWagon({ user }) {
         tone: waitingRoomCount > 0 ? 'accent' : 'neutral',
       },
     ],
-    [pendingWelcomeCount, fallingOffCount, readyCount, waitingRoomCount, labels.waitingRoomRole]
+    [canWelcome, queueJob, fallingOffCount, readyCount, waitingRoomCount, labels.waitingRoomRole]
   );
 
   const wwTabs = useMemo(
@@ -367,8 +378,8 @@ function WelcomeWagon({ user }) {
       {
         id: 'welcome-queue',
         label: 'Welcome Queue',
-        count: welcomeQueueCount,
-        urgent: pendingWelcomeCount > 0,
+        count: canWelcome ? welcomeQueueCount : queueJob.count,
+        urgent: queueJob.count > 0,
       },
       {
         id: 'new-members',
@@ -400,10 +411,12 @@ function WelcomeWagon({ user }) {
         count: null,
         urgent: false,
       },
-    ],
+    ].filter((item) => canOpen(item.id)),
     [
+      canOpen,
+      canWelcome,
       welcomeQueueCount,
-      pendingWelcomeCount,
+      queueJob,
       newInTownCount,
       readyCount,
       waitingRoomCount,
@@ -424,15 +437,17 @@ function WelcomeWagon({ user }) {
           scrollContainerId="main-content"
           actions={
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={sendingReport}
-                onClick={handleSendReport}
-                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
-              >
-                <PaperAirplaneIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                {sendingReport ? 'Posting...' : 'Post Suggestions Now'}
-              </button>
+              {canWelcome && (
+                <button
+                  type="button"
+                  disabled={sendingReport}
+                  onClick={handleSendReport}
+                  className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+                >
+                  <PaperAirplaneIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                  {sendingReport ? 'Posting...' : 'Post Suggestions Now'}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={refreshing}
@@ -478,21 +493,23 @@ function WelcomeWagon({ user }) {
                     {labels.welcomeTeamRole}
                   </h1>
                   <p className="text-sm text-ink-secondary mt-1 leading-relaxed">
-                    Guide waiting-room arrivals, claim newcomer welcomes, monitor quiet check-ins, and graduate active members.
+                    {canWelcome
+                      ? 'Guide waiting-room arrivals, claim newcomer welcomes, monitor quiet check-ins, and graduate active members.'
+                      : 'Let waiting-room arrivals in, and step in when the welcome team asks for help.'}
                   </p>
                 </div>
               </div>
 
-              <div className="xl:col-span-8 grid grid-cols-2 sm:grid-cols-5 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+              <div className={`xl:col-span-8 grid grid-cols-2 ${canWelcome ? 'sm:grid-cols-5' : ''} divide-y sm:divide-y-0 divide-x divide-line bg-inset/25`}>
                 {[
                   {
                     key: 'pending',
-                    label: 'Needs Welcome',
-                    value: pendingWelcomeCount === null ? '—' : formatNumber(pendingWelcomeCount),
-                    hint: pendingWelcomeCount === null ? 'Unavailable' : pendingWelcomeCount > 0 ? 'Unclaimed' : 'All greeted',
-                    toneClass: pendingWelcomeCount > 0 ? 'text-ochre-ink' : 'text-sage-ink',
+                    label: queueJob.label,
+                    value: queueJob.count === null ? '—' : formatNumber(queueJob.count),
+                    hint: queueJob.count === null ? 'Unavailable' : queueJob.count > 0 ? queueJob.some : queueJob.none,
+                    toneClass: queueJob.count > 0 ? 'text-ochre-ink' : 'text-sage-ink',
                     active: tab === 'welcome-queue',
-                    onClick: () => setTab('welcome-queue'),
+                    tab: 'welcome-queue',
                   },
                   {
                     key: 'falling_off',
@@ -501,7 +518,7 @@ function WelcomeWagon({ user }) {
                     hint: fallingOffCount === null ? 'Unavailable' : fallingOffCount > 0 ? 'Check-in due' : 'Steady activity',
                     toneClass: fallingOffCount > 0 ? 'text-ochre-ink' : 'text-ink-muted',
                     active: tab === 'checkins',
-                    onClick: () => setTab('checkins'),
+                    tab: 'checkins',
                   },
                   {
                     key: 'new_in_town',
@@ -510,7 +527,7 @@ function WelcomeWagon({ user }) {
                     hint: newInTownCount === null ? 'Unavailable' : `${formatNumber(threshold)}+ msgs goal`,
                     toneClass: 'text-ink-muted',
                     active: tab === 'new-members' && !readyOnly,
-                    onClick: () => setTab('new-members'),
+                    tab: 'new-members',
                   },
                   {
                     key: 'ready',
@@ -519,7 +536,7 @@ function WelcomeWagon({ user }) {
                     hint: readyCount === null ? 'Unavailable' : `${formatNumber(threshold)}+ msgs met`,
                     toneClass: readyCount > 0 ? 'text-sage-ink' : 'text-ink-muted',
                     active: tab === 'new-members' && readyOnly,
-                    onClick: () => setTab('ready'),
+                    tab: 'ready',
                   },
                   {
                     key: 'waiting',
@@ -528,13 +545,13 @@ function WelcomeWagon({ user }) {
                     hint: waitingRoomCount === null ? 'Unavailable' : waitingRoomCount > 0 ? 'Awaiting approval' : 'Room empty',
                     toneClass: waitingRoomCount > 0 ? 'text-accent-ink' : 'text-ink-muted',
                     active: tab === 'waiting-room',
-                    onClick: () => setTab('waiting-room'),
+                    tab: 'waiting-room',
                   },
-                ].map((cell) => (
+                ].filter((cell) => canOpen(cell.tab)).map((cell) => (
                   <button
                     key={cell.key}
                     type="button"
-                    onClick={cell.onClick}
+                    onClick={() => setTab(cell.tab)}
                     className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
                       cell.active ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
                     }`}
@@ -674,6 +691,7 @@ function WelcomeWagon({ user }) {
                 queueData={queueData}
                 user={user}
                 canModerate={canModerate}
+                canWelcome={canWelcome}
                 isAdmin={isAdmin}
                 onOpenDossier={openDossier}
                 onRefresh={() => loadAll(true)}

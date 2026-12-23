@@ -21,6 +21,7 @@ import {
   withdrawAutomodProposal,
 } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
+import { useLinkedFilter } from '../hooks/useLinkedFilter';
 import { handleRovingKeyDown } from '../utils/a11y';
 import { formatNumber } from '../utils/format';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
@@ -62,7 +63,7 @@ export default function AutomodShield({ user = null }) {
   const rawUserId = user?.user_id || user?.id;
   const currentUserId = rawUserId ? String(rawUserId) : null;
 
-  const [tab, setTab] = useState(() => (canModerate ? 'rules' : 'proposals'));
+  const [tab, setTab] = useState(useLinkedFilter('tab', ['proposals'], canModerate ? 'rules' : 'proposals'));
   const [raidMode, setRaidMode] = useState(null);
   const [raidDuration, setRaidDuration] = useState('30');
   const [raidReason, setRaidReason] = useState('');

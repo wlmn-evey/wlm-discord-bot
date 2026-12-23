@@ -1,6 +1,6 @@
 import React from 'react';
 import { MemoryRouter } from 'react-router-dom';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '../api';
 import { DossierContext } from '../context/DossierContext';
@@ -217,5 +217,82 @@ describe('WelcomeWagon paginated KPI and tab counts', () => {
     openFromDashboard(tab, { offline: true });
     expect(await screen.findByText(/bot is disconnected/)).toBeInTheDocument();
     expect(screen.queryByText(/Everyone has graduated|Room empty|waiting room is empty|members match that filter/i)).toBeNull();
+  });
+
+  function openAs(capabilities, address = '') {
+    const fetch = vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => {
+      if (path === '/api/welcome-wagon/queue') {
+        return {
+          total: 2,
+          counts: { pending: 1, claimed: 0, engaged: 0, escalated: 1, falling_off: 0, claimed_by_me: 0 },
+          items: [
+            { user_id: '5', display_name: 'Eli', status: 'escalated', escalation_reason: 'Asked for a moderator', notes: '' },
+            { user_id: '6', display_name: 'Fay', status: 'pending', notes: 'Likes chess' },
+          ],
+        };
+      }
+      if (path === '/api/welcome-wagon/waiting-room') {
+        return { bot_connected: true, count: 1, members: [{ id: '4', username: 'ada', display_name: 'Ada' }] };
+      }
+      return {};
+    });
+    render(
+      <MemoryRouter initialEntries={[`/welcome-wagon${address}`]}>
+        <PreferencesProvider>
+          <ToastProvider>
+            <GuildContext.Provider value={{ selectedGuildId: '555111222333444555' }}>
+              <DossierContext.Provider value={{ openDossier: vi.fn(), refreshTick: 0 }}>
+                <GuildMetadataContext.Provider value={{ guildId: '555111222333444555', roles: [] }}>
+                  <WelcomeWagon user={{ user_id: '10', capabilities }} />
+                </GuildMetadataContext.Provider>
+              </DossierContext.Provider>
+            </GuildContext.Provider>
+          </ToastProvider>
+        </PreferencesProvider>
+      </MemoryRouter>
+    );
+    return fetch;
+  }
+
+  it.each(['', '?tab=history', '?tab=ready'])(
+    'shows moderators who are not on the welcome team only what they can do: %s',
+    async (address) => {
+      const fetch = openAs({ is_moderator: true }, address);
+      expect(await screen.findByText('Eli')).toBeInTheDocument();
+      expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
+        expect.stringMatching(/^Welcome Queue\s*1$/), expect.stringMatching(/^Waiting Room\s*1$/),
+      ]);
+      expect(fetch.mock.calls.map(([path]) => path).sort()).toEqual([
+        '/api/welcome-wagon/queue', '/api/welcome-wagon/waiting-room',
+      ]);
+      const summary = screen.getByRole('region', { name: /Welcome Wagon summary/i });
+      expect(within(summary).getByText('Needs Help')).toBeInTheDocument();
+      expect(screen.queryByText('Fay')).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: /All Active/ }));
+      expect(screen.getByText('Fay')).toBeInTheDocument();
+      expect(screen.queryByRole('button', {
+        name: /^Claim$|Mark Engaged|^Escalate$|Add Note|Edit Note|Claimed by Me|Post Suggestions/,
+      })).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: /Resolve Escalation/ }));
+      await waitFor(() => expect(fetch).toHaveBeenCalledWith(
+        '/api/welcome-wagon/queue/5/resolve-escalation', expect.objectContaining({ method: 'POST' })
+      ));
+
+      fireEvent.click(screen.getByRole('tab', { name: /Waiting Room/ }));
+      expect(await screen.findByRole('button', { name: 'Quick approve Ada' })).toBeEnabled();
+    }
+  );
+
+  it('opens the calls for help from a link, and the whole queue for the welcome team', async () => {
+    openAs({ is_welcome_wagon: true }, '?show=escalated');
+    expect(await screen.findByText('Eli')).toBeInTheDocument();
+    expect(screen.queryByText('Fay')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Resolve Escalation/ })).toBeNull();
+    cleanup();
+    openAs({ is_welcome_wagon: true });
+    expect(await screen.findByText('Fay')).toBeInTheDocument();
+    expect(screen.getAllByRole('tab')).toHaveLength(6);
   });
 });

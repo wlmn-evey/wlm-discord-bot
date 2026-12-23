@@ -25,6 +25,7 @@ function renderProfiles({
   inspect = () => details,
   scheduled = () => ({ data: [], pagination: { total: 0 } }),
   visible = true,
+  address = '?tab=profiles',
   settings = () => ({ settings: {}, total_profiles: 1, scheduled_counts: { pending: 2, failed: 3, posted: 0 } }),
 } = {}) {
   const user = { capabilities: { is_moderator: true, is_admin: admin } };
@@ -43,7 +44,7 @@ function renderProfiles({
     return null;
   });
   render(
-    <MemoryRouter initialEntries={[`/g/${guildId}/announcements?tab=profiles`]}>
+    <MemoryRouter initialEntries={[`/g/${guildId}/announcements${address}`]}>
       <PreferencesProvider>
         <ToastProvider>
           <GuildMetadataContext.Provider value={{ guildId, roles: [], channels: [], getRole: () => null, ...metadata }}>
@@ -60,6 +61,14 @@ function renderProfiles({
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+it('opens with the announcements that were not sent when a link asks for them', async () => {
+  const fetch = renderProfiles({ admin: true, address: '?show=failed' });
+  expect(await screen.findByText(/No failed scheduled announcements/)).toBeInTheDocument();
+  const lists = fetch.mock.calls.map(([path]) => path).filter((path) => path.includes('/scheduled?'));
+  expect(lists).not.toHaveLength(0);
+  for (const path of lists) expect(path).toContain('status=failed');
+});
 
 it('opens the admin profile tab directly and requests personal fields only on inspection', async () => {
   const fetch = renderProfiles({ admin: true });

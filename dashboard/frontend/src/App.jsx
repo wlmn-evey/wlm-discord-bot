@@ -556,9 +556,9 @@ function GuildScopedInner({
   }, [hasRealSession, handleGuardedNavigate, exitSandbox, navigate]);
 
   const caps = effectiveUser?.capabilities;
-  const canManageWelcomeWagon = Boolean(caps && (caps.is_admin || caps.is_welcome_wagon));
   const canModerate = Boolean(caps && (caps.is_admin || caps.is_moderator));
-  const canAccessAutomod = Boolean(
+  // Automod and Welcome Wagon are for both teams. Each page shows what this person can use there.
+  const canModerateOrWelcome = Boolean(
     caps && (caps.is_admin || caps.is_moderator || caps.is_welcome_wagon)
   );
   const isAdmin = Boolean(caps && caps.is_admin);
@@ -723,7 +723,7 @@ function GuildScopedInner({
               <Route
                 path="/welcome-wagon"
                 element={
-                  canManageWelcomeWagon ? (
+                  canModerateOrWelcome ? (
                     <WelcomeWagon user={effectiveUser} />
                   ) : (
                     <Navigate to={guildHome} replace />
@@ -743,7 +743,7 @@ function GuildScopedInner({
               <Route
                 path="/automod"
                 element={
-                  canAccessAutomod ? (
+                  canModerateOrWelcome ? (
                     <AutomodShield user={effectiveUser} />
                   ) : (
                     <Navigate to={guildHome} replace />

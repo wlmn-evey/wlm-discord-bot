@@ -16,6 +16,7 @@ import { apiFetch, guildPath, isAbortError } from '../api';
 import StaffProfileDialog, { ProfileAvatar } from '../components/members/StaffProfileDialog';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import { useLinkedFilter } from '../hooks/useLinkedFilter';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { isSandboxGuildId } from '../sandbox/constants';
 import { useDossier } from '../context/DossierContext';
@@ -126,7 +127,7 @@ export default function AnnouncementsProfiles({ user, onDirtyChange }) {
   const tabRefs = useRef([]);
 
   // Scheduled Announcements state
-  const [statusFilter, setStatusFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState(useLinkedFilter('show', ['failed'], 'all'));
   const [schedOffset, setSchedOffset] = useState(0);
   const [schedData, setSchedData] = useState(null);
   const [schedLoading, setSchedLoading] = useState(false);
