@@ -179,7 +179,7 @@ async fn appeals_enforce_ownership_coi_lock_race_safety_and_auto_timeout() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(body.contains("conflict"));
 
-    // Verify original case is now marked voided and has [APPEAL OVERTURNED] comment
+    // Verify original case is now marked voided and has a comment about the appeal
     let (status, detail_body) = send_req(
         &app,
         Method::GET,
@@ -191,12 +191,13 @@ async fn appeals_enforce_ownership_coi_lock_race_safety_and_auto_timeout() {
     assert_eq!(status, StatusCode::OK);
     let detail: Value = serde_json::from_str(&detail_body).unwrap();
     assert!(detail["case"]["voided_at"].is_string());
-    assert!(detail["comments"].as_array().unwrap().iter().any(|c| {
-        c["content"]
-            .as_str()
+    assert!(
+        detail["comments"]
+            .as_array()
             .unwrap()
-            .contains("[APPEAL OVERTURNED]")
-    }));
+            .iter()
+            .any(|c| { c["content"].as_str().unwrap().contains(": Accepted.") })
+    );
 
     // Test 72-hour auto-timeout sweep on a fresh overdue appeal
     let case2_id = db::moderation::record_action(

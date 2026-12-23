@@ -1,10 +1,12 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 
 use crate::db::moderation::{self, ModerationLogRow};
 use crate::db::privacy::sanitize_control_chars;
-use crate::serde_snowflake;
+use crate::serde_snowflake::{self, parse_stored_time};
 
 pub const APPEAL_WINDOW_HOURS: i64 = 72;
 pub const APPEAL_COOLDOWN_SECS: i64 = 60;
@@ -122,6 +124,134 @@ pub struct AppealRow {
     pub resolved_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// How an appeal stands, in words that members and the team read the same way. The stored status
+/// is about the penalty instead: `upheld` means that the appeal was turned down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppealResult {
+    Waiting,
+    TurnedDown,
+    /// Nobody decided in time, so the penalty stands.
+    RanOut,
+    /// The penalty gets lighter, but it stays on record.
+    PartlyAccepted,
+    Accepted,
+    /// It was closed because the member's data was erased.
+    Withdrawn,
+}
+
+impl AppealResult {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => "Waiting for a decision",
+            Self::TurnedDown => "Turned down",
+            Self::RanOut => "Not decided in time",
+            Self::PartlyAccepted => "Partly accepted",
+            Self::Accepted => "Accepted",
+            Self::Withdrawn => "Withdrawn",
+        }
+    }
+}
+
+impl AppealRow {
+    /// Whatever shows or tells someone how an appeal stands, asks this.
+    pub fn result(&self) -> AppealResult {
+        match self.status.as_str() {
+            "pending" => AppealResult::Waiting,
+            "overturned" => AppealResult::Accepted,
+            "reduced" => AppealResult::PartlyAccepted,
+            "withdrawn" => AppealResult::Withdrawn,
+            _ if self.ran_out() => AppealResult::RanOut,
+            _ => AppealResult::TurnedDown,
+        }
+    }
+
+    /// What the moderator wrote about the decision. If nobody decided in time, nobody gave a reason.
+    pub fn why(&self) -> Option<&str> {
+        self.reviewer_reason
+            .as_deref()
+            .filter(|_| self.result() != AppealResult::RanOut)
+    }
+
+    /// What to answer whoever decides about it too late.
+    pub fn already_closed(&self) -> ModCaseError {
+        ModCaseError::Conflict(format!(
+            "Appeal #{} is already closed: {}.",
+            self.id,
+            self.result().label()
+        ))
+    }
+
+    /// Whether it was closed by nobody (`0`), once its time was up.
+    fn ran_out(&self) -> bool {
+        let closed_at = self.resolved_at.as_deref().and_then(parse_stored_time);
+        self.reviewer_id == Some(0) && closed_at >= parse_stored_time(&self.timeout_at)
+    }
+}
+
+/// What became of a penalty that was taken back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PenaltyNow {
+    Lifted,
+    /// It was over before anyone took it back.
+    HadEnded,
+    /// A warning or a kick. Discord has nothing to lift there.
+    NotOnDiscord,
+    /// They got another one after it. That one applies now, and it stays.
+    NewerPenalty,
+    /// It still applies, because nobody wanted to lift it or because Discord didn't let the bot.
+    NotLifted,
+    /// The bot couldn't find out whether it still applies.
+    Unknown,
+}
+
+/// What became of a penalty on Discord, with a sentence about it for the team.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reversal {
+    pub now: PenaltyNow,
+    pub for_staff: String,
+}
+
+impl Reversal {
+    pub fn new(now: PenaltyNow, for_staff: impl Into<String>) -> Self {
+        Self {
+            now,
+            for_staff: for_staff.into(),
+        }
+    }
+
+    /// For a warning or a kick.
+    pub fn nothing_to_lift() -> Self {
+        Self::new(
+            PenaltyNow::NotOnDiscord,
+            "There is nothing to lift for a warning or a kick.",
+        )
+    }
+
+    /// What to tell the team, if there is anything to tell.
+    pub fn note(&self) -> Option<&str> {
+        (self.now != PenaltyNow::NotOnDiscord).then_some(self.for_staff.as_str())
+    }
+}
+
+/// Whether Discord keeps up a penalty, so that it can be lifted. A warning or a kick is over at
+/// once.
+pub fn can_be_lifted(action: &str) -> bool {
+    matches!(action, "ban" | "tempban" | "timeout")
+}
+
+/// What a penalty is called in a sentence. A temporary ban is a ban, and someone who was banned and
+/// let back in right away was kicked.
+pub fn penalty_name(action: &str) -> &'static str {
+    match action {
+        "timeout" => "timeout",
+        "ban" | "tempban" => "ban",
+        "kick" | "softban" => "kick",
+        _ => "warning",
+    }
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -247,13 +377,17 @@ pub async fn add_case_comment(
     Ok(row)
 }
 
+/// Whose ban or timeout someone has, if they have one. The records can't tell whether they do: only
+/// Discord knows what applies right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReversalEligibility {
-    /// Safe to execute the Discord unban/untimeout. When the case corresponds to an active
-    /// temporary ban row, carries that exact `temp_bans.id` so only it is marked lifted.
+    /// This case's, so it may be lifted. When the case corresponds to an active temporary ban row,
+    /// carries that exact `temp_bans.id` so only it is marked lifted.
     Allowed { active_temp_ban_id: Option<i64> },
-    /// Must NOT reverse the live Discord penalty; includes a clear explanation for staff/logs.
-    Skip(String),
+    /// Another one's, which stays. `newer` is its case, if there is one.
+    Replaced { newer: Option<i64> },
+    /// Nothing may be lifted on Discord, for this reason.
+    Skip(Reversal),
 }
 
 /// Verify whether `case_id` is still the target user's latest non-voided ban/timeout case
@@ -266,30 +400,34 @@ pub async fn check_case_reversal_eligibility(
     action: &str,
     target_user_id: u64,
 ) -> ModCaseResult<ReversalEligibility> {
+    let skip = |for_staff: String| {
+        Ok(ReversalEligibility::Skip(Reversal::new(
+            PenaltyNow::Unknown,
+            for_staff,
+        )))
+    };
     let action_family: &[&str] = match action {
         "ban" | "tempban" => &["ban", "tempban"],
         "timeout" => &["timeout"],
-        _ => {
-            return Ok(ReversalEligibility::Skip(
-                "No active Discord penalty to reverse".to_string(),
-            ));
-        }
+        _ => return Ok(ReversalEligibility::Skip(Reversal::nothing_to_lift())),
     };
+    let name = penalty_name(action);
 
     let Some(case_row) = get_case(pool, guild_id, case_id).await? else {
-        return Ok(ReversalEligibility::Skip(format!(
-            "Skipped Discord reversal: Case #{case_id} was not found"
-        )));
+        return skip(format!(
+            "Case #{case_id} wasn't found, so the {name} wasn't lifted."
+        ));
     };
     if case_row.target_user_id != Some(target_user_id as i64) || case_row.action != action {
-        return Ok(ReversalEligibility::Skip(format!(
-            "Skipped Discord reversal: Case #{case_id} does not match this target/action"
-        )));
+        return skip(format!(
+            "Case #{case_id} is about someone or something else, so the {name} wasn't lifted."
+        ));
     }
 
-    let latest: Option<(i64, String)> = sqlx::query_as(
+    // The case itself always counts, so without a newer one this is the case itself.
+    let newer: Option<i64> = sqlx::query_scalar(
         r#"
-        SELECT id, action
+        SELECT id
         FROM moderation_logs
         WHERE guild_id = $1
           AND target_user_id = $2
@@ -304,60 +442,29 @@ pub async fn check_case_reversal_eligibility(
     .bind(action_family)
     .bind(case_id)
     .fetch_optional(pool)
-    .await?;
-
-    match latest {
-        Some((latest_id, latest_action)) if latest_id != case_id => {
-            return Ok(ReversalEligibility::Skip(format!(
-                "Skipped Discord reversal: superseded by newer active `{latest_action}` Case #{latest_id}"
-            )));
-        }
-        None => {
-            return Ok(ReversalEligibility::Skip(format!(
-                "Skipped Discord reversal: Case #{case_id} is no longer the latest active `{action}`"
-            )));
-        }
-        _ => {}
+    .await?
+    .filter(|latest: &i64| *latest != case_id);
+    if newer.is_some() {
+        return Ok(ReversalEligibility::Replaced { newer });
     }
 
-    if matches!(action, "ban" | "tempban") {
-        let active_tb = get_active_temp_ban(pool, guild_id, target_user_id).await?;
-        if action == "tempban" {
-            return match active_tb {
-                Some(tb) if tb.case_id == Some(case_id) => Ok(ReversalEligibility::Allowed {
-                    active_temp_ban_id: Some(tb.id),
-                }),
-                Some(tb) => Ok(ReversalEligibility::Skip(format!(
-                    "Skipped Discord unban: active temporary ban #{} belongs to {}",
-                    tb.id,
-                    tb.case_id
-                        .map(|cid| format!("Case #{cid}"))
-                        .unwrap_or_else(|| "a different case".to_string())
-                ))),
-                None => Ok(ReversalEligibility::Skip(format!(
-                    "Skipped Discord unban: temporary ban for Case #{case_id} is no longer active"
-                ))),
-            };
-        }
-        if let Some(tb) = active_tb {
-            if tb.case_id != Some(case_id) {
-                return Ok(ReversalEligibility::Skip(format!(
-                    "Skipped Discord unban: user has an active temporary ban #{} for {}",
-                    tb.id,
-                    tb.case_id
-                        .map(|cid| format!("Case #{cid}"))
-                        .unwrap_or_else(|| "another case".to_string())
-                )));
-            }
-            return Ok(ReversalEligibility::Allowed {
-                active_temp_ban_id: Some(tb.id),
-            });
-        }
+    let timer = match action {
+        "ban" | "tempban" => get_active_temp_ban(pool, guild_id, target_user_id).await?,
+        _ => None,
+    };
+    match timer {
+        Some(timer) if timer.case_id == Some(case_id) => Ok(ReversalEligibility::Allowed {
+            active_temp_ban_id: Some(timer.id),
+        }),
+        Some(timer) => Ok(ReversalEligibility::Replaced {
+            newer: timer.case_id,
+        }),
+        // Its time was up, or someone replaced it. A ban they have now isn't this one.
+        None if action == "tempban" => Ok(ReversalEligibility::Replaced { newer: None }),
+        None => Ok(ReversalEligibility::Allowed {
+            active_temp_ban_id: None,
+        }),
     }
-
-    Ok(ReversalEligibility::Allowed {
-        active_temp_ban_id: None,
-    })
 }
 
 /// Result of voiding a disciplinary moderation case (`MOD-14`), carrying any pending appeal
@@ -550,9 +657,9 @@ pub async fn void_case_with_outcome(
     .await?;
 
     // Auto-close any pending appeal for this case inside the same transaction so the
-    // 72h appeal-timeout task never auto-upholds an appeal for an already-voided case,
+    // 72h appeal-timeout task never closes an appeal for an already-voided case as unanswered,
     // and return the full `AppealRow` so callers can notify the waiting appellant via DM.
-    let auto_close_reason = format!("Case #{case_id} was voided by staff: {clean_reason}");
+    let auto_close_reason = format!("The moderators took this penalty back: {clean_reason}");
     let closed_appeal: Option<AppealRow> = sqlx::query_as(
         r#"
         UPDATE moderation_appeals
@@ -586,8 +693,9 @@ pub async fn void_case_with_outcome(
         .bind(case_id)
         .bind(actor_id as i64)
         .bind(format!(
-            "[APPEAL OVERTURNED] Auto-closed Appeal #{} because Case #{case_id} was voided: {clean_reason}",
-            appeal.id
+            "Appeal #{}: {}. Case #{case_id} was voided: {clean_reason}",
+            appeal.id,
+            appeal.result().label()
         ))
         .execute(&mut *tx)
         .await?;
@@ -975,6 +1083,22 @@ pub async fn list_appeals(
     Ok((rows, total))
 }
 
+/// Why each of these cases was opened, by its number.
+pub async fn reasons_of_cases(
+    pool: &PgPool,
+    guild_id: u64,
+    cases: &[i64],
+) -> sqlx::Result<HashMap<i64, String>> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, reason FROM moderation_logs WHERE guild_id = $1 AND id = ANY($2)",
+    )
+    .bind(guild_id as i64)
+    .bind(cases)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 pub async fn list_user_appeals(
     pool: &PgPool,
     guild_id: u64,
@@ -1088,6 +1212,24 @@ pub async fn list_user_unappealed_cases(
     Ok(rows)
 }
 
+/// Nobody decides about their own penalty, or about one they gave. `reviewer_id` is `0` for the
+/// sign-in on this computer that only exists while developing.
+pub fn check_not_involved(
+    reviewer_id: u64,
+    member_id: Option<u64>,
+    issuer_id: i64,
+) -> Result<(), &'static str> {
+    if reviewer_id == 0 {
+        Ok(())
+    } else if member_id == Some(reviewer_id) {
+        Err("This is about you, so someone else has to decide.")
+    } else if issuer_id == reviewer_id as i64 {
+        Err("You gave this penalty, so someone else has to decide.")
+    } else {
+        Ok(())
+    }
+}
+
 /// Resolve a pending appeal with dual conflict-of-interest locks
 /// (`reviewer_id != original_moderator_id` AND `reviewer_id != appellant_id` when `reviewer_id > 0`)
 /// and race-safe conditional update (`WHERE status = 'pending'`).
@@ -1118,26 +1260,13 @@ pub async fn resolve_appeal(
             .ok_or_else(|| ModCaseError::NotFound(format!("Appeal #{appeal_id} was not found.")))?;
 
     if existing.status != "pending" {
-        return Err(ModCaseError::Conflict(format!(
-            "Appeal #{appeal_id} has already been resolved ({}).",
-            existing.status
-        )));
+        return Err(existing.already_closed());
     }
 
     // Conflict-of-interest lock using COALESCE(NULLIF(a.appellant_id, 0), ml.target_user_id) and
     // COALESCE(NULLIF(a.original_moderator_id, 0), ml.moderator_id) so GDPR erasure cannot bypass COI (`CHAOS-01`).
-    if reviewer_id > 0 && effective_target_uid == Some(reviewer_id) {
-        return Err(ModCaseError::Forbidden(
-            "Conflict of interest: you cannot review an appeal for a moderation action against your own account."
-                .to_string(),
-        ));
-    }
-    if reviewer_id > 0 && effective_orig_mod_id == reviewer_id as i64 {
-        return Err(ModCaseError::Forbidden(
-            "Conflict of interest: you cannot review an appeal for a moderation action you issued."
-                .to_string(),
-        ));
-    }
+    check_not_involved(reviewer_id, effective_target_uid, effective_orig_mod_id)
+        .map_err(|why| ModCaseError::Forbidden(why.to_string()))?;
 
     let mut tx = pool.begin().await?;
     let updated: Option<AppealRow> = sqlx::query_as(
@@ -1189,8 +1318,8 @@ pub async fn resolve_appeal(
     .bind(resolved.case_id)
     .bind(reviewer_id as i64)
     .bind(format!(
-        "[APPEAL {}] {clean_reason}",
-        clean_status.to_ascii_uppercase()
+        "Appeal #{appeal_id}: {}. {clean_reason}",
+        resolved.result().label()
     ))
     .execute(&mut *tx)
     .await?;
@@ -1198,7 +1327,7 @@ pub async fn resolve_appeal(
     // If overturned, also mark the original case voided so it does not count against escalation,
     // and mark any linked active `warnings` row inactive in the same transaction (`MOD-14`).
     if clean_status == "overturned" {
-        let overturn_note = format!("Appeal #{appeal_id} overturned: {clean_reason}");
+        let overturn_note = format!("Appeal #{appeal_id} was accepted: {clean_reason}");
         let voided_case: Option<ModerationLogRow> = sqlx::query_as(
             r#"
             UPDATE moderation_logs
@@ -1239,8 +1368,9 @@ pub async fn resolve_appeal(
         None,
         reviewer_id,
         &format!(
-            "Appeal #{appeal_id} on case #{} marked {clean_status}: {clean_reason}",
-            resolved.case_id
+            "Appeal #{appeal_id} about Case #{}: {}. {clean_reason}",
+            resolved.case_id,
+            resolved.result().label()
         ),
     )
     .await;
@@ -1248,12 +1378,11 @@ pub async fn resolve_appeal(
     Ok(resolved)
 }
 
-/// Auto-uphold all pending appeals past their 72-hour `timeout_at` deadline.
+/// Closes the appeals that nobody decided about in time. The penalties stand.
 pub async fn expire_overdue_appeals(pool: &PgPool, guild_id: u64) -> ModCaseResult<Vec<AppealRow>> {
     let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let auto_reason = format!(
-        "Automatically upheld after the {APPEAL_WINDOW_HOURS}-hour review window elapsed without a staff decision."
-    );
+    let auto_reason =
+        format!("Nobody decided within {APPEAL_WINDOW_HOURS} hours, so the penalty stands.");
     let rows: Vec<AppealRow> = sqlx::query_as(
         r#"
         UPDATE moderation_appeals a
@@ -1288,12 +1417,66 @@ pub async fn expire_overdue_appeals(pool: &PgPool, guild_id: u64) -> ModCaseResu
         )
         .bind(guild_id as i64)
         .bind(row.case_id)
-        .bind(format!("[APPEAL AUTO-UPHELD] {auto_reason}"))
+        .bind(format!(
+            "Appeal #{}: {}. {auto_reason}",
+            row.id,
+            row.result().label()
+        ))
         .execute(pool)
         .await;
     }
 
     Ok(rows)
+}
+
+/// The appeals that run out within `hours` and that the team wasn't reminded of yet, the most
+/// urgent first.
+pub async fn appeals_to_remind_of(
+    pool: &PgPool,
+    guild_id: u64,
+    hours: i64,
+    limit: i64,
+) -> ModCaseResult<Vec<AppealRow>> {
+    let before = (Utc::now() + Duration::hours(hours))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let rows = sqlx::query_as(
+        r#"
+        SELECT a.id, a.guild_id, a.case_id, a.appellant_id, a.original_moderator_id, a.action, a.reason,
+               a.status, a.reviewer_id, a.reviewer_reason, a.timeout_at, a.resolved_at, a.created_at, a.updated_at
+        FROM moderation_appeals a
+        JOIN moderation_logs m ON m.guild_id = a.guild_id AND m.id = a.case_id
+        WHERE a.guild_id = $1
+          AND a.status = 'pending'
+          AND a.reminded_at IS NULL
+          AND a.timeout_at <= $2
+          AND m.voided_at IS NULL
+        ORDER BY a.timeout_at, a.id
+        LIMIT $3
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(before)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn mark_appeals_reminded(
+    pool: &PgPool,
+    guild_id: u64,
+    appeals: &[i64],
+) -> ModCaseResult<()> {
+    sqlx::query(
+        "UPDATE moderation_appeals SET reminded_at = utc_now_iso()
+         WHERE guild_id = $1 AND id = ANY($2)",
+    )
+    .bind(guild_id as i64)
+    .bind(appeals)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 // ── Temporary Bans ──────────────────────────────────────────────────────────
@@ -1871,4 +2054,72 @@ pub async fn delete_template(
         .execute(pool)
         .await?;
     Ok(res.rows_affected() > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn appeal(status: &str, reviewer_id: Option<i64>, closed_at: Option<&str>) -> AppealRow {
+        AppealRow {
+            id: 1,
+            guild_id: 700,
+            case_id: 42,
+            appellant_id: 5,
+            original_moderator_id: 6,
+            action: "timeout".to_string(),
+            reason: "It was a joke between friends.".to_string(),
+            status: status.to_string(),
+            reviewer_id,
+            reviewer_reason: None,
+            timeout_at: "2026-12-10T12:00:00Z".to_string(),
+            resolved_at: closed_at.map(str::to_string),
+            created_at: "2026-12-07T12:00:00Z".to_string(),
+            updated_at: "2026-12-07T12:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_result_is_about_the_appeal_and_not_about_the_penalty() {
+        let in_time = Some("2026-12-08T09:00:00Z");
+        for (status, result) in [
+            ("upheld", AppealResult::TurnedDown),
+            ("reduced", AppealResult::PartlyAccepted),
+            ("overturned", AppealResult::Accepted),
+        ] {
+            assert_eq!(appeal(status, Some(8), in_time).result(), result);
+        }
+        assert_eq!(
+            appeal("pending", None, None).result(),
+            AppealResult::Waiting
+        );
+        assert_eq!(
+            appeal("withdrawn", None, None).result(),
+            AppealResult::Withdrawn
+        );
+    }
+
+    #[test]
+    fn an_appeal_ran_out_only_if_nobody_closed_it() {
+        let late = Some("2026-12-10T12:10:00Z");
+        assert_eq!(
+            appeal("upheld", Some(0), late).result(),
+            AppealResult::RanOut
+        );
+        // Someone decided just before the bot came around to close it.
+        assert_eq!(
+            appeal("upheld", Some(8), late).result(),
+            AppealResult::TurnedDown
+        );
+        // Someone decided, and had their own data erased later.
+        assert_eq!(
+            appeal("upheld", None, late).result(),
+            AppealResult::TurnedDown
+        );
+        // Someone decided while developing, where nobody has an account.
+        assert_eq!(
+            appeal("upheld", Some(0), Some("2026-12-08T09:00:00Z")).result(),
+            AppealResult::TurnedDown
+        );
+    }
 }

@@ -20,9 +20,8 @@ use crate::serde_snowflake::{
 
 use super::auth::check_hierarchy_for_actor;
 use super::ban_events::{clear_bot_ban_event, mark_bot_ban_event};
-use super::mod_log::{
-    ModLogCard, resolve_dm_privacy_url, send_ban_dm_v2, send_kick_dm_v2, send_mod_log_v2,
-};
+use super::mod_log::{ModLogCard, send_mod_log_v2};
+use super::notices::{Penalty, PenaltyNotice};
 
 const FIELD_KICK_DM: &str = "kick_modal_dm";
 const FIELD_KICK_REASON: &str = "kick_modal_reason";
@@ -230,29 +229,19 @@ pub(super) async fn execute_kick(
 
     let safe_reason = normalize_reason(raw_reason, 450);
     let target_name = live_target.display_name().to_string();
-    let guild_name = ctx
-        .cache()
-        .guild(guild_id)
-        .map(|g| g.name.to_string())
-        .unwrap_or_else(|| "the server".to_string());
 
     let reserved_case_id = db::moderation::reserve_case_id(&ctx.data().pool).await.ok();
-    let privacy_url = if should_dm {
-        resolve_dm_privacy_url(ctx.data(), guild_id.get()).await
-    } else {
-        None
+    let notice = PenaltyNotice {
+        guild_id,
+        penalty: Penalty::Kick,
+        reason: &safe_reason,
+        case_id: reserved_case_id,
     };
     let dm_status = if !should_dm {
         "Skipped"
-    } else if send_kick_dm_v2(
-        ctx.http(),
-        live_target.user.id,
-        &guild_name,
-        &safe_reason,
-        privacy_url.as_deref(),
-        reserved_case_id,
-    )
-    .await
+    } else if notice
+        .send(ctx.http(), ctx.data(), live_target.user.id)
+        .await
     {
         "DM sent"
     } else {
@@ -453,60 +442,32 @@ pub(super) async fn execute_ban(
         None
     };
     let temp_ban_until_unix = prepared.as_ref().map(|p| p.expires_at.timestamp());
-    let dm_reason = match temp_ban_until_unix {
-        Some(ts) => format!("{safe_reason}\n\n**Temporary Ban Expires:** <t:{ts}:F> (<t:{ts}:R>)"),
-        None => safe_reason.clone(),
-    };
     let display_name = current_member
         .as_ref()
         .map(|m| m.display_name().to_string())
         .unwrap_or_else(|| user.display_name().to_string());
-    let guild_name = ctx
-        .cache()
-        .guild(guild_id)
-        .map(|g| g.name.to_string())
-        .unwrap_or_else(|| "the server".to_string());
 
     let reserved_case_id = match &prepared {
         Some(p) => Some(p.case_id),
         None => db::moderation::reserve_case_id(&ctx.data().pool).await.ok(),
     };
-    let privacy_url = if should_dm && current_member.is_some() {
-        resolve_dm_privacy_url(ctx.data(), guild_id.get()).await
-    } else {
-        None
+    let notice = PenaltyNotice {
+        guild_id,
+        penalty: if softban {
+            Penalty::Kick
+        } else {
+            Penalty::Ban {
+                until: temp_ban_until_unix,
+            }
+        },
+        reason: &safe_reason,
+        case_id: reserved_case_id,
     };
-    let dm_status = if !should_dm || current_member.is_none() {
-        if current_member.is_none() {
-            "Not in server (banned by ID)"
-        } else {
-            "Skipped"
-        }
-    } else if softban {
-        if send_kick_dm_v2(
-            ctx.http(),
-            user.id,
-            &guild_name,
-            &safe_reason,
-            privacy_url.as_deref(),
-            reserved_case_id,
-        )
-        .await
-        {
-            "DM sent"
-        } else {
-            "Couldn't DM (DMs off)"
-        }
-    } else if send_ban_dm_v2(
-        ctx.http(),
-        user.id,
-        &guild_name,
-        &dm_reason,
-        privacy_url.as_deref(),
-        reserved_case_id,
-    )
-    .await
-    {
+    let dm_status = if current_member.is_none() {
+        "Not in server (banned by ID)"
+    } else if !should_dm {
+        "Skipped"
+    } else if notice.send(ctx.http(), ctx.data(), user.id).await {
         "DM sent"
     } else {
         "Couldn't DM (DMs off)"

@@ -1,3 +1,4 @@
+mod appeals;
 mod appeals_void;
 mod auth;
 mod ban_events;
@@ -17,6 +18,7 @@ mod mod_log;
 mod modlogs;
 mod notes;
 mod notes_delete;
+mod notices;
 mod purge;
 mod removals;
 mod removals_modals;
@@ -28,9 +30,13 @@ mod timeouts;
 mod warnings;
 mod warnings_list;
 
+pub(crate) use appeals::MayDecide;
+pub use appeals::{
+    JOB_APPEAL_TIMEOUT, announce_appeal, announce_decision, keep_appeal_deadlines,
+    spawn_appeal_timeout_task,
+};
 pub use appeals_void::{
-    JOB_APPEAL_TIMEOUT, JOB_TEMP_BAN_EXPIRY, appeal, modundo, reverse_case_discord_action,
-    spawn_appeal_timeout_task, spawn_temp_ban_expiry_task,
+    CasePenalty, JOB_TEMP_BAN_EXPIRY, appeal, modundo, spawn_temp_ban_expiry_task,
 };
 pub(crate) use appeals_void::{ban_audit_reason, verify_temp_ban_lift};
 pub use auth::{
@@ -39,7 +45,7 @@ pub use auth::{
     member_is_staff_moderator, resolve_live_member, resolve_mod_log_channel,
 };
 pub(crate) use auth::{
-    can_actor_manage_staff_notes_for, check_hierarchy, check_hierarchy_for_actor,
+    can_actor_manage_staff_notes_for, check_hierarchy, check_hierarchy_for_actor, check_may_lift,
     check_may_overrule, check_member_hierarchy_in_guild, check_member_hierarchy_in_guild_with_bot,
 };
 pub use ban_events::spawn_native_ban_audit_log;
@@ -64,13 +70,13 @@ pub use locks::{
     BTN_UNLOCK_CHANNEL_PREFIX, handle_unlock_channel_button, locks, spawn_auto_unlock_task,
 };
 pub use mod_log::{
-    ModLogCard, resolve_dm_privacy_url, resolve_flag_alert_channel, resolve_item_button,
-    send_appeal_resolution_dm_v2, send_ban_dm_v2, send_kick_dm_v2, send_mod_log_v2,
-    send_promotion_dm_v2, send_timeout_dm_v2, send_tomato_gift_dm_v2, send_warning_dm_v2,
+    ModLogCard, resolve_flag_alert_channel, resolve_item_button, send_mod_log_v2,
+    send_promotion_dm_v2, send_tomato_gift_dm_v2,
 };
 pub use modlogs::modlogs;
 pub use notes::{note, notes};
 pub use notes_delete::delnote;
+pub(crate) use notices::{AppealNotice, Penalty, PenaltyNotice, data_rights, how_to_appeal};
 pub use purge::{purge, slowmode};
 pub use removals::{ban, kick, unban};
 pub(crate) use removals_modals::{member_has_guild_perm, submit_ban, submit_kick};

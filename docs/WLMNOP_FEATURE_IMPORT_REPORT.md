@@ -66,7 +66,7 @@ This report catalogs every valuable capability from the previous **WLMNOP** plat
     - **Staged rollout tiers (`shadow` → `soft` → `enforce`)** with one-click promotion:
       - `shadow`: mod-log alert only (safe rule testing)
       - `soft`: delete message + informative DM naming the violated rule
-      - `enforce`: delete message + apply rule action (`warn`, `timeout`, `kick`, `ban`) + informative DM quoting the actual action, duration, next escalation tier, and `/appeal` hint (with mod-log fallback if DMs are closed)
+      - `enforce`: delete message + apply rule action (`warn`, `timeout`, `kick`, `ban`) + informative DM quoting the actual action, duration, next escalation tier, and how to appeal (with mod-log fallback if DMs are closed)
     - Per-rule channel and role exemptions.
   - **Advisory Escalation Ladder:**
     - Time-decaying weighted severity scores across two tracks: **Content** (90-day window: 100% 0–30d, 50% 30–90d) and **Conduct** (180-day window: 100% 0–30d, 50% 30–180d).

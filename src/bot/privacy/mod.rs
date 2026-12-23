@@ -211,21 +211,11 @@ async fn send_privacy_guild_required(ctx: BotContext<'_>) -> Result<(), BotError
     ];
 
     let mut buttons: Vec<CreateButton<'static>> = Vec::new();
-    if let Some(origin) = state
-        .config
-        .dashboard_origin
-        .split(',')
-        .next()
-        .map(str::trim)
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
-        && let Ok(mut parsed) = url::Url::parse(origin)
+    if let Some(portal) = state.config.website_page("/privacy")
+        && let Some(form) = state.config.website_page("/privacy/request")
     {
-        parsed.set_path("/privacy");
-        parsed.set_query(None);
-        parsed.set_fragment(None);
-        buttons.push(CreateButton::new_link(parsed.to_string()).label("Privacy Portal"));
-        parsed.set_path("/privacy/request");
-        buttons.push(CreateButton::new_link(parsed.to_string()).label("Data Rights Form"));
+        buttons.push(CreateButton::new_link(portal).label("Privacy Portal"));
+        buttons.push(CreateButton::new_link(form).label("Data Rights Form"));
     } else if let Some(dsr_url) = state
         .config
         .public_dsr_form_url

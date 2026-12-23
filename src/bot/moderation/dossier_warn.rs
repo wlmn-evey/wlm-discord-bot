@@ -11,7 +11,8 @@ use crate::db::warnings::FlagType;
 use crate::serde_snowflake::normalize_reason;
 
 use super::auth::check_hierarchy_for_actor;
-use super::mod_log::{ModLogCard, resolve_item_button, send_mod_log_v2, send_warning_dm_v2};
+use super::mod_log::{ModLogCard, resolve_item_button, send_mod_log_v2};
+use super::notices::{Penalty, PenaltyNotice};
 
 const FIELD_WARN_SEVERITY: &str = "dossier_warn_severity";
 const FIELD_WARN_DM: &str = "dossier_warn_dm";
@@ -150,27 +151,19 @@ pub(crate) async fn submit_warn(form: Submission<'_>, user_id: UserId) -> FormRe
     )
     .await;
 
-    let guild_name = ctx
-        .cache()
-        .guild(guild_id)
-        .map(|g| g.name.to_string())
-        .unwrap_or_else(|| "the server".to_string());
     let dm_color = match flag_type {
         FlagType::Yellow => Color::from_rgb(250, 204, 21),
         FlagType::Red => Color::RED,
     };
+    let notice = PenaltyNotice {
+        guild_id,
+        penalty: Penalty::Warning(flag_type),
+        reason: &safe_reason,
+        case_id,
+    };
     let dm_status = if !should_dm {
         "Skipped"
-    } else if send_warning_dm_v2(
-        ctx.http(),
-        member.user.id,
-        &guild_name,
-        flag_type,
-        &safe_reason,
-        case_id,
-    )
-    .await
-    {
+    } else if notice.send(ctx.http(), ctx.data(), member.user.id).await {
         "DM sent"
     } else {
         "Couldn't DM (DMs off)"

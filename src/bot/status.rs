@@ -472,6 +472,20 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
             "⚠️ DB error".to_string()
         }
     };
+    let appeals_str = match db::waiting::pending_appeals(&state.pool, gid).await {
+        Ok(appeals) => {
+            let next = appeals.iter().map(|appeal| &appeal.decide_by).min();
+            let due =
+                next.map(|time| format!(" (next one due {})", format_discord_timestamp(time)));
+            format!("**{}**{}", appeals.len(), due.unwrap_or_default())
+        }
+        Err(err) => {
+            tracing::warn!(guild_id = gid, error = %err, "/status DB error listing appeals");
+            issues += 1;
+            db_error_count += 1;
+            "⚠️ DB error".to_string()
+        }
+    };
     let active_locks_str = match db::channel_locks::count_locked_channels(&state.pool, gid).await {
         Ok(n) => format!("**{n}**"),
         Err(err) => {
@@ -578,7 +592,7 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         String::new()
     };
     let queue_line = format!(
-        "🚩 {active_flags_str} open flags · 🔒 {active_locks_str} locked channels · ⏳ {waiting_str} · 🎓 {pending_grads_str} queued grads"
+        "🚩 {active_flags_str} open flags · ⚖️ {appeals_str} appeals to decide · 🔒 {active_locks_str} locked channels · ⏳ {waiting_str} · 🎓 {pending_grads_str} queued grads"
     );
 
     let bot_name = state.bot_display_name(Some(gid)).await;

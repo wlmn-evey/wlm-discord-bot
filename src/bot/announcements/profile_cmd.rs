@@ -61,24 +61,6 @@ async fn autocomplete_timezone<'a>(
     serenity::CreateAutocompleteResponse::new().set_choices(choices)
 }
 
-fn web_profile_url(origin: &str, guild_id: u64) -> Option<String> {
-    let base = origin
-        .split(',')
-        .next()
-        .map(str::trim)
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))?;
-    let mut parsed = url::Url::parse(base).ok()?;
-    parsed.set_path("/profile");
-    parsed.set_query(None);
-    parsed.set_fragment(None);
-    // A primary server can change and the browser may have a different
-    // server selected. Always keep the member on the originating server.
-    parsed
-        .query_pairs_mut()
-        .append_pair("guild_id", &guild_id.to_string());
-    Some(parsed.to_string())
-}
-
 async fn check_profile_community_access(
     ctx: BotContext<'_>,
     guild_id: GuildId,
@@ -162,7 +144,10 @@ pub async fn view(ctx: BotContext<'_>) -> Result<(), BotError> {
 
     let existing = owner.profile;
     let bday_opted_out = owner.birthday_opted_out;
-    let web_url = web_profile_url(&state.config.dashboard_origin, guild_id.get());
+    // The browser may have another server selected, so the link names this one.
+    let web_url = state
+        .config
+        .website_page(&format!("/profile?guild_id={guild_id}"));
 
     let Some(prof) = existing else {
         let mut children = vec![
@@ -583,19 +568,6 @@ pub(crate) async fn submit_profile_clear(form: Submission<'_>, version: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn profile_link_pins_the_originating_server_and_removes_old_url_state() {
-        assert_eq!(
-            web_profile_url(
-                "https://dashboard.example.org/old?guild_id=123#old,https://other.example.org",
-                456
-            )
-            .as_deref(),
-            Some("https://dashboard.example.org/profile?guild_id=456")
-        );
-        assert_eq!(web_profile_url("", 456), None);
-    }
 
     #[test]
     fn common_timezones_fit_discord_25_option_limit_including_auckland() {

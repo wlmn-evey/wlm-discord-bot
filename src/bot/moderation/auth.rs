@@ -249,6 +249,39 @@ pub(crate) fn check_may_overrule(
     Ok(())
 }
 
+/// Whether someone may have the bot lift a penalty on Discord. That takes the permission that
+/// Discord would ask of them.
+pub(crate) fn check_may_lift(
+    guild: &serenity::Guild,
+    actor_id: UserId,
+    action: &str,
+    bot_owner_ids: &std::collections::HashSet<u64>,
+) -> Result<(), &'static str> {
+    let (permission, missing) = match action {
+        "ban" | "tempban" => (
+            Permissions::BAN_MEMBERS,
+            "Discord's Ban Members or Administrator permission is required to reverse a ban.",
+        ),
+        "timeout" => (
+            Permissions::MODERATE_MEMBERS,
+            "Discord's Moderate Members or Administrator permission is required to reverse a timeout.",
+        ),
+        _ => return Ok(()),
+    };
+    if actor_id == guild.owner_id || bot_owner_ids.contains(&actor_id.get()) {
+        return Ok(());
+    }
+    let Some(actor) = guild.members.get(&actor_id) else {
+        return Err("Could not verify your live server permissions right now.");
+    };
+    let permissions = guild.member_permissions(actor);
+    if permissions.administrator() || permissions.contains(permission) {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
+
 /// Pure cached role-hierarchy check verifying BOTH actor-vs-target AND bot-vs-target hierarchy
 /// (matching `check_hierarchy_for_actor`).
 pub(crate) fn check_member_hierarchy_in_guild_with_bot(

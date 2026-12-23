@@ -10,9 +10,9 @@ use crate::bot::forms::{Form, FormResult, Submission, open_from_command};
 use crate::bot::levels::show_rank_for_member;
 use crate::bot::lookup::{NoPlace, Place};
 use crate::bot::moderation::{
-    ModLogCard, build_note_modal, build_warn_modal, can_actor_manage_staff_notes_for,
-    check_hierarchy, check_hierarchy_for_actor, is_staff_moderator, open_dossier_workstation,
-    resolve_item_button, send_mod_log_v2, send_warning_dm_v2,
+    ModLogCard, Penalty, PenaltyNotice, build_note_modal, build_warn_modal,
+    can_actor_manage_staff_notes_for, check_hierarchy, check_hierarchy_for_actor,
+    is_staff_moderator, open_dossier_workstation, resolve_item_button, send_mod_log_v2,
 };
 use crate::bot::retry::{is_not_found, until_clear_answer};
 use crate::bot::tomato_game::execute_tomato_throw;
@@ -451,27 +451,19 @@ pub(crate) async fn submit_warn_message(
     )
     .await;
 
-    let guild_name = ctx
-        .cache()
-        .guild(guild_id)
-        .map(|g| g.name.to_string())
-        .unwrap_or_else(|| "the server".to_string());
     let dm_color = match flag_type {
         FlagType::Yellow => Color::from_rgb(250, 204, 21),
         FlagType::Red => Color::RED,
     };
+    let notice = PenaltyNotice {
+        guild_id,
+        penalty: Penalty::Warning(flag_type),
+        reason: &safe_reason,
+        case_id,
+    };
     let dm_status = if !should_dm {
         "Skipped"
-    } else if send_warning_dm_v2(
-        ctx.http(),
-        author,
-        &guild_name,
-        flag_type,
-        &safe_reason,
-        case_id,
-    )
-    .await
-    {
+    } else if notice.send(ctx.http(), ctx.data(), author).await {
         "DM sent"
     } else {
         "Couldn't DM (DMs off)"

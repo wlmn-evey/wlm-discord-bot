@@ -697,6 +697,7 @@ mod tests {
             "/",
             "/privacy",
             "/appeals",
+            "/appeals?guild_id=1382491029384756289&case=42",
             "/privacy?tab=export",
             "/appeals#new",
         ] {

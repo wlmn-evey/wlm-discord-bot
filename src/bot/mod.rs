@@ -380,30 +380,18 @@ pub(crate) fn channel_belongs_to_guild(
     })
 }
 
-/// Build a clickable URL to a guild's Staff Dashboard page (e.g. `/g/{gid}/configuration`),
-/// reusing the `dashboard_origin` parser pattern from `announcements/profile_cmd.rs`.
-pub(crate) fn dashboard_guild_url(
-    state: &AppState,
-    guild_id: u64,
-    subpath: &str,
-) -> Option<String> {
-    let base = state
-        .config
-        .dashboard_origin
-        .split(',')
-        .next()
-        .map(str::trim)
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))?;
-    let mut parsed = url::Url::parse(base).ok()?;
-    let clean_sub = subpath.trim_start_matches('/');
-    if clean_sub.is_empty() {
-        parsed.set_path(&format!("/g/{guild_id}/configuration"));
-    } else {
-        parsed.set_path(&format!("/g/{guild_id}/{clean_sub}"));
-    }
-    parsed.set_query(None);
-    parsed.set_fragment(None);
-    Some(parsed.to_string())
+/// The address of a page of the Staff Console for one server, such as `configuration`. `None` if no
+/// public address is set.
+pub(crate) fn dashboard_guild_url(state: &AppState, guild_id: u64, page: &str) -> Option<String> {
+    state.config.website_page(&format!("/g/{guild_id}/{page}"))
+}
+
+/// The server's name, for messages that people also get outside it.
+pub(crate) async fn server_name(state: &AppState, guild_id: GuildId) -> String {
+    let discord = state.discord_handle().await;
+    discord
+        .and_then(|discord| Some(discord.cache.guild(guild_id)?.name.to_string()))
+        .unwrap_or_else(|| "the server".to_string())
 }
 
 /// Resolve a live Discord role's name from the guild cache, falling back to `fallback` when the
