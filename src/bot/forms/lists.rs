@@ -226,7 +226,7 @@ mod tests {
         list.closes_at = Instant::now() + Duration::from_secs(5);
         let closes_at = list.closes_at;
 
-        let click: ComponentInteraction = serde_json::from_value(serde_json::json!({
+        let click = serde_json::json!({
             "id": "1",
             "application_id": "1",
             "type": 3,
@@ -255,8 +255,9 @@ mod tests {
             "locale": "en-US",
             "entitlements": [],
             "attachment_size_limit": 0
-        }))
-        .unwrap();
+        });
+        let click: ComponentInteraction =
+            serde_json::from_str(&click.to_string()).expect("a click as Discord sends it");
         let event = list.next(&mut stream::iter([click])).await;
         assert!(matches!(event, ListEvent::Click(_)));
         assert_eq!(list.closes_at, closes_at);
