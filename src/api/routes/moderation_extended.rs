@@ -14,7 +14,7 @@ use super::member_removals::verify_actor_ban_permission;
 use crate::api::auth::{ApiError, MemberAuth, ModeratorAuth, StaffSession};
 use crate::bot::moderation::{
     AppealNotice, CasePenalty, MayDecide, ModLogCard, announce_appeal, announce_decision,
-    check_may_lift, check_may_overrule, check_member_hierarchy_in_guild,
+    check_may_accept_appeal, check_may_lift, check_may_void, check_member_hierarchy_in_guild,
     check_member_hierarchy_in_guild_with_bot, clear_bot_ban_event, mark_bot_ban_event,
     send_mod_log_v2,
 };
@@ -44,11 +44,18 @@ pub(super) fn map_case_error(err: ModCaseError) -> ApiError {
     }
 }
 
+/// Whether a decision takes back what a moderator decided, and how.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TakesBack {
+    Nothing,
+    ByAppeal,
+    ByVoiding,
+}
+
 /// Fail-closed authority verification for voiding cases or resolving appeals BEFORE mutating DB:
 /// - Blocks self-target actions (except guild/bot owners, and appeal COI is always enforced in DB).
 /// - Enforces actor-vs-target (and bot-vs-target when reversing) role hierarchy when target is in guild.
-/// - Requires live Discord Administrator or strictly higher role than `original_moderator_id` when
-///   voiding or overturning/reducing another staff member's case.
+/// - Protects what `original_moderator_id` decided, as far as `takes_back` asks for it.
 /// - Validates live Discord reversal permissions (`BAN_MEMBERS` / `MODERATE_MEMBERS`) BEFORE
 ///   mutating DB when `will_reverse == true`.
 #[allow(clippy::too_many_arguments)]
@@ -61,7 +68,7 @@ async fn verify_case_action_authority(
     original_moderator_id: i64,
     action: &str,
     will_reverse: bool,
-    check_original_mod_hierarchy: bool,
+    takes_back: TakesBack,
     allow_owner_self: bool,
 ) -> Result<Option<crate::state::DiscordHandle>, ApiError> {
     let will_lift = will_reverse && can_be_lifted(action);
@@ -142,7 +149,7 @@ async fn verify_case_action_authority(
 
     // Resolve the issuing moderator (cache first, REST fallback on cache miss) so non-owners
     // cannot bypass rank checks when the issuing moderator is uncached or has left the guild.
-    let orig_mod_member = if check_original_mod_hierarchy
+    let orig_mod_member = if takes_back != TakesBack::Nothing
         && !is_owner_precheck
         && original_moderator_id > 0
         && original_moderator_id != staff_uid as i64
@@ -210,16 +217,24 @@ async fn verify_case_action_authority(
             }
         }
 
-        if check_original_mod_hierarchy {
-            check_may_overrule(
+        let may_take_back = match takes_back {
+            TakesBack::Nothing => Ok(()),
+            TakesBack::ByAppeal => check_may_accept_appeal(
                 &guild,
                 actor_id,
                 original_moderator_id,
                 orig_mod_member.as_ref(),
                 &state.config.bot_owner_ids,
-            )
-            .map_err(|msg| (StatusCode::FORBIDDEN, "forbidden", msg))?;
-        }
+            ),
+            TakesBack::ByVoiding => check_may_void(
+                &guild,
+                actor_id,
+                original_moderator_id,
+                orig_mod_member.as_ref(),
+                &state.config.bot_owner_ids,
+            ),
+        };
+        may_take_back.map_err(|msg| (StatusCode::FORBIDDEN, "forbidden", msg))?;
 
         Ok(())
     });
@@ -719,7 +734,7 @@ pub async fn void_moderation_case(
         existing.moderator_id,
         &existing.action,
         will_reverse,
-        true,
+        TakesBack::ByVoiding,
         true,
     )
     .await?;
@@ -915,7 +930,10 @@ pub async fn resolve_staff_appeal(
     let clean_status = payload.status.trim().to_ascii_lowercase();
     let will_reverse =
         clean_status == "overturned" && payload.reverse_action && target_uid.is_some();
-    let check_orig_mod = matches!(clean_status.as_str(), "overturned" | "reduced");
+    let takes_back = match clean_status.as_str() {
+        "overturned" | "reduced" => TakesBack::ByAppeal,
+        _ => TakesBack::Nothing,
+    };
 
     let handle = verify_case_action_authority(
         &state,
@@ -926,7 +944,7 @@ pub async fn resolve_staff_appeal(
         effective_orig_mod_id,
         &existing.action,
         will_reverse,
-        check_orig_mod,
+        takes_back,
         false,
     )
     .await?;

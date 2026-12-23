@@ -19,7 +19,7 @@ use crate::serde_snowflake::{from_db_id, parse_stored_time};
 use crate::state::AppState;
 
 use super::auth::{
-    check_may_lift, check_may_overrule, check_member_hierarchy_in_guild,
+    check_may_accept_appeal, check_may_lift, check_member_hierarchy_in_guild,
     check_member_hierarchy_in_guild_with_bot, format_moderator_mention,
 };
 use super::mod_log::{ModLogCard, send_mod_log_v2};
@@ -94,11 +94,8 @@ impl MayDecide {
         {
             return Self::nothing(why);
         }
-        let accept = if issuer.is_some_and(|issuer| !is_known(issuer)) {
-            Ok(())
-        } else {
-            check_may_overrule(server, me, appeal.moderator_id, member(issuer), owners)
-        };
+        let accept =
+            check_may_accept_appeal(server, me, appeal.moderator_id, member(issuer), owners);
         // Discord only lets the bot change someone below it.
         let bot_may_lift = || match member(appellant) {
             Some(appellant) if can_be_lifted(&appeal.action) => {

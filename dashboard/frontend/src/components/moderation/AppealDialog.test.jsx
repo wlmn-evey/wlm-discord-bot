@@ -11,7 +11,7 @@ import CaseDetailModal from './CaseDetailModal';
 
 const FREE = { turn_down: null, accept: null, lift: null };
 const NOT_YOURS = 'You gave this penalty, so someone else has to decide.';
-const TOO_LOW = 'A colleague gave this penalty. Someone with a higher role has to accept the appeal.';
+const BY_ADMIN = 'An admin gave this penalty, so only an admin can take it back.';
 
 const appealRow = (more) => ({
   id: 5, case_id: 42, action: 'timeout', status: 'pending', result: 'waiting',
@@ -133,13 +133,13 @@ describe('Deciding about an appeal', () => {
 
   it('says beforehand that someone can’t accept it, and lets them turn it down', async () => {
     const user = userEvent.setup();
-    showList(appealRow({ cannot: { ...FREE, accept: TOO_LOW } }));
+    showList(appealRow({ cannot: { ...FREE, accept: BY_ADMIN } }));
     expect(screen.getByText('You can turn it down, but not accept it.')).toBeVisible();
     const dialog = await openAppeal(user);
     expect(dialog.getByRole('radio', { name: /^Accept/ })).toBeDisabled();
     expect(dialog.getByRole('radio', { name: /^Partly accept/ })).toBeDisabled();
     expect(dialog.getByRole('radio', { name: /^Turn down/ })).toBeEnabled();
-    expect(dialog.getByText(TOO_LOW)).toBeVisible();
+    expect(dialog.getByText(BY_ADMIN)).toBeVisible();
   });
 
   it('shows the appeal without a form to someone who can’t decide at all', async () => {

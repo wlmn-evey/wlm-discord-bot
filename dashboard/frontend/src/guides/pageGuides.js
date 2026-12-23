@@ -226,7 +226,7 @@ export const PAGE_GUIDES = {
     whatYouCanDo: [
       'Filter flags and warnings by status, severity (Yellow or Red), target type, channel, or keyword, and record resolution outcomes (including false alarms).',
       'Use Flag Controls to tune daily per-member flag limits, rapid multi-reporter velocity alerts, repeat-pattern detection, and temporary channel-flag restrictions.',
-      'Decide about appeals in the Appeals tab within 72 hours. After that, an appeal closes and the penalty stands. Whoever gave the penalty can’t decide, and each appeal says beforehand what you can do.',
+      'Decide about appeals in the Appeals tab within 72 hours. After that, an appeal closes and the penalty stands. Whoever gave the penalty can’t decide. If an admin or the server owner gave it, moderators can turn the appeal down, but not accept it. Each appeal says beforehand what you can do.',
       'Track scheduled auto-expiring Temporary Bans, inspect any Moderation Log case for private staff comments or Case Voiding (/modundo), and maintain reusable Reason Templates.',
       'Click any member name (or use Member Lookup) to open their slide-over Staff Dossier with notes, warnings, timeout, kick, and temporary or permanent ban controls.',
     ],

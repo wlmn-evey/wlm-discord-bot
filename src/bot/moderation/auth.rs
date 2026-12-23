@@ -197,10 +197,12 @@ pub(crate) fn check_member_hierarchy_in_guild(
     Ok(())
 }
 
-/// Whether someone may take back a penalty that `issuer_id` gave, or make it lighter. That takes a
-/// higher role than theirs, so moderators can't undo each other's decisions. What the bot did by
-/// itself is nobody's decision. `issuer` is `None` if they aren't in the server anymore.
-pub(crate) fn check_may_overrule(
+/// Whether someone may accept an appeal about a penalty that `issuer_id` gave, in full or in part.
+/// Moderators can for each other's penalties, but only admins for an admin's, and nobody else for
+/// an owner's. What the bot did by itself is nobody's decision. `issuer` is `None` if they aren't in
+/// the server anymore, which mustn't leave an appeal stuck. That nobody decides about their own
+/// penalty is checked apart from this.
+pub(crate) fn check_may_accept_appeal(
     guild: &serenity::Guild,
     actor_id: UserId,
     issuer_id: i64,
@@ -210,43 +212,63 @@ pub(crate) fn check_may_overrule(
     let Some(issuer_id) = from_db_id(issuer_id).map(|id| UserId::new(id.get())) else {
         return Ok(());
     };
-    let actor_is_owner = actor_id == guild.owner_id || bot_owner_ids.contains(&actor_id.get());
-    if actor_is_owner || actor_id == issuer_id {
+    if is_owner(guild, actor_id, bot_owner_ids) || actor_id == issuer_id {
         return Ok(());
     }
     if issuer_id == guild.owner_id {
-        return Err(
-            "Only the server owner can void or overturn a moderation action issued by the server owner.",
-        );
+        return Err("The server owner gave this penalty, so only they can take it back.");
     }
     if bot_owner_ids.contains(&issuer_id.get()) {
         return Err(
-            "Only the server owner or a bot owner can void or overturn a moderation action issued by a bot owner.",
+            "A bot owner gave this penalty, so only the server owner or a bot owner can take it back.",
         );
+    }
+    let is_admin = |member: &Member| guild.member_permissions(member).administrator();
+    if issuer.is_some_and(is_admin) && !guild.members.get(&actor_id).is_some_and(is_admin) {
+        return Err("An admin gave this penalty, so only an admin can take it back.");
+    }
+    Ok(())
+}
+
+/// Whether someone may void a case that `issuer_id` gave. Without an appeal, moderators can't undo
+/// each other's decisions: it takes a higher role, or an owner if the moderator has left.
+pub(crate) fn check_may_void(
+    guild: &serenity::Guild,
+    actor_id: UserId,
+    issuer_id: i64,
+    issuer: Option<&Member>,
+    bot_owner_ids: &std::collections::HashSet<u64>,
+) -> Result<(), &'static str> {
+    check_may_accept_appeal(guild, actor_id, issuer_id, issuer, bot_owner_ids)?;
+    let by_the_bot = from_db_id(issuer_id).is_none();
+    let is_own = issuer_id == actor_id.get() as i64;
+    if by_the_bot || is_own || is_owner(guild, actor_id, bot_owner_ids) {
+        return Ok(());
     }
     let Some(issuer) = issuer else {
         return Err(
-            "Only the server owner can void or overturn a case when the issuing moderator is no longer in the server or cannot be verified.",
+            "The moderator who gave this penalty isn't in the server anymore, so only the server owner can void the case.",
         );
     };
-    let actor = guild.members.get(&actor_id);
-    if actor.is_some_and(|actor| guild.member_permissions(actor).administrator()) {
-        return Ok(());
-    }
-    if guild.member_permissions(issuer).administrator() {
-        return Err(
-            "Server Administrator permissions are required to void or overturn an Administrator's case.",
-        );
-    }
-    let Some(actor) = actor else {
+    let Some(actor) = guild.members.get(&actor_id) else {
         return Err("Could not verify your live server roles right now.");
     };
-    if top_role_rank(guild, &actor.roles) <= top_role_rank(guild, &issuer.roles) {
-        return Err(
-            "Only a server Administrator or a staff member with a higher role than the issuing moderator can void or overturn this case.",
-        );
+    if guild.member_permissions(actor).administrator()
+        || top_role_rank(guild, &actor.roles) > top_role_rank(guild, &issuer.roles)
+    {
+        return Ok(());
     }
-    Ok(())
+    Err(
+        "Only an admin, or someone with a higher role than the moderator who gave this penalty, can void the case.",
+    )
+}
+
+fn is_owner(
+    guild: &serenity::Guild,
+    user_id: UserId,
+    bot_owner_ids: &std::collections::HashSet<u64>,
+) -> bool {
+    user_id == guild.owner_id || bot_owner_ids.contains(&user_id.get())
 }
 
 /// Whether someone may have the bot lift a penalty on Discord. That takes the permission that
