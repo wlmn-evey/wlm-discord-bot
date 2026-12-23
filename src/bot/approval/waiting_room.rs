@@ -413,6 +413,7 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
 /// Why approving someone would do nothing, or shouldn't be done from an old form.
 fn why_not(reason: NotWaiting, name: &str) -> String {
     match reason {
+        NotWaiting::NotUsed => "Pronoun approval isn't configured for this server anymore.".into(),
         NotWaiting::Bot => "Bots don't need approval.".into(),
         NotWaiting::Owner => "The server's owner doesn't need approval.".into(),
         NotWaiting::StillScreening => format!(
@@ -447,10 +448,6 @@ pub(crate) async fn submit_quick_approve(
         reply,
         dealt_with: vec![user_id],
     };
-    let gcfg = state.guild_config(guild_id.get()).await;
-    if !gcfg.approval_ready() {
-        return Err("Pronoun approval isn't configured for this server anymore.".into());
-    }
     let member = ctx.live_member(guild_id, user_id).await?;
     let rule = WaitingRule::load(state, guild_id).await;
     let checked = ctx
@@ -548,6 +545,7 @@ pub(crate) async fn submit_quick_approve(
             )
             .await;
             let newcomer = if granted_new_in_town {
+                let gcfg = state.guild_config(guild_id.get()).await;
                 let label = crate::bot::role_display_name(
                     ctx.cache(),
                     guild_id,

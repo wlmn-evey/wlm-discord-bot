@@ -16,7 +16,7 @@ use serenity::{GuildId, OnlineStatus, Permissions};
 
 use super::{internal_db_error, resolve_graduation_threshold};
 use crate::api::auth::{ApiError, StaffAuth, StaffCapabilities, StaffSession};
-use crate::bot::approval::{matches_pronoun_policy, resolve_pronoun_config};
+use crate::bot::approval::{WaitingRule, matches_pronoun_policy, resolve_pronoun_config};
 use crate::bot::moderation::role_guard::is_privileged_or_staff_role;
 use crate::db;
 use crate::serde_snowflake::{from_db_id, parse_snowflake};
@@ -375,6 +375,7 @@ struct RawCachedMember {
     avatar_url: String,
     is_bot: bool,
     is_owner: bool,
+    is_waiting_room: bool,
     perms: Permissions,
     role_ids: Vec<u64>,
     joined_at_unix: Option<i64>,
@@ -638,6 +639,7 @@ async fn load_guild_snapshot(
     };
 
     let guild_id = GuildId::new(gid);
+    let waiting_rule = WaitingRule::load(state, guild_id).await;
 
     // Phase 1: Acquire Serenity's `cache.guild()` shard read guard ONLY long enough to extract
     // minimal lightweight projections (calling `member_permissions(m)` strictly once per member),
@@ -685,6 +687,7 @@ async fn load_guild_snapshot(
                 avatar_url: m.face(),
                 is_bot: m.user.bot(),
                 is_owner: uid == owner_id,
+                is_waiting_room: waiting_rule.check(&g, m).is_ok(),
                 perms: g.member_permissions(m),
                 role_ids: m.roles.iter().map(|r| r.get()).collect(),
                 joined_at_unix: m.joined_at.map(|ts| ts.unix_timestamp()),
@@ -860,7 +863,7 @@ async fn load_guild_snapshot(
                     .is_none_or(|joined| ts.timestamp() >= joined)
         });
 
-        let is_waiting_room = !is_bot && unapproved_role.is_some_and(|ur| m.role_ids.contains(&ur));
+        let is_waiting_room = m.is_waiting_room;
         let is_new_in_town = !is_bot && new_in_town_role.is_some_and(|nr| m.role_ids.contains(&nr));
         let is_approved = if is_bot {
             false

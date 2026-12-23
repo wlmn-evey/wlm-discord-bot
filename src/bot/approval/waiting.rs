@@ -1,4 +1,5 @@
-//! Who is waiting to be let into the server.
+//! Who is waiting to be let into the server. Everything that lists or counts them asks here, so
+//! that the numbers agree.
 
 use std::sync::Arc;
 
@@ -15,21 +16,23 @@ use super::{
 };
 
 /// Decides who is waiting to be let in, by the server's settings at the moment it was loaded.
-pub(super) struct WaitingRule<'a> {
+pub(crate) struct WaitingRule<'a> {
     state: &'a AppState,
     gcfg: Arc<ResolvedGuildConfig>,
     joined_before_approval: Option<DateTime<Utc>>,
 }
 
 /// Someone who is waiting to be let in.
-pub(super) struct Waiting {
+pub(crate) struct Waiting {
     /// They have no roles at all, so the bot must have missed them when they joined.
-    pub(super) stranded: bool,
+    pub(crate) stranded: bool,
 }
 
 /// Why someone isn't waiting to be let in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum NotWaiting {
+pub(crate) enum NotWaiting {
+    /// The server doesn't use approval, or it isn't set up completely.
+    NotUsed,
     Bot,
     Owner,
     /// They haven't accepted the server's rules in Discord yet.
@@ -44,7 +47,7 @@ pub(super) enum NotWaiting {
 }
 
 impl<'a> WaitingRule<'a> {
-    pub(super) async fn load(state: &'a AppState, guild_id: GuildId) -> Self {
+    pub(crate) async fn load(state: &'a AppState, guild_id: GuildId) -> Self {
         let gcfg = state.guild_config(guild_id.get()).await;
         let joined_before_approval =
             resolve_effective_grandfather_cutoff(&state.pool, guild_id.get(), &gcfg).await;
@@ -55,7 +58,10 @@ impl<'a> WaitingRule<'a> {
         }
     }
 
-    pub(super) fn check(&self, guild: &Guild, member: &Member) -> Result<Waiting, NotWaiting> {
+    pub(crate) fn check(&self, guild: &Guild, member: &Member) -> Result<Waiting, NotWaiting> {
+        if !self.gcfg.approval_ready() {
+            return Err(NotWaiting::NotUsed);
+        }
         if member.user.bot() {
             return Err(NotWaiting::Bot);
         }

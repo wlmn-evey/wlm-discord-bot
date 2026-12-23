@@ -504,6 +504,8 @@ pub struct AppState {
     /// Short-TTL negative cache for Discord REST `404` guild-member lookups keyed by `(guild_id, user_id)`
     /// to prevent repeated sequential 404 storms during multi-guild auth listing.
     member_not_found_cache: Arc<DashMap<(u64, u64), Instant>>,
+    /// Servers whose whole member list has arrived since the bot last connected to them.
+    whole_member_lists: Arc<DashSet<u64>>,
     /// The lists and cards open in Discord right now, so a form can tell the one it came from
     /// that it is done.
     pub open_lists: Arc<OpenLists>,
@@ -613,6 +615,7 @@ impl AppState {
             public_qa_view_debounce: Arc::new(DashMap::new()),
             public_qa_view_debounce_last_prune: Arc::new(AtomicU64::new(0)),
             member_not_found_cache: Arc::new(DashMap::new()),
+            whole_member_lists: Arc::new(DashSet::new()),
             open_lists: Arc::new(OpenLists::new()),
             received_forms: Arc::new(DashMap::new()),
         }
@@ -1610,6 +1613,7 @@ impl AppState {
     /// Purge all guild-keyed in-memory runtime caches, locks, sessions, and cooldowns when the
     /// bot leaves a guild (`GuildDelete`) or reconciles offline removals on `Ready`.
     pub fn cleanup_guild_runtime_state(&self, guild_id: u64) {
+        self.whole_member_lists.remove(&guild_id);
         self.guild_config_cache.remove(&guild_id);
         self.xp_settings_cache.remove(&guild_id);
         self.xp_role_multipliers_cache.remove(&guild_id);
@@ -1972,6 +1976,20 @@ impl AppState {
     /// Clone the active Discord handle while dropping the `RwLockReadGuard` immediately.
     pub async fn discord_handle(&self) -> Option<DiscordHandle> {
         self.discord.read().await.clone()
+    }
+
+    /// Whether the bot knows everyone in this server. Discord sends the member list in pieces after
+    /// the bot has connected, and until the last one is in, nobody can be said to be missing.
+    pub fn has_whole_member_list(&self, guild_id: u64) -> bool {
+        self.whole_member_lists.contains(&guild_id)
+    }
+
+    pub fn set_whole_member_list(&self, guild_id: u64, is_whole: bool) {
+        if is_whole {
+            self.whole_member_lists.insert(guild_id);
+        } else {
+            self.whole_member_lists.remove(&guild_id);
+        }
     }
 
     pub async fn mark_bot_ready(&self, bot_tag: String, bot_id: u64, handle: DiscordHandle) {

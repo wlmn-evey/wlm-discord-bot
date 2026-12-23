@@ -14,6 +14,7 @@ use serenity::model::user::OnlineStatus;
 use super::entities::{WarningDto, enrich_warning_rows};
 use super::{internal_db_error, resolve_graduation_threshold};
 use crate::api::auth::{ApiError, StaffAuth};
+use crate::bot::approval::WaitingRule;
 use crate::bot::moderation::role_guard::role_staff_tag;
 use crate::bot::tomato_game::validate_cosmetic_splatted_role_attrs;
 use crate::db;
@@ -517,7 +518,7 @@ pub async fn get_overview(
         (guild_id_raw, gcfg.as_deref(), state.discord_handle().await)
     {
         let new_role = cfg.welcome_new_in_town_role_id.map(RoleId::new);
-        let unapproved_role = cfg.approval_unapproved_role_id.map(RoleId::new);
+        let waiting_rule = WaitingRule::load(&state, GuildId::new(gid)).await;
         handle
             .cache
             .guild(GuildId::new(gid))
@@ -541,14 +542,11 @@ pub async fn get_overview(
                             .collect()
                     })
                     .unwrap_or_default();
-                let waiting = unapproved_role
-                    .map(|rid| {
-                        g.members
-                            .iter()
-                            .filter(|m| !m.user.bot() && m.roles.contains(&rid))
-                            .count()
-                    })
-                    .unwrap_or(0);
+                let waiting = g
+                    .members
+                    .iter()
+                    .filter(|m| waiting_rule.check(&g, m).is_ok())
+                    .count();
                 (
                     Some(g.name.to_string()),
                     u64::from(g.member_count.get()),

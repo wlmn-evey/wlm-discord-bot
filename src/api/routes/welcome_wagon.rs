@@ -4,14 +4,15 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
-use poise::serenity_prelude::{GuildId, GuildMemberFlags, RoleId};
+use poise::serenity_prelude::{GuildId, RoleId};
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
 use super::entities::{enrich_mod_log_rows, resolve_guild_entities};
 use super::moderation::{ModLogsQuery, ModerationLogsResponse};
 use super::{internal_db_error, parse_optional_snowflake, resolve_graduation_threshold};
-use crate::api::auth::{ApiError, WelcomeWagonAuth};
+use crate::api::auth::{ApiError, StaffAuth, WelcomeWagonAuth};
+use crate::bot::approval::WaitingRule;
 use crate::bot::welcome_wagon::{SuggestReportError, run_suggest_graduates_once};
 use crate::db;
 use crate::db::moderation::ModerationLogFilter;
@@ -374,8 +375,9 @@ pub async fn get_graduation_history(
     }))
 }
 
+/// Moderators can look here too: they are the ones who let people in.
 pub async fn get_waiting_room_members(
-    WelcomeWagonAuth(staff): WelcomeWagonAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Query(query): Query<WelcomeListQuery>,
 ) -> Json<WaitingRoomResponse> {
@@ -408,77 +410,15 @@ pub async fn get_waiting_room_members(
             members: vec![],
         });
     };
-    let gcfg = state.guild_config(gid).await;
-    if !gcfg.approval_ready() {
-        return Json(WaitingRoomResponse {
-            bot_connected: true,
-            count: 0,
-            total: 0,
-            limit,
-            offset,
-            members: vec![],
-        });
-    }
-
-    let unapproved_role = gcfg.approval_unapproved_role_id.map(RoleId::new);
-    let member_role = gcfg.approval_member_role_id.map(RoleId::new);
-    let grandfather_cutoff = if gcfg.approval_existing_member_policy == "new_joins_only" {
-        gcfg.approval_grandfathered_before
-            .as_deref()
-            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-    } else {
-        None
-    };
-
+    let guild_id = GuildId::new(gid);
+    let rule = WaitingRule::load(&state, guild_id).await;
     let mut members: Vec<WaitingRoomMemberDto> = handle
         .cache
-        .guild(GuildId::new(gid))
+        .guild(guild_id)
         .map(|g| {
             g.members
                 .iter()
-                .filter(|m| {
-                    !m.user.bot()
-                        && m.user.id != g.owner_id
-                        && !m.pending()
-                        && !m.flags.contains(GuildMemberFlags::IS_GUEST)
-                })
-                .filter(|m| {
-                    let has_unapp = unapproved_role.is_some_and(|r| m.roles.contains(&r));
-                    let has_member = member_role.is_some_and(|r| m.roles.contains(&r));
-                    if !has_unapp && has_member {
-                        return false;
-                    }
-                    if !has_unapp && member_role.is_none() {
-                        return false;
-                    }
-                    if !has_unapp
-                        && let Some(cutoff) = grandfather_cutoff
-                        && let Some(joined) = m.joined_at
-                        && let Some(joined_dt) =
-                            DateTime::from_timestamp(joined.unix_timestamp(), 0)
-                        && joined_dt <= cutoff
-                    {
-                        return false;
-                    }
-                    let has_restricted = m.roles.iter().any(|rid| {
-                        gcfg.restricted_role_ids.contains(&rid.get())
-                            || g.roles.get(rid).is_some_and(|r| {
-                                crate::bot::approval::is_restricted_role_name(&r.name)
-                            })
-                    });
-                    if has_restricted {
-                        return false;
-                    }
-                    has_unapp
-                        || !crate::bot::approval::is_staff_member(
-                            &state.config,
-                            &gcfg,
-                            m.user.id.get(),
-                            &m.roles,
-                            g.member_permissions(m),
-                        )
-                })
+                .filter(|m| rule.check(&g, m).is_ok())
                 .map(|m| WaitingRoomMemberDto {
                     id: m.user.id.get().to_string(),
                     username: m.user.name.to_string(),

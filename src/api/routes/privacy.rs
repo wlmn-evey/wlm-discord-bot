@@ -3,6 +3,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::CookieJar;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
@@ -19,12 +20,13 @@ use crate::bot::donations::{
 };
 use crate::db;
 use crate::db::privacy::{
-    self, ACTIVE_CONSENT_TYPES, ACTIVE_RESTRICTION_TYPES, DSR_TYPE_METADATA, DsrArchiveRow, DsrRow,
-    ErasureSummary, OPT_OUT_PERSISTENCE_NOTICE, PrivacyConsentRow, PrivacyError, PrivacyScope,
-    PrivacySettingsRow, PrivacySettingsUpdate, ProcessingRestrictionRow, RetentionRunReport,
-    consent_label, dsr_type_label, mask_discord_id, restriction_label,
+    self, ACTIVE_CONSENT_TYPES, ACTIVE_RESTRICTION_TYPES, DAYS_TO_ANSWER, DSR_TYPE_METADATA,
+    DsrArchiveRow, DsrRow, ErasureSummary, OPT_OUT_PERSISTENCE_NOTICE, PrivacyConsentRow,
+    PrivacyError, PrivacyScope, PrivacySettingsRow, PrivacySettingsUpdate,
+    ProcessingRestrictionRow, RetentionRunReport, consent_label, dsr_type_label, mask_discord_id,
+    restriction_label,
 };
-use crate::serde_snowflake::{from_db_id, parse_snowflake};
+use crate::serde_snowflake::{from_db_id, parse_snowflake, parse_stored_time};
 use crate::state::AppState;
 
 fn staff_audit_actor_name(staff: &StaffSession) -> &str {
@@ -270,7 +272,9 @@ pub async fn get_public_privacy_policy(
             },
             PublicPrivacyPolicySection {
                 heading: "Retention Windows & Response Times",
-                body: "We respond to all formal data rights requests within 30 days. Automated daily retention sweeps enforce category windows: Dashboard OAuth2 sessions expire after 7 days and expired/revoked sessions are pruned daily; onboarding check-in DMs, graduated/departed welcome queue entries, posted/failed scheduled messages, and Goose Chaos activity/event identifiers are pruned or anonymized after max(server retention setting, 30 days); abandoned unclosed data rights requests are scrubbed and closed after 90 days; donation claim challenges are pruned after 90 days; XP ledger entries, donation webhook/claim audit logs, and safety flag abuse telemetry are pruned after max(server retention setting, 90 days); synced revoked or expired donor links and SAM channel health history are pruned after max(server retention setting, 180 days); unified admin audit logs and finalized data-rights request archival (into one-way HMAC-SHA256 hashed compliance proofs with no plaintext user IDs) use at least 365 days; birthday announcement logs are pruned after 400 days; lifted processing restrictions and revoked consent logs are anonymized after 730 days (with staff actor IDs scrubbed after 365 days); and moderation safety records and financial donation records are retained as needed for community safety and accounting compliance.".to_string(),
+                body: format!(
+                    "We respond to all formal data rights requests within {DAYS_TO_ANSWER} days. Automated daily retention sweeps enforce category windows: Dashboard OAuth2 sessions expire after 7 days and expired/revoked sessions are pruned daily; onboarding check-in DMs, graduated/departed welcome queue entries, posted/failed scheduled messages, and Goose Chaos activity/event identifiers are pruned or anonymized after max(server retention setting, 30 days); abandoned unclosed data rights requests are scrubbed and closed after 90 days; donation claim challenges are pruned after 90 days; XP ledger entries, donation webhook/claim audit logs, and safety flag abuse telemetry are pruned after max(server retention setting, 90 days); synced revoked or expired donor links and SAM channel health history are pruned after max(server retention setting, 180 days); unified admin audit logs and finalized data-rights request archival (into one-way HMAC-SHA256 hashed compliance proofs with no plaintext user IDs) use at least 365 days; birthday announcement logs are pruned after 400 days; lifted processing restrictions and revoked consent logs are anonymized after 730 days (with staff actor IDs scrubbed after 365 days); and moderation safety records and financial donation records are retained as needed for community safety and accounting compliance."
+                ),
             },
             PublicPrivacyPolicySection {
                 heading: "Data Controller & Contact",
@@ -399,7 +403,9 @@ pub async fn submit_public_dsr(
         StatusCode::CREATED,
         Json(PublicDsrSubmitResponse {
             received: true,
-            message: "Your request has been received. Our team will verify your identity and respond within 30 days.".to_string(),
+            message: format!(
+                "Your request has been received. Our team will verify your identity and respond within {DAYS_TO_ANSWER} days."
+            ),
         }),
     ))
 }
@@ -947,11 +953,15 @@ pub struct AdminDsrListItemDto {
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+    /// By when it has to be answered. Nothing once it has been.
+    pub due_at: Option<DateTime<Utc>>,
 }
 
 impl From<DsrRow> for AdminDsrListItemDto {
     fn from(r: DsrRow) -> Self {
         let label = dsr_type_label(&r.request_type).unwrap_or("Data request");
+        let is_open = matches!(r.status.as_str(), "pending" | "in_progress");
+        let sent_at = parse_stored_time(&r.created_at);
         Self {
             id: r.id,
             masked_user_id: mask_discord_id(r.discord_user_id),
@@ -963,6 +973,7 @@ impl From<DsrRow> for AdminDsrListItemDto {
             created_at: r.created_at,
             updated_at: r.updated_at,
             completed_at: r.completed_at,
+            due_at: sent_at.filter(|_| is_open).map(privacy::answer_by),
         }
     }
 }

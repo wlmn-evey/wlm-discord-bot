@@ -3,6 +3,7 @@ mod commands;
 mod newmembers;
 mod newmembers_actions;
 mod newmembers_render;
+mod queue;
 mod tasks;
 
 use std::sync::LazyLock;
@@ -29,6 +30,7 @@ pub use commands::{
 pub use newmembers::newmembers;
 pub use newmembers_actions::handle_suggest_quick_grad_interaction;
 pub(crate) use newmembers_actions::{submit_queue_action, submit_quick_graduate};
+pub(crate) use queue::add_unlisted_newcomers;
 pub use tasks::{
     SuggestReportError, build_welcome_graduation_shadow_event, run_suggest_graduates_once,
     spawn_graduation_queue_task, spawn_suggest_graduates_task,

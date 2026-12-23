@@ -43,6 +43,7 @@ pub use pronouns::{
     build_pronoun_nickname, build_waiting_room_card, matches_pronoun_policy,
     post_waiting_room_panel, pronoun_buttons_row, resolve_pronoun_config,
 };
+pub(crate) use pronouns::{extract_existing_pronouns, strip_existing_pronouns};
 pub use reconcile::{
     ExistingMemberPolicy, JOB_ONBOARDING_RECONCILE, MemberOnboardingInput, MissedJoinAction,
     RECONCILE_CIRCUIT_BREAKER_THRESHOLD, RECONCILE_MAX_BATCH_PER_PASS, ReconcileRehearsalCandidate,
@@ -63,6 +64,7 @@ pub use self_roles::{
     setup_roles_panel, validate_self_assignable_role_attrs, validate_self_assignable_role_in_guild,
     validate_self_assignable_role_name,
 };
+pub(crate) use waiting::WaitingRule;
 pub(crate) use waiting_room::submit_quick_approve;
 pub use waiting_room::waitingroom;
 

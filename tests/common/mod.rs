@@ -839,6 +839,7 @@ impl MockDiscordServer {
             let mut guild_val = serde_json::to_value(&guild).unwrap();
             guild_val["channels"] = serde_json::to_value(&spec.channels).unwrap();
             guild_val["features"] = serde_json::to_value(&spec.features).unwrap();
+            guild_val["member_count"] = json!(spec.members.len());
             guild_val["guild_scheduled_events"] = json!([]);
             let _verified: Guild = serde_json::from_value(guild_val.clone())
                 .expect("mock Guild JSON must deserialize cleanly");
