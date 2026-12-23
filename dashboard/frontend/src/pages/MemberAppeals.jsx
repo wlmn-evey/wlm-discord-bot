@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import {
-  CheckCircleIcon,
+  ChatBubbleLeftEllipsisIcon,
   ClockIcon,
   ScaleIcon,
   ShieldExclamationIcon,
@@ -14,16 +14,57 @@ import TimeDisplay from '../components/TimeDisplay';
 import MemberAtlasShell from '../components/MemberAtlasShell';
 import { checkMemberResponse, memberServerForRequest, validateMemberServer } from './memberPageScope';
 import MemberServerPicker from '../components/MemberServerPicker';
+import AppealResultBadge from '../components/AppealResultBadge';
+import { appealResult, penaltyName } from '../utils/appeals';
 import { humanizeAction } from '../utils/format';
 
 const DEFAULT_GUILD_SENTINEL = '__default__';
 
-const APPEAL_BADGES = {
-  pending: 'bg-ochre-bg text-ochre-ink border-ochre-border',
-  upheld: 'bg-clay-bg text-clay-ink border-clay-border',
-  reduced: 'bg-sky-bg text-sky-ink border-sky-border',
-  overturned: 'bg-sage-bg text-sage-ink border-sage-border',
-};
+const NO_DRAFT = { caseId: null, text: '' };
+
+// If the sign-in runs out while someone sends an appeal, what they wrote waits here until they are
+// back. It stays in this tab, and only the same person gets it, for the same case.
+const UNSENT = 'wlm_unsent_appeal';
+
+function keepUnsent(unsent) {
+  try {
+    sessionStorage.setItem(UNSENT, JSON.stringify(unsent));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** `caseId` is the case they are looking at, if they are looking at one. */
+function takeUnsent(userId, guildId, caseId) {
+  try {
+    const unsent = JSON.parse(sessionStorage.getItem(UNSENT));
+    if (!unsent) return null;
+    const isTheirs = unsent.userId === userId;
+    // It waits until they are back at the server and the case that it's about.
+    if (isTheirs && (unsent.guildId !== guildId || (caseId && caseId !== String(unsent.caseId)))) {
+      return null;
+    }
+    sessionStorage.removeItem(UNSENT);
+    return isTheirs ? { caseId: unsent.caseId, text: unsent.text } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The case in the address, such as `?case=42`. Every message about a penalty links to its case. */
+function caseFrom(params) {
+  const number = params.get('case') ?? '';
+  return /^[1-9]\d{0,18}$/.test(number) ? number : null;
+}
+
+/** Why there is no form for the case that someone followed a link to. */
+function whyNoForm(number, appeal) {
+  if (appeal) {
+    return `You already appealed Case #${number}: ${appealResult(appeal.result).label}. You can find it under “Your Submitted Appeals”.`;
+  }
+  return `Case #${number} isn’t among your cases in this server. The moderators may have taken it back, or you may be signed in with another Discord account. If neither is true, contact the moderators.`;
+}
 
 const AUTH_ERROR_MESSAGES = {
   cancelled: 'Discord sign-in was cancelled.',
@@ -43,8 +84,13 @@ export default function MemberAppeals() {
   const [error, setError] = useState(null);
   const [authErrorParam] = useState(() => searchParams.get('auth_error'));
 
-  const [selectedCase, setSelectedCase] = useState(null);
-  const [reason, setReason] = useState('');
+  const linkedCase = caseFrom(searchParams);
+  const selectedCase =
+    data?.cases.find((c) => String(c.id) === linkedCase && !c.already_appealed) ?? null;
+  const selectedCaseId = selectedCase?.id ?? null;
+  // What someone wrote belongs to the case they wrote it about, whichever one is open now.
+  const [draft, setDraft] = useState(NO_DRAFT);
+  const reason = draft.caseId === selectedCaseId ? draft.text : '';
   const [submitting, setSubmitting] = useState(false);
 
   const requestSeqRef = useRef(0);
@@ -71,22 +117,48 @@ export default function MemberAppeals() {
     return () => window.removeEventListener('beforeunload', warn);
   }, [dirty]);
 
+  const memberId = member?.user_id;
+  const loadedServer = data?.guild_id;
   useEffect(() => {
-    if (selectedCase) reasonRef.current?.focus();
-  }, [selectedCase]);
+    if (!memberId || !loadedServer) return;
+    const unsent = takeUnsent(memberId, loadedServer, linkedCase);
+    if (!unsent) return;
+    setDraft(unsent);
+    setSearchParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        next.set('case', unsent.caseId);
+        return next;
+      },
+      { replace: true }
+    );
+  }, [memberId, loadedServer, linkedCase, setSearchParams]);
 
-  const changeCase = (next) => {
+  useEffect(() => {
+    if (selectedCaseId) reasonRef.current?.focus();
+  }, [selectedCaseId]);
+
+  const openCase = (id) => {
+    setDraft(NO_DRAFT);
+    setSearchParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        if (id) next.set('case', id);
+        else next.delete('case');
+        return next;
+      },
+      { replace: true }
+    );
+  };
+
+  const changeCase = (id) => {
     if (submitInFlightRef.current) return;
-    if (selectedCase?.id === next?.id) {
+    if (selectedCaseId === id) {
       reasonRef.current?.focus();
       return;
     }
-    const run = () => {
-      setSelectedCase(next);
-      setReason('');
-    };
-    if (dirty) setDiscard({ run });
-    else run();
+    if (dirty) setDiscard({ run: () => openCase(id) });
+    else openCase(id);
   };
 
   useEffect(() => {
@@ -107,8 +179,7 @@ export default function MemberAppeals() {
     setMember(null);
     setDiscard(null);
     setData(null);
-    setSelectedCase(null);
-    setReason('');
+    setDraft(NO_DRAFT);
     setSubmitting(false);
     setError(null);
   }, []);
@@ -201,6 +272,8 @@ export default function MemberAppeals() {
       const next = new URLSearchParams(searchParams);
       if (gid) next.set('guild_id', gid);
       else next.delete('guild_id');
+      // A case belongs to one server. Only the default server is filled in with `replace`.
+      if (!opts.replace) next.delete('case');
       setSearchParams(next, { replace: Boolean(opts.replace) });
     },
     [searchParams, setSearchParams]
@@ -226,9 +299,8 @@ export default function MemberAppeals() {
     guildSwitchEpochRef.current += 1;
     submitInFlightRef.current = false;
 
-    setSelectedCase(null);
     setDiscard(null);
-    setReason('');
+    setDraft(NO_DRAFT);
     setSubmitting(false);
     setData(null);
     setError(null);
@@ -269,16 +341,22 @@ export default function MemberAppeals() {
         return;
       }
       toast.success(`Appeal submitted for Case #${caseId}.`);
-      setSelectedCase(null);
-      setReason('');
+      openCase(null);
       await loadAll({ silent: true, guildId: targetGuildId });
     } catch (err) {
       if (targetGuildId !== activeGuildRef.current || startEpoch !== guildSwitchEpochRef.current) {
         return;
       }
       if (err.status === 401) {
+        const kept = keepUnsent({
+          userId: member?.user_id, guildId: targetGuildId, caseId, text: reason,
+        });
         resetSessionState();
-        toast.warning('Your session expired. Please sign in with Discord again.');
+        toast.warning(
+          kept
+            ? 'You were signed out, so your appeal wasn’t sent. Sign in again here, and what you wrote will still be there.'
+            : 'You were signed out, so your appeal wasn’t sent. Please sign in with Discord again.'
+        );
       } else {
         toast.error(err.message || 'Could not submit your appeal.');
       }
@@ -300,6 +378,8 @@ export default function MemberAppeals() {
   };
 
   const effectiveGuildId = selectedGuildId ?? member?.guild_id ?? null;
+  // Signing in leads back here, to the same case.
+  const thisPage = withGuildQuery(linkedCase ? `/appeals?case=${linkedCase}` : '/appeals', selectedGuildId);
 
   return (
     <MemberAtlasShell activePortal="appeals" selectedGuildId={effectiveGuildId}>
@@ -384,13 +464,11 @@ export default function MemberAppeals() {
                 Sign in with Discord to review your cases
               </h2>
               <p className="text-sm text-ink-secondary max-w-lg mx-auto">
-                This portal works even if you were kicked or banned from the server. A different moderator can review your appeal for 72 hours. If nobody decides it in time, the original decision is automatically upheld.
+                This works even if you were kicked or banned from the server. A moderator who wasn’t involved has 72 hours to decide about your appeal. If nobody decides in time, the penalty stands.
               </p>
               <a
                 href={apiUrl(
-                  `/api/auth/login?mode=member&return_to=${encodeURIComponent(
-                    withGuildQuery('/appeals', selectedGuildId)
-                  )}`
+                  `/api/auth/login?mode=member&return_to=${encodeURIComponent(thisPage)}`
                 )}
                 className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-accent hover:bg-accent-hover px-5 py-2.5 text-sm font-semibold text-on-accent transition-colors"
               >
@@ -400,6 +478,12 @@ export default function MemberAppeals() {
           ) : (
             data && (
               <div className="space-y-8">
+                {linkedCase && !selectedCase && (
+                  <p className="rounded-xl bg-sky-bg border border-sky-border p-4 text-sm text-sky-ink">
+                    {whyNoForm(linkedCase, data.appeals.find((a) => String(a.case_id) === linkedCase))}
+                  </p>
+                )}
+
                 {/* Appealable Cases */}
                 <section className="space-y-3">
                   <h2 className="font-atlas text-lg font-bold text-ink flex items-center gap-2">
@@ -416,102 +500,90 @@ export default function MemberAppeals() {
                   ) : (
                     <div className="space-y-2.5">
                       {data.cases.map((c) => (
-                        <div
-                          key={c.id}
-                          className="wlm-inset p-4 flex flex-wrap items-start justify-between gap-3"
-                        >
-                          <div className="space-y-1 min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-mono text-xs text-ink-muted">Case #{c.id}</span>
-                              <span className="rounded-full bg-card border border-line px-2.5 py-0.5 text-xs font-semibold text-ink">
-                                {humanizeAction(c.action)}
-                              </span>
-                              <span className="text-xs text-ink-muted">
-                                <TimeDisplay value={c.created_at} />
-                              </span>
+                        <div key={c.id} className="wlm-inset p-4 space-y-4">
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="space-y-1 min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-xs text-ink-muted">Case #{c.id}</span>
+                                <span className="rounded-full bg-card border border-line px-2.5 py-0.5 text-xs font-semibold text-ink">
+                                  {humanizeAction(c.action)}
+                                </span>
+                                <span className="text-xs text-ink-muted">
+                                  <TimeDisplay value={c.created_at} />
+                                </span>
+                              </div>
+                              <p className="text-sm text-ink-secondary break-words">{c.reason}</p>
                             </div>
-                            <p className="text-sm text-ink-secondary break-words">{c.reason}</p>
+                            {c.already_appealed ? (
+                              <span className="flex items-center gap-2 text-xs text-ink-secondary">
+                                Appeal: <AppealResultBadge result={c.appeal_result} />
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => changeCase(c.id)}
+                                disabled={submitting}
+                                aria-expanded={selectedCaseId === c.id}
+                                aria-controls={selectedCaseId === c.id ? 'appeal-form' : undefined}
+                                className="wlm-pressable rounded-xl bg-accent hover:bg-accent-hover px-3.5 py-1.5 text-xs font-semibold text-on-accent transition-colors"
+                              >
+                                Appeal Case #{c.id}
+                              </button>
+                            )}
                           </div>
-                          {c.already_appealed ? (
-                            <span
-                              className={`rounded-full border px-2.5 py-1 text-xs font-semibold capitalize ${
-                                APPEAL_BADGES[c.appeal_status] ||
-                                'bg-card text-ink-secondary border-line'
-                              }`}
+                          {selectedCaseId === c.id && (
+                            <form
+                              id="appeal-form"
+                              onSubmit={handleSubmit}
+                              className="rounded-xl bg-accent-soft/60 border border-accent-border p-5 space-y-3"
                             >
-                              Appealed ({c.appeal_status})
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => changeCase(c)}
-                              disabled={submitting}
-                              aria-expanded={selectedCase?.id === c.id}
-                              aria-controls={selectedCase?.id === c.id ? 'appeal-form' : undefined}
-                              className="wlm-pressable rounded-xl bg-accent hover:bg-accent-hover px-3.5 py-1.5 text-xs font-semibold text-on-accent transition-colors"
-                            >
-                              Appeal Case #{c.id}
-                            </button>
+                              <label htmlFor="appeal-reason-input" className="block font-atlas text-base font-bold text-ink">
+                                Appeal explanation for Case #{c.id}
+                              </label>
+                              <p id="appeal-instructions" className="text-sm text-ink-secondary">
+                                Explain why this was a mistake, or why a lighter penalty would be fair. A moderator who wasn’t involved has 72 hours to decide. If nobody decides in time, the {penaltyName(c.action)} stands. You can appeal a case only once.
+                              </p>
+                              <textarea
+                                id="appeal-reason-input"
+                                ref={reasonRef}
+                                aria-describedby="appeal-instructions appeal-length"
+                                disabled={submitting}
+                                rows={4}
+                                required
+                                minLength={10}
+                                maxLength={1500}
+                                value={reason}
+                                onChange={(e) => setDraft({ caseId: c.id, text: e.target.value })}
+                                placeholder="What would you like the reviewing moderator to know?"
+                                className="w-full rounded-xl bg-card border border-line-strong px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
+                              />
+                              <p id="appeal-length" className="text-xs text-ink-secondary">
+                                10 to 1,500 characters. You have entered {Array.from(reason.trim()).length}.
+                              </p>
+                              <div className="flex flex-wrap gap-2">
+                                <button
+                                  type="submit"
+                                  disabled={submitting}
+                                  className="wlm-pressable rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 px-4 py-2 text-xs font-semibold text-on-accent transition-colors"
+                                >
+                                  {submitting ? 'Submitting...' : 'Submit Appeal'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => changeCase(null)}
+                                  disabled={submitting}
+                                  className="wlm-pressable rounded-xl bg-card hover:bg-hover border border-line px-4 py-2 text-xs font-semibold text-ink transition-colors"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </form>
                           )}
                         </div>
                       ))}
                     </div>
                   )}
                 </section>
-
-                {/* Inline Submit Form */}
-                {selectedCase && (
-                  <form
-                    id="appeal-form"
-                    onSubmit={handleSubmit}
-                    className="rounded-xl bg-accent-soft/60 border border-accent-border p-5 space-y-3"
-                  >
-                    <h3 className="font-atlas text-base font-bold text-ink">
-                      Submit Appeal for Case #{selectedCase.id} (
-                      {humanizeAction(selectedCase.action)})
-                    </h3>
-                    <p id="appeal-instructions" className="text-sm text-ink-secondary">
-                      Explain why you think this action was a mistake or should be reduced. A different moderator has 72 hours to decide. If the deadline passes without a decision, your appeal closes and the original action is upheld.
-                    </p>
-                    <label htmlFor="appeal-reason-input" className="block text-sm font-semibold text-ink">
-                      Appeal explanation for Case #{selectedCase.id}
-                    </label>
-                    <textarea
-                      id="appeal-reason-input"
-                      ref={reasonRef}
-                      aria-describedby="appeal-instructions appeal-length"
-                      disabled={submitting}
-                      rows={4}
-                      required
-                      minLength={10}
-                      maxLength={1500}
-                      value={reason}
-                      onChange={(e) => setReason(e.target.value)}
-                      placeholder="What would you like the reviewing moderator to know?"
-                      className="w-full rounded-xl bg-card border border-line-strong px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
-                    />
-                    <p id="appeal-length" className="text-xs text-ink-secondary">
-                      10 to 1,500 characters. You have entered {Array.from(reason.trim()).length}.
-                    </p>
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="submit"
-                        disabled={submitting}
-                        className="wlm-pressable rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 px-4 py-2 text-xs font-semibold text-on-accent transition-colors"
-                      >
-                        {submitting ? 'Submitting...' : 'Submit Appeal'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => changeCase(null)}
-                        disabled={submitting}
-                        className="wlm-pressable rounded-xl bg-card hover:bg-hover border border-line px-4 py-2 text-xs font-semibold text-ink transition-colors"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </form>
-                )}
 
                 {/* Existing Appeals */}
                 <section className="space-y-3 border-t border-line pt-6">
@@ -534,39 +606,35 @@ export default function MemberAppeals() {
                                 {humanizeAction(a.action)}
                               </span>
                             </div>
-                            <span
-                              className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold capitalize ${
-                                APPEAL_BADGES[a.status] || 'bg-card text-ink-secondary border-line'
-                              }`}
-                            >
-                              {a.status}
-                            </span>
+                            <AppealResultBadge result={a.result} />
                           </div>
                           <p className="text-sm text-ink whitespace-pre-wrap [overflow-wrap:anywhere]">{a.reason}</p>
+                          {a.result === 'ran_out' && (
+                            <p className="text-sm text-ink-secondary">
+                              Nobody decided about it within 72 hours, so the {penaltyName(a.action)} stands.
+                            </p>
+                          )}
                           {a.reviewer_reason && (
                             <div className="rounded-lg bg-card border border-line p-3 text-xs text-ink-secondary flex items-start gap-2">
-                              <CheckCircleIcon
+                              <ChatBubbleLeftEllipsisIcon
                                 className="h-4 w-4 text-accent-ink shrink-0 mt-0.5"
                                 aria-hidden="true"
                               />
                               <div>
-                                <p className="font-semibold text-ink mb-0.5">Staff Decision Note</p>
+                                <p className="font-semibold text-ink mb-0.5">Why</p>
                                 <p className="[overflow-wrap:anywhere]">{a.reviewer_reason}</p>
                               </div>
                             </div>
                           )}
                           <p className="text-xs text-ink-muted">
                             Submitted <TimeDisplay value={a.created_at} />
-                            {a.status === 'pending' && a.timeout_at && (
+                            {a.resolved_at ? (
                               <>
-                                {' · '}Review window ends{' '}
-                                <TimeDisplay value={a.timeout_at} mode="local" />
+                                {' · '}Closed <TimeDisplay value={a.resolved_at} mode="local" />
                               </>
-                            )}
-                            {a.status !== 'pending' && a.resolved_at && (
+                            ) : (
                               <>
-                                {' · '}Reviewed{' '}
-                                <TimeDisplay value={a.resolved_at} mode="local" />
+                                {' · '}Answer by <TimeDisplay value={a.timeout_at} mode="local" />
                               </>
                             )}
                           </p>

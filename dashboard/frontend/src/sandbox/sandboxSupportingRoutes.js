@@ -1,6 +1,7 @@
 import { SANDBOX_GUILD_ID, SANDBOX_USER } from './constants';
 import { sandboxDirectory, sandboxDossier, sandboxProfiles, sandboxProfileList } from './sandboxMembers';
 import { SandboxHttpError } from './runtime';
+import { handleAppealsRoute, sandboxWaitingAppeals } from './sandboxAppeals';
 import { handleCommunityRoute } from './sandboxCommunity';
 import { SANDBOX_IDS } from './sandboxFixtures';
 import { sandboxWaitingList } from './sandboxWaiting';
@@ -124,6 +125,7 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
         welcomeQueue: sampleWelcomeQueue(state),
         readyToGraduate: sampleNewcomers(state).members.filter((m) => m.ready_for_graduation),
         inquiries: state.modules.askMod.inquiries || [],
+        appeals: sandboxWaitingAppeals(state),
       }),
     };
   }
@@ -603,12 +605,12 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
   if (method === 'GET' && pathname === '/api/moderation/raid-mode') {
     return { handled: true, data: { active: false, triggered_at: null, reason: null } };
   }
+  const appealsAnswer = handleAppealsRoute(state, { pathname, searchParams, method, body });
+  if (appealsAnswer.handled) return appealsAnswer;
   if (
     method === 'GET' &&
     (pathname === '/api/moderation/locks' ||
-      pathname === '/api/moderation/logs' ||
       pathname === '/api/moderation/bans' ||
-      pathname === '/api/moderation/appeals' ||
       pathname === '/api/moderation/temp-bans' ||
       pathname === '/api/moderation/templates' ||
       pathname === '/api/flags' ||
@@ -621,11 +623,8 @@ export function handleSupportingSandboxRoute(state, { pathname, searchParams, me
         bot_connected: true,
         active_count: 0,
         total_count: 0,
-        available_actions: [],
         locks: [],
-        logs: [],
         bans: [],
-        appeals: [],
         temp_bans: [],
         templates: [],
         flags: [],

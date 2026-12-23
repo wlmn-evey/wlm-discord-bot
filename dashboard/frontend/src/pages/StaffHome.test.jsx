@@ -9,6 +9,7 @@ import { DossierContext } from '../context/DossierContext';
 import { GuildContext } from '../context/GuildContext';
 import { GuildMetadataContext } from '../context/GuildMetadataContext';
 import { ToastProvider } from '../context/ToastProvider';
+import { sandboxWaitingAppeals } from '../sandbox/sandboxAppeals';
 import { createInitialSandboxState, SANDBOX_IDS } from '../sandbox/sandboxFixtures';
 import { handleSupportingSandboxRoute } from '../sandbox/sandboxSupportingRoutes';
 import Dashboard from './Dashboard';
@@ -374,7 +375,7 @@ describe('staff overview', () => {
     const totals = Object.fromEntries(list.kinds.map(({ kind: name, total }) => [name, total]));
     expect(totals).toMatchObject({
       ask_mod: 2, waiting_room: waiting.total, newcomer: get('/api/welcome-wagon/queue').total,
-      graduation: newcomers.ready_count, flag: 0, appeal: 0, lock: 0,
+      graduation: newcomers.ready_count, flag: 0, appeal: sandboxWaitingAppeals(state).length, lock: 0,
     });
     expect(list.items).toHaveLength(Object.values(totals).reduce((sum, total) => sum + total, 0));
   });

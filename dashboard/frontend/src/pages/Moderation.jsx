@@ -547,7 +547,7 @@ function Moderation({ user }) {
                 id: 'appeals',
                 label: 'Pending Appeals',
                 value: queueCount(pendingAppealsCount),
-                hint: pendingAppealsCount > 0 ? 'Awaiting panel' : 'None pending',
+                hint: pendingAppealsCount > 0 ? 'Need a decision' : 'None pending',
                 toneClass: pendingAppealsCount > 0 ? 'text-clay-ink' : 'text-ink-muted',
               },
               {
@@ -949,7 +949,6 @@ function Moderation({ user }) {
             offset={appealOffset}
             setOffset={setAppealOffset}
             pageSize={APPEALS_PAGE_SIZE}
-            currentUserId={currentUserId}
             onOpenDossier={openDossier}
             onInspectCase={setInspectCaseId}
             onResolved={() =>

@@ -226,7 +226,7 @@ export const PAGE_GUIDES = {
     whatYouCanDo: [
       'Filter flags and warnings by status, severity (Yellow or Red), target type, channel, or keyword, and record resolution outcomes (including false alarms).',
       'Use Flag Controls to tune daily per-member flag limits, rapid multi-reporter velocity alerts, repeat-pattern detection, and temporary channel-flag restrictions.',
-      'Review member appeals in the Appeals tab. Conflict-of-interest locks automatically prevent moderators from resolving their own actions.',
+      'Decide about appeals in the Appeals tab within 72 hours. After that, an appeal closes and the penalty stands. Whoever gave the penalty can’t decide, and each appeal says beforehand what you can do.',
       'Track scheduled auto-expiring Temporary Bans, inspect any Moderation Log case for private staff comments or Case Voiding (/modundo), and maintain reusable Reason Templates.',
       'Click any member name (or use Member Lookup) to open their slide-over Staff Dossier with notes, warnings, timeout, kick, and temporary or permanent ban controls.',
     ],
@@ -234,7 +234,7 @@ export const PAGE_GUIDES = {
       'Issuing a Warning, Timeout, Kick, or Ban can optionally send the member a private DM and always posts an audit card in your mod-log channel.',
       'Temporarily pausing a member’s /yellow and /red channel-flag access never blocks them from reaching moderators through /ask-a-mod open.',
       'Staff Notes and Case Comments are private to moderators and admins and never appear in member exports or DMs.',
-      'Overturning an appeal or voiding a case preserves the audit trail while optionally unbanning or lifting an active timeout in Discord.',
+      'Accepting an appeal or voiding a case keeps it in the history, but it no longer counts against the member. You can lift a ban or timeout on Discord at the same time.',
     ],
     discordCommands: [
       { cmd: '/yellow & /red', desc: 'Member-usable channel safety flags that anonymously nudge chat and alert moderators' },
@@ -243,7 +243,7 @@ export const PAGE_GUIDES = {
       { cmd: '/dossier @member', desc: 'Open a member profile with quick actions' },
       { cmd: '/warn & /ban [duration_hours]', desc: 'Issue warnings or permanent/temporary bans' },
       { cmd: '/modundo case_id reason', desc: 'Void a case and optionally reverse an active ban or timeout' },
-      { cmd: '/appeal submit | status', desc: 'Lets members appeal a case or check appeal status' },
+      { cmd: '/appeal submit | status', desc: 'Members appeal a case or check on it. On the website, people who are timed out, kicked, or banned can too' },
     ],
   },
   'sam-reports': {

@@ -19,6 +19,7 @@ import MemberServerPicker from '../components/MemberServerPicker';
 import AnimatedNumber from '../components/AnimatedNumber';
 import ChapterSpine from '../components/synthesis/ChapterSpine';
 import BotanicalItemIcon from '../components/synthesis/BotanicalPouchIcons';
+import { appealResult } from '../utils/appeals';
 import { formatNumber, formatRelativeTime, humanizeAction, parseTimestamp } from '../utils/format';
 
 const DEFAULT_GUILD_SENTINEL = '__default__';
@@ -1381,7 +1382,7 @@ export default function MemberPortal() {
                               <strong>{humanizeAction(c.action)}</strong>: {c.reason || 'No reason'}
                             </span>
                             <span className="shrink-0 font-mono text-[11px] uppercase text-ink-muted">
-                              {c.appeal_status || 'Unappealed'}
+                              {c.appeal_result ? appealResult(c.appeal_result).label : 'Not appealed'}
                             </span>
                           </div>
                         ))}
@@ -1392,7 +1393,7 @@ export default function MemberPortal() {
                     <span>
                       {formatNumber(portal.appeals.total_appealable_cases)}{' '}
                       {portal.appeals.total_appealable_cases === 1 ? 'case' : 'cases'} ·{' '}
-                      {formatNumber(portal.appeals.active_appeals_count)} pending
+                      {formatNumber(portal.appeals.active_appeals_count)} waiting for a decision
                     </span>
                     <span className="font-semibold text-accent-ink">View Appeals</span>
                   </div>
