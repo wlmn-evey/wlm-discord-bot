@@ -113,7 +113,7 @@ function Moderation({ user }) {
   // Flags & Warnings state
   const [flagStatus, setFlagStatus] = useState('active');
   const [flagSeverity, setFlagSeverity] = useState('');
-  const [flagScope, setFlagScope] = useState(useLinkedFilter('scope', ['user', 'channel'], ''));
+  const [flagScope, setFlagScope] = useLinkedFilter('scope', ['user', 'channel'], '');
   const [flagChannel, setFlagChannel] = useState('');
   const [flagSearch, setFlagSearch] = useState('');
   const [flagOffset, setFlagOffset] = useState(0);

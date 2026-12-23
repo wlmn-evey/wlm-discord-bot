@@ -52,8 +52,8 @@ pub use reconcile::{
     evaluate_reconcile_sweep_plan, is_member_at_or_above_bot, is_member_grandfathered,
     is_member_grandfathered_for_access, is_member_stranded_roleless,
     is_preexisting_member_for_welcome_enrollment, is_restricted_role, is_restricted_role_name,
-    is_staff_member, member_joined_at_utc, member_top_role_rank, parse_rfc3339_utc,
-    reconcile_missed_joins_once, resolve_effective_grandfather_cutoff,
+    is_staff_member, load_effective_grandfather_cutoff, member_joined_at_utc, member_top_role_rank,
+    parse_rfc3339_utc, reconcile_missed_joins_once, resolve_effective_grandfather_cutoff,
     spawn_onboarding_reconcile_task, trigger_missed_join_reconciliation,
 };
 pub(crate) use role_safety::{check_onboarding_grant, validate_onboarding_role_attrs};

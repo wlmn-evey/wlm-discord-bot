@@ -31,6 +31,7 @@ use common::{
 };
 
 const GUILD: u64 = 1_420_000_000_000_000_001;
+const OTHER_GUILD: u64 = 1_420_000_000_000_000_002;
 
 const BOT: u64 = 1_420_000_000_000_000_100;
 const OWNER: u64 = 1_420_000_000_000_000_101;
@@ -42,6 +43,10 @@ const OTHER_HOST: u64 = 1_420_000_000_000_000_106;
 const MEMBER: u64 = 1_420_000_000_000_000_107;
 const NEWCOMER: u64 = 1_420_000_000_000_000_108;
 const WAITING: u64 = 1_420_000_000_000_000_109;
+/// Someone who isn't in the server anymore.
+const LEFT: u64 = 1_420_000_000_000_000_199;
+/// The bot itself is behind this one.
+const AUTOMOD: u64 = 0;
 
 const ROLE_BOT: u64 = 1_520_000_000_000_000_090;
 const ROLE_ADMIN: u64 = 1_520_000_000_000_000_080;
@@ -75,10 +80,13 @@ const EVERY_KIND: [&str; 14] = [
 /// The kinds that can only be checked with Discord's help.
 const FROM_DISCORD: [&str; 3] = ["waiting_room", "newcomer", "graduation"];
 
+/// Everything was checked.
+const NO_GAPS: [(&str, &str); 0] = [];
+
 struct Server {
     state: AppState,
     website: Router,
-    _discord: Option<MockDiscordServer>,
+    discord: Option<MockDiscordServer>,
 }
 
 impl Server {
@@ -139,7 +147,7 @@ impl Server {
         discord.attach_to(&server.state).await;
         server.state.set_whole_member_list(GUILD, true);
         Self {
-            _discord: Some(discord),
+            discord: Some(discord),
             ..server
         }
     }
@@ -164,7 +172,7 @@ impl Server {
         let server = Self {
             website: api::build_router(state.clone()),
             state,
-            _discord: None,
+            discord: None,
         };
         server
             .change_settings(UpdateGuildSettings {
@@ -193,8 +201,24 @@ impl Server {
         self.state.invalidate_guild_config(GUILD);
     }
 
+    /// Someone deleted the role or channel, or never chose one.
+    async fn unset(&self, setting: &str) {
+        self.set(setting, "NULL").await;
+    }
+
+    /// Changes one setting and keeps the others.
+    async fn set(&self, setting: &str, value: impl std::fmt::Display) {
+        self.run(&format!("UPDATE guild_settings SET {setting} = {value}"))
+            .await;
+        self.state.invalidate_guild_config(GUILD);
+    }
+
     fn pool(&self) -> &PgPool {
         &self.state.pool
+    }
+
+    fn discord(&self) -> &MockDiscordServer {
+        self.discord.as_ref().expect("the bot is connected")
     }
 
     async fn leaves(&self, id: u64) {
@@ -398,14 +422,14 @@ impl Server {
         .await
     }
 
-    async fn automod_suggestion(&self) -> i64 {
-        self.add(&format!(
+    async fn automod_suggestions(&self, how_many: usize) {
+        self.run(&format!(
             "INSERT INTO automod_rule_proposals (guild_id, proposal_kind, proposed_tier,
                  rule_payload_json, rationale, proposed_by, proposed_by_name, proposed_by_role)
-             VALUES ({GUILD}, 'create_rule', 'shadow', '{{}}', 'Spam', {MODERATOR}, 'Mo', 'moderator')
-             RETURNING id"
+             SELECT {GUILD}, 'create_rule', 'shadow', '{{}}', 'Spam', {MODERATOR}, 'Mo', 'moderator'
+             FROM generate_series(1, {how_many})"
         ))
-        .await
+        .await;
     }
 
     async fn lock(&self, channel: u64, opens_at: Option<&str>) {
@@ -436,7 +460,7 @@ impl Server {
         self.privacy_request(MEMBER, &now).await;
         self.question(true).await;
         self.suggestion(true).await;
-        self.automod_suggestion().await;
+        self.automod_suggestions(1).await;
         self.has_written(NEWCOMER, 10).await;
         self.lock(GENERAL, None).await;
     }
@@ -479,10 +503,21 @@ impl List {
             .collect()
     }
 
-    fn incomplete(&self) -> Vec<&str> {
-        let kinds = self.0["incomplete"].as_array().unwrap();
-        kinds.iter().map(text).collect()
+    /// What may be missing from the list, and why.
+    fn incomplete(&self) -> Vec<(&str, &str)> {
+        let gaps = self.0["incomplete"].as_array().unwrap();
+        gaps.iter()
+            .map(|gap| (text(&gap["kind"]), text(&gap["why"])))
+            .collect()
     }
+}
+
+/// The IDs in one of the lists on a page, sorted.
+fn ids_on<'a>(page: &'a Value, list: &str) -> Vec<&'a str> {
+    let rows = page[list].as_array().unwrap_or_else(|| panic!("{page}"));
+    let mut ids: Vec<&str> = rows.iter().map(|row| text(&row["id"])).collect();
+    ids.sort_unstable();
+    ids
 }
 
 fn text(value: &Value) -> &str {
@@ -624,7 +659,7 @@ async fn work_is_gone_from_the_list_once_it_is_done() {
     assert_eq!(list.totals(), []);
     assert_eq!(list.kinds(), EVERY_KIND);
     assert_eq!(list.0["items"], json!([]));
-    assert_eq!(list.incomplete(), [""; 0]);
+    assert_eq!(list.incomplete(), NO_GAPS);
 }
 
 #[tokio::test]
@@ -666,13 +701,18 @@ async fn a_locked_channel_waits_only_if_it_does_not_open_by_itself() {
     assert_eq!(lock["locked_by"]["name"], "Mo");
     assert_eq!(lock["now"], false);
 
+    // The bot looks every minute, so this one is about to open.
+    let opens_at = async |time: String| {
+        server
+            .run(&format!(
+                "UPDATE channel_locks SET unlock_at = '{time}' WHERE channel_id = {GENERAL}"
+            ))
+            .await;
+    };
+    opens_at(minutes_ago(1)).await;
+    assert_eq!(server.list(MODERATOR).await.totals(), [("lock", 1)]);
     // It should have opened half an hour ago, so something went wrong.
-    let past = minutes_ago(30);
-    server
-        .run(&format!(
-            "UPDATE channel_locks SET unlock_at = '{past}' WHERE channel_id = {GENERAL}"
-        ))
-        .await;
+    opens_at(minutes_ago(30)).await;
     assert_eq!(server.list(MODERATOR).await.totals(), [("lock", 2)]);
 }
 
@@ -707,8 +747,8 @@ async fn the_most_urgent_comes_first() {
     let short_wait = server.inquiry(&minutes_ago(3)).await;
     let long_wait = server.inquiry(&minutes_ago(300)).await;
     // The nearest deadline.
-    let later = server.appeal(MEMBER, ADMIN, &minutes_ago(-600)).await;
-    let sooner = server.appeal(MEMBER, ADMIN, &minutes_ago(-60)).await;
+    let later = server.appeal(MEMBER, HOST, &minutes_ago(-600)).await;
+    let sooner = server.appeal(MEMBER, HOST, &minutes_ago(-60)).await;
     server.suggestion(true).await;
 
     let list = server.list(MODERATOR).await;
@@ -771,57 +811,73 @@ async fn long_lists_are_counted_in_full() {
     for minutes in 0..25 {
         server.flag("yellow", &minutes_ago(minutes)).await;
     }
-    let list = server.list(MODERATOR).await;
-    assert_eq!(list.summary("flag")["total"], 25);
-    assert_eq!(list.items("flag").len(), 20);
+    server.automod_suggestions(201).await;
+    let list = server.list(ADMIN).await;
+    assert_eq!(list.totals(), [("flag", 25), ("automod_suggestion", 201)]);
+    for kind in ["flag", "automod_suggestion"] {
+        assert_eq!(list.items(kind).len(), 20, "{kind}");
+    }
 }
 
 // ── Appeals ─────────────────────────────────────────────────────────────────
 
-/// If the list says that someone can decide, they can, and otherwise they are refused.
+/// If the list says that someone can decide, they can turn the appeal down as well as accept it.
+/// Otherwise they are refused one or the other.
 #[tokio::test]
 async fn the_list_agrees_with_who_may_decide_an_appeal() {
     let server = Server::start().await;
-    let in_an_hour = minutes_ago(-60);
     for (target, punished_by, me, who_can) in [
-        (MEMBER, MODERATOR, MODERATOR, "another_moderator"),
-        (MEMBER, MODERATOR, OTHER_MODERATOR, "you"),
+        // Their own penalty, or one they gave.
         (MODERATOR, OTHER_MODERATOR, MODERATOR, "another_moderator"),
-        (ADMIN, OWNER, MODERATOR, "another_moderator"),
+        (MEMBER, MODERATOR, MODERATOR, "another_moderator"),
         (ADMIN, OWNER, OWNER, "another_moderator"),
-        (MEMBER, ADMIN, MODERATOR, "you"),
+        // Someone who ranks above them.
+        (ADMIN, OWNER, MODERATOR, "another_moderator"),
+        // It takes a higher role to take back what someone on the team did.
+        (MEMBER, HOST, MODERATOR, "you"),
+        (MEMBER, OTHER_MODERATOR, MODERATOR, "another_moderator"),
+        (MEMBER, ADMIN, MODERATOR, "another_moderator"),
+        (MEMBER, MODERATOR, ADMIN, "you"),
+        (MEMBER, OWNER, ADMIN, "another_moderator"),
+        // Nobody can tell which role they had.
+        (MEMBER, LEFT, ADMIN, "another_moderator"),
+        (MEMBER, LEFT, OWNER, "you"),
+        // What the bot did by itself is nobody's decision.
+        (MEMBER, AUTOMOD, MODERATOR, "you"),
     ] {
-        let appeal = server.appeal(target, punished_by, &in_an_hour).await;
+        let appeal = server.appeal(target, punished_by, &minutes_ago(-60)).await;
         let list = server.list(me).await;
         let item = list.items("appeal")[0];
         assert_eq!(item["id"], appeal.to_string());
-        assert_eq!(
-            item["who_can"], who_can,
-            "{me} about {target}, punished by {punished_by}"
-        );
+        let case = format!("{me} about {target}, punished by {punished_by}");
+        assert_eq!(item["who_can"], who_can, "{case}");
 
-        let (status, answer) = server
-            .send(
-                me,
-                Method::POST,
-                &format!("/api/moderation/appeals/{appeal}/resolve"),
-                Some(json!({
-                    "status": "upheld",
-                    "reason": "The team looked at it together.",
-                    "reverse_action": false,
-                    "dm_user": false,
-                })),
-            )
-            .await;
-        let expected = if who_can == "you" {
-            StatusCode::OK
-        } else {
-            StatusCode::FORBIDDEN
-        };
-        assert_eq!(status, expected, "{me} about {target}: {answer}");
-        server
-            .run("UPDATE moderation_appeals SET status = 'upheld'")
-            .await;
+        let mut refused = Vec::new();
+        for decision in ["upheld", "reduced", "overturned"] {
+            let (status, answer) = server
+                .send(
+                    me,
+                    Method::POST,
+                    &format!("/api/moderation/appeals/{appeal}/resolve"),
+                    Some(json!({
+                        "status": decision,
+                        "reason": "The team looked at it together.",
+                        "reverse_action": false,
+                        "dm_user": false,
+                    })),
+                )
+                .await;
+            match status {
+                StatusCode::OK => {}
+                StatusCode::FORBIDDEN => refused.push(decision),
+                _ => panic!("{case}, {decision}: {status} {answer}"),
+            }
+            server
+                .run("UPDATE moderation_appeals SET status = 'pending', resolved_at = NULL")
+                .await;
+        }
+        assert_eq!(refused.is_empty(), who_can == "you", "{case}: {refused:?}");
+        server.run("DELETE FROM moderation_appeals").await;
     }
 }
 
@@ -836,7 +892,7 @@ async fn an_appeal_for_someone_else_comes_last() {
     assert_eq!(list.summary("appeal")["who_can"], "another_moderator");
 
     let other = server
-        .appeal(MEMBER, ADMIN, &minutes_ago(-600))
+        .appeal(MEMBER, HOST, &minutes_ago(-600))
         .await
         .to_string();
     let list = server.list(MODERATOR).await;
@@ -952,12 +1008,15 @@ async fn nobody_is_told_that_nothing_waits_while_the_member_list_is_coming_in() 
     let server = Server::with_people(newcomer_and_waiting()).await;
     server.state.set_whole_member_list(GUILD, false);
     let list = server.list(ADMIN).await;
-    assert_eq!(list.incomplete(), FROM_DISCORD);
+    assert_eq!(
+        list.incomplete(),
+        FROM_DISCORD.map(|kind| (kind, "connecting"))
+    );
     // Whoever is known already is there.
     assert_eq!(list.totals(), [("waiting_room", 1), ("newcomer", 1)]);
 
     server.state.set_whole_member_list(GUILD, true);
-    assert_eq!(server.list(ADMIN).await.incomplete(), [""; 0]);
+    assert_eq!(server.list(ADMIN).await.incomplete(), NO_GAPS);
 }
 
 #[tokio::test]
@@ -966,7 +1025,10 @@ async fn nobody_is_told_that_nothing_waits_while_the_bot_is_offline() {
     server.queue(NEWCOMER, "pending").await;
     server.flag("red", &minutes_ago(1)).await;
     let list = server.list(ADMIN).await;
-    assert_eq!(list.incomplete(), FROM_DISCORD);
+    assert_eq!(
+        list.incomplete(),
+        FROM_DISCORD.map(|kind| (kind, "connecting"))
+    );
     assert_eq!(list.totals(), [("flag", 1), ("newcomer", 1)]);
     assert_eq!(list.items("newcomer")[0]["person"]["name"], Value::Null);
 }
@@ -979,14 +1041,100 @@ async fn one_failure_does_not_hide_the_rest() {
         .run("ALTER TABLE warnings RENAME TO unreadable")
         .await;
     let list = server.list(MODERATOR).await;
-    assert_eq!(list.incomplete(), ["flag"]);
+    assert_eq!(list.incomplete(), [("flag", "failed")]);
     assert!(!list.kinds().contains(&"flag"));
     assert_eq!(list.totals(), [("ask_mod", 1)]);
+}
+
+/// Whoever is waiting is stuck without that role or channel, so they are the last people to hide.
+#[tokio::test]
+async fn people_still_wait_when_a_role_or_channel_is_not_set() {
+    let server = Server::with_people(newcomer_and_waiting()).await;
+    server.has_written(NEWCOMER, 10).await;
+    let everyone = FROM_DISCORD.map(|kind| (kind, 1));
+    let list = server.list(ADMIN).await;
+    assert_eq!(
+        (list.totals(), list.incomplete()),
+        (everyone.to_vec(), vec![])
+    );
+
+    server.unset("approval_waiting_room_channel_id").await;
+    let list = server.list(ADMIN).await;
+    assert_eq!(list.totals(), everyone);
+    assert_eq!(list.incomplete(), [("waiting_room", "not_set_up")]);
+
+    // They are still waiting without the role that would let them in, but nobody can give it to them.
+    server.unset("approval_member_role_id").await;
+    let list = server.list(ADMIN).await;
+    assert_eq!(list.ids("waiting_room"), [WAITING.to_string()]);
+    let approve = format!("/api/members/{WAITING}/approve");
+    let (status, answer) = server.send(MODERATOR, Method::POST, &approve, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+
+    server.unset("welcome_wagon_role_id").await;
+    let list = server.list(ADMIN).await;
+    assert_eq!(list.totals(), everyone);
+    assert_eq!(
+        list.incomplete(),
+        FROM_DISCORD.map(|kind| (kind, "not_set_up"))
+    );
+
+    // Without the newcomers' role, only the people in the table are known.
+    server.queue(MEMBER, "pending").await;
+    server.unset("welcome_new_in_town_role_id").await;
+    let list = server.list(ADMIN).await;
+    assert_eq!(list.ids("newcomer"), [MEMBER.to_string()]);
+    assert!(!list.kinds().contains(&"graduation"));
+    assert_eq!(
+        list.incomplete(),
+        FROM_DISCORD.map(|kind| (kind, "not_set_up"))
+    );
+
+    // Both reasons are given if there are two.
+    server.state.set_whole_member_list(GUILD, false);
+    let list = server.list(MODERATOR).await;
+    assert_eq!(
+        list.incomplete(),
+        [
+            ("waiting_room", "connecting"),
+            ("waiting_room", "not_set_up")
+        ]
+    );
+}
+
+/// Settings that can't be read say that everything is switched off, and then nobody would be waiting.
+#[tokio::test]
+async fn nobody_is_told_that_nothing_waits_when_the_settings_cannot_be_read() {
+    let server = Server::with_people(newcomer_and_waiting()).await;
+    server
+        .run("ALTER TABLE guild_settings RENAME TO unreadable")
+        .await;
+    server.state.invalidate_guild_config(GUILD);
+    let list = server.list(ADMIN).await;
+    let by_settings = ["welcome_help", "waiting_room", "newcomer", "graduation"];
+    assert_eq!(list.incomplete(), by_settings.map(|kind| (kind, "failed")));
+    assert_eq!(list.totals(), []);
+
+    for page in [
+        "/api/welcome-wagon/waiting-room",
+        "/api/welcome-wagon/queue",
+        "/api/welcome-wagon/new-members",
+        "/api/members/directory",
+        "/api/overview",
+    ] {
+        let (status, answer) = server.send(ADMIN, Method::GET, page, None).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{page}: {answer}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn parts_that_are_switched_off_have_nothing_waiting() {
     let server = Server::with_people(newcomer_and_waiting()).await;
+    server.queue(MEMBER, "escalated").await;
     server
         .change_settings(UpdateGuildSettings {
             approval_enabled: Some(false),
@@ -998,7 +1146,43 @@ async fn parts_that_are_switched_off_have_nothing_waiting() {
     server.state.set_whole_member_list(GUILD, false);
     let list = server.list(ADMIN).await;
     assert_eq!(list.totals(), []);
-    assert_eq!(list.incomplete(), [""; 0]);
+    assert_eq!(list.incomplete(), NO_GAPS);
+    // The page behind it is empty too.
+    let queue = server.page(ADMIN, "/api/welcome-wagon/queue").await;
+    assert_eq!(queue["total"], 0);
+    assert_eq!(queue["counts"]["escalated"], 0);
+}
+
+#[tokio::test]
+async fn work_of_another_server_is_not_listed() {
+    let server = Server::start().await;
+    server.one_of_each().await;
+    db::guilds::upsert_guild(server.pool(), OTHER_GUILD, "Southwind", None, true)
+        .await
+        .unwrap();
+    for table in [
+        "warnings",
+        "ask_mod_threads",
+        "ask_mod_messages",
+        "moderation_logs",
+        "moderation_appeals",
+        "welcome_queue_items",
+        "scheduled_messages",
+        "data_subject_requests",
+        "qa_categories",
+        "qa_questions",
+        "qa_answers",
+        "suggestions",
+        "automod_rule_proposals",
+        "channel_locks",
+    ] {
+        server
+            .run(&format!("UPDATE {table} SET guild_id = {OTHER_GUILD}"))
+            .await;
+    }
+    let list = server.list(ADMIN).await;
+    assert_eq!(list.totals(), []);
+    assert_eq!(list.incomplete(), NO_GAPS);
 }
 
 // ── Pages that have to agree ────────────────────────────────────────────────
@@ -1041,14 +1225,7 @@ async fn every_page_counts_the_same_people_in_the_waiting_room() {
     let directory = server
         .page(MODERATOR, "/api/members/directory?status=waiting_room")
         .await;
-    let mut ids: Vec<&str> = directory["members"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|member| text(&member["id"]))
-        .collect();
-    ids.sort_unstable();
-    assert_eq!(ids, expected);
+    assert_eq!(ids_on(&directory, "members"), expected);
 
     server
         .change_settings(UpdateGuildSettings {
@@ -1062,6 +1239,67 @@ async fn every_page_counts_the_same_people_in_the_waiting_room() {
         .page(MODERATOR, "/api/welcome-wagon/waiting-room")
         .await;
     assert_eq!(page["total"], 0);
+}
+
+#[tokio::test]
+async fn every_page_counts_the_same_people_who_are_ready_to_graduate() {
+    let [on_their_way, still_quiet] = [NEWCOMER + 10, NEWCOMER + 11];
+    let server = Server::with_people(vec![
+        member(NEWCOMER, "Nia", &[ROLE_NEWCOMER]),
+        member(on_their_way, "Ola", &[ROLE_NEWCOMER]),
+        member(still_quiet, "Pim", &[ROLE_NEWCOMER]),
+    ])
+    .await;
+    for (who, messages) in [(NEWCOMER, 10), (on_their_way, 50), (still_quiet, 9)] {
+        server.has_written(who, messages).await;
+    }
+    db::graduations::enqueue_graduation(server.pool(), GUILD, on_their_way, Some(HOST))
+        .await
+        .unwrap();
+    let expected = [NEWCOMER.to_string()];
+
+    assert_eq!(server.list(ADMIN).await.ids("graduation"), expected);
+    let overview = server.page(ADMIN, "/api/overview").await;
+    assert_eq!(overview["ready_for_graduation_count"], 1);
+
+    let page = server.page(ADMIN, "/api/welcome-wagon/new-members").await;
+    assert_eq!(page["ready_count"], 1);
+    let ready: Vec<&Value> = page["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|member| member["ready_for_graduation"] == true)
+        .map(|member| &member["id"])
+        .collect();
+    assert_eq!(ready, expected.each_ref());
+
+    let directory = server
+        .page(ADMIN, "/api/members/directory?status=ready_to_graduate")
+        .await;
+    assert_eq!(ids_on(&directory, "members"), expected);
+    let stats = server.page(ADMIN, "/api/members/stats").await;
+    assert_eq!(stats["onboarding"]["ready_for_graduation"], 1);
+
+    // The report in Discord, and what it would say in Rehearsal Mode.
+    server.set("welcome_wagon_report_channel_id", GENERAL).await;
+    let report = "/api/welcome-wagon/send-report";
+    let (status, answer) = server.send(ADMIN, Method::POST, report, None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["suggested_count"], 1);
+    let posted = server.discord().recorded_requests();
+    let message = posted.last().unwrap().body.to_string();
+    assert!(
+        message.contains("Nia") && !message.contains("Ola"),
+        "{message}"
+    );
+
+    db::settings::set_rehearsal_mode(server.pool(), GUILD, true)
+        .await
+        .unwrap();
+    server.state.invalidate_guild_config(GUILD);
+    let (status, answer) = server.send(ADMIN, Method::POST, report, None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["suggested_count"], 1);
 }
 
 #[tokio::test]

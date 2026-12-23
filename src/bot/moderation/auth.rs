@@ -4,7 +4,10 @@ use serenity::{ChannelId, GuildId, Member, Permissions, RoleId, UserId};
 use crate::bot::BotContext;
 use crate::config::AppConfig;
 use crate::db::guilds::ResolvedGuildConfig;
+use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
+
+use super::role_guard::top_role_rank;
 
 pub const BTN_RESOLVE_FLAG_PREFIX: &str = "resolve_flag_";
 
@@ -191,6 +194,58 @@ pub(crate) fn check_member_hierarchy_in_guild(
         }
     }
 
+    Ok(())
+}
+
+/// Whether someone may take back a penalty that `issuer_id` gave, or make it lighter. That takes a
+/// higher role than theirs, so moderators can't undo each other's decisions. What the bot did by
+/// itself is nobody's decision. `issuer` is `None` if they aren't in the server anymore.
+pub(crate) fn check_may_overrule(
+    guild: &serenity::Guild,
+    actor_id: UserId,
+    issuer_id: i64,
+    issuer: Option<&Member>,
+    bot_owner_ids: &std::collections::HashSet<u64>,
+) -> Result<(), &'static str> {
+    let Some(issuer_id) = from_db_id(issuer_id).map(|id| UserId::new(id.get())) else {
+        return Ok(());
+    };
+    let actor_is_owner = actor_id == guild.owner_id || bot_owner_ids.contains(&actor_id.get());
+    if actor_is_owner || actor_id == issuer_id {
+        return Ok(());
+    }
+    if issuer_id == guild.owner_id {
+        return Err(
+            "Only the server owner can void or overturn a moderation action issued by the server owner.",
+        );
+    }
+    if bot_owner_ids.contains(&issuer_id.get()) {
+        return Err(
+            "Only the server owner or a bot owner can void or overturn a moderation action issued by a bot owner.",
+        );
+    }
+    let Some(issuer) = issuer else {
+        return Err(
+            "Only the server owner can void or overturn a case when the issuing moderator is no longer in the server or cannot be verified.",
+        );
+    };
+    let actor = guild.members.get(&actor_id);
+    if actor.is_some_and(|actor| guild.member_permissions(actor).administrator()) {
+        return Ok(());
+    }
+    if guild.member_permissions(issuer).administrator() {
+        return Err(
+            "Server Administrator permissions are required to void or overturn an Administrator's case.",
+        );
+    }
+    let Some(actor) = actor else {
+        return Err("Could not verify your live server roles right now.");
+    };
+    if top_role_rank(guild, &actor.roles) <= top_role_rank(guild, &issuer.roles) {
+        return Err(
+            "Only a server Administrator or a staff member with a higher role than the issuing moderator can void or overturn this case.",
+        );
+    }
     Ok(())
 }
 

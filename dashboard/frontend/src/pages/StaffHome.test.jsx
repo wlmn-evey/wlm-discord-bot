@@ -48,6 +48,9 @@ const waitingList = (kinds, incomplete = []) => ({
   guild_id: guildId, checked_at: '2026-12-22T12:00:00Z', kinds, items: [], incomplete,
 });
 
+/** What may be missing from the list, all for the same reason. */
+const gaps = (why, ...kinds) => kinds.map((name) => ({ kind: name, why }));
+
 /** Answers both requests of the page. An error as an answer makes that request fail. */
 function mockHome(waiting, summary = overview) {
   const answers = { '/api/overview': summary, '/api/waiting': waiting };
@@ -59,6 +62,10 @@ function mockHome(waiting, summary = overview) {
 }
 
 const refused = () => Object.assign(new Error('Access denied'), { status: 403 });
+
+/** The text as people read it, with a space between two paragraphs. */
+const normalized = (element) =>
+  [...element.querySelectorAll('p')].map((paragraph) => paragraph.textContent.trim()).join(' ');
 
 async function triageRows() {
   const triage = await screen.findByRole('region', { name: 'Needs Attention Now' });
@@ -126,7 +133,8 @@ describe('staff overview', () => {
     expect(screen.getByRole('status', { name: 'Loading server overview' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeDisabled();
     expect((await triageRows()).map((link) => link.getAttribute('href'))).toEqual([
-      '/welcome-wagon?tab=waiting-room', '/welcome-wagon', '/qa', '/moderation?tab=appeals', '/configuration',
+      '/welcome-wagon?tab=waiting-room', '/welcome-wagon?show=to_welcome', '/qa', '/moderation?tab=appeals',
+      '/configuration',
     ].map((path) => '/g/' + guildId + path));
     for (const path of ['/api/overview', '/api/waiting']) {
       expect(fetch).toHaveBeenCalledWith(path, expect.objectContaining({ guildId }));
@@ -141,19 +149,19 @@ describe('staff overview', () => {
 
   it.each([
     ['flag', '2 channel flags to check', '/moderation?scope=channel'],
-    ['ask_mod', '2 members waiting for a reply', '/ask-a-mod?show=awaiting_staff'],
+    ['ask_mod', '2 private questions waiting for a reply', '/ask-a-mod?show=awaiting_staff'],
     ['appeal', '2 appeals to decide', '/moderation?tab=appeals'],
     ['welcome_help', '2 newcomers the welcome team needs help with', '/welcome-wagon?show=escalated'],
-    ['announcement', '2 announcements not sent', '/announcements?show=failed'],
+    ['announcement', '2 announcements may not have been sent', '/announcements?show=failed'],
     ['privacy_request', '2 privacy requests to answer', '/privacy-admin'],
     ['waiting_room', '2 members waiting for approval', '/welcome-wagon?tab=waiting-room'],
-    ['newcomer', '2 newcomers to welcome', '/welcome-wagon'],
+    ['newcomer', '2 newcomers to welcome', '/welcome-wagon?show=to_welcome'],
     ['question', '2 questions awaiting approval', '/qa'],
     ['answer', '2 answers awaiting approval', '/qa'],
     ['suggestion', '2 suggestions awaiting approval', '/suggestions'],
     ['automod_suggestion', '2 automod changes suggested by staff', '/automod?tab=proposals'],
     ['graduation', '2 members ready to graduate', '/welcome-wagon?tab=ready'],
-    ['lock', '2 channels still locked', '/moderation?tab=locks'],
+    ['lock', '2 channels to unlock by hand', '/moderation?tab=locks'],
     ['something_newer', '2 new jobs waiting', ''],
   ])('says what waits and where to do it: %s', async (name, title, path) => {
     mockHome(waitingList([kind(name, 2)]));
@@ -194,11 +202,16 @@ describe('staff overview', () => {
     expect(graduation).not.toHaveTextContent('ago');
   });
 
-  it('only says that nothing is waiting after it checked everything', async () => {
+  it.each([
+    ['failed', 'Could not check suggestions. Use Refresh to check again.'],
+    ['connecting', 'Could not check suggestions. Use Refresh to check again.'],
+    ['not_set_up', 'people may be missing from suggestions.'],
+    ['something_newer', 'Could not check suggestions. Use Refresh to check again.'],
+  ])('only says that nothing is waiting after it checked everything: %s', async (why, warning) => {
     const user = userEvent.setup();
-    const { answers } = mockHome(waitingList([kind('flag', 0)], ['suggestion']));
+    const { answers } = mockHome(waitingList([kind('flag', 0)], gaps(why, 'suggestion')));
     renderHome({ is_moderator: true });
-    expect(await screen.findByRole('alert')).toHaveTextContent('Could not check suggestions.');
+    expect(normalized(await screen.findByRole('alert'))).toContain(warning);
     expect(screen.getByText(/not everything could be checked/)).toBeInTheDocument();
     expect(screen.queryByText(/Nothing is waiting/)).toBeNull();
     answers['/api/waiting'] = waitingList([kind('flag', 0), kind('suggestion', 0)]);
@@ -210,7 +223,7 @@ describe('staff overview', () => {
   it('passes accessibility checks with the staff queues and shortcuts open', async () => {
     const user = userEvent.setup();
     mockHome(
-      waitingList([kind('flag', 2, { oldest: hoursFromNow(-2) }), kind('appeal', 1, { next_due: hoursFromNow(9) })], ['newcomer']),
+      waitingList([kind('flag', 2, { oldest: hoursFromNow(-2) }), kind('appeal', 1, { next_due: hoursFromNow(9) })], gaps('not_set_up', 'newcomer')),
       { ...overview, avg_sam_health_score: 67, sam_channels_count: 4 }
     );
     renderHome({ is_admin: true });
@@ -241,25 +254,45 @@ describe('staff overview', () => {
   });
 
   it('never reports an empty queue when Discord is offline', async () => {
-    mockHome(waitingList([], ['newcomer', 'graduation']), { ...overview, bot_logged_in: false, bot_error: 'bot_disconnected' });
+    mockHome(
+      waitingList([], gaps('connecting', 'newcomer', 'graduation')),
+      { ...overview, bot_logged_in: false, bot_error: 'bot_disconnected' }
+    );
     renderHome({ is_welcome_wagon: true });
     expect(await screen.findByRole('alert')).toHaveTextContent('Discord is disconnected');
-    expect(screen.getByRole('alert')).toHaveTextContent('Could not check newcomers, graduations.');
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not check newcomers and graduations.');
     expect(screen.queryByText(/bot_disconnected|Nothing is waiting/)).toBeNull();
     expect(screen.getByText(/not everything could be checked/)).toBeInTheDocument();
   });
 
   it('labels partial counts, identifies unavailable checks and preserves usable queues', async () => {
     mockHome(
-      waitingList([kind('waiting_room', 3)], ['lock', 'ask_mod', 'waiting_room']),
+      waitingList([kind('waiting_room', 3)], [...gaps('failed', 'lock', 'ask_mod'), ...gaps('connecting', 'waiting_room')]),
       { ...overview, cached_members: 60, unavailable_sections: ['jobs'] }
     );
     renderHome({ is_admin: true });
     const warning = await screen.findByRole('alert');
     expect(warning).toHaveTextContent('Loaded 60 of 100 members');
     expect(warning).toHaveTextContent('Some people may be missing from the waiting room.');
-    expect(warning).toHaveTextContent('Could not check channel locks, Ask a Mod, automation history.');
+    expect(warning).toHaveTextContent('Could not check channel locks, Ask a Mod, and automation history.');
     expect(screen.getByRole('link', { name: /Open Waiting Room/ })).toBeInTheDocument();
+  });
+
+  it.each([
+    [{ is_admin: true }, 'Choose it in Setup & Settings.', ['/g/' + guildId + '/configuration']],
+    [{ is_welcome_wagon: true }, 'Ask an admin to choose it in Setup & Settings.', []],
+  ])('says who can set the role or channel that is missing: %o', async (capabilities, advice, links) => {
+    mockHome(waitingList(
+      [kind('waiting_room', 2), kind('newcomer', 0)],
+      gaps('not_set_up', 'waiting_room', 'newcomer', 'graduation')
+    ));
+    renderHome(capabilities);
+    const warning = await screen.findByRole('alert');
+    expect(normalized(warning)).toBe(
+      'A role or channel is not set, so people may be missing from the waiting room, newcomers, and graduations. ' + advice
+    );
+    expect(within(warning).queryAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(links);
+    expect((await triageRows())[0]).toHaveTextContent('2 members waiting for approval');
   });
 
   it('labels stale data on refresh failure and removes it when access is revoked', async () => {

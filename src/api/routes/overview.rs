@@ -518,7 +518,9 @@ pub async fn get_overview(
         (guild_id_raw, gcfg.as_deref(), state.discord_handle().await)
     {
         let new_role = cfg.welcome_new_in_town_role_id.map(RoleId::new);
-        let waiting_rule = WaitingRule::load(&state, GuildId::new(gid)).await;
+        let waiting_rule = WaitingRule::load(&state, GuildId::new(gid))
+            .await
+            .map_err(|err| internal_db_error("waiting_rule", err))?;
         handle
             .cache
             .guild(GuildId::new(gid))
@@ -573,28 +575,28 @@ pub async fn get_overview(
     let ready_for_graduation_count = if let Some(gid) = guild_id_raw
         && !new_member_ids.is_empty()
     {
-        if threshold <= 0 {
-            new_in_town_count
-        } else {
-            let new_ids_i64: Vec<i64> = new_member_ids.iter().map(|&id| id as i64).collect();
-            let count = sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*)::bigint
-                 FROM activity
-                 WHERE guild_id = $1
-                   AND user_id = ANY($2)
-                   AND message_count >= $3",
-            )
-            .bind(gid as i64)
-            .bind(&new_ids_i64)
-            .bind(threshold)
-            .fetch_one(&state.pool)
-            .await;
-            overview_section(
-                count.map(|value| usize::try_from(value).unwrap_or(0)),
-                "graduations",
-                &mut unavailable_sections,
-            )
-        }
+        // Someone whose graduation is already on its way isn't waiting for anyone.
+        let new_ids_i64: Vec<i64> = new_member_ids.iter().map(|&id| id as i64).collect();
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*)
+             FROM UNNEST($2::bigint[]) AS newcomer (user_id)
+             LEFT JOIN activity a ON a.guild_id = $1 AND a.user_id = newcomer.user_id
+             WHERE COALESCE(a.message_count, 0) >= $3
+               AND NOT EXISTS (
+                   SELECT 1 FROM graduation_queue q
+                   WHERE q.guild_id = $1 AND q.user_id = newcomer.user_id
+               )",
+        )
+        .bind(gid as i64)
+        .bind(&new_ids_i64)
+        .bind(threshold)
+        .fetch_one(&state.pool)
+        .await;
+        overview_section(
+            count.map(|value| usize::try_from(value).unwrap_or(0)),
+            "graduations",
+            &mut unavailable_sections,
+        )
     } else {
         0
     };

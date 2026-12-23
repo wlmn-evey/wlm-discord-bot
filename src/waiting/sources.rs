@@ -1,9 +1,8 @@
 //! Where the waiting work comes from.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::Context as _;
 use chrono::{DateTime, Duration, Utc};
 use poise::serenity_prelude as serenity;
 use regex::Regex;
@@ -14,16 +13,15 @@ use crate::bot::approval::{
     WaitingRule, extract_existing_pronouns, member_joined_at_utc, resolve_pronoun_config,
     strip_existing_pronouns,
 };
-use crate::bot::moderation::check_member_hierarchy_in_guild;
-use crate::bot::welcome_wagon::add_unlisted_newcomers;
+use crate::bot::moderation::{check_may_overrule, check_member_hierarchy_in_guild};
+use crate::bot::welcome_wagon::load_welcome_queue;
 use crate::db::guilds::ResolvedGuildConfig;
-use crate::db::onboarding::welcome_queue::{self, WelcomeQueueItemRow};
 use crate::db::waiting::{self, PendingAppeal, PendingPost};
-use crate::db::{activity, ask_mod, automod, channel_locks, graduations, privacy};
+use crate::db::{activity, ask_mod, channel_locks, graduations, privacy};
 use crate::serde_snowflake::{from_db_id, parse_stored_time as time, truncate_chars};
 use crate::state::{AppState, DiscordHandle};
 
-use super::{Item, Job, Kind, Person, Place, Viewer, WhoCan};
+use super::{Item, Job, Kind, Person, Place, Viewer, WhoCan, Why};
 
 /// A privacy request can wait until this long before its deadline.
 const PRIVACY_REMINDER: Duration = Duration::days(3);
@@ -31,22 +29,33 @@ const PRIVACY_REMINDER: Duration = Duration::days(3);
 /// How much of an announcement is quoted.
 const QUOTE_CHARS: usize = 80;
 
+/// How long a channel gets to open by itself once its time is up. The bot looks every minute.
+const UNLOCK_TIME: Duration = Duration::minutes(5);
+
 pub(super) struct Found {
-    pub(super) items: Vec<Item>,
-    /// False as long as the bot doesn't know everyone in the server yet.
-    pub(super) is_everything: bool,
+    /// `None` if nothing is known.
+    pub(super) items: Option<Vec<Item>>,
+    /// Why there may be more. Empty if this is everything.
+    pub(super) gaps: Vec<Why>,
 }
 
 impl Found {
     fn all(items: impl Iterator<Item = Item>) -> Self {
         Self {
-            items: items.collect(),
-            is_everything: true,
+            items: Some(items.collect()),
+            gaps: Vec::new(),
         }
     }
 
     fn nothing() -> Self {
         Self::all(std::iter::empty())
+    }
+
+    pub(super) fn unknown(why: Why) -> Self {
+        Self {
+            items: None,
+            gaps: vec![why],
+        }
     }
 }
 
@@ -56,7 +65,6 @@ pub(super) struct Desk<'a> {
     state: &'a AppState,
     guild_id: GuildId,
     viewer: Viewer,
-    settings: Arc<ResolvedGuildConfig>,
     discord: Option<DiscordHandle>,
     /// How this server writes pronouns in a nickname.
     pronouns: Regex,
@@ -70,7 +78,6 @@ impl<'a> Desk<'a> {
             state,
             guild_id,
             viewer,
-            settings: state.guild_config(guild_id.get()).await,
             discord: state.discord_handle().await,
             pronouns,
         }
@@ -146,37 +153,45 @@ impl<'a> Desk<'a> {
     }
 
     /// Nobody decides about their own penalty, about one they gave, or about someone who ranks
-    /// above them. It's checked again when someone decides; this is so they don't try in vain.
+    /// above them. And whoever could turn an appeal down but never accept it can't really decide.
+    /// It's all checked again when someone decides; this is so they don't try in vain.
     fn who_decides(&self, appeal: &PendingAppeal) -> WhoCan {
+        let user = |id: i64| from_db_id(id).map(|id| UserId::new(id.get()));
         let Some(me) = self.viewer.user_id else {
             return WhoCan::You;
         };
-        let is_involved = [appeal.appellant_id, Some(appeal.moderator_id)]
-            .into_iter()
-            .flatten()
-            .filter_map(from_db_id)
-            .any(|id| id.get() == me.get());
-        let is_outranked = self.server().is_ok_and(|server| {
-            let appellant = appeal
-                .appellant_id
-                .and_then(from_db_id)
-                .and_then(|id| server.members.get(&UserId::new(id.get())));
-            let owners = &self.state.config.bot_owner_ids;
-            appellant.is_some_and(|member| {
-                check_member_hierarchy_in_guild(&server, me, member, owners).is_err()
-            })
+        let appellant = appeal.appellant_id.and_then(user);
+        let issuer = user(appeal.moderator_id);
+        if [appellant, issuer].contains(&Some(me)) {
+            return WhoCan::AnotherModerator;
+        }
+        let Some(server) = self.server() else {
+            return WhoCan::You;
+        };
+        // Someone the bot doesn't see has left, unless it doesn't know everyone yet.
+        let knows_everyone = self.state.has_whole_member_list(self.guild_id.get());
+        let is_known = |id: UserId| knows_everyone || server.members.get(&id).is_some();
+        if !is_known(me) {
+            return WhoCan::You;
+        }
+        let member = |id: Option<UserId>| id.and_then(|id| server.members.get(&id));
+        let owners = &self.state.config.bot_owner_ids;
+        let ranks_above_appellant = member(appellant).is_none_or(|appellant| {
+            check_member_hierarchy_in_guild(&server, me, appellant, owners).is_ok()
         });
-        if is_involved || is_outranked {
-            WhoCan::AnotherModerator
-        } else {
+        let may_accept = issuer.is_some_and(|issuer| !is_known(issuer))
+            || check_may_overrule(&server, me, appeal.moderator_id, member(issuer), owners).is_ok();
+        if ranks_above_appellant && may_accept {
             WhoCan::You
+        } else {
+            WhoCan::AnotherModerator
         }
     }
 
     async fn calls_for_help(&self) -> anyhow::Result<Found> {
-        let rows =
-            welcome_queue::list_welcome_queue(self.pool(), self.guild_id.get(), false).await?;
-        let asked = rows.into_iter().filter(|row| row.status == "escalated");
+        let settings = self.settings().await?;
+        let queue = load_welcome_queue(self.state, &settings).await?;
+        let asked = queue.into_values().filter(|row| row.status == "escalated");
         Ok(Found::all(asked.map(|row| {
             let job = Job::WelcomeHelp {
                 person: self.person(row.user_id),
@@ -214,7 +229,8 @@ impl<'a> Desk<'a> {
     }
 
     async fn waiting_room(&self) -> anyhow::Result<Found> {
-        if !self.settings.approval_ready() {
+        let rule = WaitingRule::load(self.state, self.guild_id).await?;
+        if !rule.settings().approval_enabled {
             return Ok(Found::nothing());
         }
         let who_can = if self.viewer.can.can_moderate() {
@@ -222,7 +238,6 @@ impl<'a> Desk<'a> {
         } else {
             WhoCan::AModerator
         };
-        let rule = WaitingRule::load(self.state, self.guild_id).await;
         let items = self.members(|server, member| {
             rule.check(server, member).ok()?;
             let job = Job::WaitingRoom {
@@ -232,29 +247,22 @@ impl<'a> Desk<'a> {
                 who_can,
                 ..Item::new(job, member.user.id, member_joined_at_utc(member))
             })
-        })?;
+        });
         Ok(Found {
             items,
-            is_everything: self.knows_everyone(),
+            gaps: self.gaps(rule.settings().approval_ready()),
         })
     }
 
     async fn newcomers(&self) -> anyhow::Result<Found> {
-        let Some(newcomer_role) = self.newcomer_role() else {
+        let settings = self.settings().await?;
+        if !settings.welcome_wagon_enabled {
             return Ok(Found::nothing());
-        };
-        let (pool, gid) = (self.pool(), self.guild_id.get());
-        let mut queue: HashMap<u64, WelcomeQueueItemRow> =
-            welcome_queue::list_welcome_queue(pool, gid, false)
-                .await?
-                .into_iter()
-                .filter_map(|row| Some((from_db_id(row.user_id)?.get(), row)))
-                .collect();
-        if let Ok(server) = self.server() {
-            add_unlisted_newcomers(&mut queue, &server, newcomer_role);
         }
+        let mut queue = load_welcome_queue(self.state, &settings).await?;
         queue.retain(|_, row| matches!(row.status.as_str(), "pending" | "claimed"));
 
+        let (pool, gid) = (self.pool(), self.guild_id.get());
         let messages = activity::get_message_counts(pool, gid, queue.keys()).await?;
         let items = queue
             .into_iter()
@@ -268,8 +276,8 @@ impl<'a> Desk<'a> {
             })
             .collect();
         Ok(Found {
-            items,
-            is_everything: self.knows_everyone(),
+            items: Some(items),
+            gaps: self.gaps(settings.welcome_wagon_ready()),
         })
     }
 
@@ -287,48 +295,49 @@ impl<'a> Desk<'a> {
     }
 
     async fn automod_suggestions(&self) -> anyhow::Result<Found> {
-        let rows =
-            automod::list_proposals(self.pool(), self.guild_id.get(), Some("pending")).await?;
+        let rows = waiting::pending_automod_suggestions(self.pool(), self.guild_id.get()).await?;
         Ok(Found::all(rows.into_iter().map(|row| {
             let job = Job::AutomodSuggestion {
                 person: self.person(row.proposed_by),
-                rule: row.target_rule_name,
+                rule: row.rule,
             };
             Item {
                 now: false,
-                ..Item::new(job, row.id, Some(row.created_at))
+                ..Item::new(job, row.id, Some(row.sent_at))
             }
         })))
     }
 
     /// Someone whose graduation is already on its way isn't waiting for anyone.
     async fn graduations(&self) -> anyhow::Result<Found> {
-        let Some(newcomer_role) = self.newcomer_role() else {
+        let settings = self.settings().await?;
+        if !settings.welcome_wagon_enabled {
             return Ok(Found::nothing());
+        }
+        let Some(newcomer_role) = settings.welcome_new_in_town_role_id.map(RoleId::new) else {
+            return Ok(Found::unknown(Why::NotSetUp));
         };
-        let newcomers: HashMap<u64, (Person, Option<DateTime<Utc>>)> = self
-            .members(|_, member| {
-                let is_newcomer = !member.user.bot() && member.roles.contains(&newcomer_role);
-                is_newcomer.then(|| {
-                    let joined = member_joined_at_utc(member);
-                    (member.user.id.get(), (self.describe(member), joined))
-                })
-            })?
-            .into_iter()
-            .collect();
+        let newcomers = self.members(|_, member| {
+            let is_newcomer = !member.user.bot() && member.roles.contains(&newcomer_role);
+            is_newcomer.then(|| {
+                let joined = member_joined_at_utc(member);
+                (member.user.id.get(), (self.describe(member), joined))
+            })
+        });
+        let Some(newcomers) = newcomers else {
+            return Ok(Found::unknown(Why::Connecting));
+        };
+        let newcomers: HashMap<u64, (Person, Option<DateTime<Utc>>)> =
+            newcomers.into_iter().collect();
         let (pool, gid) = (self.pool(), self.guild_id.get());
         let messages = activity::get_message_counts(pool, gid, newcomers.keys()).await?;
-        let on_its_way: HashSet<u64> = graduations::list_pending_graduations(pool, gid)
-            .await?
-            .into_iter()
-            .filter_map(|row| Some(from_db_id(row.user_id)?.get()))
-            .collect();
+        let on_their_way = graduations::people_on_their_way(pool, gid).await?;
         let items = newcomers
             .into_iter()
             .filter_map(|(id, (person, joined))| {
                 let messages = messages.get(&id).copied().unwrap_or(0);
-                let is_ready = messages >= self.settings.welcome_graduation_threshold
-                    && !on_its_way.contains(&id);
+                let is_ready = messages >= settings.welcome_graduation_threshold
+                    && !on_their_way.contains(&id);
                 is_ready.then(|| Item {
                     now: false,
                     ..Item::new(Job::Graduation { person, messages }, id, joined)
@@ -336,17 +345,17 @@ impl<'a> Desk<'a> {
             })
             .collect();
         Ok(Found {
-            items,
-            is_everything: self.knows_everyone(),
+            items: Some(items),
+            gaps: self.gaps(settings.welcome_wagon_ready()),
         })
     }
 
-    /// Channels with an end time open by themselves, so those only count once that time has passed.
+    /// Channels with an end time open by themselves, so those only count if that didn't work.
     async fn locks(&self) -> anyhow::Result<Found> {
         let rows = channel_locks::list_locked_channels(self.pool(), self.guild_id.get()).await?;
         let stuck = rows.into_iter().filter(|row| {
             let opens_at = row.unlock_at.as_deref().and_then(time);
-            opens_at.is_none_or(|opens_at| opens_at <= self.now)
+            opens_at.is_none_or(|opens_at| opens_at + UNLOCK_TIME <= self.now)
         });
         Ok(Found::all(stuck.map(|row| {
             let job = Job::Lock {
@@ -370,30 +379,30 @@ impl<'a> Desk<'a> {
         }
     }
 
-    /// Nothing if the welcome team's part of the bot is switched off or not set up.
-    fn newcomer_role(&self) -> Option<RoleId> {
-        self.settings
-            .welcome_wagon_ready()
-            .then_some(self.settings.welcome_new_in_town_role_id)
-            .flatten()
-            .map(RoleId::new)
+    async fn settings(&self) -> sqlx::Result<Arc<ResolvedGuildConfig>> {
+        self.state.try_guild_config(self.guild_id.get()).await
     }
 
-    /// Goes through everyone the bot knows in the server.
-    fn members<T>(&self, pick: impl Fn(&Guild, &Member) -> Option<T>) -> anyhow::Result<Vec<T>> {
+    /// Goes through everyone the bot knows in the server. `None` if it isn't connected to it.
+    fn members<T>(&self, pick: impl Fn(&Guild, &Member) -> Option<T>) -> Option<Vec<T>> {
         let server = self.server()?;
         let members = server.members.iter();
-        Ok(members.filter_map(|member| pick(&server, member)).collect())
+        Some(members.filter_map(|member| pick(&server, member)).collect())
     }
 
-    /// Discord sends the member list in pieces after the bot has started.
-    fn knows_everyone(&self) -> bool {
-        self.server().is_ok() && self.state.has_whole_member_list(self.guild_id.get())
+    /// Why people may be missing, for a part of the bot that finds them in the server.
+    fn gaps(&self, is_set_up: bool) -> Vec<Why> {
+        // Discord sends the member list in pieces after the bot has started.
+        let knows_everyone =
+            self.server().is_some() && self.state.has_whole_member_list(self.guild_id.get());
+        let missing = (!knows_everyone).then_some(Why::Connecting);
+        let unset = (!is_set_up).then_some(Why::NotSetUp);
+        missing.into_iter().chain(unset).collect()
     }
 
     fn person(&self, id: i64) -> Option<Person> {
         let id = from_db_id(id)?;
-        let known = self.server().ok().and_then(|server| {
+        let known = self.server().and_then(|server| {
             let member = server.members.get(&UserId::new(id.get()))?;
             Some(self.describe(member))
         });
@@ -417,7 +426,7 @@ impl<'a> Desk<'a> {
 
     fn place(&self, id: i64) -> Option<Place> {
         let id = from_db_id(id)?.get();
-        let name = self.server().ok().and_then(|server| {
+        let name = self.server().and_then(|server| {
             let channel = server.viewable_channels.get(&ChannelId::new(id));
             let thread = server.threads.get(&ThreadId::new(id));
             channel
@@ -430,13 +439,11 @@ impl<'a> Desk<'a> {
         })
     }
 
-    /// The bot's own copy of the server. Hold only one at a time, and never while waiting for
-    /// something else: until it's dropped, the bot can't take in news from Discord.
-    fn server(&self) -> anyhow::Result<GuildRef<'_>> {
-        self.discord
-            .as_ref()
-            .and_then(|discord| discord.cache.guild(self.guild_id))
-            .context("the bot isn't connected to this server right now")
+    /// The bot's own copy of the server, if it's connected to it. Hold only one at a time, and
+    /// never while waiting for something else: until it's dropped, the bot can't take in news from
+    /// Discord.
+    fn server(&self) -> Option<GuildRef<'_>> {
+        self.discord.as_ref()?.cache.guild(self.guild_id)
     }
 
     fn pool(&self) -> &PgPool {

@@ -55,8 +55,10 @@ export default function WelcomeQueueTab({
   const toast = useToast();
   const { selectedGuildId } = useGuilds();
   // Without the welcome role, the calls for help are what there is to do here.
-  const [filter, setFilter] = useState(
-    useLinkedFilter('show', ['escalated'], canWelcome ? 'all' : 'escalated')
+  const [filter, setFilter] = useLinkedFilter(
+    'show',
+    ['all', 'to_welcome', 'pending', ...(canWelcome ? ['mine'] : []), 'falling_off', 'escalated', 'engaged'],
+    canWelcome ? 'all' : 'escalated'
   );
   const [busyUserId, setBusyUserId] = useState(null);
   const [editingNoteId, setEditingNoteId] = useState(null);
@@ -87,6 +89,7 @@ export default function WelcomeQueueTab({
   const items = useMemo(() => {
     const all = queueData?.items || [];
     return all.filter((item) => {
+      if (filter === 'to_welcome') return ['pending', 'claimed'].includes(item.status);
       if (filter === 'pending') return item.status === 'pending';
       if (filter === 'mine') {
         return myUserId && item.claimed_by === myUserId && ['claimed', 'escalated'].includes(item.status);
@@ -229,7 +232,8 @@ export default function WelcomeQueueTab({
 
   const filterOptions = [
     { id: 'all', label: `All Active (${queueData?.total ?? queueData?.items?.length ?? 0})` },
-    { id: 'pending', label: `Needs Welcome (${counts.pending})` },
+    { id: 'to_welcome', label: `To Welcome (${counts.pending + counts.claimed})` },
+    { id: 'pending', label: `Unclaimed (${counts.pending})` },
     ...(canWelcome ? [{ id: 'mine', label: `Claimed by Me (${counts.claimed_by_me})` }] : []),
     { id: 'falling_off', label: `Falling Off (${counts.falling_off})` },
     { id: 'escalated', label: `Escalated (${counts.escalated})` },

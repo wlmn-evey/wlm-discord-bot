@@ -6,13 +6,14 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use poise::serenity_prelude as serenity;
 use serenity::{Guild, GuildId, GuildMemberFlags, Member, RoleId};
+use tracing::warn;
 
 use crate::db::guilds::ResolvedGuildConfig;
 use crate::state::AppState;
 
 use super::{
     ExistingMemberPolicy, is_member_stranded_roleless, is_restricted_role, is_staff_member,
-    member_joined_at_utc, resolve_effective_grandfather_cutoff,
+    load_effective_grandfather_cutoff, member_joined_at_utc,
 };
 
 /// Decides who is waiting to be let in, by the server's settings at the moment it was loaded.
@@ -31,7 +32,7 @@ pub(crate) struct Waiting {
 /// Why someone isn't waiting to be let in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NotWaiting {
-    /// The server doesn't use approval, or it isn't set up completely.
+    /// The server doesn't use approval.
     NotUsed,
     Bot,
     Owner,
@@ -47,19 +48,38 @@ pub(crate) enum NotWaiting {
 }
 
 impl<'a> WaitingRule<'a> {
-    pub(crate) async fn load(state: &'a AppState, guild_id: GuildId) -> Self {
-        let gcfg = state.guild_config(guild_id.get()).await;
+    pub(crate) async fn load(state: &'a AppState, guild_id: GuildId) -> sqlx::Result<Self> {
+        let gcfg = state.try_guild_config(guild_id.get()).await?;
         let joined_before_approval =
-            resolve_effective_grandfather_cutoff(&state.pool, guild_id.get(), &gcfg).await;
-        Self {
+            load_effective_grandfather_cutoff(&state.pool, guild_id.get(), &gcfg).await?;
+        Ok(Self {
             state,
             gcfg,
             joined_before_approval,
+        })
+    }
+
+    /// Takes in what has changed in the settings. If they can't be read right now, the ones from
+    /// before stay in use.
+    pub(crate) async fn refresh(&mut self) {
+        let guild_id = GuildId::new(self.gcfg.guild_id);
+        match Self::load(self.state, guild_id).await {
+            Ok(rule) => *self = rule,
+            Err(err) => {
+                warn!(%guild_id, error = %err, "Couldn't check the approval settings again")
+            }
         }
     }
 
+    /// The server's settings that this goes by.
+    pub(crate) fn settings(&self) -> &ResolvedGuildConfig {
+        &self.gcfg
+    }
+
+    /// Someone who can't get in yet is waiting, also if the bot can't let them in at the moment
+    /// because the waiting room's channel or a role isn't set anymore.
     pub(crate) fn check(&self, guild: &Guild, member: &Member) -> Result<Waiting, NotWaiting> {
-        if !self.gcfg.approval_ready() {
+        if !self.gcfg.approval_enabled {
             return Err(NotWaiting::NotUsed);
         }
         if member.user.bot() {

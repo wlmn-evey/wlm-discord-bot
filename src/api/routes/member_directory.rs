@@ -639,7 +639,9 @@ async fn load_guild_snapshot(
     };
 
     let guild_id = GuildId::new(gid);
-    let waiting_rule = WaitingRule::load(state, guild_id).await;
+    let waiting_rule = WaitingRule::load(state, guild_id)
+        .await
+        .map_err(|err| internal_db_error("waiting_rule", err))?;
 
     // Phase 1: Acquire Serenity's `cache.guild()` shard read guard ONLY long enough to extract
     // minimal lightweight projections (calling `member_permissions(m)` strictly once per member),
@@ -770,18 +772,12 @@ async fn load_guild_snapshot(
     let tomato = db::tomato::get_all_member_tomato_briefs(&state.pool, &gcfg.tomato_scope_key, gid)
         .await
         .map_err(|err| internal_db_error("get_all_member_tomato_briefs", err))?;
-    let queued_set: HashSet<u64> = match db::graduations::list_pending_graduations(&state.pool, gid)
+    let queued_set = db::graduations::people_on_their_way(&state.pool, gid)
         .await
-    {
-        Ok(rows) => rows
-            .into_iter()
-            .filter_map(|q| from_db_id(q.user_id).map(|nz| nz.get()))
-            .collect(),
-        Err(err) => {
+        .unwrap_or_else(|err| {
             tracing::warn!(guild_id = gid, error = %err, "Failed to load pending graduations for member directory");
             HashSet::new()
-        }
-    };
+        });
 
     let (warning_counts, note_counts) = if include_moderation_counts {
         let warns = db::warnings::get_user_warning_counts(&state.pool, gid)
@@ -874,7 +870,9 @@ async fn load_guild_snapshot(
         } else {
             db_approved
         };
-        let ready_for_graduation = is_new_in_town && message_count >= threshold;
+        let graduation_queued = queued_set.contains(&uid);
+        let ready_for_graduation =
+            is_new_in_town && message_count >= threshold && !graduation_queued;
         let onboarding_status = if is_bot {
             "bot"
         } else if is_waiting_room {
@@ -957,7 +955,7 @@ async fn load_guild_snapshot(
             is_waiting_room,
             is_new_in_town,
             ready_for_graduation,
-            graduation_queued: queued_set.contains(&uid),
+            graduation_queued,
             pronoun_compliant,
             xp,
             level,

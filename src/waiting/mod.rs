@@ -11,7 +11,7 @@ use crate::state::AppState;
 
 mod sources;
 
-use sources::Desk;
+use sources::{Desk, Found};
 
 /// How many of each kind are listed one by one.
 const ITEMS_PER_KIND: usize = 20;
@@ -108,13 +108,31 @@ impl Viewer {
 pub struct WaitingList {
     pub guild_id: String,
     pub checked_at: DateTime<Utc>,
-    /// Every kind this person sees, also when there is nothing of it.
+    /// Every kind this person sees, also when there is nothing of it, but not if nothing is known.
     pub kinds: Vec<Summary>,
     /// The most urgent ones of each kind, the most urgent of all first.
     pub items: Vec<Item>,
     /// What couldn't be checked, or not all of it. As long as something is in here, nobody may be
     /// told that nothing is waiting.
-    pub incomplete: Vec<Kind>,
+    pub incomplete: Vec<Gap>,
+}
+
+/// Work of this kind may be missing from the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Gap {
+    pub kind: Kind,
+    pub why: Why,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Why {
+    /// The bot isn't connected to the server, or doesn't know everyone in it yet.
+    Connecting,
+    /// This part of the bot is switched on, but a role or channel it needs isn't set.
+    NotSetUp,
+    /// Something went wrong.
+    Failed,
 }
 
 #[derive(Debug, Serialize)]
@@ -293,21 +311,19 @@ pub async fn load(state: &AppState, guild_id: GuildId, viewer: Viewer) -> Waitin
         incomplete: Vec::new(),
     };
     for kind in KINDS.into_iter().filter(|&kind| viewer.sees(kind)) {
-        let mut found = match desk.find(kind).await {
-            Ok(found) => found,
-            Err(err) => {
-                warn!(guild_id = guild_id.get(), ?kind, error = %err, "Couldn't check what is waiting");
-                list.incomplete.push(kind);
-                continue;
-            }
+        let found = desk.find(kind).await.unwrap_or_else(|err| {
+            warn!(guild_id = guild_id.get(), ?kind, error = %err, "Couldn't check what is waiting");
+            Found::unknown(Why::Failed)
+        });
+        let gaps = found.gaps.into_iter();
+        list.incomplete.extend(gaps.map(|why| Gap { kind, why }));
+        let Some(mut items) = found.items else {
+            continue;
         };
-        if !found.is_everything {
-            list.incomplete.push(kind);
-        }
-        list.kinds.push(Summary::of(kind, &found.items));
-        found.items.sort_by_cached_key(Item::urgency);
-        found.items.truncate(ITEMS_PER_KIND);
-        list.items.append(&mut found.items);
+        list.kinds.push(Summary::of(kind, &items));
+        items.sort_by_cached_key(Item::urgency);
+        items.truncate(ITEMS_PER_KIND);
+        list.items.append(&mut items);
     }
     // Keeps the order of the kinds, and the order inside each kind.
     list.items

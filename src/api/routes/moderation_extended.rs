@@ -12,11 +12,11 @@ use super::entities::{ModerationLogDto, enrich_mod_log_rows, resolve_guild_entit
 use super::flags::format_staff_actor;
 use super::member_removals::verify_actor_ban_permission;
 use crate::api::auth::{ApiError, MemberAuth, ModeratorAuth, StaffSession};
-use crate::bot::moderation::role_guard::top_role_rank;
 use crate::bot::moderation::{
-    ModLogCard, check_member_hierarchy_in_guild, check_member_hierarchy_in_guild_with_bot,
-    clear_bot_ban_event, format_moderator_mention, mark_bot_ban_event, resolve_dm_privacy_url,
-    reverse_case_discord_action, send_appeal_resolution_dm_v2, send_mod_log_v2,
+    ModLogCard, check_may_overrule, check_member_hierarchy_in_guild,
+    check_member_hierarchy_in_guild_with_bot, clear_bot_ban_event, format_moderator_mention,
+    mark_bot_ban_event, resolve_dm_privacy_url, reverse_case_discord_action,
+    send_appeal_resolution_dm_v2, send_mod_log_v2,
 };
 use crate::db;
 use crate::db::moderation_cases::{
@@ -202,7 +202,6 @@ async fn verify_case_action_authority(
         let actor_perms = actor_member
             .map(|m| guild.member_permissions(m))
             .unwrap_or_else(Permissions::empty);
-        let actor_is_live_admin = is_owner || actor_perms.administrator();
 
         if let Some(perm) = required_perm
             && !is_owner
@@ -246,60 +245,15 @@ async fn verify_case_action_authority(
             }
         }
 
-        if check_original_mod_hierarchy
-            && !is_owner
-            && original_moderator_id > 0
-            && original_moderator_id != staff_uid as i64
-        {
-            if original_moderator_id == guild.owner_id.get() as i64 {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "Only the server owner can void or overturn a moderation action issued by the server owner.",
-                ));
-            }
-            if from_db_id(original_moderator_id)
-                .is_some_and(|uid| state.config.bot_owner_ids.contains(&uid.get()))
-            {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "Only the server owner or a bot owner can void or overturn a moderation action issued by a bot owner.",
-                ));
-            }
-            let Some(ref orig_mod_member) = orig_mod_member else {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "Only the server owner can void or overturn a case when the issuing moderator is no longer in the server or cannot be verified.",
-                ));
-            };
-            let orig_is_admin = guild.member_permissions(orig_mod_member).administrator();
-            if orig_is_admin && !actor_is_live_admin {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "Server Administrator permissions are required to void or overturn an Administrator's case.",
-                ));
-            }
-            if !actor_is_live_admin {
-                let Some(actor_m) = actor_member else {
-                    return Err((
-                        StatusCode::FORBIDDEN,
-                        "forbidden",
-                        "Could not verify your live server roles right now.",
-                    ));
-                };
-                let actor_rank = top_role_rank(&guild, &actor_m.roles);
-                let orig_rank = top_role_rank(&guild, &orig_mod_member.roles);
-                if actor_rank <= orig_rank {
-                    return Err((
-                        StatusCode::FORBIDDEN,
-                        "forbidden",
-                        "Only a server Administrator or a staff member with a higher role than the issuing moderator can void or overturn this case.",
-                    ));
-                }
-            }
+        if check_original_mod_hierarchy {
+            check_may_overrule(
+                &guild,
+                actor_id,
+                original_moderator_id,
+                orig_mod_member.as_ref(),
+                &state.config.bot_owner_ids,
+            )
+            .map_err(|msg| (StatusCode::FORBIDDEN, "forbidden", msg))?;
         }
 
         Ok(())

@@ -37,8 +37,8 @@ const WAITING_KINDS = {
     tone: 'warning',
     tag: 'Ask a Mod',
     checking: 'Ask a Mod',
-    title: (count) => `${pluralize(count, 'member')} waiting for a reply`,
-    detail: 'They asked your moderation team a private question.',
+    title: (count) => `${pluralize(count, 'private question')} waiting for a reply`,
+    detail: 'Members sent them to your moderation team with Ask a Mod.',
     cta: 'Open Inbox',
     to: '/ask-a-mod?show=awaiting_staff',
     canBeClaimed: true,
@@ -65,8 +65,8 @@ const WAITING_KINDS = {
     tone: 'danger',
     tag: 'Announcements',
     checking: 'announcements',
-    title: (count) => `${pluralize(count, 'announcement')} not sent`,
-    detail: 'Something went wrong when it was time to post. Reschedule or dismiss it.',
+    title: (count) => `${pluralize(count, 'announcement')} may not have been sent`,
+    detail: 'Something went wrong when it was time to post. Check the channel before you reschedule.',
     cta: 'Check Announcements',
     to: '/announcements?show=failed',
   },
@@ -95,7 +95,7 @@ const WAITING_KINDS = {
     title: (count) => `${pluralize(count, 'newcomer')} to welcome`,
     detail: 'They were let in, and nobody has marked them as welcomed yet.',
     cta: 'Open Welcome Queue',
-    to: '/welcome-wagon',
+    to: '/welcome-wagon?show=to_welcome',
     canBeClaimed: true,
   },
   question: {
@@ -149,8 +149,8 @@ const WAITING_KINDS = {
     tone: 'info',
     tag: 'Channel locks',
     checking: 'channel locks',
-    title: (count) => `${pluralize(count, 'channel')} still locked`,
-    detail: 'They stay locked until someone opens them.',
+    title: (count) => `${pluralize(count, 'channel')} to unlock by hand`,
+    detail: 'No end time is set, or the automatic unlock did not work. They stay locked until someone opens them.',
     cta: 'Manage Locks',
     to: '/moderation?tab=locks',
   },
@@ -173,10 +173,12 @@ const wordsFor = (kind) => WAITING_KINDS[kind] ?? NEW_KIND;
 /** What to say instead when the person looking can't do it themself. */
 const SOMEONE_ELSE_CAN = {
   a_moderator: 'Only a moderator can approve them. Check who needs help joining.',
-  another_moderator: 'Another moderator has to decide: this was your decision, or about someone above you.',
+  another_moderator: 'Someone else has to decide: it is about you, it was your own decision, or it takes a higher role than yours.',
 };
 
 const ACCESS_LOST = [401, 403, 404];
+
+const list = new Intl.ListFormat('en-US', { type: 'conjunction' });
 
 function memberCoverage(overview) {
   if (!overview?.bot_logged_in || !overview.total_members || !overview.cached_members) {
@@ -427,19 +429,24 @@ function Dashboard({ user, activeGuild = null }) {
     () => new Map((waiting?.kinds ?? []).map((kind) => [kind.kind, kind])),
     [waiting]
   );
-  const missing = waiting?.incomplete ?? [];
+  const gaps = waiting?.incomplete ?? [];
   const jobsUnavailable = Boolean(overview?.unavailable_sections?.includes('jobs'));
+  const named = (list) => list.map((gap) => wordsFor(gap.kind).checking);
+  const notSetUp = named(gaps.filter((gap) => gap.why === 'not_set_up'));
+  // Whatever the other reasons are, they can be over the next time someone looks.
+  const passing = gaps.filter((gap) => gap.why !== 'not_set_up');
+  const partlyChecked = named(passing.filter((gap) => counted.has(gap.kind)));
   const unchecked = [
-    ...missing.filter((kind) => !counted.has(kind)).map((kind) => wordsFor(kind).checking),
+    ...named(passing.filter((gap) => !counted.has(gap.kind))),
     ...(jobsUnavailable ? ['automation history'] : []),
   ];
-  const partlyChecked = missing.filter((kind) => counted.has(kind)).map((kind) => wordsFor(kind).checking);
   // Only then may this page say that nothing is waiting.
-  const everythingChecked = Boolean(waiting && !error && missing.length === 0);
+  const everythingChecked = Boolean(waiting && !error && gaps.length === 0);
   const showMembers = coverage !== 'unavailable';
-  const incomplete = Boolean(
-    error || coverage !== 'complete' || !waiting || missing.length || jobsUnavailable || overview?.bot_error
+  const canCheckAgain = Boolean(
+    error || coverage !== 'complete' || !waiting || passing.length || jobsUnavailable || overview?.bot_error
   );
+  const incomplete = canCheckAgain || notSetUp.length > 0;
   const recentFlags = overview?.recent_flags || [];
   const jobs = overview?.scheduled_jobs || [];
 
@@ -567,10 +574,26 @@ function Dashboard({ user, activeGuild = null }) {
                 {coverage === 'partial' && (
                   <p>Loaded {formatNumber(overview.cached_members)} of {formatNumber(overview.total_members)} members. Onboarding counts may increase as more members load.</p>
                 )}
-                {partlyChecked.length > 0 && <p>Some people may be missing from {partlyChecked.join(', ')}.</p>}
+                {partlyChecked.length > 0 && <p>Some people may be missing from {list.format(partlyChecked)}.</p>}
                 {!waiting && <p>Could not check what is waiting for you.</p>}
-                {unchecked.length > 0 && <p>Could not check {unchecked.join(', ')}.</p>}
-                <p>Use Refresh to check again.</p>
+                {unchecked.length > 0 && <p>Could not check {list.format(unchecked)}.</p>}
+                {notSetUp.length > 0 && (
+                  <p>
+                    A role or channel is not set, so people may be missing from {list.format(notSetUp)}.{' '}
+                    {isAdmin ? (
+                      <>
+                        Choose it in{' '}
+                        <Link to={guildPath(gid, '/configuration')} className="font-semibold underline">
+                          Setup &amp; Settings
+                        </Link>
+                        .
+                      </>
+                    ) : (
+                      'Ask an admin to choose it in Setup & Settings.'
+                    )}
+                  </p>
+                )}
+                {canCheckAgain && <p>Use Refresh to check again.</p>}
               </div>
             </div>
           )}

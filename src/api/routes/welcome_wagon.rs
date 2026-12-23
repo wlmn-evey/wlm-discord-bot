@@ -27,6 +27,7 @@ pub struct WelcomeWagonMemberDto {
     pub avatar_url: String,
     pub joined_at: Option<String>,
     pub message_count: i64,
+    /// They have written enough, and nobody has graduated them yet.
     pub ready_for_graduation: bool,
     pub graduation_queued: bool,
     pub queued_at: Option<String>,
@@ -108,10 +109,13 @@ pub async fn get_new_members(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
-    let gcfg = state.guild_config(guild_id_raw).await;
+    let gcfg = state
+        .try_guild_config(guild_id_raw)
+        .await
+        .map_err(|err| internal_db_error("guild_config", err))?;
     let Some(role_id_raw) = gcfg
         .welcome_new_in_town_role_id
-        .filter(|_| gcfg.welcome_wagon_ready())
+        .filter(|_| gcfg.welcome_wagon_enabled)
     else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -205,7 +209,7 @@ pub async fn get_new_members(
                 avatar_url: m.avatar_url,
                 joined_at: m.joined_at,
                 message_count,
-                ready_for_graduation: message_count >= threshold,
+                ready_for_graduation: message_count >= threshold && queue_info.is_none(),
                 graduation_queued: queue_info.is_some(),
                 queued_at: queue_info.map(|(at, _)| (*at).to_string()),
                 queued_by_name: queue_info.and_then(|(_, by)| by.clone()),
@@ -380,7 +384,7 @@ pub async fn get_waiting_room_members(
     StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Query(query): Query<WelcomeListQuery>,
-) -> Json<WaitingRoomResponse> {
+) -> Result<Json<WaitingRoomResponse>, ApiError> {
     let limit = query.limit.unwrap_or(100).clamp(1, 200);
     let offset = query.offset.unwrap_or(0);
     let search = query
@@ -391,27 +395,29 @@ pub async fn get_waiting_room_members(
         .map(str::to_lowercase);
 
     let Some(gid) = staff.guild_id_u64 else {
-        return Json(WaitingRoomResponse {
+        return Ok(Json(WaitingRoomResponse {
             bot_connected: false,
             count: 0,
             total: 0,
             limit,
             offset,
             members: vec![],
-        });
+        }));
     };
     let Some(handle) = state.discord_handle().await else {
-        return Json(WaitingRoomResponse {
+        return Ok(Json(WaitingRoomResponse {
             bot_connected: false,
             count: 0,
             total: 0,
             limit,
             offset,
             members: vec![],
-        });
+        }));
     };
     let guild_id = GuildId::new(gid);
-    let rule = WaitingRule::load(&state, guild_id).await;
+    let rule = WaitingRule::load(&state, guild_id)
+        .await
+        .map_err(|err| internal_db_error("waiting_rule", err))?;
     let mut members: Vec<WaitingRoomMemberDto> = handle
         .cache
         .guild(guild_id)
@@ -441,14 +447,14 @@ pub async fn get_waiting_room_members(
     let total = members.len();
     let page: Vec<WaitingRoomMemberDto> = members.into_iter().skip(offset).take(limit).collect();
 
-    Json(WaitingRoomResponse {
+    Ok(Json(WaitingRoomResponse {
         bot_connected: true,
         count: total,
         total,
         limit,
         offset,
         members: page,
-    })
+    }))
 }
 
 pub async fn send_graduation_report(

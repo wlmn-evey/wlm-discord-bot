@@ -673,6 +673,17 @@ async fn xp_level_rewards_crud_pagination_checkin_settings_and_debranding_work()
     assert_eq!(st_del2, StatusCode::NOT_FOUND);
 
     // 2. Pagination on welcome-queue & waiting-room
+    db::settings::upsert_guild_settings(
+        &pool,
+        SECONDARY_GUILD_ID,
+        &db::settings::UpdateGuildSettings {
+            welcome_wagon_enabled: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    state.invalidate_guild_config(SECONDARY_GUILD_ID);
     for uid in [20_001i64, 20_002, 20_003] {
         sqlx::query(
             "INSERT INTO welcome_queue_items (guild_id, user_id, status, approved_at, notes, updated_at)

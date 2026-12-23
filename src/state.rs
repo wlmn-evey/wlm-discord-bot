@@ -1710,11 +1710,14 @@ impl AppState {
 
     /// Resolve per-guild configuration from cache or PostgreSQL (never bleeds `.env` IDs into non-primary servers).
     /// Unknown/nonexistent guilds are resolved safely on demand without being inserted into `guild_config_cache`.
-    pub async fn guild_config(&self, guild_id: u64) -> Arc<ResolvedGuildConfig> {
+    /// Settings that can't be read are an error here. [`guild_config`](Self::guild_config) treats
+    /// everything optional as switched off then, which is the safe choice before doing something,
+    /// but wrong for anything that tells people what is there.
+    pub async fn try_guild_config(&self, guild_id: u64) -> sqlx::Result<Arc<ResolvedGuildConfig>> {
         let now = Instant::now();
         if let Some(entry) = self.guild_config_cache.get(&guild_id) {
             if now.saturating_duration_since(entry.0) < GUILD_CONFIG_CACHE_TTL {
-                return Arc::clone(&entry.1);
+                return Ok(Arc::clone(&entry.1));
             }
             drop(entry);
             self.guild_config_cache.remove_if(&guild_id, |_, (ts, _)| {
@@ -1722,33 +1725,38 @@ impl AppState {
             });
         }
 
-        match db::guilds::load_resolved_guild_config_with_existence(
-            &self.pool,
-            &self.config,
-            guild_id,
-        )
-        .await
-        {
-            Ok((resolved, exists_in_db_or_env)) => {
-                let arc = Arc::new(resolved);
-                let is_known = exists_in_db_or_env
-                    || self
-                        .discord_handle()
-                        .await
-                        .is_some_and(|h| h.cache.guild(GuildId::new(guild_id)).is_some());
-                if is_known {
-                    ensure_bounded_guild_config_capacity(
-                        &self.guild_config_cache,
-                        guild_id,
-                        now,
-                        GUILD_CONFIG_CACHE_TTL,
-                        MAX_GUILD_CONFIG_CACHE_ENTRIES,
-                    );
-                    self.guild_config_cache
-                        .insert(guild_id, (now, Arc::clone(&arc)));
-                }
-                arc
-            }
+        let (resolved, exists_in_db_or_env) =
+            db::guilds::load_resolved_guild_config_with_existence(
+                &self.pool,
+                &self.config,
+                guild_id,
+            )
+            .await?;
+        let arc = Arc::new(resolved);
+        let is_known = exists_in_db_or_env
+            || self
+                .discord_handle()
+                .await
+                .is_some_and(|h| h.cache.guild(GuildId::new(guild_id)).is_some());
+        if is_known {
+            ensure_bounded_guild_config_capacity(
+                &self.guild_config_cache,
+                guild_id,
+                now,
+                GUILD_CONFIG_CACHE_TTL,
+                MAX_GUILD_CONFIG_CACHE_ENTRIES,
+            );
+            self.guild_config_cache
+                .insert(guild_id, (now, Arc::clone(&arc)));
+        }
+        Ok(arc)
+    }
+
+    /// Like [`try_guild_config`](Self::try_guild_config), but always gives an answer: if the settings
+    /// can't be read, everything optional counts as switched off.
+    pub async fn guild_config(&self, guild_id: u64) -> Arc<ResolvedGuildConfig> {
+        match self.try_guild_config(guild_id).await {
+            Ok(config) => config,
             Err(err) => {
                 warn!(guild_id, error = %err, "Failed to load resolved guild config; falling back to safe defaults");
                 let is_env_primary = self.config.guild_id == Some(guild_id);

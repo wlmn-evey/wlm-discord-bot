@@ -14,7 +14,7 @@ use crate::bot::approval::{
     validate_self_assignable_role_in_guild,
 };
 use crate::bot::welcome_wagon::{
-    add_unlisted_newcomers, post_welcome_escalation_card, run_falling_off_sweep_once,
+    load_welcome_queue, post_welcome_escalation_card, run_falling_off_sweep_once,
 };
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditTargetType};
@@ -1119,26 +1119,16 @@ pub async fn get_welcome_queue_api(
     Query(query): Query<WelcomeQueueQuery>,
 ) -> Result<Json<WelcomeQueueResponse>, ApiError> {
     let gid = staff.require_guild_id()?;
-    let gcfg = state.guild_config(gid).await;
+    let gcfg = state
+        .try_guild_config(gid)
+        .await
+        .map_err(|err| internal_db_error("guild_config", err))?;
     let viewer_uid = staff.user_id.parse::<u64>().ok().filter(|&v| v > 0);
 
-    let db_rows = welcome_queue::list_welcome_queue(&state.pool, gid, false)
+    let by_user = load_welcome_queue(&state, &gcfg)
         .await
         .map_err(map_onboarding_err)?;
-    let mut by_user: HashMap<u64, WelcomeQueueItemRow> = db_rows
-        .into_iter()
-        .filter_map(|r| from_db_id(r.user_id).map(|nz| (nz.get(), r)))
-        .collect();
-
-    let mut bot_connected = false;
-    if let Some(handle) = state.discord_handle().await {
-        bot_connected = true;
-        if let Some(role) = gcfg.welcome_new_in_town_role_id
-            && let Some(guild) = handle.cache.guild(GuildId::new(gid))
-        {
-            add_unlisted_newcomers(&mut by_user, &guild, RoleId::new(role));
-        }
-    }
+    let bot_connected = state.discord_handle().await.is_some();
 
     let activity_map = db::activity::get_all_message_counts(&state.pool, gid)
         .await

@@ -1,6 +1,7 @@
 //! Everything in the tables that is waiting for someone on the team. `crate::waiting` puts it
 //! together with what Discord knows, and decides who sees what.
 
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
 #[derive(Debug, sqlx::FromRow)]
@@ -98,6 +99,30 @@ pub async fn pending_suggestions(pool: &PgPool, guild_id: u64) -> sqlx::Result<V
         "SELECT id, title, author_id, show_author_name, created_at AS sent_at
          FROM suggestions
          WHERE guild_id = $1 AND status = 'pending'",
+    )
+    .bind(guild_id as i64)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct PendingRuleChange {
+    pub id: i64,
+    pub proposed_by: i64,
+    /// The rule to change, or nothing for a new one.
+    pub rule: Option<String>,
+    pub sent_at: DateTime<Utc>,
+}
+
+pub async fn pending_automod_suggestions(
+    pool: &PgPool,
+    guild_id: u64,
+) -> sqlx::Result<Vec<PendingRuleChange>> {
+    sqlx::query_as(
+        "SELECT p.id, p.proposed_by, r.name AS rule, p.created_at AS sent_at
+         FROM automod_rule_proposals p
+         LEFT JOIN automod_rules r ON r.id = p.target_rule_id AND r.guild_id = p.guild_id
+         WHERE p.guild_id = $1 AND p.status = 'pending'",
     )
     .bind(guild_id as i64)
     .fetch_all(pool)

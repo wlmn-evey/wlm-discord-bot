@@ -65,10 +65,11 @@ function WelcomeWagon({ user }) {
   const [search, setSearch] = useState('');
   const [selectedIds, setSelectedIds] = useState([]);
 
-  const setTab = (id) => {
+  const setTab = (id, show) => {
     const next = new URLSearchParams(query);
     if (id === 'welcome-queue') next.delete('tab');
     else next.set('tab', id);
+    if (show) next.set('show', show);
     setQuery(next, { replace: true });
     if (tab !== 'new-members' || !['new-members', 'ready'].includes(id)) setSearch('');
     setSelectedIds([]);
@@ -159,9 +160,7 @@ function WelcomeWagon({ user }) {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const readyIds = filteredMembers
-    .filter((m) => m.ready_for_graduation && !m.graduation_queued)
-    .map((m) => m.id);
+  const readyIds = filteredMembers.filter((m) => m.ready_for_graduation).map((m) => m.id);
 
   const handleConfirmGraduate = async ({ announce, channelId }) => {
     if (!gradModalMembers.length) return;
@@ -291,10 +290,18 @@ function WelcomeWagon({ user }) {
   );
   // What there is to do in the queue: moderators are only needed there when a host asks for help.
   const queueJob = useMemo(() => {
-    const [status, words] = canWelcome
-      ? ['pending', { label: 'Needs Welcome', some: 'Unclaimed', none: 'All greeted' }]
-      : ['escalated', { label: 'Needs Help', some: 'Asked for a moderator', none: 'Nobody needs help' }];
-    return { ...words, count: queueData ? queueData.counts?.[status] ?? 0 : null };
+    const counts = queueData?.counts;
+    if (!canWelcome) {
+      const count = counts?.escalated ?? null;
+      return {
+        label: 'Needs Help', show: 'escalated', count, hint: count > 0 ? 'Asked for a moderator' : 'Nobody needs help',
+      };
+    }
+    const count = counts ? counts.pending + counts.claimed : null;
+    return {
+      label: 'To Welcome', show: 'to_welcome', count,
+      hint: count > 0 ? `${formatNumber(counts.pending)} unclaimed` : 'All greeted',
+    };
   }, [canWelcome, queueData]);
   const fallingOffCount = queueData ? queueData.counts?.falling_off ?? 0 : null;
   const welcomeQueueCount = queueData?.total ?? queueData?.items?.length ?? null;
@@ -506,10 +513,11 @@ function WelcomeWagon({ user }) {
                     key: 'pending',
                     label: queueJob.label,
                     value: queueJob.count === null ? '—' : formatNumber(queueJob.count),
-                    hint: queueJob.count === null ? 'Unavailable' : queueJob.count > 0 ? queueJob.some : queueJob.none,
+                    hint: queueJob.count === null ? 'Unavailable' : queueJob.hint,
                     toneClass: queueJob.count > 0 ? 'text-ochre-ink' : 'text-sage-ink',
                     active: tab === 'welcome-queue',
                     tab: 'welcome-queue',
+                    show: queueJob.show,
                   },
                   {
                     key: 'falling_off',
@@ -551,7 +559,7 @@ function WelcomeWagon({ user }) {
                   <button
                     key={cell.key}
                     type="button"
-                    onClick={() => setTab(cell.tab)}
+                    onClick={() => setTab(cell.tab, cell.show)}
                     className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
                       cell.active ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
                     }`}
@@ -798,6 +806,7 @@ function WelcomeWagon({ user }) {
                       <tbody className="max-md:block divide-y divide-line">
                         {filteredMembers.map((m) => {
                           const pct = Math.min(100, Math.round((m.message_count / threshold) * 100));
+                          const reachedGoal = m.message_count >= threshold;
                           const checked = selectedIds.includes(m.id);
                           return (
                             <tr key={m.id} className="max-md:grid max-md:grid-cols-[auto_minmax(0,1fr)] hover:bg-hover/60 transition-colors">
@@ -839,11 +848,7 @@ function WelcomeWagon({ user }) {
                               <td className="max-md:col-span-full max-md:py-1 max-md:px-4 py-3 px-3 min-w-[160px]">
                                 <div className="flex items-center justify-between text-xs mb-1 font-mono tabular-nums">
                                   <span
-                                    className={
-                                      m.ready_for_graduation
-                                        ? 'text-sage-ink font-semibold'
-                                        : 'text-ink-secondary'
-                                    }
+                                    className={reachedGoal ? 'text-sage-ink font-semibold' : 'text-ink-secondary'}
                                   >
                                     {formatNumber(m.message_count)} / {formatNumber(threshold)} msgs
                                   </span>
@@ -851,9 +856,7 @@ function WelcomeWagon({ user }) {
                                 </div>
                                 <div className="h-2 rounded-full bg-inset overflow-hidden">
                                   <div
-                                    className={`h-full rounded-full ${
-                                      m.ready_for_graduation ? 'bg-sage-fill' : 'bg-accent'
-                                    }`}
+                                    className={`h-full rounded-full ${reachedGoal ? 'bg-sage-fill' : 'bg-accent'}`}
                                     style={{ width: `${pct}%` }}
                                   />
                                 </div>

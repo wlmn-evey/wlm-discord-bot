@@ -43,7 +43,12 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
     };
 
     let policy = ExistingMemberPolicy::from_config(&gcfg.approval_existing_member_policy);
-    let waiting_rule = WaitingRule::load(&state, guild_id).await;
+    let waiting_rule = WaitingRule::load(&state, guild_id)
+        .await
+        .inspect_err(|err| {
+            tracing::warn!(guild_id = gid, error = %err, "/status DB error checking who is waiting");
+        })
+        .ok();
 
     let ask_mod_cfg = db::ask_mod::settings::get_settings(&state.pool, gid)
         .await
@@ -432,11 +437,13 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
             }
         }
 
-        for member in guild.members.iter() {
-            match waiting_rule.check(&guild, member) {
-                Ok(waiting) if waiting.stranded => stranded_count += 1,
-                Ok(_) => waiting_count += 1,
-                Err(_) => {}
+        if let Some(rule) = &waiting_rule {
+            for member in guild.members.iter() {
+                match rule.check(&guild, member) {
+                    Ok(waiting) if waiting.stranded => stranded_count += 1,
+                    Ok(_) => waiting_count += 1,
+                    Err(_) => {}
+                }
             }
         }
     } else {
@@ -444,6 +451,13 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
     }
 
     let mut db_error_count = 0usize;
+    let waiting_str = if waiting_rule.is_some() {
+        format!("**{waiting_count}** waiting (+{stranded_count} roleless)")
+    } else {
+        issues += 1;
+        db_error_count += 1;
+        "⚠️ DB error waiting".to_string()
+    };
     let active_flags_str = match db::warnings::count_active_flags(&state.pool, gid).await {
         Ok(n) => format!("**{n}**"),
         Err(err) => {
@@ -559,7 +573,7 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         String::new()
     };
     let queue_line = format!(
-        "🚩 {active_flags_str} open flags · 🔒 {active_locks_str} locked channels · ⏳ **{waiting_count}** waiting (+{stranded_count} roleless) · 🎓 {pending_grads_str} queued grads"
+        "🚩 {active_flags_str} open flags · 🔒 {active_locks_str} locked channels · ⏳ {waiting_str} · 🎓 {pending_grads_str} queued grads"
     );
 
     let bot_name = state.bot_display_name(Some(gid)).await;

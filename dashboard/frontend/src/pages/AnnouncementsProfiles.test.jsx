@@ -70,6 +70,13 @@ it('opens with the announcements that were not sent when a link asks for them', 
   for (const path of lists) expect(path).toContain('status=failed');
 });
 
+it('opens the list behind a number from another tab', async () => {
+  renderProfiles({ admin: true, address: '?tab=profiles' });
+  fireEvent.click(await screen.findByRole('button', { name: /Failed Delivery/ }));
+  expect(await screen.findByText(/No failed scheduled announcements/)).toBeInTheDocument();
+  expect(screen.getByRole('tab', { name: /Scheduled Announcements/ })).toHaveAttribute('aria-selected', 'true');
+});
+
 it('opens the admin profile tab directly and requests personal fields only on inspection', async () => {
   const fetch = renderProfiles({ admin: true });
   const inspect = await screen.findByRole('button', { name: 'Inspect profile for Sam' });

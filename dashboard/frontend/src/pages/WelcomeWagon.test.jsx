@@ -49,7 +49,7 @@ describe('WelcomeWagon paginated KPI and tab counts', () => {
       }
       if (path === '/api/welcome-wagon/queue?limit=100&offset=1') {
         return {
-          counts: { pending: 1, falling_off: 0 },
+          counts: { pending: 1, claimed: 1, engaged: 0, escalated: 0, falling_off: 0, claimed_by_me: 0 },
           total: 2,
           items: [
             { user_id: '2', display_name: 'Bob', status: 'claimed' },
@@ -60,7 +60,7 @@ describe('WelcomeWagon paginated KPI and tab counts', () => {
       if (path === '/api/welcome-wagon/queue') {
         return {
           bot_connected: true,
-          counts: { pending: 38, falling_off: 4 },
+          counts: { pending: 38, claimed: 0, engaged: 0, escalated: 0, falling_off: 4, claimed_by_me: 0 },
           total: 125,
           limit: 100,
           offset: 0,
@@ -169,7 +169,7 @@ describe('WelcomeWagon paginated KPI and tab counts', () => {
           members: offline ? [] : [
             { id: '1', name: 'alice', display_name: 'Alice', message_count: 60, ready_for_graduation: true },
             { id: '2', name: 'bob', display_name: 'Bob', message_count: 30, ready_for_graduation: false },
-            { id: '3', name: 'dee', display_name: 'Dee', message_count: 55, ready_for_graduation: true, graduation_queued: true },
+            { id: '3', name: 'dee', display_name: 'Dee', message_count: 55, ready_for_graduation: false, graduation_queued: true },
           ],
         };
       }
@@ -193,16 +193,17 @@ describe('WelcomeWagon paginated KPI and tab counts', () => {
     );
   }
 
-  it('lands on ready members without selecting queued graduations and can return to all members', async () => {
+  it('lands on ready members without the ones who are already graduating, and can return to all members', async () => {
     openFromDashboard('ready');
     const ready = await screen.findByRole('button', { name: /Ready Only/i });
     expect(ready).toHaveAttribute('aria-pressed', 'true');
     expect(screen.queryByText('Bob')).toBeNull();
-    expect(screen.getByRole('checkbox', { name: 'Select Dee' })).toBeDisabled();
+    expect(screen.queryByText('Dee')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Select all ready' }));
     expect(screen.getByRole('button', { name: 'Graduate Selected (1)' })).toBeInTheDocument();
     fireEvent.click(ready);
     expect(await screen.findByText('Bob')).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Select Dee' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: /Graduate Selected/ })).toBeNull();
   });
 
@@ -223,11 +224,13 @@ describe('WelcomeWagon paginated KPI and tab counts', () => {
     const fetch = vi.spyOn(api, 'apiFetch').mockImplementation(async (path) => {
       if (path === '/api/welcome-wagon/queue') {
         return {
-          total: 2,
-          counts: { pending: 1, claimed: 0, engaged: 0, escalated: 1, falling_off: 0, claimed_by_me: 0 },
+          total: 4,
+          counts: { pending: 1, claimed: 1, engaged: 1, escalated: 1, falling_off: 0, claimed_by_me: 0 },
           items: [
             { user_id: '5', display_name: 'Eli', status: 'escalated', escalation_reason: 'Asked for a moderator', notes: '' },
             { user_id: '6', display_name: 'Fay', status: 'pending', notes: 'Likes chess' },
+            { user_id: '7', display_name: 'Gil', status: 'claimed', claimed_by: '11', claimed_by_name: 'Hana', notes: '' },
+            { user_id: '8', display_name: 'Ivy', status: 'engaged', notes: '' },
           ],
         };
       }
@@ -284,6 +287,28 @@ describe('WelcomeWagon paginated KPI and tab counts', () => {
       expect(await screen.findByRole('button', { name: 'Quick approve Ada' })).toBeEnabled();
     }
   );
+
+  it('shows the same newcomers as the home page counts, and remembers another choice', async () => {
+    const shown = () => ['Eli', 'Fay', 'Gil', 'Ivy'].filter((name) => screen.queryByText(name));
+    openAs({ is_welcome_wagon: true }, '?show=to_welcome');
+    await screen.findByText('Fay');
+    expect(shown()).toEqual(['Fay', 'Gil']);
+    expect(screen.getByRole('button', { name: 'To Welcome (2)' })).toHaveAttribute('aria-pressed', 'true');
+    const summary = screen.getByRole('region', { name: /Welcome Wagon summary/i });
+    const toWelcome = within(summary).getByRole('button', { name: /To Welcome/ });
+    expect(toWelcome).toHaveTextContent(/2.*1 unclaimed/);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Unclaimed (1)' }));
+    expect(shown()).toEqual(['Fay']);
+    fireEvent.click(screen.getByRole('tab', { name: /Waiting Room/ }));
+    expect(await screen.findByText('Ada')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: /Welcome Queue/ }));
+    await screen.findByText('Fay');
+    expect(shown()).toEqual(['Fay']);
+
+    fireEvent.click(toWelcome);
+    expect(shown()).toEqual(['Fay', 'Gil']);
+  });
 
   it('opens the calls for help from a link, and the whole queue for the welcome team', async () => {
     openAs({ is_welcome_wagon: true }, '?show=escalated');

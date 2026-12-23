@@ -1,4 +1,8 @@
+use std::collections::HashSet;
+
 use sqlx::PgPool;
+
+use crate::serde_snowflake::from_db_id;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct QueuedGraduation {
@@ -42,6 +46,14 @@ pub async fn list_pending_graduations(
     .bind(guild_id as i64)
     .fetch_all(pool)
     .await
+}
+
+/// Everyone whose graduation is already on its way. Nobody has to see to them anymore, so they don't
+/// count as ready.
+pub async fn people_on_their_way(pool: &PgPool, guild_id: u64) -> sqlx::Result<HashSet<u64>> {
+    let rows = list_pending_graduations(pool, guild_id).await?;
+    let ids = rows.into_iter().filter_map(|row| from_db_id(row.user_id));
+    Ok(ids.map(|id| id.get()).collect())
 }
 
 /// Remove a single user row from a guild's graduation queue once processed.

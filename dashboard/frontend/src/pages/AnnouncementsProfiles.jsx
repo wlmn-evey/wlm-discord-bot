@@ -127,7 +127,7 @@ export default function AnnouncementsProfiles({ user, onDirtyChange }) {
   const tabRefs = useRef([]);
 
   // Scheduled Announcements state
-  const [statusFilter, setStatusFilter] = useState(useLinkedFilter('show', ['failed'], 'all'));
+  const [statusFilter, setStatusFilter] = useLinkedFilter('show', ['pending', 'posted', 'failed'], 'all');
   const [schedOffset, setSchedOffset] = useState(0);
   const [schedData, setSchedData] = useState(null);
   const [schedLoading, setSchedLoading] = useState(false);
@@ -638,8 +638,7 @@ export default function AnnouncementsProfiles({ user, onDirtyChange }) {
                     toneClass: counts.pending > 0 ? 'text-accent-ink' : 'text-sage-ink',
                     active: activeTab === 'scheduled' && statusFilter === 'pending',
                     onClick: () => {
-                      setActiveTab('scheduled');
-                      setStatusFilter('pending');
+                      setStatusFilter('pending', { tab: null });
                       setSchedOffset(0);
                     },
                   },
@@ -651,8 +650,7 @@ export default function AnnouncementsProfiles({ user, onDirtyChange }) {
                     toneClass: counts.failed > 0 ? 'text-clay-ink' : 'text-sage-ink',
                     active: activeTab === 'scheduled' && statusFilter === 'failed',
                     onClick: () => {
-                      setActiveTab('scheduled');
-                      setStatusFilter('failed');
+                      setStatusFilter('failed', { tab: null });
                       setSchedOffset(0);
                     },
                   },

@@ -54,6 +54,7 @@ pub(super) async fn load_new_member_entries(
     let queue_map = db::onboarding::welcome_queue::get_welcome_queue_map(pool, guild_id.get())
         .await
         .unwrap_or_default();
+    let graduating = db::graduations::people_on_their_way(pool, guild_id.get()).await?;
     let entries = cache
         .guild(guild_id)
         .map(|guild| {
@@ -80,12 +81,27 @@ pub(super) async fn load_new_member_entries(
                             .and_then(|row| row.claimed_by)
                             .and_then(|id| (id > 0).then_some(id as u64)),
                         falling_off: q.is_some_and(|row| row.falling_off_flagged_at.is_some()),
+                        graduating: graduating.contains(&uid),
                     }
                 })
                 .collect()
         })
         .unwrap_or_default();
     Ok(entries)
+}
+
+/// The newcomers who can graduate now, starting with the most active.
+pub(super) async fn load_ready_newcomers(
+    pool: &sqlx::PgPool,
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    role_id: RoleId,
+    threshold: i64,
+) -> Result<Vec<NewMemberEntry>, sqlx::Error> {
+    let mut ready = load_new_member_entries(pool, cache, guild_id, role_id).await?;
+    ready.retain(|m| m.is_ready(threshold));
+    NewMemberSort::MostActive.sort_entries(&mut ready);
+    Ok(ready)
 }
 
 /// Someone who has just been graduated. For as long as this exists, nobody else can graduate them.
@@ -609,26 +625,32 @@ pub async fn handle_suggest_quick_grad_interaction(
             }
 
             let threshold = gcfg.welcome_graduation_threshold;
-            let mut entries = load_new_member_entries(&state.pool, &ctx.cache, guild_id, role_id)
-                .await
-                .unwrap_or_default();
-            entries.retain(|m| m.msg_count >= threshold);
-            NewMemberSort::MostActive.sort_entries(&mut entries);
-            if entries.is_empty() {
+            let ready =
+                load_ready_newcomers(&state.pool, &ctx.cache, guild_id, role_id, threshold).await;
+            let nobody = match &ready {
+                Ok(ready) if !ready.is_empty() => None,
+                Ok(_) => Some(
+                    "Everyone on that list has already been graduated! Run `/newmembers` anytime to check the rest.",
+                ),
+                Err(err) => {
+                    warn!(guild_id = gid, error = %err, "Couldn't check who is ready to graduate");
+                    Some("Couldn't check who is ready to graduate. Please try again in a moment.")
+                }
+            };
+            if let Some(why) = nobody {
                 let _ = comp
                     .create_response(
                         &ctx.http,
                         CreateInteractionResponse::Message(
                             CreateInteractionResponseMessage::new()
-                                .content(
-                                    "Everyone on that list has already been graduated! Run `/newmembers` anytime to check the rest.",
-                                )
+                                .content(why)
                                 .ephemeral(true),
                         ),
                     )
                     .await;
                 return true;
             }
+            let entries = ready.unwrap_or_default();
 
             let default_celeb_ch = gcfg.welcome_celebration_channel_id.filter(|&id| id > 0);
             let newcomer_label = crate::bot::role_display_name(

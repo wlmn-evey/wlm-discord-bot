@@ -300,7 +300,7 @@ pub struct PublicDsrSchemaResponse {
     pub guild_name: Option<String>,
     pub title: &'static str,
     pub intro: &'static str,
-    pub response_window_days: u32,
+    pub response_window_days: i64,
     pub request_types: Vec<PublicDsrTypeOptionDto>,
     pub opt_out_persistence_notice: &'static str,
 }
@@ -332,7 +332,7 @@ pub async fn get_public_dsr_schema(
         guild_name,
         title: "Submit a Data Rights Request",
         intro: "Use this form to ask for a copy of your data, request deletion, correct something we have wrong, or pause how we use your data — no login required.",
-        response_window_days: 30,
+        response_window_days: DAYS_TO_ANSWER,
         request_types,
         opt_out_persistence_notice: OPT_OUT_PERSISTENCE_NOTICE,
     }))
