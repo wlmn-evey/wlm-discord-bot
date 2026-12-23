@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::warn;
 
+use crate::bot::forms::OpenLists;
 use crate::config::{AppConfig, DEFAULT_BOT_NAME};
 use crate::db;
 use crate::db::goose::{GooseError, GooseRampageRow, GooseSettingsRow};
@@ -52,6 +53,8 @@ pub const MAX_CHANNEL_COOLDOWN_ENTRIES: usize = 2_048;
 pub const MAX_USER_COOLDOWN_ENTRIES: usize = 4_096;
 pub const MAX_WAITING_ROOM_GREETING_ENTRIES: usize = 4_096;
 pub const MAX_RECENT_BOT_BAN_ENTRIES: usize = 1_024;
+/// How long Discord takes answers to a form once someone has sent it.
+const FORM_LIFETIME: Duration = Duration::from_secs(15 * 60);
 pub const PUBLIC_QA_VIEW_CACHE_MAX_ENTRIES: usize = 4_000;
 pub const DEFAULT_MAP_PRUNE_INTERVAL_SECS: u64 = 20;
 
@@ -501,6 +504,11 @@ pub struct AppState {
     /// Short-TTL negative cache for Discord REST `404` guild-member lookups keyed by `(guild_id, user_id)`
     /// to prevent repeated sequential 404 storms during multi-guild auth listing.
     member_not_found_cache: Arc<DashMap<(u64, u64), Instant>>,
+    /// The lists and cards open in Discord right now, so a form can tell the one it came from
+    /// that it is done.
+    pub open_lists: Arc<OpenLists>,
+    /// Forms that arrived lately. See [`is_first_delivery`](Self::is_first_delivery).
+    received_forms: Arc<DashMap<u64, Instant>>,
 }
 
 impl AppState {
@@ -605,6 +613,8 @@ impl AppState {
             public_qa_view_debounce: Arc::new(DashMap::new()),
             public_qa_view_debounce_last_prune: Arc::new(AtomicU64::new(0)),
             member_not_found_cache: Arc::new(DashMap::new()),
+            open_lists: Arc::new(OpenLists::new()),
+            received_forms: Arc::new(DashMap::new()),
         }
     }
 
@@ -1377,6 +1387,21 @@ impl AppState {
             |ts| *ts,
         );
         self.recent_bot_ban_events.insert(key, now);
+    }
+
+    /// Notes that a form has arrived. Returns `false` if the very same one was here before, which
+    /// can happen when the connection to Discord drops and then catches up. A form that someone
+    /// sends again has a new ID.
+    pub(crate) fn is_first_delivery(&self, interaction_id: u64) -> bool {
+        let now = Instant::now();
+        ensure_bounded_instant_capacity(
+            &self.received_forms,
+            &interaction_id,
+            now,
+            FORM_LIFETIME,
+            MAX_USER_COOLDOWN_ENTRIES,
+        );
+        self.received_forms.insert(interaction_id, now).is_none()
     }
 
     /// Debounce Public Q&A question view increments with a hard entry cap and throttled `retain()`

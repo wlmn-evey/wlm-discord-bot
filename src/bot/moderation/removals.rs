@@ -2,21 +2,19 @@ use poise::serenity_prelude as serenity;
 use serenity::{Color, Member, Permissions, User, UserId};
 use tracing::error;
 
-use crate::bot::ui::{defer_modal_ephemeral, open_command_modal, reply_modal_ephemeral};
+use crate::bot::action::ActionCtx;
+use crate::bot::forms::open_from_command;
 use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
 use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::{normalize_reason, parse_snowflake, truncate_chars};
 
-use super::auth::{check_hierarchy, resolve_live_member};
+use super::auth::check_hierarchy;
 use super::ban_events::{clear_bot_ban_event, mark_bot_ban_event};
 use super::mod_log::{ModLogCard, send_mod_log_v2};
 use super::removals_modals::{
     build_ban_modal, build_kick_modal, execute_ban, execute_kick, member_has_guild_perm,
-    process_ban_modal, process_kick_modal,
 };
-
-const REMOVAL_MODAL_WAIT_SECS: u64 = 120;
 
 /// Autocomplete banned users for `/unban`, searching username, display name, ID, and ban reason.
 async fn autocomplete_guild_bans<'a>(
@@ -104,11 +102,12 @@ pub async fn kick(
                 .await?;
             return Ok(());
         };
+        let state = ctx.data();
         let reply = match execute_kick(
-            ctx,
+            ActionCtx::from_command(ctx, &state),
             guild_id,
             &actor,
-            &member,
+            member.user.id,
             raw_reason,
             notify.unwrap_or(true),
         )
@@ -120,32 +119,7 @@ pub async fn kick(
         return Ok(());
     }
 
-    let modal_id = format!("kick_cmd_modal_{}", ctx.id());
-    let modal = build_kick_modal(&modal_id, &member, notify.unwrap_or(true));
-    let Some(modal_sub) =
-        open_command_modal(ctx, &modal_id, modal, REMOVAL_MODAL_WAIT_SECS).await?
-    else {
-        return Ok(());
-    };
-    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
-        return Ok(());
-    }
-    let Some(actor) =
-        resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref())
-            .await
-            .filter(|_| modal_sub.guild_id == Some(guild_id))
-    else {
-        reply_modal_ephemeral(
-            ctx.http(),
-            &modal_sub,
-            "Couldn't verify your permissions, so nothing was applied.",
-        )
-        .await;
-        return Ok(());
-    };
-    let reply = process_kick_modal(ctx, guild_id, &actor, &member, &modal_sub).await;
-    reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
-    Ok(())
+    open_from_command(ctx, build_kick_modal(&member, notify.unwrap_or(true))).await
 }
 
 /// Ban someone from the server (leave reason blank for purge options & softban form).
@@ -240,8 +214,9 @@ pub async fn ban(
                 .await?;
             return Ok(());
         };
+        let state = ctx.data();
         let reply = match execute_ban(
-            ctx,
+            ActionCtx::from_command(ctx, &state),
             guild_id,
             &actor,
             &user,
@@ -259,39 +234,8 @@ pub async fn ban(
         return Ok(());
     }
 
-    let modal_id = format!("ban_cmd_modal_{}", ctx.id());
-    let modal = build_ban_modal(
-        &modal_id,
-        &user,
-        delete_secs,
-        is_softban,
-        should_dm,
-        duration_minutes,
-    );
-    let Some(modal_sub) =
-        open_command_modal(ctx, &modal_id, modal, REMOVAL_MODAL_WAIT_SECS).await?
-    else {
-        return Ok(());
-    };
-    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
-        return Ok(());
-    }
-    let Some(actor) =
-        resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref())
-            .await
-            .filter(|_| modal_sub.guild_id == Some(guild_id))
-    else {
-        reply_modal_ephemeral(
-            ctx.http(),
-            &modal_sub,
-            "Couldn't verify your permissions, so nothing was applied.",
-        )
-        .await;
-        return Ok(());
-    };
-    let reply = process_ban_modal(ctx, guild_id, &actor, &user, &modal_sub, duration_minutes).await;
-    reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
-    Ok(())
+    let form = build_ban_modal(&user, delete_secs, is_softban, should_dm, duration_minutes);
+    open_from_command(ctx, form).await
 }
 
 /// Unban someone by picking from the server's ban list or pasting their user ID.

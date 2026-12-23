@@ -1,17 +1,16 @@
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    Color, ComponentInteraction, ComponentInteractionCollector, ComponentInteractionDataKind,
-    CreateAllowedMentions, GenericChannelId, ModalInteraction, User,
+    Color, ComponentInteractionCollector, ComponentInteractionDataKind, CreateAllowedMentions,
+    GenericChannelId, User,
 };
 use tracing::warn;
 
+use crate::bot::forms::{Form, ListEvent, OpenList, open_from_list};
 use crate::bot::ui::{
-    PendingModal, V2_COLLECTOR_MAX_SECS, defer_modal_ephemeral, edit_v2_deferred,
-    reply_modal_ephemeral, revoked_access_card, send_v2_deferred, spawn_ephemeral_click_notice,
-    update_v2_component,
+    V2_COLLECTOR_MAX_SECS, edit_v2_deferred, revoked_access_card, send_v2_deferred,
+    spawn_ephemeral_click_notice, update_v2_component,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
@@ -23,8 +22,7 @@ use super::auth::{
     resolve_live_member,
 };
 use super::flag_resolve_modal::{
-    ResolveSubmitOutcome, WarningAction, build_resolve_flag_modal, execute_resolve_flag_modal,
-    verify_actor_warning_action,
+    WarningAction, build_resolve_flag_modal, verify_actor_warning_action,
 };
 use super::flags_render::{FlagsControls, FlagsQueryContext, FlagsViewFilter, render_flags_card};
 use super::mod_log::{ModLogCard, resolve_item_button, send_mod_log_v2};
@@ -32,15 +30,7 @@ use super::warnings::WarningSeverity;
 
 pub use super::flags_render::{FlagScopeFilter, FlagStatusFilter};
 
-const FLAGS_COLLECTOR_IDLE_SECS: u64 = 120;
-const FLAGS_MODAL_WAIT_SECS: u64 = 120;
-
-enum FlagsLoopEvent {
-    Component(ComponentInteraction),
-    Modal(ModalInteraction),
-    ModalExpired,
-    Stop,
-}
+const FLAGS_IDLE: Duration = Duration::from_secs(120);
 
 /// Browse channel flags and member warnings with live filters, search, and inline actions.
 #[poise::command(slash_command, guild_only)]
@@ -142,32 +132,13 @@ pub async fn flags(
         .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
         .stream();
 
-    let mut seq = 0u32;
-    let mut pending_modal: Option<PendingModal<'_, i64>> = None;
-    let mut idle_deadline =
-        tokio::time::Instant::now() + Duration::from_secs(FLAGS_COLLECTOR_IDLE_SECS);
+    let mut open_list = OpenList::new(ctx, FLAGS_IDLE);
     let mut revoked = false;
 
     loop {
-        let event = match pending_modal.as_mut() {
-            Some(pm) => tokio::select! {
-                _ = state.shutdown.cancelled() => FlagsLoopEvent::Stop,
-                _ = tokio::time::sleep_until(idle_deadline) => FlagsLoopEvent::Stop,
-                c = stream.next() => c.map_or(FlagsLoopEvent::Stop, FlagsLoopEvent::Component),
-                m = pm.next() => m.map_or(FlagsLoopEvent::ModalExpired, FlagsLoopEvent::Modal),
-            },
-            None => tokio::select! {
-                _ = state.shutdown.cancelled() => FlagsLoopEvent::Stop,
-                res = tokio::time::timeout_at(idle_deadline, stream.next()) => {
-                    res.ok().flatten().map_or(FlagsLoopEvent::Stop, FlagsLoopEvent::Component)
-                }
-            },
-        };
-
-        match event {
-            FlagsLoopEvent::Stop => break,
-            FlagsLoopEvent::ModalExpired => pending_modal = None,
-            FlagsLoopEvent::Component(comp) => {
+        match open_list.next(&mut stream).await {
+            ListEvent::Stop => break,
+            ListEvent::Click(comp) => {
                 if comp.user.id != caller_id {
                     spawn_ephemeral_click_notice(
                         ctx.serenity_context().http.clone(),
@@ -192,9 +163,7 @@ pub async fn flags(
                     break;
                 };
 
-                idle_deadline =
-                    tokio::time::Instant::now() + Duration::from_secs(FLAGS_COLLECTOR_IDLE_SECS);
-                pending_modal = None;
+                open_list.keep_open();
                 let cid = comp.data.custom_id.as_str();
 
                 if cid == resolve_id {
@@ -233,18 +202,9 @@ pub async fn flags(
                         );
                         continue;
                     }
-                    seq = seq.wrapping_add(1);
-                    let modal_id = format!("flags_res_modal_{inv_id}_{seq}");
-                    let modal = build_resolve_flag_modal(modal_id.clone(), row);
-                    pending_modal = PendingModal::open(
-                        ctx,
-                        &comp,
-                        &modal_id,
-                        modal,
-                        fid,
-                        FLAGS_MODAL_WAIT_SECS,
-                    )
-                    .await;
+                    let id = Form::Resolve { flag_id: fid }.id(Some(&open_list));
+                    let form = build_resolve_flag_modal(id, row);
+                    open_from_list(ctx.http(), &comp, form).await;
                     continue;
                 }
 
@@ -418,65 +378,34 @@ pub async fn flags(
                     .await;
                 }
             }
-            FlagsLoopEvent::Modal(modal_sub) => {
-                let Some(fid) = pending_modal.take().map(|pm| pm.tag) else {
-                    continue;
-                };
-                if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
-                    continue;
-                }
+            ListEvent::FormDone { .. } => {
                 let gcfg = state.guild_config(guild_id.get()).await;
-                let live_actor =
-                    resolve_live_member(ctx, guild_id, caller_id, modal_sub.member.as_deref())
-                        .await;
-                let Some(actor) = live_actor
-                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
-                    .filter(|_| modal_sub.guild_id == Some(guild_id))
-                else {
-                    reply_modal_ephemeral(
-                        ctx.http(),
-                        &modal_sub,
-                        "Your moderator permissions changed, so nothing was applied.",
-                    )
-                    .await;
+                let still_mod = resolve_live_member(ctx, guild_id, caller_id, None)
+                    .await
+                    .is_some_and(|m| {
+                        member_is_staff_moderator(ctx.cache(), guild_id, &m, &state, &gcfg)
+                    });
+                if !still_mod {
                     revoked = true;
                     break;
-                };
-                idle_deadline =
-                    tokio::time::Instant::now() + Duration::from_secs(FLAGS_COLLECTOR_IDLE_SECS);
-                let (reply, should_refresh) = match execute_resolve_flag_modal(
-                    ctx.serenity_context(),
-                    &state,
+                }
+                match render_flags_card(
+                    &state.pool,
                     guild_id,
-                    fid,
-                    &actor,
-                    &modal_sub,
-                    false,
+                    filter,
+                    &query,
+                    current_page,
+                    Some(ctrl),
                 )
                 .await
                 {
-                    ResolveSubmitOutcome::Resolved { message } => {
-                        (format!("{message} List refreshed."), true)
+                    Ok((updated, p, tp, rows)) => {
+                        current_page = p;
+                        total_pages = tp;
+                        visible_rows = rows;
+                        edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
                     }
-                    ResolveSubmitOutcome::AlreadyResolved { message } => (message, true),
-                    ResolveSubmitOutcome::Failed { message } => (message, false),
-                };
-                reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
-                if should_refresh
-                    && let Ok((updated, p, tp, rows)) = render_flags_card(
-                        &state.pool,
-                        guild_id,
-                        filter,
-                        &query,
-                        current_page,
-                        Some(ctrl),
-                    )
-                    .await
-                {
-                    current_page = p;
-                    total_pages = tp;
-                    visible_rows = rows;
-                    edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
+                    Err(err) => warn!(error = %err, "Failed to refresh /flags after a form"),
                 }
             }
         }

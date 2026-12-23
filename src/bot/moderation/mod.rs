@@ -48,15 +48,16 @@ pub use channel_ops::{UnlockChannelError, unlock_channel_with_handle};
 pub use channels::{lock, unlock};
 pub use dossier::dossier;
 pub(crate) use dossier::open_dossier_workstation;
-pub(crate) use dossier_views::{build_note_modal, save_note_from_modal};
-pub(crate) use dossier_warn::{build_warn_modal, execute_warn_modal};
+pub(crate) use dossier_timeout::{submit_timeout, submit_untimeout};
+pub(crate) use dossier_views::{build_note_modal, submit_note};
+pub(crate) use dossier_warn::{build_warn_modal, submit_warn};
 pub use flag_manage::{reopen_flag, resolve_flag};
 pub use flag_resolve_modal::{
     MODAL_RESOLVE_FLAG_PREFIX, handle_resolve_flag_button, handle_resolve_flag_modal,
     sync_resolved_mod_log_button,
 };
 pub(crate) use flag_resolve_modal::{
-    WarningAction, WarningActionAuthError, verify_actor_warning_action_for_user,
+    WarningAction, WarningActionAuthError, submit_resolve, verify_actor_warning_action_for_user,
 };
 pub use flags::{FlagScopeFilter, FlagStatusFilter, flags};
 pub use locks::{
@@ -72,6 +73,7 @@ pub use notes::{note, notes};
 pub use notes_delete::delnote;
 pub use purge::{purge, slowmode};
 pub use removals::{ban, kick, unban};
+pub(crate) use removals_modals::{member_has_guild_perm, submit_ban, submit_kick};
 pub use roles_cmd::{promote, role};
 pub use timeouts::{TimeoutUnit, timeout, untimeout};
 pub use warnings::{WarningSeverity, delwarn, warn};

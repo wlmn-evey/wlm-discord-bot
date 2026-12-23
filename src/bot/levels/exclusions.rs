@@ -8,29 +8,29 @@ use poise::serenity_prelude as serenity;
 use serenity::{
     ChannelId, ChannelType, Color, CreateAllowedMentions, CreateModal, CreateRadioGroupOption,
     CreateSelectMenu, CreateSelectMenuKind, GenericChannelId, GuildChannel, GuildId, Permissions,
+    User,
 };
 use tracing::warn;
 
-use crate::bot::moderation::{
-    ModLogCard, invoker_display_name, resolve_live_member, send_mod_log_v2,
-};
+use crate::bot::action::ActionCtx;
+use crate::bot::forms::{Form, FormResult, Submission, open_from_command};
+use crate::bot::moderation::{ModLogCard, invoker_display_name, send_mod_log_v2};
 use crate::bot::ui::{
-    ModalValues, container, defer_modal_ephemeral, divider, modal_note, modal_radio,
-    modal_select_menu, open_command_modal, reply_modal_ephemeral, safe_v2_text, send_v2_deferred,
+    container, divider, modal_note, modal_radio, modal_select_menu, safe_v2_text, send_v2_deferred,
     text,
 };
-use crate::bot::{BotContext, BotError, audit_entry};
+use crate::bot::{BotContext, BotError, audit_entry, audit_entry_for_user};
 use crate::db;
 use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::guilds::ResolvedGuildConfig;
 use crate::db::settings::SamExclusionTarget;
+use crate::serde_snowflake::parse_snowflake;
 use crate::state::{current_epoch_secs, ensure_bounded_throttled_capacity_at};
 
 use super::admin::is_admin_or_owner;
 
 const FIELD_XP_EXCL_ACTION: &str = "xp_excl_action";
 const FIELD_XP_EXCL_TARGET: &str = "xp_excl_target";
-const EXCL_MODAL_WAIT_SECS: u64 = 120;
 pub const THREAD_PARENT_CACHE_TTL: Duration = Duration::from_secs(300);
 pub const THREAD_PARENT_CACHE_SOFT_PRUNE_THRESHOLD: usize = 2_000;
 pub const THREAD_PARENT_CACHE_MAX_ENTRIES: usize = 4_096;
@@ -296,96 +296,20 @@ pub async fn xp_exclude(
             .await?;
             return Ok(());
         }
-        let target = if ch.base.kind == ChannelType::Category {
-            SamExclusionTarget::Category
-        } else {
-            SamExclusionTarget::Channel
-        };
-        let add = matches!(act, XpExcludeAction::Add);
         ctx.defer_ephemeral().await?;
-        let res = db::settings::mutate_xp_exclusion(
-            &ctx.data().pool,
-            guild_id.get(),
-            target,
-            ch.id.get(),
-            add,
+        let state = ctx.data();
+        let (Ok(reply) | Err(reply)) = change_xp_exclusion(
+            ActionCtx::from_command(ctx, &state),
+            guild_id,
+            ctx.author(),
+            &invoker_display_name(ctx).await,
+            ch,
+            matches!(act, XpExcludeAction::Add),
         )
-        .await?;
-        let verb = if add { "Added" } else { "Removed" };
-        if res.changed {
-            ctx.data().invalidate_guild_config(guild_id.get());
-            let kind_label = match target {
-                SamExclusionTarget::Category => "category",
-                SamExclusionTarget::Channel => "channel",
-            };
-            let _ = db::moderation::record_action(
-                &ctx.data().pool,
-                guild_id.get(),
-                "config_updated",
-                None,
-                Some(ch.id.get()),
-                ctx.author().id.get(),
-                &format!(
-                    "{verb} XP exclusion {kind_label} #{} ({})",
-                    ch.base.name,
-                    ch.id.get()
-                ),
-            )
-            .await;
-            let _ = db::admin_audit::record(
-                &ctx.data().pool,
-                audit_entry(
-                    ctx,
-                    guild_id.get(),
-                    AuditCategory::Xp,
-                    "xp.exclusion_updated",
-                    format!("{verb} XP exclusion {kind_label} #{}", ch.base.name),
-                )
-                .target(
-                    AuditTargetType::Channel,
-                    ch.id.get().to_string(),
-                    format!("#{}", ch.base.name),
-                )
-                .details(serde_json::json!({
-                    "op": if add { "add" } else { "remove" },
-                    "kind": kind_label,
-                    "channel_id": ch.id.get().to_string(),
-                })),
-            )
-            .await;
-            let actor_name = invoker_display_name(ctx).await;
-            let log_card =
-                ModLogCard::new("🚫 XP Exclusions Updated", Color::from_rgb(99, 102, 241))
-                    .field(
-                        "Admin",
-                        format!("{actor_name} (<@{}>)", ctx.author().id.get()),
-                    )
-                    .field("Action", if add { "Added" } else { "Removed" })
-                    .field("Target", format!("<#{}> ({kind_label})", ch.id.get()));
-            send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
-        }
-        let summary = if res.changed {
-            format!(
-                "✅ {verb} <#{}> {} the no-XP list.",
-                ch.id.get(),
-                if add { "to" } else { "from" }
-            )
-        } else {
-            format!(
-                "ℹ️ <#{}> was {} on the no-XP list.",
-                ch.id.get(),
-                if add { "already" } else { "not" }
-            )
-        };
+        .await;
         ctx.send(
             poise::CreateReply::default()
-                .content(safe_v2_text(
-                    &format!(
-                        "{summary}\n\n{}",
-                        format_exclusion_list(&res.channels, &res.categories)
-                    ),
-                    1_800,
-                ))
+                .content(reply)
                 .ephemeral(true)
                 .allowed_mentions(CreateAllowedMentions::new()),
         )
@@ -394,7 +318,6 @@ pub async fn xp_exclude(
     }
 
     // Open interactive Modals V2 dialog with ChannelSelect (Text + News + Forum + Voice + Stage + Category)
-    let modal_id = format!("xp_excl_modal_{}", ctx.id());
     let default_add = !matches!(action, Some(XpExcludeAction::Remove));
     let default_channels = channel
         .as_ref()
@@ -411,7 +334,8 @@ pub async fn xp_exclude(
                 )
         })
         .map(|ch| vec![ch.id.widen()].into());
-    let modal = CreateModal::new(&modal_id, "XP Excluded Channels").components(vec![
+    let id = Form::XpExclusions.id(None);
+    let modal = CreateModal::new(id, "XP Excluded Channels").components(vec![
         modal_note("Messages, reactions, and voice activity in excluded channels, their threads, and excluded categories won't award XP."),
         modal_radio(
             "Action",
@@ -452,163 +376,122 @@ pub async fn xp_exclude(
         ),
     ]);
 
-    let Some(modal_sub) = open_command_modal(ctx, &modal_id, modal, EXCL_MODAL_WAIT_SECS).await?
-    else {
-        return Ok(());
-    };
-    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
-        return Ok(());
-    }
+    open_from_command(ctx, modal).await
+}
 
-    let state = ctx.data();
-    let still_admin = modal_sub.guild_id == Some(guild_id)
-        && (state.config.bot_owner_ids.contains(&ctx.author().id.get())
-            || resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref())
-                .await
-                .is_some_and(|m| {
-                    ctx.cache().guild(guild_id).is_some_and(|g| {
-                        g.owner_id == m.user.id || g.member_permissions(&m).administrator()
-                    })
-                }));
-    if !still_admin {
-        reply_modal_ephemeral(
-            ctx.http(),
-            &modal_sub,
-            "Your admin permissions changed, so nothing was updated.",
-        )
-        .await;
-        return Ok(());
-    }
-
-    let vals = ModalValues::extract(&modal_sub.data.components);
-    let add = vals.radio(FIELD_XP_EXCL_ACTION).unwrap_or("add") == "add";
-    let Some(target_id) = vals
+/// Makes the change picked on the XP Excluded Channels form.
+pub(crate) async fn submit_xp_exclusions(form: Submission<'_>) -> FormResult {
+    let Submission {
+        ctx,
+        guild_id,
+        actor,
+        ..
+    } = form;
+    let vals = form.values();
+    let picked = vals
         .select_values(FIELD_XP_EXCL_TARGET)
         .first()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&id| id > 0)
-    else {
-        reply_modal_ephemeral(
-            ctx.http(),
-            &modal_sub,
-            "Please pick a valid channel or category.",
-        )
-        .await;
-        return Ok(());
-    };
-
-    let target_kind = ctx.cache().guild(guild_id).and_then(|g| {
-        g.viewable_channels
-            .get(&ChannelId::new(target_id))
-            .map(|c| {
-                if c.base.kind == ChannelType::Category {
-                    SamExclusionTarget::Category
-                } else {
-                    SamExclusionTarget::Channel
-                }
-            })
-    });
-    let Some(target_kind) = target_kind else {
-        reply_modal_ephemeral(
-            ctx.http(),
-            &modal_sub,
-            "I couldn't find that channel or category in this server.",
-        )
-        .await;
-        return Ok(());
-    };
-
-    let res = match db::settings::mutate_xp_exclusion(
-        &state.pool,
-        guild_id.get(),
-        target_kind,
-        target_id,
-        add,
+        .and_then(|raw| parse_snowflake(raw).ok())
+        .ok_or("Please pick a valid channel or category.")?;
+    let channel = ctx
+        .cache()
+        .guild(guild_id)
+        .and_then(|guild| {
+            guild
+                .viewable_channels
+                .get(&ChannelId::new(picked.get()))
+                .cloned()
+        })
+        .ok_or("I couldn't find that channel or category in this server.")?;
+    change_xp_exclusion(
+        ctx,
+        guild_id,
+        &actor.user,
+        actor.display_name(),
+        &channel,
+        vals.radio(FIELD_XP_EXCL_ACTION) != Some("remove"),
     )
     .await
-    {
-        Ok(res) => res,
-        Err(err) => {
-            warn!(target_id, error = %err, "Failed to update XP exclusions from modal");
-            reply_modal_ephemeral(
-                ctx.http(),
-                &modal_sub,
-                "Couldn't update the no-XP list right now. Please try again in a moment.",
-            )
-            .await;
-            return Ok(());
-        }
+}
+
+/// Puts a channel or category on the no-XP list or takes it off, and logs it. Returns what to tell
+/// the admin.
+async fn change_xp_exclusion(
+    ctx: ActionCtx<'_>,
+    guild_id: GuildId,
+    admin: &User,
+    admin_name: &str,
+    channel: &GuildChannel,
+    add: bool,
+) -> Result<String, String> {
+    let state = ctx.data();
+    let (channel_id, name) = (channel.id.get(), &channel.base.name);
+    let (target, kind_label) = if channel.base.kind == ChannelType::Category {
+        (SamExclusionTarget::Category, "category")
+    } else {
+        (SamExclusionTarget::Channel, "channel")
     };
+    let res =
+        db::settings::mutate_xp_exclusion(&state.pool, guild_id.get(), target, channel_id, add)
+            .await
+            .map_err(|err| {
+                warn!(channel_id, error = %err, "Failed to update XP exclusions");
+                "Couldn't update the no-XP list right now. Please try again in a moment."
+                    .to_string()
+            })?;
     let verb = if add { "Added" } else { "Removed" };
-    let prep = if add { "to" } else { "from" };
     if res.changed {
         state.invalidate_guild_config(guild_id.get());
-        let kind_label = match target_kind {
-            SamExclusionTarget::Category => "category",
-            SamExclusionTarget::Channel => "channel",
-        };
         let _ = db::moderation::record_action(
             &state.pool,
             guild_id.get(),
             "config_updated",
             None,
-            Some(target_id),
-            ctx.author().id.get(),
-            &format!("{verb} XP exclusion {kind_label} ({target_id})"),
+            Some(channel_id),
+            admin.id.get(),
+            &format!("{verb} XP exclusion {kind_label} #{name} ({channel_id})"),
         )
         .await;
         let _ = db::admin_audit::record(
             &state.pool,
-            audit_entry(
-                ctx,
+            audit_entry_for_user(
+                admin,
                 guild_id.get(),
                 AuditCategory::Xp,
                 "xp.exclusion_updated",
-                format!("{verb} XP exclusion {kind_label} {target_id}"),
+                format!("{verb} XP exclusion {kind_label} #{name}"),
             )
             .target(
                 AuditTargetType::Channel,
-                target_id.to_string(),
-                format!("#{target_id}"),
+                channel_id.to_string(),
+                format!("#{name}"),
             )
             .details(serde_json::json!({
                 "op": if add { "add" } else { "remove" },
                 "kind": kind_label,
-                "channel_id": target_id.to_string(),
+                "channel_id": channel_id.to_string(),
             })),
         )
         .await;
-        let actor_name = invoker_display_name(ctx).await;
         let log_card = ModLogCard::new("🚫 XP Exclusions Updated", Color::from_rgb(99, 102, 241))
-            .field(
-                "Admin",
-                format!("{actor_name} (<@{}>)", ctx.author().id.get()),
-            )
-            .field("Action", if add { "Added" } else { "Removed" })
-            .field("Target", format!("<#{target_id}> ({kind_label})"));
-        send_mod_log_v2(ctx.http(), &state, guild_id, log_card).await;
+            .field("Admin", format!("{admin_name} (<@{}>)", admin.id.get()))
+            .field("Action", verb)
+            .field("Target", format!("<#{channel_id}> ({kind_label})"));
+        send_mod_log_v2(ctx.http(), state, guild_id, log_card).await;
     }
-    let msg = if res.changed {
-        format!("✅ {verb} <#{target_id}> {prep} the no-XP list.")
-    } else {
-        format!(
-            "ℹ️ <#{target_id}> was {} on the no-XP list.",
-            if add { "already" } else { "not" }
-        )
+    let summary = match (res.changed, add) {
+        (true, true) => format!("✅ Added <#{channel_id}> to the no-XP list."),
+        (true, false) => format!("✅ Removed <#{channel_id}> from the no-XP list."),
+        (false, true) => format!("ℹ️ <#{channel_id}> was already on the no-XP list."),
+        (false, false) => format!("ℹ️ <#{channel_id}> was not on the no-XP list."),
     };
-    reply_modal_ephemeral(
-        ctx.http(),
-        &modal_sub,
-        safe_v2_text(
-            &format!(
-                "{msg}\n\n{}",
-                format_exclusion_list(&res.channels, &res.categories)
-            ),
-            1_800,
+    Ok(safe_v2_text(
+        &format!(
+            "{summary}\n\n{}",
+            format_exclusion_list(&res.channels, &res.categories)
         ),
-    )
-    .await;
-    Ok(())
+        1_800,
+    ))
 }
 
 /// View or update level-up announcement settings right from Discord (Admin)

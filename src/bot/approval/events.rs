@@ -1155,19 +1155,20 @@ fn resolve_modal_pronouns(vals: &ModalValues) -> Result<String, &'static str> {
     }
 }
 
-/// Handle persistent pronoun buttons and custom pronoun modal submissions.
+/// Handle persistent pronoun buttons and custom pronoun modal submissions. Returns `false` for
+/// anything else.
 pub async fn on_interaction_create(
     ctx: &serenity::Context,
     interaction: &Interaction,
     state: &AppState,
-) {
+) -> bool {
     match interaction {
         Interaction::Component(component) => {
             let Some(gid) = component.guild_id else {
-                return;
+                return false;
             };
             if !state.is_guild_allowed(gid.get()) {
-                return;
+                return false;
             }
             match component.data.custom_id.as_str() {
                 BTN_SHE_HER => handle_pronoun_button(ctx, component, "she/her", state).await,
@@ -1205,19 +1206,21 @@ pub async fn on_interaction_create(
                         warn!(error = %err, "Failed to open V2 pronoun setup modal");
                     }
                 }
-                _ => {}
+                _ => return false,
             }
+            true
         }
         Interaction::Modal(modal) if modal.data.custom_id == MODAL_CUSTOM => {
             let Some(gid) = modal.guild_id else {
-                return;
+                return false;
             };
             if !state.is_guild_allowed(gid.get()) {
-                return;
+                return false;
             }
             handle_pronoun_modal(ctx, modal, state).await;
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 

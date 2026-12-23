@@ -1,3 +1,4 @@
+pub mod action;
 pub mod announcements;
 pub mod approval;
 pub mod ask_mod;
@@ -10,13 +11,16 @@ pub mod donations;
 mod errors;
 pub mod flag;
 pub mod flag_abuse;
+pub mod forms;
 pub mod goose;
 pub mod help;
 pub mod levels;
+pub mod lookup;
 pub mod moderation;
 pub mod privacy;
 pub mod qa;
 pub mod rehearsal;
+mod retry;
 pub mod sam;
 pub mod setup_cmd;
 pub mod status;
@@ -1227,7 +1231,9 @@ async fn handle_event(
             {
                 return Ok(());
             }
-            if qa::handle_qa_interaction(ctx, interaction, state).await {
+            if forms::handle_form_interaction(ctx, interaction, state).await {
+                // Handled by the dispatcher for forms opened from a command or a list.
+            } else if qa::handle_qa_interaction(ctx, interaction, state).await {
                 // Handled by persistent Q&A component/modal dispatcher.
             } else if suggestions::handle_suggestion_interaction(ctx, interaction, state).await {
                 // Handled by persistent Suggestion Box component/modal dispatcher.
@@ -1263,10 +1269,15 @@ async fn handle_event(
                     .custom_id
                     .starts_with(moderation::MODAL_RESOLVE_FLAG_PREFIX)
             {
-                moderation::handle_resolve_flag_modal(ctx, modal, state).await;
-            } else {
-                welcome_wagon::handle_suggest_quick_grad_interaction(ctx, interaction, state).await;
-                approval::on_interaction_create(ctx, interaction, state).await;
+                moderation::handle_resolve_flag_modal(&ctx.http, &ctx.cache, state, modal).await;
+            } else if welcome_wagon::handle_suggest_quick_grad_interaction(ctx, interaction, state)
+                .await
+            {
+                // Handled by the daily graduation suggestions button/form dispatcher.
+            } else if approval::on_interaction_create(ctx, interaction, state).await {
+                // Handled by the persistent pronoun button/form dispatcher.
+            } else if let Interaction::Modal(modal) = interaction {
+                forms::answer_unrecognized_form(&ctx.http, state, modal).await;
             }
         }
         FullEvent::Message { new_message, .. } => {

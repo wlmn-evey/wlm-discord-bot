@@ -1,43 +1,40 @@
 use poise::serenity_prelude as serenity;
-use serenity::{
-    Color, CreateModal, CreateRadioGroupOption, GuildId, InputTextStyle, Member, ModalInteraction,
-    User,
-};
+use serenity::{Color, CreateModal, CreateRadioGroupOption, InputTextStyle, User, UserId};
 use tracing::error;
 
-use crate::bot::ui::{ModalValues, modal_checkbox, modal_note, modal_radio, modal_text_input};
-use crate::bot::{BotContext, audit_entry_for_user};
+use crate::bot::audit_entry_for_user;
+use crate::bot::forms::{Form, FormResult, OpenList, Submission};
+use crate::bot::ui::{modal_checkbox, modal_note, modal_radio, modal_text_input};
 use crate::db;
 use crate::db::admin_audit::AuditCategory;
 use crate::db::warnings::FlagType;
 use crate::serde_snowflake::normalize_reason;
 
 use super::auth::check_hierarchy_for_actor;
-use super::dossier_actions::{ModalActionOutcome, reply_modal};
 use super::mod_log::{ModLogCard, resolve_item_button, send_mod_log_v2, send_warning_dm_v2};
 
 const FIELD_WARN_SEVERITY: &str = "dossier_warn_severity";
 const FIELD_WARN_DM: &str = "dossier_warn_dm";
 const FIELD_WARN_REASON: &str = "dossier_warn_reason";
 
-pub(crate) fn build_warn_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
-    build_warn_modal_with_defaults(modal_id, user, FlagType::Yellow, None, true)
+pub(crate) fn build_warn_modal(list: Option<&OpenList>, user: &User) -> CreateModal<'static> {
+    build_warn_modal_with_defaults(list, user, FlagType::Yellow, None, true)
 }
 
-pub(super) fn build_warn_modal_with_defaults<'a>(
-    modal_id: &'a str,
+pub(super) fn build_warn_modal_with_defaults(
+    list: Option<&OpenList>,
     user: &User,
     default_severity: FlagType,
     default_reason: Option<&str>,
     default_notify: bool,
-) -> CreateModal<'a> {
+) -> CreateModal<'static> {
     let mut reason_opt = default_reason.map(|s| s.to_string());
     if let Some(ref mut s) = reason_opt
         && s.chars().count() > 450
     {
         *s = crate::serde_snowflake::truncate_chars(s, 450);
     }
-    CreateModal::new(modal_id, "Warn Member").components(vec![
+    CreateModal::new(Form::Warn { user: user.id }.id(list), "Warn Member").components(vec![
         modal_note(format!(
             "Logging a warning for **{}** (`{}`).",
             user.display_name(),
@@ -74,31 +71,21 @@ pub(super) fn build_warn_modal_with_defaults<'a>(
     ])
 }
 
-/// Validate and execute a submitted Modals V2 member warning (shared by `/dossier`, `/warn`, `/warnings`, and Context Menu).
-pub(crate) async fn execute_warn_modal(
-    ctx: BotContext<'_>,
-    guild_id: GuildId,
-    user: &User,
-    live_actor: &Member,
-    modal_sub: &ModalInteraction,
-) -> Result<String, String> {
-    let Ok(member) = guild_id.member(ctx.http(), user.id).await else {
-        return Err("That person isn't in the server anymore.".into());
-    };
+/// Gives the warning filled in on the Warn Member form.
+pub(crate) async fn submit_warn(form: Submission<'_>, user_id: UserId) -> FormResult {
+    let Submission {
+        ctx,
+        guild_id,
+        actor,
+        ..
+    } = form;
+    let member = ctx.live_member(guild_id, user_id).await?;
     if member.user.bot() {
         return Err("You can't warn a bot.".into());
     }
-    if let Err(msg) = check_hierarchy_for_actor(
-        ctx.cache(),
-        ctx.framework().bot_id(),
-        guild_id,
-        live_actor,
-        &member,
-    ) {
-        return Err(msg.to_string());
-    }
+    check_hierarchy_for_actor(ctx.cache(), ctx.bot_id(), guild_id, actor, &member)?;
 
-    let vals = ModalValues::extract(&modal_sub.data.components);
+    let vals = form.values();
     let flag_type = match vals.radio(FIELD_WARN_SEVERITY) {
         Some("red") => FlagType::Red,
         _ => FlagType::Yellow,
@@ -114,7 +101,7 @@ pub(crate) async fn execute_warn_modal(
         guild_id.get(),
         member.user.id.get(),
         Some(ctx.channel_id().get()),
-        live_actor.user.id.get(),
+        actor.user.id.get(),
         &safe_reason,
         flag_type,
     )
@@ -135,7 +122,7 @@ pub(crate) async fn execute_warn_modal(
         &format!("warn_{}", flag_type.as_str()),
         Some(member.user.id.get()),
         Some(ctx.channel_id().get()),
-        live_actor.user.id.get(),
+        actor.user.id.get(),
         &safe_reason,
     )
     .await
@@ -143,7 +130,7 @@ pub(crate) async fn execute_warn_modal(
     let _ = db::admin_audit::record(
         &ctx.data().pool,
         audit_entry_for_user(
-            &live_actor.user,
+            &actor.user,
             guild_id.get(),
             AuditCategory::Moderation,
             "moderation.warning_created",
@@ -196,7 +183,7 @@ pub(crate) async fn execute_warn_modal(
     let log_card = log_card
         .field("Member", format!("<@{}>", member.user.id.get()))
         .field("Severity", flag_type.as_str().to_uppercase())
-        .field("Moderator", format!("<@{}>", live_actor.user.id.get()))
+        .field("Moderator", format!("<@{}>", actor.user.id.get()))
         .field(
             "Warning History",
             format!("{active_warns} active · {total_warns} total"),
@@ -204,8 +191,7 @@ pub(crate) async fn execute_warn_modal(
         .field("DM Notice", dm_status)
         .block("Reason", &safe_reason)
         .button(resolve_item_button(warn_id, true));
-    if let Some((ch_id, msg_id)) =
-        send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await
+    if let Some((ch_id, msg_id)) = send_mod_log_v2(ctx.http(), ctx.data(), guild_id, log_card).await
     {
         let _ = db::warnings::set_warning_log_message(
             &ctx.data().pool,
@@ -231,28 +217,4 @@ pub(crate) async fn execute_warn_modal(
         )
     };
     Ok(summary)
-}
-
-pub(super) async fn process_warn_modal(
-    ctx: BotContext<'_>,
-    guild_id: GuildId,
-    user: &User,
-    live_actor: &Member,
-    modal_sub: &ModalInteraction,
-) -> ModalActionOutcome {
-    match execute_warn_modal(ctx, guild_id, user, live_actor, modal_sub).await {
-        Ok(summary) => {
-            reply_modal(
-                ctx.http(),
-                modal_sub,
-                format!("{summary} Dossier refreshed."),
-            )
-            .await;
-            ModalActionOutcome::Refreshed(None)
-        }
-        Err(msg) => {
-            reply_modal(ctx.http(), modal_sub, msg).await;
-            ModalActionOutcome::NoRefresh
-        }
-    }
 }

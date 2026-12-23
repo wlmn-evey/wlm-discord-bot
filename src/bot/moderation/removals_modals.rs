@@ -2,13 +2,16 @@ use std::time::Duration;
 
 use poise::serenity_prelude as serenity;
 use serenity::{
-    Color, CreateModal, CreateRadioGroupOption, GuildId, InputTextStyle, Member, ModalInteraction,
-    Permissions, User,
+    Color, CreateModal, CreateRadioGroupOption, GuildId, InputTextStyle, Member, Permissions, User,
+    UserId,
 };
 use tracing::{error, warn};
 
-use crate::bot::ui::{ModalValues, modal_checkbox, modal_note, modal_radio, modal_text_input};
-use crate::bot::{BotContext, audit_entry_for_user};
+use crate::bot::action::ActionCtx;
+use crate::bot::audit_entry_for_user;
+use crate::bot::forms::{Form, FormResult, Submission};
+use crate::bot::lookup::NoMember;
+use crate::bot::ui::{modal_checkbox, modal_note, modal_radio, modal_text_input};
 use crate::db;
 use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::{
@@ -28,12 +31,12 @@ const FIELD_BAN_SOFTBAN: &str = "ban_modal_softban";
 const FIELD_BAN_DM: &str = "ban_modal_dm";
 const FIELD_BAN_REASON: &str = "ban_modal_reason";
 
-pub(super) fn build_kick_modal<'a>(
-    modal_id: &'a str,
-    member: &Member,
-    default_dm: bool,
-) -> CreateModal<'a> {
-    CreateModal::new(modal_id, "Kick Member").components(vec![
+pub(super) fn build_kick_modal(member: &Member, default_dm: bool) -> CreateModal<'static> {
+    let id = Form::Kick {
+        user: member.user.id,
+    }
+    .id(None);
+    CreateModal::new(id, "Kick Member").components(vec![
         modal_note(format!(
             "Removing **{}** (`{}`) from the server.",
             member.display_name(),
@@ -58,14 +61,13 @@ pub(super) fn build_kick_modal<'a>(
     ])
 }
 
-pub(super) fn build_ban_modal<'a>(
-    modal_id: &'a str,
+pub(super) fn build_ban_modal(
     user: &User,
     default_delete_secs: u32,
     default_softban: bool,
     default_dm: bool,
     duration_minutes: Option<i64>,
-) -> CreateModal<'a> {
+) -> CreateModal<'static> {
     let clamped_secs = default_delete_secs.min(604_800);
     let preset_vals: &[(&str, &str)] = &[
         ("Keep Messages", "0"),
@@ -79,7 +81,7 @@ pub(super) fn build_ban_modal<'a>(
     let is_preset = preset_vals.iter().any(|(_, v)| *v == exact_str);
 
     // Preserve exact user-provided `delete_days` (e.g. 2, 4, 5, 6 days) instead of silently rounding up.
-    let mut purge_options: Vec<CreateRadioGroupOption<'a>> = Vec::with_capacity(7);
+    let mut purge_options: Vec<CreateRadioGroupOption<'static>> = Vec::with_capacity(7);
     if !is_preset {
         let custom_label = format_purge_window(clamped_secs)
             .map(|lbl| format!("Last {lbl} (selected)"))
@@ -143,10 +145,15 @@ pub(super) fn build_ban_modal<'a>(
         450,
     ));
 
-    CreateModal::new(modal_id, "Ban User").components(components)
+    let id = Form::Ban {
+        user: user.id,
+        minutes: duration_minutes,
+    }
+    .id(None);
+    CreateModal::new(id, "Ban User").components(components)
 }
 
-pub(super) fn member_has_guild_perm(
+pub(crate) fn member_has_guild_perm(
     cache: &serenity::Cache,
     guild_id: GuildId,
     actor: &Member,
@@ -159,6 +166,17 @@ pub(super) fn member_has_guild_perm(
             g.owner_id == actor.user.id || p.administrator() || p.contains(perm)
         })
         .unwrap_or(false)
+}
+
+/// Whether the bot itself may do something in a server. Checked before anyone is told that they
+/// were kicked or banned. If the bot can't tell, Discord decides when the bot tries.
+fn bot_has_guild_perm(ctx: ActionCtx<'_>, guild_id: GuildId, perm: Permissions) -> bool {
+    let bot_id = ctx.bot_id();
+    let bot = ctx
+        .cache()
+        .guild(guild_id)
+        .and_then(|guild| guild.members.get(&bot_id).cloned());
+    bot.is_none_or(|bot| member_has_guild_perm(ctx.cache(), guild_id, &bot, perm))
 }
 
 pub(super) fn format_purge_window(secs: u32) -> Option<String> {
@@ -190,38 +208,23 @@ pub(super) fn format_purge_window(secs: u32) -> Option<String> {
 }
 
 pub(super) async fn execute_kick(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
     actor: &Member,
-    member: &Member,
+    user_id: UserId,
     raw_reason: &str,
     should_dm: bool,
 ) -> Result<String, String> {
     if !member_has_guild_perm(ctx.cache(), guild_id, actor, Permissions::KICK_MEMBERS) {
         return Err("You no longer have Kick Members permission.".into());
     }
-    let live_target = match guild_id.member(ctx.http(), member.user.id).await {
-        Ok(m) => m,
-        Err(serenity::Error::Http(ref http_err))
-            if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
-        {
-            return Err("They're no longer in this server.".into());
-        }
-        Err(err) => {
-            warn!(user_id = member.user.id.get(), error = %err, "Failed to verify target membership before /kick");
-            return Err(
-                "Couldn't check their current server roles right now because of a Discord hiccup. Try again in a moment."
-                    .into(),
-            );
-        }
-    };
-    if let Err(msg) = check_hierarchy_for_actor(
-        ctx.cache(),
-        ctx.framework().bot_id(),
-        guild_id,
-        actor,
-        &live_target,
-    ) {
+    if !bot_has_guild_perm(ctx, guild_id, Permissions::KICK_MEMBERS) {
+        return Err("Couldn't kick them. I don't have the Kick Members permission.".into());
+    }
+    let live_target = ctx.live_member(guild_id, user_id).await?;
+    if let Err(msg) =
+        check_hierarchy_for_actor(ctx.cache(), ctx.bot_id(), guild_id, actor, &live_target)
+    {
         return Err(msg.to_string());
     }
 
@@ -235,7 +238,7 @@ pub(super) async fn execute_kick(
 
     let reserved_case_id = db::moderation::reserve_case_id(&ctx.data().pool).await.ok();
     let privacy_url = if should_dm {
-        resolve_dm_privacy_url(&ctx.data(), guild_id.get()).await
+        resolve_dm_privacy_url(ctx.data(), guild_id.get()).await
     } else {
         None
     };
@@ -345,14 +348,14 @@ pub(super) async fn execute_kick(
         log_card = log_card.field("Case", format!("#{cid}"));
     }
     log_card = log_card.block("Reason", &safe_reason);
-    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+    send_mod_log_v2(ctx.http(), ctx.data(), guild_id, log_card).await;
 
     Ok(format!("👢 Kicked **{target_name}** · {dm_status}."))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_ban(
-    ctx: BotContext<'_>,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
     actor: &Member,
     user: &User,
@@ -368,25 +371,24 @@ pub(super) async fn execute_ban(
     if user.id == actor.user.id {
         return Err("You can't ban yourself.".into());
     }
-    if user.id == ctx.framework().bot_id() {
+    if user.id == ctx.bot_id() {
         return Err("You can't ban this bot.".into());
     }
+    if user.bot() {
+        return Err("You can't moderate a bot.".into());
+    }
 
-    let current_member = match guild_id.member(ctx.http(), user.id).await {
+    if !bot_has_guild_perm(ctx, guild_id, Permissions::BAN_MEMBERS) {
+        return Err("Couldn't ban them. I don't have the Ban Members permission.".into());
+    }
+
+    let current_member = match ctx.live_member(guild_id, user.id).await {
         Ok(member) => Some(member),
-        Err(serenity::Error::Http(ref http_err))
-            if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
-        {
-            None
-        }
-        Err(err) => {
-            warn!(user_id = user.id.get(), error = %err, "Failed to verify target membership before /ban");
-            return Err("Couldn't check their server roles right now because of a Discord hiccup. Try again in a moment.".into());
-        }
+        Err(NoMember::NotInServer) => None,
+        Err(why) => return Err(why.into()),
     };
     if let Some(ref m) = current_member
-        && let Err(msg) =
-            check_hierarchy_for_actor(ctx.cache(), ctx.framework().bot_id(), guild_id, actor, m)
+        && let Err(msg) = check_hierarchy_for_actor(ctx.cache(), ctx.bot_id(), guild_id, actor, m)
     {
         return Err(msg.to_string());
     }
@@ -470,7 +472,7 @@ pub(super) async fn execute_ban(
         None => db::moderation::reserve_case_id(&ctx.data().pool).await.ok(),
     };
     let privacy_url = if should_dm && current_member.is_some() {
-        resolve_dm_privacy_url(&ctx.data(), guild_id.get()).await
+        resolve_dm_privacy_url(ctx.data(), guild_id.get()).await
     } else {
         None
     };
@@ -512,7 +514,7 @@ pub(super) async fn execute_ban(
 
     let temp_ban_warning = if let Some(pending) = &prepared {
         super::ban_events::apply_temporary_ban(
-            &ctx.data(),
+            ctx.data(),
             ctx.http(),
             guild_id,
             user.id,
@@ -522,7 +524,7 @@ pub(super) async fn execute_ban(
         .await?
     } else {
         let discord_audit_reason = crate::bot::moderation::ban_audit_reason(&safe_reason, None);
-        mark_bot_ban_event(&ctx.data(), guild_id.get(), user.id.get(), true);
+        mark_bot_ban_event(ctx.data(), guild_id.get(), user.id.get(), true);
         if let Err(err) = guild_id
             .ban(
                 ctx.http(),
@@ -532,7 +534,7 @@ pub(super) async fn execute_ban(
             )
             .await
         {
-            clear_bot_ban_event(&ctx.data(), guild_id.get(), user.id.get(), true);
+            clear_bot_ban_event(ctx.data(), guild_id.get(), user.id.get(), true);
             error!(user_id = user.id.get(), error = %err, "Failed to ban user");
             return Err(
                 "Couldn't ban them. Make sure I have Ban Members permission and a higher role."
@@ -544,7 +546,7 @@ pub(super) async fn execute_ban(
     };
     let mut unban_failed = false;
     if softban {
-        mark_bot_ban_event(&ctx.data(), guild_id.get(), user.id.get(), false);
+        mark_bot_ban_event(ctx.data(), guild_id.get(), user.id.get(), false);
         if let Err(err) = ctx
             .http()
             .remove_ban(
@@ -554,7 +556,7 @@ pub(super) async fn execute_ban(
             )
             .await
         {
-            clear_bot_ban_event(&ctx.data(), guild_id.get(), user.id.get(), false);
+            clear_bot_ban_event(ctx.data(), guild_id.get(), user.id.get(), false);
             warn!(user_id = user.id.get(), error = %err, "Softban unban step failed");
             unban_failed = true;
         }
@@ -708,7 +710,7 @@ pub(super) async fn execute_ban(
         log_card = log_card.field("Message Purge", lbl);
     }
     log_card = log_card.block("Reason", &safe_reason);
-    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+    send_mod_log_v2(ctx.http(), ctx.data(), guild_id, log_card).await;
 
     let purge_note = purge_label
         .map(|lbl| format!(", deleted {lbl} of messages"))
@@ -743,55 +745,50 @@ pub(super) async fn execute_ban(
     }
 }
 
-pub(super) async fn process_kick_modal(
-    ctx: BotContext<'_>,
-    guild_id: GuildId,
-    actor: &Member,
-    member: &Member,
-    modal_sub: &ModalInteraction,
-) -> String {
-    let vals = ModalValues::extract(&modal_sub.data.components);
-    let Some(raw_reason) = vals.text(FIELD_KICK_REASON) else {
-        return "Please enter a reason for the kick.".into();
+/// Kicks someone as filled in on the Kick Member form.
+pub(crate) async fn submit_kick(form: Submission<'_>, user_id: UserId) -> FormResult {
+    let values = form.values();
+    let Some(raw_reason) = values.text(FIELD_KICK_REASON) else {
+        return Err("Please enter a reason for the kick.".into());
     };
-    let should_dm = vals.checkbox(FIELD_KICK_DM).unwrap_or(true);
-    match execute_kick(ctx, guild_id, actor, member, raw_reason, should_dm).await {
-        Ok(msg) | Err(msg) => msg,
-    }
-}
-
-pub(super) async fn process_ban_modal(
-    ctx: BotContext<'_>,
-    guild_id: GuildId,
-    actor: &Member,
-    user: &User,
-    modal_sub: &ModalInteraction,
-    duration_minutes: Option<i64>,
-) -> String {
-    let vals = ModalValues::extract(&modal_sub.data.components);
-    let Some(raw_reason) = vals.text(FIELD_BAN_REASON) else {
-        return "Please enter a reason for the ban.".into();
-    };
-    let delete_secs = vals
-        .radio(FIELD_BAN_PURGE)
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0)
-        .min(604_800);
-    let softban = vals.checkbox(FIELD_BAN_SOFTBAN).unwrap_or(false);
-    let should_dm = vals.checkbox(FIELD_BAN_DM).unwrap_or(true);
-    match execute_ban(
-        ctx,
-        guild_id,
-        actor,
-        user,
+    execute_kick(
+        form.ctx,
+        form.guild_id,
+        form.actor,
+        user_id,
         raw_reason,
-        delete_secs,
-        softban,
-        should_dm,
-        duration_minutes,
+        values.checkbox(FIELD_KICK_DM).unwrap_or(true),
     )
     .await
-    {
-        Ok(msg) | Err(msg) => msg,
-    }
+}
+
+/// Bans someone as filled in on the Ban User form. `minutes` is how long a temporary ban lasts.
+pub(crate) async fn submit_ban(
+    form: Submission<'_>,
+    user_id: UserId,
+    minutes: Option<i64>,
+) -> FormResult {
+    let values = form.values();
+    let Some(raw_reason) = values.text(FIELD_BAN_REASON) else {
+        return Err("Please enter a reason for the ban.".into());
+    };
+    let Some(user) = form.ctx.find_user(form.guild_id, user_id).await else {
+        return Err("Couldn't look that person up right now. Please try again.".into());
+    };
+    let delete_secs = values
+        .radio(FIELD_BAN_PURGE)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    execute_ban(
+        form.ctx,
+        form.guild_id,
+        form.actor,
+        &user,
+        raw_reason,
+        delete_secs,
+        values.checkbox(FIELD_BAN_SOFTBAN).unwrap_or(false),
+        values.checkbox(FIELD_BAN_DM).unwrap_or(true),
+        minutes,
+    )
+    .await
 }

@@ -1,17 +1,23 @@
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+
 use poise::serenity_prelude as serenity;
 use serenity::{
     CreateAllowedMentions, CreateInteractionResponse, CreateInteractionResponseMessage,
-    GenericChannelId, GuildId, Interaction, RoleId, UserId,
+    GenericChannelId, GuildId, Interaction, Mentionable, RoleId, UserId,
 };
 use tracing::{error, info, warn};
 
 use crate::bot::audit_entry_for_user;
-use crate::bot::ui::{
-    ModalValues, defer_modal_ephemeral, reply_modal_ephemeral, v2_channel_message,
-};
+use crate::bot::forms::{FormResult, Outcome, Submission, code_blocks};
+use crate::bot::lookup::NoMember;
+use crate::bot::sam::member_is_admin_or_owner;
+use crate::bot::ui::v2_channel_message;
 use crate::db;
 use crate::db::admin_audit::AuditCategory;
-use crate::serde_snowflake::truncate_chars;
+use crate::db::guilds::ResolvedGuildConfig;
+use crate::db::onboarding::{OnboardingError, welcome_queue};
+use crate::serde_snowflake::{parse_snowflake, truncate_chars};
 use crate::state::AppState;
 
 use super::commands::{
@@ -19,8 +25,9 @@ use super::commands::{
     resolve_celebration_channel, send_graduation_dm_v2,
 };
 use super::newmembers_render::{
-    FIELD_GRAD_ANNOUNCE, FIELD_GRAD_DM, FIELD_GRAD_NOTE, FIELD_GRAD_USERS, NewMemberEntry,
-    NewMemberSort, build_quick_graduate_modal, parse_iso_unix,
+    FIELD_GRAD_ANNOUNCE, FIELD_GRAD_DM, FIELD_GRAD_NOTE, FIELD_GRAD_USERS, FIELD_QUEUE_ACTION,
+    FIELD_QUEUE_NOTE, FIELD_QUEUE_USER, NewMemberEntry, NewMemberSort, build_quick_graduate_modal,
+    parse_iso_unix,
 };
 use super::{
     GraduationInFlightGuard, member_has_welcome_wagon_permission_with_config,
@@ -28,7 +35,14 @@ use super::{
 };
 
 pub const BTN_WW_SUGGEST_QUICK_GRAD: &str = "ww_suggest_quick_grad";
-const MODAL_WW_SUGGEST_GRAD: &str = "ww_suggest_grad_modal";
+const NOT_SET_UP: &str = "Welcome Wagon isn't configured for this server right now.";
+
+/// The role newcomers have, if Welcome Wagon is switched on and set up.
+fn newcomer_role(gcfg: &ResolvedGuildConfig) -> Option<RoleId> {
+    gcfg.welcome_new_in_town_role_id
+        .filter(|_| gcfg.welcome_wagon_ready())
+        .map(RoleId::new)
+}
 
 pub(super) async fn load_new_member_entries(
     pool: &sqlx::PgPool,
@@ -74,288 +88,500 @@ pub(super) async fn load_new_member_entries(
     Ok(entries)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn execute_quick_graduate_batch(
-    http: &serenity::Http,
-    cache: &serenity::Cache,
-    state: &AppState,
-    guild_id: GuildId,
-    role_id: RoleId,
-    fallback_channel: GenericChannelId,
-    actor: &serenity::Member,
-    selected_ids: &[u64],
-    announce: bool,
-    send_dm: bool,
-    personal_note: Option<&str>,
-    source_label: &str,
-) -> (Vec<u64>, String) {
-    let gcfg = state.guild_config(guild_id.get()).await;
-    let mut in_flight_guards: Vec<GraduationInFlightGuard> = Vec::new();
-    let mut graduated_entries: Vec<(UserId, String, String)> = Vec::new();
-    let mut already_gone_ids: Vec<u64> = Vec::new();
-    let mut failed_count = 0usize;
+/// Someone who has just been graduated. For as long as this exists, nobody else can graduate them.
+struct Graduate {
+    user_id: UserId,
+    name: String,
+    avatar_url: String,
+    _in_flight: GraduationInFlightGuard,
+}
 
-    for &uid in selected_ids {
-        let Some(guard) = GraduationInFlightGuard::try_acquire(guild_id.get(), uid) else {
-            already_gone_ids.push(uid);
-            continue;
-        };
-        let user_id = UserId::new(uid);
-        let Ok(member) = guild_id.member(http, user_id).await else {
-            already_gone_ids.push(uid);
-            continue;
-        };
-        if let Err(reason) = verify_discord_welcome_wagon_target_authority(
-            cache, state, &gcfg, guild_id, role_id, actor, &member, true,
-        ) {
-            warn!(
-                guild_id = guild_id.get(),
-                user_id = uid,
-                actor_id = actor.user.id.get(),
-                reason,
-                "Blocked Quick Graduate target via authority/hierarchy check"
-            );
-            failed_count += 1;
-            continue;
-        }
-        if !member.roles.contains(&role_id) {
-            already_gone_ids.push(uid);
-            continue;
-        }
-        if let Err(err) = http
-            .remove_member_role(
-                guild_id,
-                user_id,
-                role_id,
-                Some("Graduated by Welcome Wagon."),
-            )
-            .await
-        {
+enum NotGraduated {
+    /// They left the server, or someone else graduated them first.
+    NotANewcomer,
+    /// They are still a newcomer, for this reason.
+    StillANewcomer(String),
+}
+
+/// Takes the newcomer role off one person and records that they graduated.
+async fn graduate_one(
+    form: Submission<'_>,
+    gcfg: &ResolvedGuildConfig,
+    role_id: RoleId,
+    user_id: UserId,
+    audit_details: serde_json::Value,
+) -> Result<Graduate, NotGraduated> {
+    let Submission {
+        ctx,
+        guild_id,
+        actor,
+        ..
+    } = form;
+    let state = ctx.data();
+    let (gid, uid) = (guild_id.get(), user_id.get());
+    let still = |reason: &str| NotGraduated::StillANewcomer(reason.to_string());
+
+    let in_flight = GraduationInFlightGuard::try_acquire(gid, uid)
+        .ok_or_else(|| still("Someone else is graduating them right now."))?;
+    let member = ctx
+        .live_member(guild_id, user_id)
+        .await
+        .map_err(|why| match why {
+            NoMember::NotInServer => NotGraduated::NotANewcomer,
+            NoMember::Unknown => still(&String::from(why)),
+        })?;
+    if !member.roles.contains(&role_id) {
+        return Err(NotGraduated::NotANewcomer);
+    }
+    verify_discord_welcome_wagon_target_authority(
+        ctx.cache(),
+        state,
+        gcfg,
+        guild_id,
+        role_id,
+        actor,
+        &member,
+        true,
+    )
+    .map_err(|reason| {
+        warn!(
+            guild_id = gid,
+            user_id = uid,
+            actor_id = actor.user.id.get(),
+            reason,
+            "Blocked Quick Graduate target via authority/hierarchy check"
+        );
+        still(reason)
+    })?;
+    ctx.http()
+        .remove_member_role(
+            guild_id,
+            user_id,
+            role_id,
+            Some("Graduated by Welcome Wagon."),
+        )
+        .await
+        .map_err(|err| {
             error!(user_id = uid, error = %err, "Failed to graduate member via Quick Graduate");
-            failed_count += 1;
-            continue;
-        }
-        let _ = db::graduations::remove_from_queue(&state.pool, guild_id.get(), uid as i64).await;
-        let _ =
-            db::onboarding::welcome_queue::mark_welcome_graduated(&state.pool, guild_id.get(), uid)
-                .await;
-        let _ = db::onboarding::checkins::cancel_pending_checkins_for_user(
-            &state.pool,
-            guild_id.get(),
-            uid,
-            "cancelled",
+            still("The role couldn't be removed. Check my Manage Roles permission and that my role is above it.")
+        })?;
+
+    let _ = db::graduations::remove_from_queue(&state.pool, gid, uid as i64).await;
+    let _ = welcome_queue::mark_welcome_graduated(&state.pool, gid, uid).await;
+    let _ = db::onboarding::checkins::cancel_pending_checkins_for_user(
+        &state.pool,
+        gid,
+        uid,
+        "cancelled",
+    )
+    .await;
+    let _ = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "graduate",
+        Some(uid),
+        Some(ctx.channel_id().get()),
+        actor.user.id.get(),
+        "Graduated via Quick Graduate",
+    )
+    .await;
+    let name = member.display_name().to_string();
+    let _ = db::admin_audit::record(
+        &state.pool,
+        audit_entry_for_user(
+            &actor.user,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.member_graduated",
+            "Graduated member via Quick Graduate",
         )
-        .await;
-        let _ = db::moderation::record_action(
-            &state.pool,
-            guild_id.get(),
-            "graduate",
-            Some(uid),
-            Some(fallback_channel.get()),
-            actor.user.id.get(),
-            source_label,
-        )
-        .await;
-        let display_name = member.display_name().to_string();
-        let _ = db::admin_audit::record(
-            &state.pool,
-            audit_entry_for_user(
-                &actor.user,
-                guild_id.get(),
-                AuditCategory::Onboarding,
-                "onboarding.member_graduated",
-                "Graduated member via Quick Graduate",
-            )
-            .target_member(uid, &display_name)
-            .details(serde_json::json!({
-                "source": source_label,
-                "announce": announce,
-                "send_dm": send_dm,
-            })),
-        )
-        .await;
-        info!(graduated = %display_name, by = %actor.user.name, "Member graduated via Quick Graduate");
-        in_flight_guards.push(guard);
-        graduated_entries.push((user_id, display_name, member.face()));
+        .target_member(uid, &name)
+        .details(audit_details),
+    )
+    .await;
+    info!(graduated = %name, by = %actor.user.name, "Member graduated via Quick Graduate");
+    Ok(Graduate {
+        user_id,
+        name,
+        avatar_url: member.face(),
+        _in_flight: in_flight,
+    })
+}
+
+/// Posts one card that congratulates everyone. Returns what to tell whoever sent the form, and an
+/// error if there is no card.
+async fn celebrate(
+    form: Submission<'_>,
+    role_id: RoleId,
+    graduates: &[Graduate],
+    note: Option<&str>,
+) -> Result<String, &'static str> {
+    let Submission {
+        ctx,
+        guild_id,
+        actor,
+        ..
+    } = form;
+    let configured = resolve_celebration_channel(ctx.data(), guild_id)
+        .await
+        .filter(|ch| crate::bot::channel_belongs_to_guild(ctx.cache(), guild_id.get(), ch.get()));
+    let can_post = configured.is_some()
+        || ctx
+            .data()
+            .config
+            .bot_owner_ids
+            .contains(&actor.user.id.get())
+        || super::commands::actor_can_send_in_channel(
+            ctx.cache(),
+            guild_id,
+            ctx.channel_id(),
+            actor,
+        );
+    if !can_post {
+        return Err("skipped celebration (you need Send Messages here)");
     }
 
-    let clean_note = personal_note
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(s, 250));
+    let channel: GenericChannelId = configured.map_or(ctx.channel_id(), |ch| ch.widen());
+    let label =
+        crate::bot::role_display_name(ctx.cache(), guild_id, Some(role_id.get()), "Newcomer");
+    let card = if let [graduate] = graduates {
+        build_graduation_celebration_v2_with_role(
+            graduate.user_id,
+            &graduate.name,
+            graduate.avatar_url.clone(),
+            note,
+            &label,
+        )
+    } else {
+        let people: Vec<(UserId, String)> = graduates
+            .iter()
+            .map(|graduate| (graduate.user_id, graduate.name.clone()))
+            .collect();
+        build_batch_graduation_celebration_v2_with_role(&people, note, &label)
+    };
+    let mentions = CreateAllowedMentions::new().users(
+        graduates
+            .iter()
+            .map(|graduate| graduate.user_id)
+            .collect::<Vec<_>>(),
+    );
+    channel
+        .send_message(ctx.http(), v2_channel_message(card, mentions))
+        .await
+        .map_err(|err| {
+            warn!(
+                channel_id = channel.get(),
+                error = %err,
+                "Failed to post Quick Graduate celebration card"
+            );
+            "couldn't post celebration card (check channel permissions)"
+        })?;
+    Ok(format!("celebrated in <#{channel}>"))
+}
 
-    let mut celebrated_in: Option<u64> = None;
-    let mut skipped_readonly = false;
-    let mut celebration_failed = false;
-    if announce && !graduated_entries.is_empty() {
-        let configured_ch = resolve_celebration_channel(state, guild_id)
-            .await
-            .filter(|ch| crate::bot::channel_belongs_to_guild(cache, guild_id.get(), ch.get()));
-        let can_post = configured_ch.is_some()
-            || state.config.bot_owner_ids.contains(&actor.user.id.get())
-            || super::commands::actor_can_send_in_channel(cache, guild_id, fallback_channel, actor);
-        if !can_post {
-            skipped_readonly = true;
-        } else {
-            let target_ch: GenericChannelId =
-                configured_ch.map(|c| c.widen()).unwrap_or(fallback_channel);
-            let mention_users: Vec<UserId> =
-                graduated_entries.iter().map(|(id, _, _)| *id).collect();
-            let newcomer_label =
-                crate::bot::role_display_name(cache, guild_id, Some(role_id.get()), "Newcomer");
-            let card = if graduated_entries.len() == 1 {
-                let (uid, name, avatar) = &graduated_entries[0];
-                build_graduation_celebration_v2_with_role(
-                    *uid,
-                    name,
-                    avatar.clone(),
-                    clean_note.as_deref(),
-                    &newcomer_label,
-                )
-            } else {
-                let pairs: Vec<(UserId, String)> = graduated_entries
-                    .iter()
-                    .map(|(uid, name, _)| (*uid, name.clone()))
-                    .collect();
-                build_batch_graduation_celebration_v2_with_role(
-                    &pairs,
-                    clean_note.as_deref(),
-                    &newcomer_label,
-                )
-            };
-            match target_ch
-                .send_message(
-                    http,
-                    v2_channel_message(card, CreateAllowedMentions::new().users(mention_users)),
-                )
-                .await
-            {
-                Ok(_) => celebrated_in = Some(target_ch.get()),
-                Err(err) => {
-                    warn!(
-                        channel_id = target_ch.get(),
-                        error = %err,
-                        "Failed to post Quick Graduate celebration card"
-                    );
-                    celebration_failed = true;
+/// Sends everyone a private message. Returns how many people got it.
+async fn congratulate(
+    form: Submission<'_>,
+    gcfg: &ResolvedGuildConfig,
+    role_id: RoleId,
+    graduates: &[Graduate],
+    note: Option<&str>,
+) -> usize {
+    let Submission { ctx, guild_id, .. } = form;
+    let guild_name = ctx
+        .cache()
+        .guild(guild_id)
+        .map_or_else(|| "the server".to_string(), |g| g.name.to_string());
+    let newcomer_label =
+        crate::bot::role_display_name(ctx.cache(), guild_id, Some(role_id.get()), "Newcomer");
+    let host_label = crate::bot::role_display_name(
+        ctx.cache(),
+        guild_id,
+        gcfg.welcome_wagon_role_id,
+        "Welcome Team",
+    );
+    let mut arrived = 0;
+    for graduate in graduates {
+        if send_graduation_dm_v2(
+            ctx.http(),
+            graduate.user_id,
+            &guild_name,
+            &newcomer_label,
+            &host_label,
+            note,
+        )
+        .await
+        {
+            arrived += 1;
+        }
+    }
+    arrived
+}
+
+/// Graduates the people picked in the Quick Graduate form.
+pub(crate) async fn submit_quick_graduate(form: Submission<'_>) -> Result<Outcome, String> {
+    let Submission { ctx, guild_id, .. } = form;
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    let role_id = newcomer_role(&gcfg).ok_or(NOT_SET_UP)?;
+    let values = form.values();
+    let people: Vec<UserId> = values
+        .select_values(FIELD_GRAD_USERS)
+        .iter()
+        .filter_map(|raw| parse_snowflake(raw).ok())
+        .map(|id| UserId::new(id.get()))
+        .collect();
+    if people.is_empty() {
+        return Err("Please choose at least one person to graduate.".into());
+    }
+    let announce = values.checkbox(FIELD_GRAD_ANNOUNCE).unwrap_or(false);
+    let send_dm = values.checkbox(FIELD_GRAD_DM).unwrap_or(false);
+    let note = values
+        .text(FIELD_GRAD_NOTE)
+        .map(|note| truncate_chars(note, 250));
+    if note.is_some() && !announce && !send_dm {
+        return Err("Nobody was graduated yet, because your note wouldn't have gone anywhere. Tick **Celebrate in Chat** or **Send Congrats DM** to share it, or leave the note out.".into());
+    }
+
+    let audit_details = serde_json::json!({
+        "source": "Quick Graduate",
+        "announce": announce,
+        "send_dm": send_dm,
+    });
+    let mut graduates = Vec::new();
+    let mut not_newcomers = Vec::new();
+    let mut still_newcomers: BTreeMap<String, Vec<UserId>> = BTreeMap::new();
+    for &user_id in &people {
+        match graduate_one(form, &gcfg, role_id, user_id, audit_details.clone()).await {
+            Ok(graduate) => graduates.push(graduate),
+            Err(NotGraduated::NotANewcomer) => not_newcomers.push(user_id),
+            Err(NotGraduated::StillANewcomer(reason)) => {
+                still_newcomers.entry(reason).or_default().push(user_id);
+            }
+        }
+    }
+
+    let mut everything_done = !graduates.is_empty() && still_newcomers.is_empty();
+    let mut reply = if !graduates.is_empty() {
+        let names: Vec<String> = graduates
+            .iter()
+            .map(|graduate| format!("**{}**", graduate.name))
+            .collect();
+        let mut parts = vec![format!("🎓 Graduated {}", names.join(", "))];
+        if announce {
+            match celebrate(form, role_id, &graduates, note.as_deref()).await {
+                Ok(done) => parts.push(done),
+                Err(problem) => {
+                    everything_done = false;
+                    parts.push(problem.to_string());
                 }
             }
         }
-    }
-
-    let mut dm_sent = 0usize;
-    if send_dm && !graduated_entries.is_empty() {
-        let guild_name = cache
-            .guild(guild_id)
-            .map(|g| g.name.to_string())
-            .unwrap_or_else(|| "the server".to_string());
-        let gcfg = state.guild_config(guild_id.get()).await;
-        let newcomer_label =
-            crate::bot::role_display_name(cache, guild_id, Some(role_id.get()), "Newcomer");
-        let host_label = crate::bot::role_display_name(
-            cache,
-            guild_id,
-            gcfg.welcome_wagon_role_id,
-            "Welcome Team",
-        );
-        for (uid, _, _) in &graduated_entries {
-            if send_graduation_dm_v2(
-                http,
-                *uid,
-                &guild_name,
-                &newcomer_label,
-                &host_label,
-                clean_note.as_deref(),
-            )
-            .await
-            {
-                dm_sent += 1;
-            }
+        if send_dm {
+            let arrived = congratulate(form, &gcfg, role_id, &graduates, note.as_deref()).await;
+            everything_done &= arrived == graduates.len();
+            parts.push(format!("DMed {arrived}/{}", graduates.len()));
         }
+        format!("{}!", parts.join(" · "))
+    } else if still_newcomers.is_empty() {
+        "Nobody you picked is a newcomer anymore, so there was nothing to do.".to_string()
+    } else {
+        "Nobody was graduated.".to_string()
+    };
+    for (reason, people) in &still_newcomers {
+        reply.push_str(&format!(
+            "\n⚠️ Still a newcomer: {}. {reason}",
+            listed(people)
+        ));
+    }
+    if !not_newcomers.is_empty() && not_newcomers.len() < people.len() {
+        reply.push_str(&format!(
+            "\n-# Not a newcomer anymore: {}",
+            listed(&not_newcomers)
+        ));
     }
 
-    let mut removed_uids: Vec<u64> = graduated_entries.iter().map(|(u, _, _)| u.get()).collect();
-    removed_uids.extend(already_gone_ids);
-
-    let graduated_names: Vec<String> = graduated_entries
+    let dealt_with = graduates
         .iter()
-        .map(|(_, n, _)| format!("**{n}**"))
+        .map(|graduate| graduate.user_id)
+        .chain(not_newcomers)
         .collect();
-    let mut extras = Vec::new();
-    if let Some(ch_id) = celebrated_in {
-        extras.push(format!("celebrated in <#{ch_id}>"));
-    } else if skipped_readonly {
-        extras.push("skipped celebration (you need Send Messages here)".to_string());
-    } else if celebration_failed {
-        extras.push("couldn't post celebration card (check channel permissions)".to_string());
-    }
-    if send_dm && !graduated_entries.is_empty() {
-        extras.push(format!("DMed {dm_sent}/{}", graduated_entries.len()));
-    }
-    let extra_str = if extras.is_empty() {
-        String::new()
-    } else {
-        format!(" · {}", extras.join(" · "))
-    };
-
-    let reply = if graduated_names.is_empty() && failed_count > 0 {
-        format!(
-            "Couldn't remove the <@&{}> role. Check my Manage Roles permission and role position.",
-            role_id.get()
-        )
-    } else if graduated_names.is_empty() {
-        "Everyone you picked was already graduated.".to_string()
-    } else if failed_count > 0 {
-        let other_word = if failed_count == 1 { "other" } else { "others" };
-        format!(
-            "🎓 Graduated {}{extra_str} (couldn't update {failed_count} {other_word}; check role permissions).",
-            graduated_names.join(", ")
-        )
-    } else {
-        format!("🎓 Graduated {}{extra_str}!", graduated_names.join(", "))
-    };
-
-    drop(in_flight_guards);
-
-    (removed_uids, reply)
+    Ok(Outcome {
+        // The note isn't saved anywhere, so unless everything that was asked for happened, whoever
+        // wrote it needs it back.
+        reply: if everything_done {
+            Ok(reply)
+        } else {
+            Err(reply)
+        },
+        dealt_with,
+    })
 }
 
-/// Handle persistent `🎓 Quick Graduate` button clicks and modal submits from the daily
-/// graduation suggestions card.
+fn listed(people: &[UserId]) -> String {
+    let mentions: Vec<String> = people
+        .iter()
+        .map(|person| person.mention().to_string())
+        .collect();
+    mentions.join(", ")
+}
+
+/// Updates one newcomer in the welcome queue, as chosen in the Welcome Queue Action form.
+pub(crate) async fn submit_queue_action(form: Submission<'_>) -> FormResult {
+    let Submission {
+        ctx,
+        guild_id,
+        actor,
+        ..
+    } = form;
+    let values = form.values();
+    let Some(target_id) = values
+        .select_values(FIELD_QUEUE_USER)
+        .first()
+        .and_then(|raw| parse_snowflake(raw).ok())
+        .map(NonZeroU64::get)
+    else {
+        return Err("Please choose a newcomer first.".into());
+    };
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    let role_id = newcomer_role(&gcfg).ok_or(NOT_SET_UP)?;
+    let target = ctx.live_member(guild_id, UserId::new(target_id)).await?;
+    if !target.roles.contains(&role_id) {
+        return Err(format!(
+            "**{}** isn't a newcomer anymore, so nothing was saved.",
+            target.display_name()
+        ));
+    }
+
+    let (pool, gid, actor_id) = (&ctx.data().pool, guild_id.get(), actor.user.id.get());
+    let action = values
+        .select_values(FIELD_QUEUE_ACTION)
+        .first()
+        .map_or("claim", String::as_str);
+    // A note is kept whichever action it was typed with. Saving only the note works with an empty
+    // box too, which clears the note that was there.
+    let note = values
+        .text(FIELD_QUEUE_NOTE)
+        .or((action == "note").then_some(""));
+    let record = |audit_action: &'static str, summary: &'static str| {
+        db::admin_audit::record(
+            pool,
+            audit_entry_for_user(
+                &actor.user,
+                gid,
+                AuditCategory::Onboarding,
+                audit_action,
+                summary,
+            )
+            .target_member(target_id, target.display_name())
+            .details(serde_json::json!({
+                "queue_action": action,
+                "has_note": note.is_some_and(|note| !note.is_empty()),
+            })),
+        )
+    };
+
+    let status_change = match action {
+        "claim" => Some((
+            welcome_queue::claim_welcome_item(pool, gid, target_id, actor_id, false).await,
+            format!("🙋 Claimed <@{target_id}> for welcoming!"),
+            "onboarding.welcome_queue_claimed",
+            "Claimed newcomer in Welcome Queue via /newmembers",
+        )),
+        "unclaim" => Some((
+            welcome_queue::unclaim_welcome_item(
+                pool,
+                gid,
+                target_id,
+                actor_id,
+                member_is_admin_or_owner(ctx.cache(), guild_id, actor, ctx.data()),
+            )
+            .await,
+            format!("↩️ Released claim on <@{target_id}>."),
+            "onboarding.welcome_queue_unclaimed",
+            "Released newcomer claim in Welcome Queue via /newmembers",
+        )),
+        "engage" => Some((
+            welcome_queue::mark_welcome_engaged(pool, gid, target_id, Some(actor_id)).await,
+            format!("💚 Marked <@{target_id}> as engaged!"),
+            "onboarding.welcome_queue_engaged",
+            "Marked newcomer as engaged in Welcome Queue via /newmembers",
+        )),
+        "revert" => Some((
+            welcome_queue::revert_welcome_engaged(pool, gid, target_id).await,
+            format!("🔄 Reverted <@{target_id}> from engaged back to active queue."),
+            "onboarding.welcome_queue_reverted",
+            "Reverted newcomer from engaged in Welcome Queue via /newmembers",
+        )),
+        "note" => None,
+        _ => return Err("Please choose what to do first.".into()),
+    };
+    let mut replies = Vec::new();
+    if let Some((result, done, audit_action, summary)) = status_change {
+        result.map_err(|err| match err {
+            OnboardingError::AlreadyClaimedBy(other) => {
+                format!("⚠️ <@{target_id}> is already claimed by <@{other}>.")
+            }
+            err => format!("⚠️ {}", err.user_message()),
+        })?;
+        let _ = record(audit_action, summary).await;
+        replies.push(done);
+    }
+
+    if let Some(note) = note {
+        let saved = match welcome_queue::update_welcome_notes(pool, gid, target_id, note).await {
+            Ok(saved) => saved,
+            Err(err) => {
+                replies.push(format!("⚠️ The note wasn't saved. {}", err.user_message()));
+                return Err(replies.join(" "));
+            }
+        };
+        let _ = record(
+            "onboarding.welcome_queue_note_updated",
+            "Updated Welcome Queue handoff note via /newmembers",
+        )
+        .await;
+        let done = if note.is_empty() { "Cleared" } else { "Saved" };
+        replies.push(format!("📝 {done} the handoff note for <@{target_id}>."));
+        if let Some(replaced) = saved.replaced {
+            replies.push(format!(
+                "This note was there before:\n{}",
+                code_blocks(&replaced).join("\n")
+            ));
+        }
+    }
+    Ok(replies.join(" "))
+}
+
+/// Opens the Quick Graduate form from the `🎓 Quick Graduate` button on the daily graduation
+/// suggestions card. Returns `false` for anything else.
 pub async fn handle_suggest_quick_grad_interaction(
     ctx: &serenity::Context,
     interaction: &Interaction,
     state: &AppState,
-) {
+) -> bool {
     match interaction {
         Interaction::Component(comp) if comp.data.custom_id == BTN_WW_SUGGEST_QUICK_GRAD => {
             let Some(guild_id) = comp.guild_id else {
-                return;
+                return true;
             };
             let gid = guild_id.get();
             if !state.is_guild_allowed(gid) {
-                return;
+                return true;
             }
             let gcfg = state.guild_config(gid).await;
-            let Some(new_in_town_id) = gcfg
-                .welcome_new_in_town_role_id
-                .filter(|_| gcfg.welcome_wagon_ready())
-            else {
+            let Some(role_id) = newcomer_role(&gcfg) else {
                 let _ = comp
                     .create_response(
                         &ctx.http,
                         CreateInteractionResponse::Message(
                             CreateInteractionResponseMessage::new()
-                                .content(
-                                    "Welcome Wagon isn't configured for this server right now.",
-                                )
+                                .content(NOT_SET_UP)
                                 .ephemeral(true),
                         ),
                     )
                     .await;
-                return;
+                return true;
             };
-            let role_id = RoleId::new(new_in_town_id);
 
             let actor = match comp.member.as_deref() {
                 Some(m) if m.user.id == comp.user.id => Some(m.clone()),
@@ -379,7 +605,7 @@ pub async fn handle_suggest_quick_grad_interaction(
                         ),
                     )
                     .await;
-                return;
+                return true;
             }
 
             let threshold = gcfg.welcome_graduation_threshold;
@@ -401,18 +627,18 @@ pub async fn handle_suggest_quick_grad_interaction(
                         ),
                     )
                     .await;
-                return;
+                return true;
             }
 
             let default_celeb_ch = gcfg.welcome_celebration_channel_id.filter(|&id| id > 0);
             let newcomer_label = crate::bot::role_display_name(
                 &ctx.cache,
                 guild_id,
-                Some(new_in_town_id),
+                Some(role_id.get()),
                 "Newcomer",
             );
             let modal = build_quick_graduate_modal(
-                MODAL_WW_SUGGEST_GRAD,
+                None,
                 &entries,
                 threshold,
                 default_celeb_ch,
@@ -424,78 +650,8 @@ pub async fn handle_suggest_quick_grad_interaction(
             {
                 warn!(guild_id = gid, error = %err, "Failed to open persistent Quick Graduate modal");
             }
+            true
         }
-        Interaction::Modal(modal_sub) if modal_sub.data.custom_id == MODAL_WW_SUGGEST_GRAD => {
-            let Some(guild_id) = modal_sub.guild_id else {
-                return;
-            };
-            let gid = guild_id.get();
-            if !state.is_guild_allowed(gid) {
-                return;
-            }
-            if !defer_modal_ephemeral(&ctx.http, modal_sub).await {
-                return;
-            }
-            let gcfg = state.guild_config(gid).await;
-            let Some(new_in_town_id) = gcfg
-                .welcome_new_in_town_role_id
-                .filter(|_| gcfg.welcome_wagon_ready())
-            else {
-                reply_modal_ephemeral(
-                    &ctx.http,
-                    modal_sub,
-                    "Welcome Wagon isn't configured for this server right now.",
-                )
-                .await;
-                return;
-            };
-            let role_id = RoleId::new(new_in_town_id);
-
-            let actor = match modal_sub.member.as_deref() {
-                Some(m) if m.user.id == modal_sub.user.id => Some(m.clone()),
-                _ => guild_id.member(&ctx.http, modal_sub.user.id).await.ok(),
-            };
-            let Some(actor) = actor.filter(|m| {
-                member_has_welcome_wagon_permission_with_config(
-                    &ctx.cache, guild_id, m, state, &gcfg,
-                )
-            }) else {
-                reply_modal_ephemeral(
-                    &ctx.http,
-                    modal_sub,
-                    "Only Welcome Wagon staff and admins can graduate members.",
-                )
-                .await;
-                return;
-            };
-
-            let vals = ModalValues::extract(&modal_sub.data.components);
-            let announce = vals.checkbox(FIELD_GRAD_ANNOUNCE).unwrap_or(false);
-            let send_dm = vals.checkbox(FIELD_GRAD_DM).unwrap_or(false);
-            let note = vals.text(FIELD_GRAD_NOTE);
-            let selected_ids: Vec<u64> = vals
-                .select_values(FIELD_GRAD_USERS)
-                .iter()
-                .filter_map(|s| s.parse::<u64>().ok())
-                .collect();
-
-            let (_, reply) = execute_quick_graduate_batch(
-                &ctx.http,
-                &ctx.cache,
-                state,
-                guild_id,
-                role_id,
-                modal_sub.channel_id,
-                &actor,
-                &selected_ids,
-                announce,
-                send_dm,
-                note,
-                "Graduated via daily suggestions Quick Graduate",
-            )
-            .await;
-            reply_modal_ephemeral(&ctx.http, modal_sub, reply).await;
-        }
-        _ => {}
+        _ => false,
     }
 }

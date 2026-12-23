@@ -6,6 +6,7 @@ mod pronouns;
 mod reconcile;
 mod role_safety;
 pub mod self_roles;
+mod waiting;
 mod waiting_room;
 
 use std::sync::Arc;
@@ -62,6 +63,7 @@ pub use self_roles::{
     setup_roles_panel, validate_self_assignable_role_attrs, validate_self_assignable_role_in_guild,
     validate_self_assignable_role_name,
 };
+pub(crate) use waiting_room::submit_quick_approve;
 pub use waiting_room::waitingroom;
 
 pub const BTN_SHE_HER: &str = "pronoun_she_her";

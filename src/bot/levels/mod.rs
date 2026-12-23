@@ -5,7 +5,9 @@ pub mod reactions;
 mod rewards;
 pub mod voice;
 
+pub(crate) use admin::submit_xp_reset;
 pub use admin::xp;
+pub(crate) use exclusions::submit_xp_exclusions;
 pub use leaderboard::leaderboard;
 pub use reactions::{
     announce_passive_level_up, is_reaction_message_author_ineligible, on_reaction_add,

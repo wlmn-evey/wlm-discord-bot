@@ -20,6 +20,7 @@ pub use digest::{
     SamDigestCadence, maybe_post_scheduled_sam_digest, render_sam_digest_card, sam_digest,
 };
 pub use exclusions::sam_exclude;
+pub(crate) use exclusions::submit_skip_list;
 pub use history_commands::{sam_channel, sam_history};
 
 pub(super) fn format_sam_run_result(
@@ -122,7 +123,7 @@ pub async fn sam_update(ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-pub(super) fn member_is_admin_or_owner(
+pub(crate) fn member_is_admin_or_owner(
     cache: &poise::serenity_prelude::Cache,
     guild_id: GuildId,
     member: &Member,

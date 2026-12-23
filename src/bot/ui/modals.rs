@@ -7,6 +7,22 @@ use serenity::{
     CreateTextDisplay, InputTextStyle, LabelComponent, ModalComponent,
 };
 
+/// Everything someone typed into a form, field by field in the order the form shows them.
+pub fn typed_text(components: &[ModalComponent]) -> Vec<String> {
+    components
+        .iter()
+        .filter_map(|component| match component {
+            ModalComponent::Label(label) => match &label.component {
+                LabelComponent::InputText(input) => Some(input.value.trim()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Parsed values submitted from a Discord Modals V2 dialog (`ModalInteractionData::components`).
 #[derive(Debug, Default)]
 pub struct ModalValues {
@@ -371,6 +387,29 @@ mod tests {
         );
         assert_eq!(vals.select_values("cat"), &["mod".to_string()]);
         assert_eq!(vals.text("missing"), None);
+    }
+
+    #[test]
+    fn typed_text_keeps_the_order_of_the_form() {
+        let field = |id: &str, value: &str| {
+            serde_json::json!({
+                "type": 18,
+                "label": id,
+                "component": { "type": 4, "custom_id": id, "value": value }
+            })
+        };
+        let raw = serde_json::json!([
+            field("z", "First"),
+            field("empty", "   "),
+            {
+                "type": 18,
+                "label": "Not typed",
+                "component": { "type": 21, "custom_id": "radio", "value": "yes" }
+            },
+            field("a", "Second"),
+        ]);
+        let parsed: Vec<ModalComponent> = serde_json::from_str(&raw.to_string()).unwrap();
+        assert_eq!(typed_text(&parsed), ["First", "Second"]);
     }
 
     #[test]

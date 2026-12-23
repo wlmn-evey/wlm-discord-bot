@@ -1,18 +1,23 @@
+use std::sync::Arc;
+
 use poise::serenity_prelude as serenity;
 use serenity::{
     ChannelId, Color, ComponentInteraction, CreateAllowedMentions, CreateInteractionResponse,
-    CreateInteractionResponseMessage, CreateModal, CreateRadioGroupOption, EditInteractionResponse,
-    EditMessage, GuildId, InputTextStyle, Message, MessageFlags, MessageId, ModalInteraction,
-    UserId,
+    CreateInteractionResponseMessage, CreateModal, CreateRadioGroupOption, EditMessage, GuildId,
+    InputTextStyle, Message, MessageFlags, MessageId, ModalInteraction, UserId,
 };
 use tracing::{error, warn};
 
+use crate::bot::action::ActionCtx;
+use crate::bot::forms::{
+    FormResult, Submission, accept, reply_to, reply_with_typed_text, wait_for_server,
+};
 use crate::bot::ui::{
     ModalValues, disable_button_in_v2_components, modal_note, modal_radio, modal_text_input,
 };
 use crate::db;
 use crate::db::warnings::WarningRow;
-use crate::serde_snowflake::{from_db_id, normalize_reason, truncate_chars};
+use crate::serde_snowflake::{from_db_id, normalize_reason, parse_snowflake, truncate_chars};
 use crate::state::AppState;
 
 use super::auth::{BTN_RESOLVE_FLAG_PREFIX, member_is_staff_moderator};
@@ -551,10 +556,10 @@ pub async fn sync_resolved_mod_log_button(
 
 /// Build the Modals V2 resolve dialog for any active flag or warning row (shared by `#mod-log`
 /// buttons, `/flags`, and `/warnings`).
-pub(super) fn build_resolve_flag_modal<'a>(
+pub(super) fn build_resolve_flag_modal(
     modal_custom_id: String,
     existing: &WarningRow,
-) -> CreateModal<'a> {
+) -> CreateModal<'static> {
     let flag_id = existing.id;
     let (kind, kind_lower) = if existing.user_id.is_some() {
         ("Warning", "warning")
@@ -596,36 +601,39 @@ pub(super) fn build_resolve_flag_modal<'a>(
     ])
 }
 
-/// Outcome of submitting a resolve-flag modal (used by `/flags` and `/warnings` inline loops too).
-pub(super) enum ResolveSubmitOutcome {
-    Resolved { message: String },
-    AlreadyResolved { message: String },
-    Failed { message: String },
+/// Resolves the flag or warning that the form was opened for from a list.
+pub(crate) async fn submit_resolve(form: Submission<'_>, flag_id: i64) -> FormResult {
+    resolve_from_form(
+        form.ctx,
+        form.guild_id,
+        flag_id,
+        form.actor,
+        form.modal,
+        None,
+    )
+    .await
 }
 
-/// Shared database + `#mod-log` resolution logic for Modals V2 resolve submissions.
-pub(super) async fn execute_resolve_flag_modal(
-    ctx: &serenity::Context,
-    state: &AppState,
+/// Resolves a flag or warning as filled in on the resolve form, and says so in `#mod-log`.
+///
+/// `source_message` is the card the form was opened from, if that card has a Resolve button that
+/// has to be switched off.
+async fn resolve_from_form(
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
     flag_id: i64,
     actor: &serenity::Member,
-    modal_sub: &ModalInteraction,
-    update_source_message: bool,
-) -> ResolveSubmitOutcome {
+    modal: &ModalInteraction,
+    source_message: Option<&Message>,
+) -> FormResult {
+    let state = ctx.data();
     let guild_id_raw = guild_id.get();
     let existing = match db::warnings::get_warning_by_id(&state.pool, guild_id_raw, flag_id).await {
         Ok(Some(row)) => row,
-        Ok(None) => {
-            return ResolveSubmitOutcome::Failed {
-                message: format!("Couldn't find flag or warning `#{flag_id}`."),
-            };
-        }
+        Ok(None) => return Err(format!("Couldn't find flag or warning `#{flag_id}`.")),
         Err(err) => {
             error!(flag_id, error = %err, "Failed to load flag during modal resolve");
-            return ResolveSubmitOutcome::Failed {
-                message: "Couldn't resolve that right now. Please try again.".into(),
-            };
+            return Err("Couldn't resolve that right now. Please try again.".into());
         }
     };
     let (kind, kind_lower) = if existing.user_id.is_some() {
@@ -633,23 +641,18 @@ pub(super) async fn execute_resolve_flag_modal(
     } else {
         ("Flag", "flag")
     };
-    if let Err(msg) = verify_actor_warning_action(
-        &ctx.http,
-        &ctx.cache,
+    verify_actor_warning_action(
+        ctx.http(),
+        ctx.cache(),
         state,
         guild_id,
         actor,
         &existing,
         WarningAction::Resolve,
     )
-    .await
-    {
-        return ResolveSubmitOutcome::Failed {
-            message: msg.to_string(),
-        };
-    }
+    .await?;
 
-    let vals = ModalValues::extract(&modal_sub.data.components);
+    let vals = ModalValues::extract(&modal.data.components);
     let (outcome_key, outcome_label) = match vals.radio(FIELD_OUTCOME) {
         Some("false_alarm") => ("false_alarm", "False Alarm"),
         Some("escalated") => ("escalated", "Escalated"),
@@ -672,24 +675,20 @@ pub(super) async fn execute_resolve_flag_modal(
     {
         Ok(true) => {}
         Ok(false) => {
-            if update_source_message && let Some(msg) = modal_sub.message.as_ref() {
+            if let Some(msg) = source_message {
                 let label =
                     match db::warnings::get_warning_by_id(&state.pool, guild_id_raw, flag_id).await
                     {
-                        Ok(Some(latest)) => resolved_label_from_row(ctx, guild_id, &latest),
+                        Ok(Some(latest)) => resolved_label_from_row(ctx.cache(), guild_id, &latest),
                         _ => "Already Resolved".to_string(),
                     };
-                disable_resolve_button_on_message(&ctx.http, msg, flag_id, label).await;
+                disable_resolve_button_on_message(ctx.http(), msg, flag_id, label).await;
             }
-            return ResolveSubmitOutcome::AlreadyResolved {
-                message: format!("ℹ️ {kind} **#{flag_id}** was already resolved."),
-            };
+            return Err(format!("ℹ️ {kind} **#{flag_id}** was already resolved."));
         }
         Err(err) => {
             error!(flag_id, error = %err, "Database error resolving flag in modal submit");
-            return ResolveSubmitOutcome::Failed {
-                message: "Couldn't save that right now. Please try again.".into(),
-            };
+            return Err("Couldn't save that right now. Please try again.".into());
         }
     }
 
@@ -736,12 +735,16 @@ pub(super) async fn execute_resolve_flag_modal(
     .await;
 
     let resolved_label = format!("Resolved ({outcome_label}) by {}", actor.display_name());
-    let mut synced_source_msg_id: Option<u64> = None;
-    if update_source_message && let Some(msg) = modal_sub.message.as_ref() {
-        synced_source_msg_id = Some(msg.id.get());
-        disable_resolve_button_on_message(&ctx.http, msg, flag_id, resolved_label.clone()).await;
+    if let Some(msg) = source_message {
+        disable_resolve_button_on_message(ctx.http(), msg, flag_id, resolved_label.clone()).await;
     }
-    sync_resolved_flag_messages(&ctx.http, &existing, &resolved_label, synced_source_msg_id).await;
+    sync_resolved_flag_messages(
+        ctx.http(),
+        &existing,
+        &resolved_label,
+        source_message.map(|msg| msg.id.get()),
+    )
+    .await;
 
     let mut card = ModLogCard::new(format!("✅ {kind} #{flag_id} Resolved"), Color::DARK_GREEN)
         .field("Resolved By", format!("<@{}>", actor.user.id.get()))
@@ -755,16 +758,14 @@ pub(super) async fn execute_resolve_flag_modal(
     card = card
         .field("Original Reason", normalize_reason(&existing.reason, 400))
         .block("Resolution Note", &formatted_note);
-    send_mod_log_v2(&ctx.http, state, guild_id, card).await;
+    send_mod_log_v2(ctx.http(), state, guild_id, card).await;
 
-    ResolveSubmitOutcome::Resolved {
-        message: format!(
-            "✅ Marked {kind_lower} **#{flag_id}** as resolved (**{outcome_label}**)."
-        ),
-    }
+    Ok(format!(
+        "✅ Marked {kind_lower} **#{flag_id}** as resolved (**{outcome_label}**)."
+    ))
 }
 
-fn resolved_label_from_row(ctx: &serenity::Context, guild_id: GuildId, row: &WarningRow) -> String {
+fn resolved_label_from_row(cache: &serenity::Cache, guild_id: GuildId, row: &WarningRow) -> String {
     let outcome = row
         .resolution_note
         .as_deref()
@@ -774,7 +775,7 @@ fn resolved_label_from_row(ctx: &serenity::Context, guild_id: GuildId, row: &War
         .filter(|s| !s.is_empty());
     let resolver = row.resolved_by.and_then(from_db_id).and_then(|nz| {
         let uid = UserId::new(nz.get());
-        ctx.cache
+        cache
             .guild(guild_id)
             .and_then(|g| g.members.get(&uid).map(|m| m.display_name().to_string()))
     });
@@ -787,11 +788,10 @@ fn resolved_label_from_row(ctx: &serenity::Context, guild_id: GuildId, row: &War
 }
 
 async fn resolve_staff_member(
-    ctx: &serenity::Context,
+    ctx: ActionCtx<'_>,
     guild_id: GuildId,
     user_id: UserId,
     interaction_member: Option<&serenity::Member>,
-    state: &AppState,
 ) -> Option<serenity::Member> {
     let member = if let Some(m) = interaction_member
         && m.user.id == user_id
@@ -799,16 +799,16 @@ async fn resolve_staff_member(
     {
         m.clone()
     } else if let Some(cached) = ctx
-        .cache
+        .cache()
         .guild(guild_id)
         .and_then(|g| g.members.get(&user_id).cloned())
     {
         cached
     } else {
-        guild_id.member(&ctx.http, user_id).await.ok()?
+        guild_id.member(ctx.http(), user_id).await.ok()?
     };
-    let gcfg = state.guild_config(guild_id.get()).await;
-    member_is_staff_moderator(&ctx.cache, guild_id, &member, state, &gcfg).then_some(member)
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    member_is_staff_moderator(ctx.cache(), guild_id, &member, ctx.data(), &gcfg).then_some(member)
 }
 
 async fn find_warning_in_active_guilds(
@@ -860,16 +860,16 @@ pub async fn handle_resolve_flag_button(
         return;
     };
 
+    let action_ctx = ActionCtx::new(&ctx.http, &ctx.cache, state, component.channel_id);
     let (guild_id, actor, existing) = if let Some(guild_id) = component.guild_id {
         if !state.is_guild_allowed(guild_id.get()) {
             return;
         }
         let Some(actor) = resolve_staff_member(
-            ctx,
+            action_ctx,
             guild_id,
             component.user.id,
             component.member.as_deref(),
-            state,
         )
         .await
         else {
@@ -931,7 +931,7 @@ pub async fn handle_resolve_flag_button(
                 return;
             }
         };
-        let Some(actor) = resolve_staff_member(ctx, found.0, component.user.id, None, state).await
+        let Some(actor) = resolve_staff_member(action_ctx, found.0, component.user.id, None).await
         else {
             reply_comp_ephemeral(
                 &ctx.http,
@@ -951,7 +951,7 @@ pub async fn handle_resolve_flag_button(
     };
 
     if !existing.is_active {
-        let label = resolved_label_from_row(ctx, guild_id, &existing);
+        let label = resolved_label_from_row(&ctx.cache, guild_id, &existing);
         reply_comp_ephemeral(
             &ctx.http,
             component,
@@ -989,133 +989,76 @@ pub async fn handle_resolve_flag_button(
     }
 }
 
-/// Handle submissions from the V2 `resolve_flag_modal_<guild_id>_<id>` (or legacy `resolve_flag_modal_<id>`) dialog.
+/// Handles the form that the Resolve button on a `#mod-log` card or an alert opens.
 pub async fn handle_resolve_flag_modal(
-    ctx: &serenity::Context,
-    modal: &ModalInteraction,
+    http: &Arc<serenity::Http>,
+    cache: &Arc<serenity::Cache>,
     state: &AppState,
+    modal: &ModalInteraction,
 ) {
-    let Some(id_str) = modal.data.custom_id.strip_prefix(MODAL_RESOLVE_FLAG_PREFIX) else {
-        return;
-    };
-    if let Err(err) = modal
-        .create_response(
-            &ctx.http,
-            CreateInteractionResponse::Defer(
-                CreateInteractionResponseMessage::new().ephemeral(true),
-            ),
-        )
-        .await
-    {
-        warn!(custom_id = %modal.data.custom_id, error = %err, "Failed to defer resolve-flag modal");
+    if !accept(http, state, modal).await {
         return;
     }
+    let ctx = ActionCtx::new(http, cache, state, modal.channel_id);
+    match resolve_from_card(ctx, modal).await {
+        Ok(reply) => reply_to(http, modal, &reply).await,
+        Err(reason) => reply_with_typed_text(http, modal, &reason).await,
+    }
+}
 
-    let edit_reply = |content: String| {
-        EditInteractionResponse::new()
-            .content(content)
-            .allowed_mentions(CreateAllowedMentions::new())
-    };
-
-    let (encoded_guild_id, flag_id) = match id_str.split_once('_') {
-        Some((gid_part, fid_part)) => {
-            let gid = gid_part.parse::<u64>().ok().filter(|&v| v > 0);
-            let fid = fid_part.parse::<i64>().ok().filter(|&id| id > 0);
-            match (gid, fid) {
-                (Some(g), Some(f)) => (Some(GuildId::new(g)), f),
-                _ => {
-                    let _ = modal
-                        .edit_response(
-                            &ctx.http,
-                            edit_reply("That form isn't valid anymore.".into()),
-                        )
-                        .await;
-                    return;
-                }
-            }
+async fn resolve_from_card(ctx: ActionCtx<'_>, modal: &ModalInteraction) -> FormResult {
+    let state = ctx.data();
+    let (written_guild, flag_id) =
+        parse_card_form_id(&modal.data.custom_id).ok_or("That form isn't valid anymore.")?;
+    let guild_id = match (modal.guild_id, written_guild) {
+        (Some(here), Some(written)) if here != written => {
+            return Err("This flag belongs to another server.".into());
         }
-        None => match id_str.parse::<i64>().ok().filter(|&id| id > 0) {
-            Some(f) => (None, f),
-            None => {
-                let _ = modal
-                    .edit_response(
-                        &ctx.http,
-                        edit_reply("That form isn't valid anymore.".into()),
-                    )
-                    .await;
-                return;
-            }
-        },
-    };
-
-    let guild_id = match (modal.guild_id, encoded_guild_id) {
-        (Some(modal_gid), Some(enc_gid)) if modal_gid != enc_gid => {
-            let _ = modal
-                .edit_response(
-                    &ctx.http,
-                    edit_reply("This flag belongs to another server.".into()),
-                )
-                .await;
-            return;
+        (Some(guild_id), _) | (None, Some(guild_id)) => guild_id,
+        (None, None) => {
+            find_warning_in_active_guilds(state, flag_id)
+                .await
+                .map_err(|err| {
+                    error!(flag_id, error = %err, "Failed to resolve guild for DM flag modal");
+                    "Couldn't resolve that right now. Please try again."
+                })?
+                .ok_or_else(|| format!("Couldn't find flag or warning `#{flag_id}`."))?
+                .0
         }
-        (Some(modal_gid), _) => modal_gid,
-        (None, Some(enc_gid)) => enc_gid,
-        (None, None) => match find_warning_in_active_guilds(state, flag_id).await {
-            Ok(Some((gid, _))) => gid,
-            Ok(None) => {
-                let _ = modal
-                    .edit_response(
-                        &ctx.http,
-                        edit_reply(format!("Couldn't find flag or warning `#{flag_id}`.")),
-                    )
-                    .await;
-                return;
-            }
-            Err(err) => {
-                error!(flag_id, error = %err, "Failed to resolve guild for DM flag modal");
-                let _ = modal
-                    .edit_response(
-                        &ctx.http,
-                        edit_reply("Couldn't resolve that right now. Please try again.".into()),
-                    )
-                    .await;
-                return;
-            }
-        },
     };
-
     if !state.is_guild_allowed(guild_id.get()) {
-        let _ = modal
-            .edit_response(
-                &ctx.http,
-                edit_reply("This flag belongs to another server.".into()),
-            )
-            .await;
-        return;
+        return Err("This flag belongs to another server.".into());
     }
+    wait_for_server(ctx.cache(), guild_id).await?;
+    // Whoever opened the form may not be a moderator anymore.
+    let member = resolve_staff_member(ctx, guild_id, modal.user.id, modal.member.as_deref())
+        .await
+        .ok_or("Only moderators can resolve flags or warnings.")?;
+    resolve_from_form(
+        ctx,
+        guild_id,
+        flag_id,
+        &member,
+        modal,
+        modal.message.as_deref(),
+    )
+    .await
+}
 
-    // Re-verify live staff moderator status on submit (never rely solely on modal open check).
-    let Some(member) =
-        resolve_staff_member(ctx, guild_id, modal.user.id, modal.member.as_deref(), state).await
-    else {
-        let _ = modal
-            .edit_response(
-                &ctx.http,
-                edit_reply("Only moderators can resolve flags or warnings.".into()),
-            )
-            .await;
-        return;
+/// Reads `resolve_flag_modal_<server>_<flag>`. Alerts are also sent as private messages, which
+/// aren't in a server, so the form has to say which one it is about. Older forms only have the
+/// flag's number.
+fn parse_card_form_id(id: &str) -> Option<(Option<GuildId>, i64)> {
+    let id = id.strip_prefix(MODAL_RESOLVE_FLAG_PREFIX)?;
+    let (guild_id, flag_id) = match id.split_once('_') {
+        Some((guild_id, flag_id)) => {
+            let guild_id = parse_snowflake(guild_id).ok()?;
+            (Some(GuildId::new(guild_id.get())), flag_id)
+        }
+        None => (None, id),
     };
-
-    let reply =
-        match execute_resolve_flag_modal(ctx, state, guild_id, flag_id, &member, modal, true).await
-        {
-            ResolveSubmitOutcome::Resolved { message }
-            | ResolveSubmitOutcome::AlreadyResolved { message }
-            | ResolveSubmitOutcome::Failed { message } => message,
-        };
-
-    let _ = modal.edit_response(&ctx.http, edit_reply(reply)).await;
+    let flag_id = flag_id.parse().ok().filter(|&id| id > 0)?;
+    Some((guild_id, flag_id))
 }
 
 #[cfg(test)]
@@ -1123,6 +1066,18 @@ mod tests {
     use std::cmp::Reverse;
 
     use super::*;
+
+    #[test]
+    fn a_card_form_says_which_flag_it_is_about() {
+        let read = |rest: &str| parse_card_form_id(&format!("{MODAL_RESOLVE_FLAG_PREFIX}{rest}"));
+        assert_eq!(read("123_45"), Some((Some(GuildId::new(123)), 45)));
+        assert_eq!(read("45"), Some((None, 45)));
+        for broken in [
+            "", "_", "123_", "_45", "123_0", "123_-4", "0", "x_45", "123_45_6",
+        ] {
+            assert_eq!(read(broken), None, "{broken}");
+        }
+    }
 
     fn base_personal_warning_input() -> WarningActionAuthorityInput {
         WarningActionAuthorityInput {

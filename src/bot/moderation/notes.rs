@@ -1,18 +1,16 @@
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, Color, ComponentInteraction, ComponentInteractionCollector,
-    ComponentInteractionDataKind, CreateAllowedMentions, CreateButton, CreateComponent,
-    CreateInteractionResponseFollowup, CreateSelectMenu, CreateSelectMenuKind,
-    CreateSelectMenuOption, GuildId, ModalInteraction, User,
+    ButtonStyle, Color, ComponentInteractionCollector, ComponentInteractionDataKind,
+    CreateAllowedMentions, CreateButton, CreateComponent, CreateInteractionResponseFollowup,
+    CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, GuildId, User,
 };
 use tracing::warn;
 
+use crate::bot::forms::{ListEvent, OpenList, open_from_command, open_from_list};
 use crate::bot::ui::{
-    PendingModal, V2_COLLECTOR_MAX_SECS, button_row, container, defer_modal_ephemeral, divider,
-    edit_v2_deferred, open_command_modal, pagination_row, reply_modal_ephemeral,
+    V2_COLLECTOR_MAX_SECS, button_row, container, divider, edit_v2_deferred, pagination_row,
     revoked_access_card, safe_v2_text, section_thumb, select_row, send_v2_deferred,
     spawn_ephemeral_click_notice, text, unicode_emoji, update_v2_component,
 };
@@ -26,19 +24,19 @@ use super::auth::{
     can_actor_view_staff_notes_for, invoker_display_name, is_staff_moderator,
     member_is_staff_moderator, resolve_live_member,
 };
-use super::dossier_views::{build_note_modal, save_note_from_modal};
+use super::dossier_views::build_note_modal;
 use super::notes_delete::{NoteDeleteOutcome, delete_note_and_log};
 
 const NOTES_PER_PAGE: i64 = 10;
-const NOTES_IDLE_SECS: u64 = 120;
-const NOTES_MODAL_WAIT_SECS: u64 = 120;
+const NOTES_IDLE: Duration = Duration::from_secs(120);
 
-fn resolve_target_identity(
-    ctx: BotContext<'_>,
+/// Someone's name and picture in this server, or their Discord ones if they have left.
+pub(super) fn resolve_target_identity(
+    cache: &serenity::Cache,
     guild_id: GuildId,
     user: &User,
 ) -> (String, String) {
-    ctx.cache()
+    cache
         .guild(guild_id)
         .and_then(|g| {
             g.members
@@ -90,7 +88,7 @@ pub async fn note(
         ctx.defer_ephemeral().await?;
         let safe_text = truncate_chars(raw, 450);
         let author_name = invoker_display_name(ctx).await;
-        let (target_name, _) = resolve_target_identity(ctx, guild_id, &user);
+        let (target_name, _) = resolve_target_identity(ctx.cache(), guild_id, &user);
 
         let inserted = db::notes::add_note(
             &ctx.data().pool,
@@ -135,41 +133,7 @@ pub async fn note(
         return Ok(());
     }
 
-    let modal_id = format!("note_cmd_modal_{}", ctx.id());
-    let modal = build_note_modal(&modal_id, &user);
-    let Some(modal_sub) = open_command_modal(ctx, &modal_id, modal, NOTES_MODAL_WAIT_SECS).await?
-    else {
-        return Ok(());
-    };
-
-    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
-        return Ok(());
-    }
-
-    let state = ctx.data();
-    let gcfg = state.guild_config(guild_id.get()).await;
-    let live_actor =
-        resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref()).await;
-    let Some(actor) = live_actor
-        .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
-        .filter(|_| modal_sub.guild_id == Some(guild_id))
-    else {
-        reply_modal_ephemeral(
-            ctx.http(),
-            &modal_sub,
-            "Your moderator permissions changed, so nothing was saved.",
-        )
-        .await;
-        return Ok(());
-    };
-
-    let (target_name, _) = resolve_target_identity(ctx, guild_id, &user);
-    let reply = match save_note_from_modal(ctx, guild_id, &user, &actor, &modal_sub).await {
-        Ok(note_id) => format!("📝 Added staff note **#{note_id}** to **{target_name}**."),
-        Err(msg) => msg,
-    };
-    reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
-    Ok(())
+    open_from_command(ctx, build_note_modal(None, &user)).await
 }
 
 #[derive(Clone, Copy)]
@@ -362,13 +326,6 @@ async fn render_notes_card<'a>(
     ))
 }
 
-enum NotesLoopEvent {
-    Component(ComponentInteraction),
-    Modal(ModalInteraction),
-    ModalExpired,
-    Stop,
-}
-
 /// Read private staff notes for someone (even if they left), with inline add/delete controls.
 #[poise::command(slash_command, guild_only)]
 pub async fn notes(
@@ -415,7 +372,7 @@ pub async fn notes(
 
     ctx.defer_ephemeral().await?;
 
-    let (target_name, avatar_url) = resolve_target_identity(ctx, guild_id, &user);
+    let (target_name, avatar_url) = resolve_target_identity(ctx.cache(), guild_id, &user);
     let inv_id = ctx.id();
     let add_id = format!("notes_add_{inv_id}");
     let del_id = format!("notes_del_{inv_id}");
@@ -463,31 +420,13 @@ pub async fn notes(
         .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
         .stream();
 
-    let mut seq = 0u32;
-    let mut pending_modal: Option<PendingModal<'_>> = None;
-    let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(NOTES_IDLE_SECS);
+    let mut open_list = OpenList::new(ctx, NOTES_IDLE);
     let mut revoked = false;
 
     loop {
-        let event = match pending_modal.as_mut() {
-            Some(pm) => tokio::select! {
-                _ = state.shutdown.cancelled() => NotesLoopEvent::Stop,
-                _ = tokio::time::sleep_until(idle_deadline) => NotesLoopEvent::Stop,
-                c = comp_stream.next() => c.map_or(NotesLoopEvent::Stop, NotesLoopEvent::Component),
-                m = pm.next() => m.map_or(NotesLoopEvent::ModalExpired, NotesLoopEvent::Modal),
-            },
-            None => tokio::select! {
-                _ = state.shutdown.cancelled() => NotesLoopEvent::Stop,
-                res = tokio::time::timeout_at(idle_deadline, comp_stream.next()) => {
-                    res.ok().flatten().map_or(NotesLoopEvent::Stop, NotesLoopEvent::Component)
-                }
-            },
-        };
-
-        match event {
-            NotesLoopEvent::Stop => break,
-            NotesLoopEvent::ModalExpired => pending_modal = None,
-            NotesLoopEvent::Component(comp) => {
+        match open_list.next(&mut comp_stream).await {
+            ListEvent::Stop => break,
+            ListEvent::Click(comp) => {
                 if comp.user.id != caller_id {
                     spawn_ephemeral_click_notice(
                         ctx.serenity_context().http.clone(),
@@ -515,7 +454,7 @@ pub async fn notes(
                     break;
                 };
 
-                idle_deadline = tokio::time::Instant::now() + Duration::from_secs(NOTES_IDLE_SECS);
+                open_list.keep_open();
                 can_manage = can_actor_manage_staff_notes_for(
                     ctx.cache(),
                     guild_id,
@@ -524,7 +463,6 @@ pub async fn notes(
                     &state,
                 )
                 .is_ok();
-                pending_modal = None;
                 let cid = comp.data.custom_id.as_str();
                 if cid == add_id {
                     if let Err(err_msg) = can_actor_manage_staff_notes_for(
@@ -541,12 +479,8 @@ pub async fn notes(
                         );
                         continue;
                     }
-                    seq = seq.wrapping_add(1);
-                    let modal_id = format!("notes_add_modal_{inv_id}_{seq}");
-                    let modal = build_note_modal(&modal_id, &user);
-                    pending_modal =
-                        PendingModal::open(ctx, &comp, &modal_id, modal, (), NOTES_MODAL_WAIT_SECS)
-                            .await;
+                    let form = build_note_modal(Some(&open_list), &user);
+                    open_from_list(ctx.http(), &comp, form).await;
                     continue;
                 }
 
@@ -696,56 +630,45 @@ pub async fn notes(
                         .await;
                 }
             }
-            NotesLoopEvent::Modal(modal_sub) => {
-                pending_modal = None;
-                if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
-                    continue;
-                }
+            ListEvent::FormDone { .. } => {
                 let gcfg = state.guild_config(guild_id.get()).await;
-                let live_actor =
-                    resolve_live_member(ctx, guild_id, caller_id, modal_sub.member.as_deref())
-                        .await;
-                let Some(actor) = live_actor
+                let Some(actor) = resolve_live_member(ctx, guild_id, caller_id, None)
+                    .await
                     .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
-                    .filter(|_| modal_sub.guild_id == Some(guild_id))
+                    .filter(|m| {
+                        can_actor_view_staff_notes_for(ctx.cache(), guild_id, m, user.id, &state)
+                    })
                 else {
-                    reply_modal_ephemeral(
-                        ctx.http(),
-                        &modal_sub,
-                        "Your moderator permissions changed, so nothing was saved.",
-                    )
-                    .await;
                     revoked = true;
                     break;
                 };
-                idle_deadline = tokio::time::Instant::now() + Duration::from_secs(NOTES_IDLE_SECS);
-                match save_note_from_modal(ctx, guild_id, &user, &actor, &modal_sub).await {
-                    Ok(note_id) => {
-                        reply_modal_ephemeral(
-                            ctx.http(),
-                            &modal_sub,
-                            format!("📝 Added note **#{note_id}** and refreshed the list above."),
-                        )
-                        .await;
-                        current_page = 1;
-                        pending_delete = None;
-                        if let Ok((updated, p, tp)) = render_notes_card(
-                            &state.pool,
-                            guild_id,
-                            &user,
-                            &target_name,
-                            &avatar_url,
-                            current_page,
-                            Some(ctrl_ids.with(can_manage, None)),
-                        )
-                        .await
-                        {
-                            current_page = p;
-                            total_pages = tp;
-                            edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
-                        }
+                can_manage = can_actor_manage_staff_notes_for(
+                    ctx.cache(),
+                    guild_id,
+                    &actor,
+                    user.id,
+                    &state,
+                )
+                .is_ok();
+                // New notes go to the top of the first page.
+                pending_delete = None;
+                match render_notes_card(
+                    &state.pool,
+                    guild_id,
+                    &user,
+                    &target_name,
+                    &avatar_url,
+                    1,
+                    Some(ctrl_ids.with(can_manage, None)),
+                )
+                .await
+                {
+                    Ok((updated, p, tp)) => {
+                        current_page = p;
+                        total_pages = tp;
+                        edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
                     }
-                    Err(msg) => reply_modal_ephemeral(ctx.http(), &modal_sub, msg).await,
+                    Err(err) => warn!(error = %err, "Failed to refresh /notes after adding a note"),
                 }
             }
         }

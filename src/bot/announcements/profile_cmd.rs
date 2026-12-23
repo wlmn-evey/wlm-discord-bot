@@ -2,11 +2,11 @@ use poise::serenity_prelude as serenity;
 use serenity::{Color, CreateAllowedMentions, CreateButton, CreateModal, GuildId, InputTextStyle};
 use tracing::warn;
 
+use crate::bot::forms::{Form, FormResult, Submission, open_from_command};
 use crate::bot::privacy::humanize_restriction_type;
 use crate::bot::ui::{
-    ModalValues, button_row, container, defer_modal_ephemeral, divider, modal_checkbox, modal_note,
-    modal_text_input, open_command_modal, reply_modal_ephemeral, safe_v2_text, section_thumb,
-    send_v2_deferred, text,
+    button_row, container, divider, modal_checkbox, modal_note, modal_text_input, safe_v2_text,
+    section_thumb, send_v2_deferred, text,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
@@ -18,7 +18,6 @@ const FIELD_BIO: &str = "prof_bio";
 const FIELD_LOCATION: &str = "prof_location";
 const FIELD_BIRTHDAY: &str = "prof_birthday";
 const FIELD_CLEAR_CONFIRM: &str = "prof_clear_confirm";
-const MODAL_WAIT_SECS: u64 = 180;
 
 const COMMON_TIMEZONES: &[&str] = &[
     "UTC",
@@ -331,8 +330,11 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
             _ => None,
         });
 
-    let modal_id = format!("profile_edit_modal_{}", ctx.id());
-    let modal = CreateModal::new(&modal_id, "Edit Your Community Profile").components(vec![
+    let id = Form::ProfileEdit {
+        version: owner.edit_version,
+    }
+    .id(None);
+    let modal = CreateModal::new(id, "Edit Your Community Profile").components(vec![
         modal_text_input(
             "Display Name",
             "Moderators and administrators can see all saved profile details. Choose a name (1–100 chars).",
@@ -385,116 +387,69 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
         ),
     ]);
 
-    let Some(modal_sub) = open_command_modal(ctx, &modal_id, modal, MODAL_WAIT_SECS).await? else {
-        return Ok(());
-    };
-    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
-        return Ok(());
-    }
+    open_from_command(ctx, modal).await
+}
 
-    // The member's roles and server approval rules may have changed while
-    // the form was open. Recheck both before accepting any profile fields.
-    let Some(member) = crate::bot::moderation::resolve_live_member(
+/// Saves the profile filled in on the Edit Your Community Profile form.
+pub(crate) async fn submit_profile_edit(form: Submission<'_>, version: &str) -> FormResult {
+    let Submission {
         ctx,
         guild_id,
-        ctx.author().id,
-        modal_sub.member.as_deref(),
-    )
-    .await
-    .filter(|_| modal_sub.guild_id == Some(guild_id)) else {
-        reply_modal_ephemeral(
-            ctx.http(), &modal_sub,
-            "Could not verify your membership. Your profile was not changed. Please reopen /profile edit.",
-        ).await;
-        return Ok(());
-    };
-    let access = match db::guilds::load_resolved_guild_config(
-        &state.pool,
-        &state.config,
-        guild_id.get(),
-    )
-    .await
-    {
-        Ok(gcfg) => crate::bot::approval::is_member_approved_for_community(
-            ctx.cache(),
-            guild_id,
-            &member,
-            &state.config,
-            &gcfg,
-        ),
-        Err(err) => {
+        actor,
+        ..
+    } = form;
+    let state = ctx.data();
+    let uid = actor.user.id.get();
+    let gcfg = db::guilds::load_resolved_guild_config(&state.pool, &state.config, guild_id.get())
+        .await
+        .map_err(|err| {
             warn!(guild_id = guild_id.get(), error = %err, "Failed to verify server approval settings for profile edit");
-            Err(
-                "Could not verify this server's approval settings. Please reopen /profile edit in a moment.",
-            )
-        }
-    };
-    if let Err(msg) = access {
-        reply_modal_ephemeral(ctx.http(), &modal_sub, msg).await;
-        return Ok(());
-    }
+            "Couldn't check this server's approval settings, so your profile was not changed. Please try again in a moment.".to_string()
+        })?;
+    crate::bot::approval::is_member_approved_for_community(
+        ctx.cache(),
+        guild_id,
+        actor,
+        &state.config,
+        &gcfg,
+    )?;
 
-    let vals = ModalValues::extract(&modal_sub.data.components);
-    let display_name = vals.text(FIELD_DISPLAY_NAME).unwrap_or("").to_string();
-    let pronouns = vals.text(FIELD_PRONOUNS).map(str::to_string);
-    let bio = vals.text(FIELD_BIO).map(str::to_string);
-    let location = vals.text(FIELD_LOCATION).map(str::to_string);
-    let bday_raw = vals.text_raw(FIELD_BIRTHDAY).unwrap_or("");
-
-    let (birthday_month, birthday_day) = match parse_birthday_mmdd(bday_raw) {
-        Ok(pair) => pair,
-        Err(err) => {
-            reply_modal_ephemeral(ctx.http(), &modal_sub, format!("❌ {}", err.user_message()))
-                .await;
-            return Ok(());
-        }
-    };
-
+    let vals = form.values();
+    let (birthday_month, birthday_day) =
+        parse_birthday_mmdd(vals.text_raw(FIELD_BIRTHDAY).unwrap_or(""))
+            .map_err(|err| format!("❌ {}", err.user_message()))?;
     let input = UpsertProfileModalInput {
-        display_name,
-        pronouns,
-        bio,
-        location,
+        display_name: vals.text(FIELD_DISPLAY_NAME).unwrap_or("").to_string(),
+        pronouns: vals.text(FIELD_PRONOUNS).map(str::to_string),
+        bio: vals.text(FIELD_BIO).map(str::to_string),
+        location: vals.text(FIELD_LOCATION).map(str::to_string),
         birthday_month,
         birthday_day,
     };
-
-    match db::profiles::upsert_profile_modal_checked(
+    let saved = db::profiles::upsert_profile_modal_checked(
         &state.pool,
         guild_id.get(),
         uid,
         &input,
-        Some(&owner.edit_version),
+        Some(version),
     )
     .await
-    {
-        Ok(saved) => {
-            let bday_note = match (saved.birthday_month, saved.birthday_day) {
-                (Some(m), Some(d)) => {
-                    format!(
-                        "\n🎂 Birthday saved as **{}** (opt out of announcements anytime via `/privacy opt-out`).",
-                        format_birthday_display(m, d)
-                    )
-                }
-                _ => String::new(),
-            };
-            reply_modal_ephemeral(
-                ctx.http(),
-                &modal_sub,
-                format!(
-                    "✅ Saved your profile for **{}**!{bday_note}\n-# Run `/profile view` to review it or `/profile timezone` to set your timezone.",
-                    saved.display_name
-                ),
-            )
-            .await;
-        }
-        Err(err) => {
-            warn!(user_id = uid, error = %err, "Failed to save member profile from modal");
-            reply_modal_ephemeral(ctx.http(), &modal_sub, format!("❌ {}", err.user_message()))
-                .await;
-        }
-    }
-    Ok(())
+    .map_err(|err| {
+        warn!(user_id = uid, error = %err, "Failed to save member profile from modal");
+        format!("❌ {}", err.user_message())
+    })?;
+
+    let bday_note = match (saved.birthday_month, saved.birthday_day) {
+        (Some(m), Some(d)) => format!(
+            "\n🎂 Birthday saved as **{}** (opt out of announcements anytime via `/privacy opt-out`).",
+            format_birthday_display(m, d)
+        ),
+        _ => String::new(),
+    };
+    Ok(format!(
+        "✅ Saved your profile for **{}**!{bday_note}\n-# Run `/profile view` to review it or `/profile timezone` to set your timezone.",
+        saved.display_name
+    ))
 }
 
 /// Set or clear your timezone (for example, America/New_York, Europe/London, or UTC).
@@ -584,8 +539,8 @@ pub async fn clear(ctx: BotContext<'_>) -> Result<(), BotError> {
             return Ok(());
         }
     };
-    let modal_id = format!("profile_clear_modal_{}", ctx.id());
-    let modal = CreateModal::new(&modal_id, "Clear Community Profile").components(vec![
+    let id = Form::ProfileClear { version }.id(None);
+    let modal = CreateModal::new(id, "Clear Community Profile").components(vec![
         modal_note(
             "This removes your saved display name, pronouns, bio, location, timezone, avatar URL, and birthday from your community profile.",
         ),
@@ -597,51 +552,32 @@ pub async fn clear(ctx: BotContext<'_>) -> Result<(), BotError> {
         ),
     ]);
 
-    let Some(modal_sub) = open_command_modal(ctx, &modal_id, modal, 90).await? else {
-        return Ok(());
-    };
-    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
-        return Ok(());
-    }
+    open_from_command(ctx, modal).await
+}
 
-    let vals = ModalValues::extract(&modal_sub.data.components);
-    if modal_sub.guild_id != Some(guild_id) || !vals.checkbox(FIELD_CLEAR_CONFIRM).unwrap_or(false)
-    {
-        reply_modal_ephemeral(
-            ctx.http(),
-            &modal_sub,
-            "Cancelled. Your profile was not changed.",
-        )
-        .await;
-        return Ok(());
+/// Removes someone's own profile, once they have ticked the box on the Clear Community Profile
+/// form.
+pub(crate) async fn submit_profile_clear(form: Submission<'_>, version: &str) -> FormResult {
+    if !form.values().checkbox(FIELD_CLEAR_CONFIRM).unwrap_or(false) {
+        return Err("Cancelled. Your profile was not changed.".into());
     }
-
-    match db::profiles::delete_profile_checked(&state.pool, guild_id.get(), uid, Some(&version))
-        .await
-    {
-        Ok(true) => {
-            reply_modal_ephemeral(
-                ctx.http(),
-                &modal_sub,
-                "✅ Your community profile has been removed.",
-            )
-            .await;
-        }
-        Ok(false) => {
-            reply_modal_ephemeral(
-                ctx.http(),
-                &modal_sub,
-                "ℹ️ You didn't have a saved community profile.",
-            )
-            .await;
-        }
-        Err(err) => {
-            warn!(user_id = uid, error = %err, "Failed to delete member profile");
-            reply_modal_ephemeral(ctx.http(), &modal_sub, format!("❌ {}", err.user_message()))
-                .await;
-        }
-    }
-    Ok(())
+    let uid = form.actor.user.id.get();
+    let removed = db::profiles::delete_profile_checked(
+        &form.ctx.data().pool,
+        form.guild_id.get(),
+        uid,
+        Some(version),
+    )
+    .await
+    .map_err(|err| {
+        warn!(user_id = uid, error = %err, "Failed to delete member profile");
+        format!("❌ {}", err.user_message())
+    })?;
+    Ok(if removed {
+        "✅ Your community profile has been removed.".into()
+    } else {
+        "ℹ️ You didn't have a saved community profile.".into()
+    })
 }
 
 #[cfg(test)]

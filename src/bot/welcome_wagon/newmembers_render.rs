@@ -4,6 +4,7 @@ use serenity::{
     CreateSelectMenuKind, CreateSelectMenuOption, InputTextStyle,
 };
 
+use crate::bot::forms::{Form, OpenList};
 use crate::bot::ui::{
     button_row, container, divider, modal_checkbox, modal_note, modal_select_menu,
     modal_text_input, pagination_row, safe_v2_text, select_row, text, unicode_emoji,
@@ -274,14 +275,15 @@ pub(super) fn render_newmembers_card<'a>(
     )
 }
 
-pub(super) fn build_quick_graduate_modal<'a>(
-    modal_id: &'a str,
+/// `list` is the `/newmembers` list the form is opened from, if it is opened from one.
+pub(super) fn build_quick_graduate_modal(
+    list: Option<&OpenList>,
     candidates: &[NewMemberEntry],
     threshold: i64,
     default_celebration_channel: Option<u64>,
     newcomer_role_label: &str,
-) -> CreateModal<'a> {
-    let options: Vec<CreateSelectMenuOption<'a>> = candidates
+) -> CreateModal<'static> {
+    let options: Vec<CreateSelectMenuOption<'static>> = candidates
         .iter()
         .take(25)
         .map(|m| {
@@ -307,7 +309,7 @@ pub(super) fn build_quick_graduate_modal<'a>(
     } else {
         format!("Pick who you'd like to graduate from **{newcomer_role_label}**.")
     };
-    CreateModal::new(modal_id, "Quick Graduate").components(vec![
+    CreateModal::new(Form::Graduate.id(list), "Quick Graduate").components(vec![
         modal_note(note_text),
         modal_select_menu(
             "Members to Graduate",
@@ -348,11 +350,11 @@ pub(super) fn build_quick_graduate_modal<'a>(
     ])
 }
 
-pub(super) fn build_welcome_queue_action_modal<'a>(
-    modal_id: &'a str,
+pub(super) fn build_welcome_queue_action_modal(
+    list: Option<&OpenList>,
     candidates: &[NewMemberEntry],
-) -> CreateModal<'a> {
-    let user_options: Vec<CreateSelectMenuOption<'a>> = candidates
+) -> CreateModal<'static> {
+    let user_options: Vec<CreateSelectMenuOption<'static>> = candidates
         .iter()
         .take(25)
         .map(|m| {
@@ -381,7 +383,7 @@ pub(super) fn build_welcome_queue_action_modal<'a>(
             .description("Update handoff notes without changing queue status"),
     ];
 
-    CreateModal::new(modal_id, "Welcome Queue Action").components(vec![
+    CreateModal::new(Form::WelcomeQueue.id(list), "Welcome Queue Action").components(vec![
         modal_select_menu(
             "Select Newcomer",
             "Choose which newcomer from this page to update.",

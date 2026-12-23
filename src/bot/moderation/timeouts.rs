@@ -3,17 +3,15 @@ use poise::serenity_prelude as serenity;
 use serenity::{Color, EditMember, Member, Timestamp};
 use tracing::{error, info};
 
-use crate::bot::ui::{defer_modal_ephemeral, open_command_modal, reply_modal_ephemeral};
+use crate::bot::forms::open_from_command;
 use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
 use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::normalize_reason;
 
-use super::auth::{check_hierarchy, resolve_live_member};
-use super::dossier_timeout::{build_timeout_modal_with_defaults, process_dossier_timeout_modal};
+use super::auth::check_hierarchy;
+use super::dossier_timeout::build_timeout_modal_with_defaults;
 use super::mod_log::{ModLogCard, resolve_dm_privacy_url, send_mod_log_v2, send_timeout_dm_v2};
-
-const TIMEOUT_MODAL_WAIT_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum TimeoutUnit {
@@ -243,38 +241,14 @@ pub async fn timeout(
     }
 
     // Open Modals V2 timeout dialog when duration or reason is omitted, preserving exact duration.
-    let modal_id = format!("timeout_cmd_modal_{}", ctx.id());
-    let modal = build_timeout_modal_with_defaults(
-        &modal_id,
+    let form = build_timeout_modal_with_defaults(
+        None,
         &member.user,
         validated_duration,
         cleaned_reason,
         notify.unwrap_or(true),
     );
-    let Some(modal_sub) =
-        open_command_modal(ctx, &modal_id, modal, TIMEOUT_MODAL_WAIT_SECS).await?
-    else {
-        return Ok(());
-    };
-    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
-        return Ok(());
-    }
-    let Some(actor) =
-        resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref())
-            .await
-            .filter(|_| modal_sub.guild_id == Some(guild_id))
-    else {
-        reply_modal_ephemeral(
-            ctx.http(),
-            &modal_sub,
-            "Couldn't verify your permissions, so nothing was applied.",
-        )
-        .await;
-        return Ok(());
-    };
-    let _ =
-        process_dossier_timeout_modal(ctx, guild_id, &member.user, &actor, &modal_sub, false).await;
-    Ok(())
+    open_from_command(ctx, form).await
 }
 
 /// End a member's timeout early.
